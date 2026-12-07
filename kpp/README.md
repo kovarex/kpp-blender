@@ -17,8 +17,8 @@ GPL-2.0-or-later, as Blender is.
   them: 10,125 parse errors in 1,365 of 7,494 files and about 256,000 errors, most from four gaps of the converter:
   Cycles' own `util/windows.h` was imported as Windows' header, so every C import failed (each C name was undeclared),
   Cycles' namespace macros (`CCL_NAMESPACE_BEGIN`, a -D flag) and audaspace's were names, DNA's `_Pragma`s were
-  written out, and Cycles' `ccl_device` was no macro to the parse. Fixes in kpp: kovarex/kpp#236 (7, on master) and
-  kovarex/kpp#241 (6).
+  written out, and Cycles' `ccl_device` was no macro to the parse. Fixes in kpp: kovarex/kpp#236 (7) and kovarex/kpp#241
+  (6), both on master.
 - 2026-12-07, with kovarex/kpp#241: the C imports of the 23 C libraries work (a header named as a file of the tree is
   given by its path, D-Bus' folders, Python's internal `pycore_code.h` imported under `Py_BUILD_CORE` through
   `overrides/kpp_pycore_code.h`). The converter: 4,997 parse errors in 881 files (from 8,723 in 1,043). kpp's check:
@@ -27,6 +27,12 @@ GPL-2.0-or-later, as Blender is.
   `float3` beside blenlib's), about 30,200 members declared after `BLI_NO_UNIQUE_ADDRESS` (the macro stayed a name),
   29,419 uses of the `_ustr` literal (a string literal operator template, C++20, which kpp has not yet) and 9,109 of
   DNA's static_asserts on member offsets.
+- 2026-12-07, with kovarex/kpp#247 (4 fixes) and `source-edits.txt`'s GNU statement expressions (kpp has none: the
+  type checks of `BLI_compiler_typecheck.hh` and glog's `VLOG_IS_ON` take their headers' branches for other
+  compilers): kpp's check has 2,983 parse errors in 418 files and 110,866 errors (from 213,593): 198 ambiguous names
+  (from 36,464), none in makesdna's `dna_verify.cc` (from 19,026). The largest groups left: 29,442 uses of `_ustr`,
+  about 8,900 names in the shader tools' generated metadata files (included inside `namespace blender::gpu::shader`,
+  converted outside it), and the C++ libraries (`pxr` 2,793, `tbb` 591, `Eigen` 461, `Alembic` 328, ...).
 
 ## The pipeline
 
