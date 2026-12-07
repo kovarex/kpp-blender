@@ -1,0 +1,100 @@
+#!/bin/bash
+# Blender to kpp: the whole pipeline, from Blender's C++ (BLENDER) to `kpp --check` of the converted tree (README.md).
+# usage: kpp/run.sh KPP WORKDIR
+#   KPP      a kpp binary, its stdlib beside it as in a release
+#   WORKDIR  Blender's CMake build, the tree, the converted tree and the logs; the CMake build is kept between runs
+# BLENDER is a checkout of the commit kpp/upstream.txt names, its prebuilt libraries in lib/linux_x64 (a submodule of
+# projects.blender.org's, with its LFS files) and its own LFS files. Needs clang 19 and lld 19 (clang-19, clang++-19,
+# ld.lld-19: Blender's main needs a newer clang than Ubuntu 24.04's default), cmake, ninja and python3.
+set -e
+HERE=$(cd "$(dirname "$0")" && pwd)
+O=$(realpath "${BLENDER:?BLENDER names the C++ checkout of Blender, with its libraries in lib/linux_x64}")
+[ $# -eq 2 ] || { echo "usage: kpp/run.sh KPP WORKDIR"; exit 2; }
+K=$(realpath "$1"); W=$(realpath -m "$2")
+[ -x "$K" ] || { echo "kpp/run.sh: $K is no program"; exit 2; }
+[ -d "$O/lib/linux_x64" ] || { echo "kpp/run.sh: $O has no lib/linux_x64 (Blender's prebuilt libraries)"; exit 2; }
+mkdir -p "$W/logs"
+L=$W/logs
+seconds() { local t=$(( $(date +%s%N) - $1 )); echo "$((t / 1000000000)).$(printf %03d $(( (t / 1000000) % 1000 )))"; }
+
+# 1. Blender's own configuration, the full one (build_files/cmake/config/blender_full.cmake: Cycles, USD, Alembic,
+#    OpenVDB, MaterialX, audio and video), Debug, without its unity build and precompiled headers: each source is
+#    compiled alone, as the converter reads it, and compile_commands.json gives each one's command line. Cycles' CPU
+#    kernel is compiled once, for the build's x86-64-v2 (CXX_HAS_AVX2=OFF): a C++ build compiles it a second time, for
+#    AVX2 (kernel_avx2.cpp with -mavx2 ...), where kpp compiles a program's functions for one target; kernel_avx2.cpp is
+#    then the stub Blender builds where the compiler has no AVX2 (its functions are never called). Then the files
+#    its generators write (makesdna, makesrna, datatoc, the shader tools, wayland-scanner, ...): those that a
+#    compile command or a header of the build reads, the outputs of the build's custom commands with a source's or a
+#    header's extension. Nothing else of Blender is built.
+B=$W/cmake
+mkdir -p "$B"
+if [ ! -f "$B/build.ninja" ]; then
+  start=$(date +%s%N)
+  cmake -S "$O" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Debug -C "$O/build_files/cmake/config/blender_full.cmake" \
+    -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 -DWITH_LINKER_LLD=ON -DWITH_LINKER_MOLD=OFF \
+    -DWITH_UNITY_BUILD=OFF -DWITH_COMPILER_PRECOMPILED_HEADERS=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+    -DCXX_HAS_AVX2=OFF > "$L/cmake-configure.log"
+  echo "cmake: configured in $(seconds "$start") s"
+fi
+(
+  cd "$B"
+  grep -E '^build [^:]*\.(c|cc|cpp|h|hh|hpp): CUSTOM_COMMAND' build.ninja | sed -E 's/^build //; s/: CUSTOM_COMMAND.*//' \
+    | tr ' ' '\n' | grep -E '\.(c|cc|cpp|h|hh|hpp)$' | sed -e 's/[$]:/:/g' -e 's/^[$][{]cmake_ninja_workdir[}]//' > "$W/generated.txt"
+)
+start=$(date +%s%N)
+(cd "$B" && ninja $(cat "$W/generated.txt") > "$L/cmake-generate.log" 2>&1) || { tail -20 "$L/cmake-generate.log"; exit 1; }
+echo "cmake: $(wc -l < "$W/generated.txt") generated files made in $(seconds "$start") s"
+
+# 2. The tree: the C++ sources of the blender executable and the files they include, Blender's own and generated,
+#    every include of one of them written as its path in the tree (tools/tree.py); and which libraries' headers they
+#    include. The C sources (Blender's C libraries: xxhash, rangetree, ..., and its data, icons, shaders and fonts
+#    as datatoc's C arrays) stay C (c-sources.txt).
+T=$W/tree
+rm -rf "$T"
+start=$(date +%s%N)
+python3 -I "$HERE/tools/tree.py" "$O" "$B" "$T" "$W" "$(nproc)" > "$L/tree.log"
+grep -E '^(blender|tree):' "$L/tree.log"
+echo "tree: $(seconds "$start") s"
+
+# 3. The predefined macros: clang's, for the build's target (-march=x86-64-v2, -funsigned-char as Blender compiles
+#    every file), then the -D flags of the C++ sources, each with its value (tree.py's defines.txt: no flag has two).
+#    And two of Blender's own that some files define before their includes, for every file: kpp converts each header
+#    once, alike for every file, and these show more of a header, where a file without them sees it marked
+#    [[deprecated]] or not at all. DNA_DEPRECATED_ALLOW: the DNA headers' deprecated members and enum values (65 files
+#    define it). GHASH_INTERNAL_API: BLI_ghash.hh's flag for a GHash used as a GSet (BLI_ghash.cc defines it).
+clang++-19 -std=c++20 -march=x86-64-v2 -funsigned-char -fPIC -dM -E -x c++ /dev/null > "$W/predefines.txt"
+cat "$W/defines.txt" >> "$W/predefines.txt"
+printf '#define DNA_DEPRECATED_ALLOW\n#define GHASH_INTERNAL_API\n' >> "$W/predefines.txt"
+
+# 4. The C imports: the C libraries' headers (c-libraries.txt) as the converter's c-headers.txt, and the folders kpp
+#    --check imports them from.
+V=$W/overrides
+rm -rf "$V"
+python3 -I "$HERE/tools/c-imports.py" "$HERE/c-libraries.txt" "$W" "$V"
+#    Then the converter's other settings (overrides/README.md): the headers written in place, where their includers
+#    define the macros they use (in-place-includes.txt), the edits of Blender's C++ before the converter reads it
+#    (source-edits.txt), and Python's docstring macros, written out at their uses (expand-macros.txt names the file by
+#    its path).
+cp "$HERE"/overrides/in-place-includes.txt "$HERE"/overrides/source-edits.txt "$HERE"/overrides/python-doc-macros.h "$V"/
+echo "$V/python-doc-macros.h" > "$V/expand-macros.txt"
+
+# 5. The conversion
+set +e
+rm -rf "$W/out"
+start=$(date +%s%N)
+# (the tree's top directories as the roots, each written at its path below the tree: a root that is the base itself
+# writes its files below its own name, and kpp calls each of them written elsewhere than at its path)
+"$K" --no-std --convert "$W/out" --convert-base "$T" --convert-platform linux --convert-predefines "$W/predefines.txt" \
+  --overrides "$V" --ext .cc,.cpp,.hh,.h,.hpp,.inl,.info,.tables "$T/extern" "$T/intern" "$T/source" > "$L/convert.log" 2>&1
+status=$?
+echo "convert: exit $status, $(seconds "$start") s; $(grep -E 'parse errors|[Ff]iles written' "$L/convert.log" | tr '\n' ' ')"
+# (an error of the conversion, a file it could not write as C++ reads it, is counted, not the end: the check shows the rest)
+echo "convert: $(grep -c 'error: ' "$L/convert.log") errors (logs/convert.log)"
+[ -d "$W/out" ] || exit 1
+
+# 6. The check of the converted tree, its C imports from the folders the C++ build found them in
+folders=()
+while read -r folder; do folders+=(--cinclude "$folder"); done < "$W/cinclude.txt"
+start=$(date +%s%N)
+"$K" "${folders[@]}" --this-pointer --tests --check --errors 0 "$W/out" > "$L/check.log" 2>&1
+echo "check: $(seconds "$start") s, $(grep -c ': error: ' "$L/check.log") errors (logs/check.log)"

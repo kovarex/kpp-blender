@@ -10,8 +10,31 @@ GPL-2.0-or-later, as Blender is.
 
 ## Status
 
-- 2026-12-07: the fork and this directory; the C++ baseline below. Next: the conversion of the whole tree on Linux and
-  kpp's errors on it.
+- 2026-12-07: the fork and this directory; the C++ baseline below.
+- 2026-12-07: the conversion's pipeline, `run.sh` (below). The tree: the 4,277 C++ sources of the `blender` executable
+  and the 5,368 headers they include. Converted into 7,402 kpp files with 56 errors of the converter (from 1,898 once
+  the -D flags, `source-edits.txt` and the X-macro headers of `in-place-includes.txt` were in). kpp's first check of
+  them: 10,125 parse errors in 1,365 of 7,494 files and about 256,000 errors, most from four gaps of the converter:
+  Cycles' own `util/windows.h` was imported as Windows' header, so every C import failed (each C name was undeclared),
+  Cycles' namespace macros (`CCL_NAMESPACE_BEGIN`, a -D flag) and audaspace's were names, DNA's `_Pragma`s were
+  written out, and Cycles' `ccl_device` was no macro to the parse. Fixes in kpp: kovarex/kpp#236 (7, on master), the
+  next pull request has those four.
+
+## The pipeline
+
+`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it; clang 19, lld 19, cmake,
+ninja, python3; about 40 minutes on 4 cores, most of it `tools/tree.py`'s preprocessing of every source):
+
+1. Blender's CMake, the full configuration in Debug without its unity build and precompiled headers
+   (`compile_commands.json`), and the files its generators write (makesdna, makesrna, datatoc, the shader tools).
+2. `tools/tree.py`: the sources of `bin/blender` and every header they include, Blender's and generated, copied into
+   one tree, each `#include "..."` written as the tree's path of the file Clang found (`-H`), and the -D flags.
+3. The predefined macros: clang's, the -D flags, and two macros some files define before their includes.
+4. `tools/c-imports.py`: the C libraries' headers (`c-libraries.txt`: Python, FFmpeg, FreeType, Wayland, Vulkan,
+   zlib, ...), imported as they are, and the folders `kpp --check` finds them in. `overrides/` holds the converter's
+   other settings: the X-macro headers written in place (`in-place-includes.txt`), edits of the C++ before the
+   conversion reads it (`source-edits.txt`) and Python's docstring macros.
+5. `kpp --convert` of the tree, then `kpp --check` of what it wrote; the logs are in WORKDIR/logs.
 
 ## The plan
 

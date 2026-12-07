@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+# Blender's tree for kpp's converter (kpp/run.sh): the C++ sources that the blender executable links, every header
+# of Blender's own that they reach, and the generated ones, copied to TREE at their paths below the checkout (a
+# generated file at its path below the build), each #include of one of them rewritten to that path: the converter
+# finds an included file beside its includer or below its roots (TREE), where Blender's build finds most of its
+# headers through the -I folders of each target.
+#
+# What each #include reaches is what clang reached: every C++ source is preprocessed with its own command line
+# (`-E -H -fshow-skipped-includes`), which lists the files each file included, skipped ones too, as clang found them
+# (a folder of the command line, or the includer's own, then the include as written). An include of a file is
+# rewritten when the files clang found for it, in every source that reached the includer, are one file of the tree;
+# an include that no source reached (a branch of another platform or configuration) stays as written.
+#
+# usage: tree.py CHECKOUT BUILD TREE WORKDIR [JOBS]
+#   CHECKOUT  Blender's checkout (its prebuilt libraries in lib/, which are no part of the tree)
+#   BUILD     Blender's CMake build of the configuration, without unity build or precompiled headers, its generated
+#             files made (kpp/run.sh)
+#   TREE      written: the tree
+#   WORKDIR   written: sources.txt (the tree's C++ sources), c-sources.txt (the executable's C sources, which stay C),
+#             headers.txt, defines.txt (the -D flags of the C++ sources: `#define` lines, the most common value of each),
+#             defines-report.txt (the -D flags some C++ sources have and others not, or with other values),
+#             includes-report.txt (includes that reached several files), library-includes.txt (`LIBRARY FOLDER INCLUDE`:
+#             each include of a library's header, the library and the folder clang found it in)
+import collections, concurrent.futures, json, os, re, shlex, subprocess, sys
+
+checkout, build, tree, work = (os.path.realpath(a) for a in sys.argv[1:5])
+jobs = int(sys.argv[5]) if len(sys.argv) > 5 else os.cpu_count()
+libraries = os.path.join(checkout, 'lib') + '/'
+
+
+def ninjaEdges(path):
+    # build.ninja's edges: (outputs, rule, explicit inputs, implicit inputs), its escapes undone (`$ `, `$:`, `$$`)
+    text = open(path).read().replace('$\n', ' ')
+    edges = {}
+    for line in text.split('\n'):
+        if not line.startswith('build '):
+            continue
+        words = re.findall(r'(?:\$.|[^ $])+', line[6:])
+        words = [re.sub(r'\$(.)', r'\1', w) for w in words]
+        colon = next(i for i, w in enumerate(words) if w.endswith(':') and not w.endswith('\\:'))
+        outputs = words[:colon] + [words[colon][:-1]] if words[colon] != ':' else words[:colon]
+        outputs = [o for o in outputs if o]
+        rest = words[colon + 1:]
+        rule, rest = rest[0], rest[1:]
+        explicit, implicit, part = [], [], 0
+        for w in rest:
+            if w == '|':
+                part = 1
+            elif w == '||':
+                part = 2
+            elif part == 0:
+                explicit.append(w)
+            elif part == 1:
+                implicit.append(w)
+        for o in outputs:
+            edges[o] = (rule, explicit, implicit)
+    return edges
+
+
+edges = ninjaEdges(os.path.join(build, 'build.ninja'))
+# The executable's objects: its own, and those of the libraries of the build that it links (static ones, and its
+# shared blender_cpu_check)
+objects = []
+seen = set()
+
+
+def addObjects(output):
+    if output in seen:
+        return
+    seen.add(output)
+    rule, explicit, implicit = edges[output]
+    for i in explicit:
+        if i.endswith('.o'):
+            objects.append(i)
+    for i in explicit + implicit:
+        if (i.endswith('.a') or i.endswith('.so')) and i in edges and not i.startswith('/'):
+            addObjects(i)
+
+
+addObjects('bin/blender')
+commands = {}
+for entry in json.load(open(os.path.join(build, 'compile_commands.json'))):
+    output = entry.get('output')
+    if output is None:
+        arguments = shlex.split(entry['command'])
+        output = arguments[arguments.index('-o') + 1]
+    commands[output] = entry
+cxx, c = [], []
+for o in objects:
+    entry = commands.get(o)
+    if entry is None:
+        sys.exit(f'tree.py: no compile command for {o}')
+    (c if entry['file'].endswith('.c') else cxx).append(entry)
+print(f'blender: {len(objects)} objects, {len(cxx)} C++ sources, {len(c)} C sources')
+
+
+def own(path):
+    # a file of the tree: Blender's own (not its prebuilt libraries') or generated
+    return (path.startswith(checkout + '/') and not path.startswith(libraries)) or path.startswith(build + '/')
+
+
+def relative(path):
+    return os.path.relpath(path, build if path.startswith(build + '/') else checkout)
+
+
+def preprocess(entry):
+    arguments = shlex.split(entry['command'])
+    at = arguments.index('-o')
+    del arguments[at:at + 2]
+    arguments = [a for a in arguments if a != '-c']
+    result = subprocess.run(arguments + ['-E', '-o', '/dev/null', '-H', '-fshow-skipped-includes'], cwd=entry['directory'],
+                            capture_output=True, text=True, errors='replace')
+    if result.returncode != 0:
+        return entry, None, result.stderr[-2000:]
+    main = os.path.realpath(os.path.join(entry['directory'], entry['file']))
+    stack = [main]
+    found = []  # (includer, the file as clang found it)
+    for line in result.stderr.splitlines():
+        m = re.match(r'(\.+) (.*)$', line)
+        if not m:
+            continue
+        depth = len(m.group(1))
+        del stack[depth:]
+        includer = stack[depth - 1]
+        path = m.group(2)
+        normal = os.path.normpath(path if path.startswith('/') else os.path.join(entry['directory'], path))
+        stack.append(normal)
+        if own(includer):
+            found.append((includer, path, normal))
+    return entry, found, None
+
+
+children = collections.defaultdict(set)  # includer -> {(as found, normalized)}
+reached = set()
+failed = []
+# (the preprocessor's findings, kept in WORKDIR for a next run of the same build: KPP_TREE_CACHE=1)
+cache = os.path.join(work, 'includes.pickle')
+if os.environ.get('KPP_TREE_CACHE') == '1' and os.path.exists(cache) and \
+        os.path.getmtime(cache) > os.path.getmtime(os.path.join(build, 'compile_commands.json')):
+    import pickle
+    children, reached = pickle.load(open(cache, 'rb'))
+    cxx_ = []
+else:
+    cxx_ = cxx
+with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+    for n, (entry, found, error) in enumerate(pool.map(preprocess, cxx_)):
+        if found is None:
+            failed.append((entry['file'], error))
+            continue
+        for includer, path, normal in found:
+            children[includer].add((path, normal))
+            if own(normal):
+                reached.add(normal)
+        if (n + 1) % 500 == 0:
+            print(f'  preprocessed {n + 1} of {len(cxx)}', flush=True)
+if failed:
+    for f, error in failed[:5]:
+        print(f'tree.py: {f} does not preprocess:\n{error}')
+    sys.exit(f'tree.py: {len(failed)} sources do not preprocess')
+if cxx_:
+    import pickle
+    os.makedirs(work, exist_ok=True)
+    pickle.dump((children, reached), open(cache, 'wb'))
+
+# The folders clang searches for an include, of every C++ source's command line: an include reaches a file found as a
+# folder of these, or as its includer's own folder for a quoted include, and the include as written (device/cpu/device_impl.cpp's
+# "device/cpu/kernel.h", found below intern/cycles, is not kernel/device/cpu/kernel.h, found there too, whose path
+# ends the same)
+folders = set()
+for e in cxx:
+    arguments = shlex.split(e['command'])
+    for i, a in enumerate(arguments):
+        for flag in ('-isystem', '-iquote', '-idirafter', '-I'):
+            if a == flag and i + 1 < len(arguments):
+                folders.add(os.path.normpath(os.path.join(e['directory'], arguments[i + 1])))
+            elif a.startswith(flag) and len(a) > len(flag):
+                folders.add(os.path.normpath(os.path.join(e['directory'], a[len(flag):])))
+            else:
+                continue
+            break
+
+sources = sorted(os.path.realpath(os.path.join(e['directory'], e['file'])) for e in cxx)
+headers = sorted(reached - set(sources))
+files = sources + headers
+paths = {}
+for f in files:
+    r = relative(f)
+    if r in paths.values():
+        sys.exit(f'tree.py: {r} is both a file of the checkout and a generated file')
+    paths[f] = r
+inTree = set(files)
+
+include = re.compile(r'^([ \t]*#[ \t]*include[ \t]*)([<"])([^>"\n]+)[>"]', re.M)
+rewritten = 0
+ambiguous = []
+# The includes of the libraries' headers, as written, and the library each reached: a folder of lib/ (its prebuilt
+# libraries), `system` (/usr/include, but not C++'s standard library) or `compiler` (clang's own headers)
+external = collections.defaultdict(set)
+
+
+def libraryOf(path):
+    if path.startswith(libraries):
+        return path[len(libraries):].split('/')[1]
+    if path.startswith('/usr/include/') and '/c++/' not in path:
+        return 'system'
+    if path.startswith('/usr/lib/llvm'):
+        return 'compiler'
+    return None
+for f in files:
+    text = open(f, encoding='utf-8', errors='surrogateescape').read()
+    found = children.get(f, set())
+
+    def rewrite(m):
+        global rewritten
+        written = m.group(3).strip()
+        candidates = set()
+        foundIn = {}  # (a library's header: the folder it was found in)
+        for path, normal in found:
+            if path.endswith('/' + written):
+                folder = os.path.normpath(path[:len(path) - len(written) - 1])
+                # (the includer's own folder only for a quoted include: clang looks for an <include> in the command's
+                # folders alone, and Cycles' util/windows.cpp's `#include <windows.h>`, in its _WIN32 branch, is not
+                # the util/windows.h beside it that its "util/windows.h" includes)
+                if not own(normal) or (m.group(2) == '"' and folder == os.path.dirname(f)) or folder in folders:
+                    candidates.add(normal)
+                    foundIn[normal] = folder
+            elif path == written:
+                candidates.add(normal)
+        if not candidates:
+            return m.group(0)
+        if len(candidates) > 1:
+            ambiguous.append(f'{paths[f]}: {m.group(2)}{written}: {", ".join(sorted(relative(c) if own(c) else c for c in candidates))}')
+            return m.group(0)
+        (target,) = candidates
+        if target not in inTree:
+            library = libraryOf(target)
+            if library and target in foundIn:
+                external[written].add((library, foundIn[target]))
+            return m.group(0)
+        rewritten += 1
+        return f'{m.group(1)}"{paths[target]}"'
+
+    text = include.sub(rewrite, text)
+    out = os.path.join(tree, paths[f])
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, 'w', encoding='utf-8', errors='surrogateescape') as o:
+        o.write(text)
+
+os.makedirs(work, exist_ok=True)
+with open(os.path.join(work, 'sources.txt'), 'w') as o:
+    o.write(''.join(paths[s] + '\n' for s in sources))
+with open(os.path.join(work, 'headers.txt'), 'w') as o:
+    o.write(''.join(paths[h] + '\n' for h in headers))
+with open(os.path.join(work, 'c-sources.txt'), 'w') as o:
+    o.write(''.join(os.path.realpath(os.path.join(e['directory'], e['file'])) + '\n' for e in c))
+with open(os.path.join(work, 'includes-report.txt'), 'w') as o:
+    o.write(''.join(a + '\n' for a in ambiguous))
+with open(os.path.join(work, 'library-includes.txt'), 'w') as o:
+    o.write(''.join(f'{library} {folder} {w}\n' for w in sorted(external) for library, folder in sorted(external[w])))
+
+# The -D flags: each one's values over the C++ sources
+values = collections.defaultdict(collections.Counter)
+for e in cxx:
+    for a in shlex.split(e['command']):
+        if a.startswith('-D'):
+            name, eq, value = a[2:].partition('=')
+            values[name][value if eq else '1'] += 1
+with open(os.path.join(work, 'defines.txt'), 'w') as o:
+    for name in sorted(values):
+        o.write(f'#define {name} {values[name].most_common(1)[0][0]}\n')
+with open(os.path.join(work, 'defines-report.txt'), 'w') as o:
+    for name in sorted(values):
+        total = sum(values[name].values())
+        if total != len(cxx) or len(values[name]) > 1:
+            o.write(f'{name}: {total} of {len(cxx)} sources; ' + ', '.join(f'{v!r} {n}' for v, n in values[name].most_common()) + '\n')
+
+extensions = collections.Counter(os.path.splitext(f)[1] for f in files)
+print(f'tree: {len(sources)} sources, {len(headers)} headers ({", ".join(f"{e} {n}" for e, n in extensions.most_common())}); '
+      f'{rewritten} includes rewritten, {len(ambiguous)} reaching several files (includes-report.txt)')
