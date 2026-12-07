@@ -17,8 +17,16 @@ GPL-2.0-or-later, as Blender is.
   them: 10,125 parse errors in 1,365 of 7,494 files and about 256,000 errors, most from four gaps of the converter:
   Cycles' own `util/windows.h` was imported as Windows' header, so every C import failed (each C name was undeclared),
   Cycles' namespace macros (`CCL_NAMESPACE_BEGIN`, a -D flag) and audaspace's were names, DNA's `_Pragma`s were
-  written out, and Cycles' `ccl_device` was no macro to the parse. Fixes in kpp: kovarex/kpp#236 (7, on master), the
-  next pull request has those four.
+  written out, and Cycles' `ccl_device` was no macro to the parse. Fixes in kpp: kovarex/kpp#236 (7, on master) and
+  kovarex/kpp#241 (6).
+- 2026-12-07, with kovarex/kpp#241: the C imports of the 23 C libraries work (a header named as a file of the tree is
+  given by its path, D-Bus' folders, Python's internal `pycore_code.h` imported under `Py_BUILD_CORE` through
+  `overrides/kpp_pycore_code.h`). The converter: 4,997 parse errors in 881 files (from 8,723 in 1,043). kpp's check:
+  4,963 parse errors in 568 files (from 10,125 in 1,365) and 213,593 errors, the largest groups 36,464 names made
+  ambiguous by a source file's `using namespace` inside a namespace (which reaches every file in kpp: shader_tool's
+  `float3` beside blenlib's), about 30,200 members declared after `BLI_NO_UNIQUE_ADDRESS` (the macro stayed a name),
+  29,419 uses of the `_ustr` literal (a string literal operator template, C++20, which kpp has not yet) and 9,109 of
+  DNA's static_asserts on member offsets.
 
 ## The pipeline
 
