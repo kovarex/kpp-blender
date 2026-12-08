@@ -88,6 +88,8 @@ python3 -I "$HERE/tools/c-imports.py" "$HERE/c-libraries.txt" "$W" "$V"
 #    libraries' log macros named as the converter's for Factorio, which are their own (own-macros.txt).
 cp "$HERE"/overrides/in-place-includes.txt "$HERE"/overrides/source-edits.txt "$HERE"/overrides/python-macros.h \
   "$HERE"/overrides/own-macros.txt "$V"/
+#    (but the entries of in-place-includes.txt whose files this configuration does not build: tools/in-place-in-tree.py)
+python3 -I "$HERE/tools/in-place-in-tree.py" "$T" "$V"
 #    The build's generated headers that a file includes inside its namespace are written in place there too: the
 #    shader metadata, which gpu_shader_dependency.cc includes in namespace blender::gpu::shader (tools/in-place-generated.py).
 python3 -I "$HERE/tools/in-place-generated.py" "$T" "$V"
