@@ -28,6 +28,9 @@ def includes(path, pattern):
 lists = includes(includer, r'glsl_\w+_metadata_list\.hh$')
 if not lists:
     sys.exit('in-place-generated.py: ' + includer + ' includes no glsl_*_metadata_list.hh')
+# (a list that the build does not make is not in the tree: its #include is in a branch that the build drops, `#ifdef
+# WITH_OPENSUBDIV` with OpenSubdiv off)
+lists = [listed for listed in lists if os.path.exists(os.path.join(tree, listed))]
 lines = ['', '# (in-place-generated.py) The shader metadata of the build, in gpu_shader_dependency.cc\'s namespace',
          '# blender::gpu::shader: each list\'s generated files in the list, and the lists there']
 written = 0
