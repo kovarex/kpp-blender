@@ -96,6 +96,12 @@ echo "written-out python-macros.h" > "$V/expand-macros.txt"
 #    with the build's flags). The converter reads no header that it does not convert: without them each such #if
 #    answered as if its macros were undefined.
 python3 -I "$HERE/tools/system-macros.py" "$T" "$W" "$V/system-macros-linux.txt"
+#    And the -D flags of step 3 that a file's build lacks: each target of Blender's build has its own (quadriflow's
+#    sources are built without the WITH_TBB and WITH_CUDA of Cycles' and blenlib's, wm_draw.cc without WITH_OPENSUBDIV),
+#    where the conversion predefines every flag of every source. file-undefines.txt lists each source with the flags its
+#    command line lacks, and each header with those that every source that reaches it lacks, the flags that an #if line
+#    of the file or of a file it reaches tests (tools/file-undefines.py); the converter preprocesses each without them.
+python3 -I "$HERE/tools/file-undefines.py" "$O" "$B" "$T" "$W" "$V/file-undefines.txt"
 
 # 5. The conversion
 set +e

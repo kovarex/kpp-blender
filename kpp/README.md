@@ -79,6 +79,8 @@ and the fix passes' checks):
    `tools/system-macros.py` writes the headers that are no file of the tree as the build finds them
    (`system-macros-linux.txt`: the macros an #include of each defines, which the #if lines after it test, as clang's
    -dM of the header with the build's flags prints them, and the headers it does not find, for `__has_include`).
+   `tools/file-undefines.py` lists the -D flags of other targets that a file's build lacks (`file-undefines.txt`:
+   quadriflow's sources have no WITH_TBB, wm_draw.cc no WITH_OPENSUBDIV), which the converter leaves undefined there.
 5. `kpp --convert` of the tree.
 6. kpp's fix passes (`tools/fixpasses.sh`, as OpenTTD's and Unreal's pipelines run them): each checks the converted
    tree and writes the fixes its errors name, where the converter, reading C++, could not know them (a braced

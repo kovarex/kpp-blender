@@ -20,7 +20,8 @@
 #             headers.txt, defines.txt (the -D flags of the C++ sources: `#define` lines, the most common value of each),
 #             defines-report.txt (the -D flags some C++ sources have and others not, or with other values),
 #             includes-report.txt (includes that reached several files), library-includes.txt (`LIBRARY FOLDER INCLUDE`:
-#             each include of a library's header, the library and the folder clang found it in)
+#             each include of a library's header, the library and the folder clang found it in), commands.json (each
+#             C++ source's compile command, as compile_commands.json has it, with `path`, its path in the tree)
 import collections, concurrent.futures, json, os, re, shlex, subprocess, sys
 
 checkout, build, tree, work = (os.path.realpath(a) for a in sys.argv[1:5])
@@ -251,6 +252,8 @@ with open(os.path.join(work, 'sources.txt'), 'w') as o:
     o.write(''.join(paths[s] + '\n' for s in sources))
 with open(os.path.join(work, 'headers.txt'), 'w') as o:
     o.write(''.join(paths[h] + '\n' for h in headers))
+with open(os.path.join(work, 'commands.json'), 'w') as o:
+    json.dump([dict(e, path=paths[os.path.realpath(os.path.join(e['directory'], e['file']))]) for e in cxx], o, indent=0)
 with open(os.path.join(work, 'c-sources.txt'), 'w') as o:
     o.write(''.join(os.path.realpath(os.path.join(e['directory'], e['file'])) + '\n' for e in c))
 with open(os.path.join(work, 'includes-report.txt'), 'w') as o:
