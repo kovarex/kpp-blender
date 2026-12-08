@@ -33,11 +33,30 @@ GPL-2.0-or-later, as Blender is.
   (from 36,464), none in makesdna's `dna_verify.cc` (from 19,026). The largest groups left: 29,442 uses of `_ustr`,
   about 8,900 names in the shader tools' generated metadata files (included inside `namespace blender::gpu::shader`,
   converted outside it), and the C++ libraries (`pxr` 2,793, `tbb` 591, `Eigen` 461, `Alembic` 328, ...).
+- 2026-12-07, with kovarex/kpp#247 (all six), kovarex/kpp#250 (six more) and the next converter fix (a removed
+  using-directive's names in a macro's text), the generated shader metadata written in place
+  (`tools/in-place-generated.py`), Bullet's alignment macros written as Linux's preprocessor writes them
+  (`tools/source-edits-generated.py`: 106 edits in 84 files, whose classes the converter could not parse) and
+  Mantaflow's source edits (its debug messages without a stream's format state, its two headers that only `manta.h`
+  includes taken whole): converting takes 570 s (from 1,891 s); kpp's check has 2,385 parse errors in 392 files and
+  58,434 errors (from 110,866). The largest groups left: the C++ libraries (`pxr` 2,793, `tbb` 591, `Eigen` 461, `fmt`
+  368, `Alembic` 328, ...), 2,288 arguments in braces that name no type, 1,554 subscripts of Bullet's `btVector3`
+  through its conversion to `btScalar*` (not marked implicit), about 1,760 argument lists of the shader create infos,
+  995 `0`s as pointers, 516 `break;`s ending a case and Python's C macros (`Py_RETURN_NONE` 388, `Py_None` 211).
+- 2026-12-08, with kovarex/kpp#250 (on master) and kovarex/kpp#253 (Python's C macros written out before the
+  conversion reads the code; glibc's `assert` in imported C headers, which lost Python's inline functions), Python's
+  macros in `overrides/python-macros.h` (kpp's import of Python's headers carries no function-like macro, nor an
+  object-like one that is no constant): kpp's check has 2,860 parse errors in 530 files and 47,273 errors (from 56,451
+  with kovarex/kpp#250 alone), 136 of them in Python's names (from 5,055). The largest groups left: the C++ libraries
+  (`pxr` 2,793, `tbb` 591, `Eigen` 461, `fmt` 382, `Alembic` 328, ...), 2,380 arguments in braces that name no type,
+  about 1,760 argument lists of the shader create infos, 1,373 `0`s as pointers, 518 `break;`s ending a case (kpp's fix
+  passes write the fixes of the braces, the `0`s and the `break;`s) and 211 uses of `DNA_struct_member_exists`.
 
 ## The pipeline
 
-`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it; clang 19, lld 19, cmake,
-ninja, python3; about 40 minutes on 4 cores, most of it `tools/tree.py`'s preprocessing of every source):
+`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, of kovarex/kpp#253 or
+later; clang 19, lld 19, cmake, ninja, python3; about 40 minutes on 4 cores, most of it `tools/tree.py`'s
+preprocessing of every source):
 
 1. Blender's CMake, the full configuration in Debug without its unity build and precompiled headers
    (`compile_commands.json`), and the files its generators write (makesdna, makesrna, datatoc, the shader tools).
@@ -47,7 +66,8 @@ ninja, python3; about 40 minutes on 4 cores, most of it `tools/tree.py`'s prepro
 4. `tools/c-imports.py`: the C libraries' headers (`c-libraries.txt`: Python, FFmpeg, FreeType, Wayland, Vulkan,
    zlib, ...), imported as they are, and the folders `kpp --check` finds them in. `overrides/` holds the converter's
    other settings: the X-macro headers written in place (`in-place-includes.txt`), edits of the C++ before the
-   conversion reads it (`source-edits.txt`) and Python's docstring macros.
+   conversion reads it (`source-edits.txt`) and Python's C API macros (`python-macros.h`, which kpp's import of
+   Python's headers does not carry), written out wherever Blender uses them before the conversion reads the code.
 5. `kpp --convert` of the tree, then `kpp --check` of what it wrote; the logs are in WORKDIR/logs.
 
 ## The plan
