@@ -17,6 +17,12 @@
 # or a header of its folder that it names, defines a name the tree tests (an error at an #include of it that the
 # configuration takes: the converter cannot know what it defines); others that do not compile alone are left out, as they
 # define nothing an #if reads.
+# And clang's feature tests, which no -dM prints (`feature` lines, first): those it defines for the build (all but
+# __has_c_attribute), and its answer to each query of the tree's #if lines, `__has_cpp_attribute(likely)` 201803L, also
+# those a macro of the tree or of a system header asks with its argument (xxhash.h's `XXH_HAS_ATTRIBUTE(noescape)`,
+# json.hpp's JSON_HEDLEY_HAS_ATTRIBUTE): without them the converter took fast_float.h's `#ifdef __has_cpp_attribute`
+# fallback, and toml.hpp's and Cycles' math_base.h's `#define __has_builtin(x) 0`, where clang has each; it refuses a
+# query of a defined test that the file does not answer.
 # usage: system-macros.py TREE WORKDIR OUT [JOBS]   (WORKDIR: tree.py's, with run.sh's predefines.txt; writes OUT)
 import concurrent.futures, os, re, subprocess, sys
 
@@ -31,6 +37,21 @@ quoted = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
 has_include = re.compile(r'__has_include\s*\(\s*[<"]([^>"]+)[>"]\s*\)')
 word = re.compile(r'\b[A-Za-z_]\w*\b')
 tested, headers, files, named = set(), set(), set(), set()
+# (the feature tests: the #if lines, for the queries they ask, and the macros, by name, their parameters and bodies)
+feature_tests = ('__has_attribute', '__has_builtin', '__has_cpp_attribute', '__has_c_attribute', '__has_declspec_attribute',
+                 '__has_extension', '__has_feature', '__has_warning')
+define_line = re.compile(r'^\s*#\s*define\s+([A-Za-z_]\w*)(\([^)]*\))?(.*)$')
+conditions, macro_bodies = [], {}  # (macro_bodies: name -> [(parameters or None, body)])
+
+
+def parameters(spelled):
+    # (a function-like macro's parameter names, from `(a, b)`; None for an object-like macro's '')
+    if not spelled:
+        return None
+    inner = spelled[1:-1].strip()
+    return [p.strip() for p in inner.split(',')] if inner else []
+
+
 for root, dirs, names in os.walk(tree):
     files.update(os.path.relpath(os.path.join(root, name), tree) for name in names)
 for root, dirs, names in os.walk(tree):
@@ -50,7 +71,16 @@ for root, dirs, names in os.walk(tree):
                 text = re.sub(r'//.*', '', text)
                 tested.update(re.findall(r'\b[A-Za-z_]\w*\b', text))
                 headers.update(has_include.findall(text))
+                conditions.append(text)
                 continue
+            m = define_line.match(line)
+            if m:
+                body, j = m.group(3), i
+                while body.rstrip().endswith('\\') and j + 1 < len(lines):
+                    j += 1
+                    body = body.rstrip()[:-1] + ' ' + lines[j]
+                body = re.sub(r'//.*', '', re.sub(r'/\*.*?\*/', ' ', body))
+                macro_bodies.setdefault(m.group(1), []).append((parameters(m.group(2)), body))
             if '#' not in line or not line.lstrip().startswith('#'):
                 named.update(word.findall(line))  # (the names its code uses: a string macro's, written out there)
                 continue
@@ -175,6 +205,134 @@ with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         results[header] = (new, error)
 lines = ['// The system headers of Blender\'s C++ build, as kpp/tools/system-macros.py writes them (kpp/run.sh, step 4): for',
          '// each, the macros an #include of it defines that the tree\'s #if lines test or its code names as string macros.']
+
+
+def calls(text, names):
+    # (each call of one of names in text: the name and its arguments, split at their top-level commas)
+    for m in re.finditer(r'\b([A-Za-z_]\w*)\s*\(', text):
+        if m.group(1) not in names:
+            continue
+        depth, at, args, start = 1, m.end(), [], m.end()
+        while at < len(text) and depth:
+            ch = text[at]
+            if ch == '"':
+                at += 1
+                while at < len(text) and text[at] != '"':
+                    at += 2 if text[at] == '\\' else 1
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+                if not depth:
+                    args.append(text[start:at].strip())
+            elif ch == ',' and depth == 1:
+                args.append(text[start:at].strip())
+                start = at + 1
+            at += 1
+        if not depth:
+            yield m.group(1), args
+
+
+def compact(argument):
+    # (a query's argument as the converter compares it: no spaces outside its string literals)
+    out, quote, at = '', None, 0
+    while at < len(argument):
+        ch = argument[at]
+        if quote:
+            out += ch
+            if ch == '\\' and at + 1 < len(argument):
+                at += 1
+                out += argument[at]
+            elif ch == quote:
+                quote = None
+        elif ch in '"\'':
+            out += ch
+            quote = ch
+        elif not ch.isspace():
+            out += ch
+        at += 1
+    return out
+
+
+# The macros that ask a test with an argument made of theirs: name -> {(test, the argument, each of their parameters in
+# it written \0K\0)}, through one another (json.hpp's `JSON_HEDLEY_HAS_CPP_ATTRIBUTE_NS(ns,attribute)`, which asks
+# `__has_cpp_attribute(ns::attribute)`), the tree's and those of the system headers that this file writes (glibc's
+# `__glibc_has_attribute(attr) __has_attribute (attr)`, where an #if tests it); and the queries whose arguments are
+# their own, in a macro's body (an object-like macro's too) or in an #if line.
+for header in sorted(results):
+    new, error = results[header]
+    if new is not None:
+        for name in kept(new):
+            spelled, body = new[name]
+            macro_bodies.setdefault(name, []).append((parameters(spelled), body))
+
+
+def fill(template, args):
+    return re.sub('\x00(\\d+)\x00', lambda m: args[int(m.group(1))] if int(m.group(1)) < len(args) else '', template)
+
+
+def parameterized(argument, params):
+    return re.sub(r'\b[A-Za-z_]\w*\b', lambda m: f'\x00{params.index(m.group(0))}\x00' if m.group(0) in params else m.group(0), argument)
+
+
+asking, queries = {test: {(test, '\x000\x00')} for test in feature_tests}, set()
+for _ in range(20):  # (a macro that asks through itself with a longer argument each time stops here)
+    changed = False
+    for name, definitions in macro_bodies.items():
+        for params, body in definitions:
+            for called, args in calls(body, asking):
+                for test, template in list(asking[called]):
+                    argument = fill(template, args)
+                    if not argument or '__VA_ARGS__' in argument:
+                        continue
+                    if params and any(re.search(r'\b' + re.escape(p) + r'\b', argument) for p in params):
+                        entry = (test, parameterized(argument, params))
+                        if entry not in asking.setdefault(name, set()):
+                            asking[name].add(entry)
+                            changed = True
+                    else:
+                        queries.add((test, compact(argument)))
+    if not changed:
+        break
+for text in conditions:
+    for called, args in calls(text, asking):
+        for test, template in asking[called]:
+            argument = fill(template, args)
+            if argument and '\x00' not in argument:
+                queries.add((test, compact(argument)))
+
+# clang's answers, with the build's flags: the tests it defines, and each query of one
+probe = []
+for i, test in enumerate(feature_tests):
+    probe += [f'#ifdef {test}', f'kpp_defined_{i}', '#endif']
+ordered = sorted(queries)
+for j, (test, argument) in enumerate(ordered):
+    probe += [f'#ifdef {test}', f'kpp_query_{j} {test}({argument})', '#endif']
+asked = [flag for flag in flags if flag != '-dM'] + ['-P']
+run = subprocess.run(asked, input='\n'.join(probe) + '\n', capture_output=True, text=True)
+output = run.stdout
+if run.returncode != 0:
+    # (a query clang refuses, a macro's argument that is no name, is left out: the converter refuses it where it
+    # evaluates it)
+    output = subprocess.run(asked, input='\n'.join(probe[:3 * len(feature_tests)]) + '\n', capture_output=True, text=True).stdout
+    for j, (test, argument) in enumerate(ordered):
+        one = subprocess.run(asked, input=f'#ifdef {test}\nkpp_query_{j} {test}({argument})\n#endif\n', capture_output=True, text=True)
+        if one.returncode == 0:
+            output += one.stdout
+        else:
+            print(f'system-macros.py: clang refuses {test}({argument}), left out', file=sys.stderr)
+defined_tests, answers = set(), {}
+for line in output.split('\n'):
+    m = re.match(r'^kpp_defined_(\d+)$', line.strip())
+    if m:
+        defined_tests.add(feature_tests[int(m.group(1))])
+    m = re.match(r'^kpp_query_(\d+) (\S+)$', line.strip())
+    if m:
+        answers[ordered[int(m.group(1))]] = m.group(2)
+lines += ['// clang\'s feature tests for the build, which no -dM prints: those it defines, and its answer to each query of the',
+          '// tree\'s #if lines, also through a macro of the tree or of a system header that asks with its argument.']
+lines += [f'feature {test}' for test in feature_tests if test in defined_tests]
+lines += [f'feature {test}({argument}) {answers[(test, argument)]}' for test, argument in ordered if (test, argument) in answers]
 found = missing = failing = left = written = 0
 for header in sorted(results):
     new, error = results[header]
@@ -197,4 +355,5 @@ for header in sorted(results):
 with open(out, 'w') as f:
     f.write('\n'.join(lines) + '\n')
 print(f'system-macros.py: {len(headers)} headers the tree includes or asks about, {len(tested)} names its #if lines test: '
-      f'{found} found ({written} macros written), {missing} missing, {failing} failing, {left} failing that define no tested name')
+      f'{found} found ({written} macros written), {missing} missing, {failing} failing, {left} failing that define no tested name; '
+      f'{len(defined_tests)} feature tests clang defines, {len(answers)} queries of them answered')
