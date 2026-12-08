@@ -21,7 +21,8 @@ L=$W/logs
 seconds() { local t=$(( $(date +%s%N) - $1 )); echo "$((t / 1000000000)).$(printf %03d $(( (t / 1000000) % 1000 )))"; }
 
 # 1. Blender's own configuration, the full one (build_files/cmake/config/blender_full.cmake: Cycles, USD, Alembic,
-#    OpenVDB, MaterialX, audio and video), Debug, without its unity build and precompiled headers: each source is
+#    OpenVDB, MaterialX, audio and video) but the features features-off.txt sets OFF, those that need a C++ library
+#    kpp does not convert yet; Debug, without its unity build and precompiled headers: each source is
 #    compiled alone, as the converter reads it, and compile_commands.json gives each one's command line. Cycles' CPU
 #    kernel is compiled once, for the build's x86-64-v2 (CXX_HAS_AVX2=OFF): a C++ build compiles it a second time, for
 #    AVX2 (kernel_avx2.cpp with -mavx2 ...), where kpp compiles a program's functions for one target; kernel_avx2.cpp is
@@ -31,13 +32,17 @@ seconds() { local t=$(( $(date +%s%N) - $1 )); echo "$((t / 1000000000)).$(print
 #    header's extension. Nothing else of Blender is built.
 B=$W/cmake
 mkdir -p "$B"
-if [ ! -f "$B/build.ninja" ]; then
+# (configured again where features-off.txt changed: blender_full.cmake turns on, FORCE, what its lines no longer name)
+OFF=$(sed -e 's/#.*//' "$HERE/features-off.txt" | awk 'NF { printf "-D%s=OFF ", $1 }')
+if [ ! -f "$B/build.ninja" ] || [ "$(cat "$B/kpp-features-off.txt" 2>/dev/null)" != "$OFF" ]; then
   start=$(date +%s%N)
+  # shellcheck disable=SC2086 # (OFF: one word per option)
   cmake -S "$O" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Debug -C "$O/build_files/cmake/config/blender_full.cmake" \
     -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 -DWITH_LINKER_LLD=ON -DWITH_LINKER_MOLD=OFF \
     -DWITH_UNITY_BUILD=OFF -DWITH_COMPILER_PRECOMPILED_HEADERS=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-    -DCXX_HAS_AVX2=OFF > "$L/cmake-configure.log"
-  echo "cmake: configured in $(seconds "$start") s"
+    -DCXX_HAS_AVX2=OFF $OFF > "$L/cmake-configure.log"
+  echo "$OFF" > "$B/kpp-features-off.txt"
+  echo "cmake: configured in $(seconds "$start") s, $(echo $OFF | wc -w) features off"
 fi
 (
   cd "$B"

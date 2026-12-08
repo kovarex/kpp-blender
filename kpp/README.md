@@ -4,9 +4,11 @@ This branch converts Blender's C++ to [kpp](https://github.com/kovarex/kpp), a C
 designed for much faster builds ([what kpp changes from C++](https://github.com/kovarex/kpp/blob/master/docs/primer.md)),
 as kovarex/OpenTTD's kpp branch does for OpenTTD. Its goal is Blender's full configuration
 (`build_files/cmake/config/blender_full.cmake`: Cycles, USD, Alembic, OpenVDB, audio and video included) as committed
-kpp code with a `build.kpp` at the root, so that a checkout builds with `kpp`. Blender's C++ of the commit
-`upstream.txt` names (main of 2026-12-07, Blender 5.4 alpha) is what it is converted from. Everything here is
-GPL-2.0-or-later, as Blender is.
+kpp code with a `build.kpp` at the root, so that a checkout builds with `kpp`. It gets there core first: the features
+that need a C++ library kpp does not convert yet are off (`features-off.txt`: USD, Alembic, OpenVDB, OSL, MaterialX,
+Open Image Denoise, ...), and each comes back on once its library converts, after the C++ libraries the core needs
+(fmt, OpenImageIO, OpenColorIO, TBB, Eigen). Blender's C++ of the commit `upstream.txt` names (main of 2026-12-07,
+Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-later, as Blender is.
 
 ## Status
 
@@ -66,8 +68,9 @@ later, at compiler/build/kpp of a kovarex/kpp checkout, whose scripts the fix pa
 19, lld 19, cmake, ninja, python3; about an hour on 4 cores, most of it `tools/tree.py`'s preprocessing of every source
 and the fix passes' checks):
 
-1. Blender's CMake, the full configuration in Debug without its unity build and precompiled headers
-   (`compile_commands.json`), and the files its generators write (makesdna, makesrna, datatoc, the shader tools).
+1. Blender's CMake, the full configuration but the features of `features-off.txt`, in Debug without its unity build
+   and precompiled headers (`compile_commands.json`), and the files its generators write (makesdna, makesrna,
+   datatoc, the shader tools).
 2. `tools/tree.py`: the sources of `bin/blender` and every header they include, Blender's and generated, copied into
    one tree, each `#include "..."` written as the tree's path of the file Clang found (`-H`), and the -D flags.
 3. The predefined macros: clang's, the -D flags, and two macros some files define before their includes.
@@ -94,9 +97,10 @@ and the fix passes' checks):
    wayland-scanner's); kpp's converter writes them as kpp, and `kpp --check` counts what kpp cannot compile yet, fixed
    in kpp (or in this directory where kpp decided not to have a C++ feature) until there is no error.
 2. Libraries: kpp calls C only. Blender's C libraries (Python's C API, zlib, zstd, libpng, JPEG, FreeType, OpenGL,
-   Vulkan, X11, Wayland, FFmpeg, ...) are imported as they are. A C++ library gets a thin C interface or a port: fmt's
-   calls become kpp's text pieces (the converter does that), and the code that uses TBB, OpenImageIO, OpenColorIO,
-   OpenEXR, Eigen, ThorVG, USD, OpenVDB, Alembic, MaterialX and Cycles' libraries needs the rest.
+   Vulkan, X11, Wayland, FFmpeg, ...) are imported as they are. A C++ library gets a thin C interface or a port, one
+   at a time: first those the core build needs (fmt, whose calls become kpp's text pieces, OpenImageIO, OpenColorIO,
+   TBB, Eigen, OpenEXR and Imath), then each of `features-off.txt`'s (USD, OpenVDB, Alembic, OSL, MaterialX, ...),
+   whose feature comes back on with it.
 3. blenlib and its tests first (GoogleTest's tests become kpp's `test`s), then the whole of Blender, run headless with
    its Python tests against the C++ build; then this branch as the kpp tree with `build.kpp`, the GUI, Windows and
    macOS. Blender's code generators (makesdna, makesrna, the shader tool, datatoc) become kpp programs that
