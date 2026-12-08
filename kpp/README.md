@@ -76,6 +76,9 @@ and the fix passes' checks):
    other settings: the X-macro headers written in place (`in-place-includes.txt`), edits of the C++ before the
    conversion reads it (`source-edits.txt`) and Python's C API macros (`python-macros.h`, which kpp's import of
    Python's headers does not carry), written out wherever Blender uses them before the conversion reads the code.
+   `tools/system-macros.py` writes the headers that are no file of the tree as the build finds them
+   (`system-macros-linux.txt`: the macros an #include of each defines, which the #if lines after it test, as clang's
+   -dM of the header with the build's flags prints them, and the headers it does not find, for `__has_include`).
 5. `kpp --convert` of the tree.
 6. kpp's fix passes (`tools/fixpasses.sh`, as OpenTTD's and Unreal's pipelines run them): each checks the converted
    tree and writes the fixes its errors name, where the converter, reading C++, could not know them (a braced

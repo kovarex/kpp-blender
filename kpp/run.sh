@@ -90,6 +90,12 @@ python3 -I "$HERE/tools/in-place-generated.py" "$T" "$V"
 #    (tools/source-edits-generated.py).
 python3 -I "$HERE/tools/source-edits-generated.py" "$T" "$V"
 echo "written-out python-macros.h" > "$V/expand-macros.txt"
+#    And the headers that are no file of the tree (the libraries', the C and C++ runtimes', the compiler's) as the build
+#    finds them: the macros an #include of each defines, which the #if lines after it test, and which ones the build
+#    does not find, for __has_include (tools/system-macros.py: system-macros-linux.txt, clang's -dM of each header
+#    with the build's flags). The converter reads no header that it does not convert: without them each such #if
+#    answered as if its macros were undefined.
+python3 -I "$HERE/tools/system-macros.py" "$T" "$W" "$V/system-macros-linux.txt"
 
 # 5. The conversion
 set +e
