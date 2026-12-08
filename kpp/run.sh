@@ -78,9 +78,11 @@ rm -rf "$V"
 python3 -I "$HERE/tools/c-imports.py" "$HERE/c-libraries.txt" "$W" "$V"
 #    Then the converter's other settings (overrides/README.md): the headers written in place, where their includers
 #    define the macros they use (in-place-includes.txt), the edits of Blender's C++ before the converter reads it
-#    (source-edits.txt), and Python's macros, which kpp's import of Python's headers does not carry, written out where
-#    Blender uses them before the converter reads it (expand-macros.txt: `written-out python-macros.h`).
-cp "$HERE"/overrides/in-place-includes.txt "$HERE"/overrides/source-edits.txt "$HERE"/overrides/python-macros.h "$V"/
+#    (source-edits.txt), Python's macros, which kpp's import of Python's headers does not carry, written out where
+#    Blender uses them before the converter reads it (expand-macros.txt: `written-out python-macros.h`), and the
+#    libraries' log macros named as the converter's for Factorio, which are their own (own-macros.txt).
+cp "$HERE"/overrides/in-place-includes.txt "$HERE"/overrides/source-edits.txt "$HERE"/overrides/python-macros.h \
+  "$HERE"/overrides/own-macros.txt "$V"/
 #    The build's generated headers that a file includes inside its namespace are written in place there too: the
 #    shader metadata, which gpu_shader_dependency.cc includes in namespace blender::gpu::shader (tools/in-place-generated.py).
 python3 -I "$HERE/tools/in-place-generated.py" "$T" "$V"
