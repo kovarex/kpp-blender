@@ -61,13 +61,15 @@ echo "tree: $(seconds "$start") s"
 
 # 3. The predefined macros: clang's, for the build's target (-march=x86-64-v2, -funsigned-char as Blender compiles
 #    every file), then the -D flags of the C++ sources, each with its value (tree.py's defines.txt: no flag has two).
-#    And two of Blender's own that some files define before their includes, for every file: kpp converts each header
+#    And three of Blender's own that some files define before their includes, for every file: kpp converts each header
 #    once, alike for every file, and these show more of a header, where a file without them sees it marked
 #    [[deprecated]] or not at all. DNA_DEPRECATED_ALLOW: the DNA headers' deprecated members and enum values (65 files
 #    define it). GHASH_INTERNAL_API: BLI_ghash.hh's flag for a GHash used as a GSet (BLI_ghash.cc defines it).
+#    DNA_GENFILE_VERSIONING_MACROS_LEGACY: DNA_genfile.h's DNA_struct_exists and DNA_struct_member_exists, which the
+#    versioning files of older .blend files call (11 files define it; without it, 223 errors of kpp's check).
 clang++-19 -std=c++20 -march=x86-64-v2 -funsigned-char -fPIC -dM -E -x c++ /dev/null > "$W/predefines.txt"
 cat "$W/defines.txt" >> "$W/predefines.txt"
-printf '#define DNA_DEPRECATED_ALLOW\n#define GHASH_INTERNAL_API\n' >> "$W/predefines.txt"
+printf '#define DNA_DEPRECATED_ALLOW\n#define GHASH_INTERNAL_API\n#define DNA_GENFILE_VERSIONING_MACROS_LEGACY\n' >> "$W/predefines.txt"
 
 # 4. The C imports: the C libraries' headers (c-libraries.txt) as the converter's c-headers.txt, and the folders kpp
 #    --check imports them from.
