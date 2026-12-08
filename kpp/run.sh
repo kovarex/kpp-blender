@@ -1,7 +1,8 @@
 #!/bin/bash
 # Blender to kpp: the whole pipeline, from Blender's C++ (BLENDER) to `kpp --check` of the converted tree (README.md).
 # usage: kpp/run.sh KPP WORKDIR
-#   KPP      a kpp binary, its stdlib beside it as in a release
+#   KPP      a kpp binary at compiler/build/kpp of a kovarex/kpp checkout, its stdlib beside it: the fix passes run
+#            that checkout's programs/factorio, tools/ports and tools/unused scripts (KPP_ROOT=DIR names another checkout)
 #   WORKDIR  Blender's CMake build, the tree, the converted tree and the logs; the CMake build is kept between runs
 # BLENDER is a checkout of the commit kpp/upstream.txt names, its prebuilt libraries in lib/linux_x64 (a submodule of
 # projects.blender.org's, with its LFS files) and its own LFS files. Needs clang 19 and lld 19 (clang-19, clang++-19,
@@ -12,6 +13,8 @@ O=$(realpath "${BLENDER:?BLENDER names the C++ checkout of Blender, with its lib
 [ $# -eq 2 ] || { echo "usage: kpp/run.sh KPP WORKDIR"; exit 2; }
 K=$(realpath "$1"); W=$(realpath -m "$2")
 [ -x "$K" ] || { echo "kpp/run.sh: $K is no program"; exit 2; }
+KROOT=${KPP_ROOT:-$(realpath "$(dirname "$K")/../..")}
+[ -f "$KROOT/programs/factorio/apply-fixes.py" ] || { echo "kpp/run.sh: $KROOT is no kovarex/kpp checkout (KPP_ROOT)"; exit 2; }
 [ -d "$O/lib/linux_x64" ] || { echo "kpp/run.sh: $O has no lib/linux_x64 (Blender's prebuilt libraries)"; exit 2; }
 mkdir -p "$W/logs"
 L=$W/logs
@@ -98,9 +101,15 @@ echo "convert: exit $status, $(seconds "$start") s; $(grep -E 'parse errors|[Ff]
 echo "convert: $(grep -c 'error: ' "$L/convert.log") errors (logs/convert.log)"
 [ -d "$W/out" ] || exit 1
 
-# 6. The check of the converted tree, its C imports from the folders the C++ build found them in
+# 6. kpp's fix passes (tools/fixpasses.sh): the fixes kpp's errors name, written into the converted tree, which
+#    ends with `this` a reference, as kpp has it
+start=$(date +%s%N)
+bash "$HERE/tools/fixpasses.sh" "$K" "$KROOT" "$W/out" "$L" "$W/cinclude.txt"
+echo "fix passes: $(seconds "$start") s"
+
+# 7. The check of the converted tree, its C imports from the folders the C++ build found them in
 folders=()
 while read -r folder; do folders+=(--cinclude "$folder"); done < "$W/cinclude.txt"
 start=$(date +%s%N)
-"$K" "${folders[@]}" --this-pointer --tests --check --errors 0 "$W/out" > "$L/check.log" 2>&1
+"$K" "${folders[@]}" --tests --check --errors 0 "$W/out" > "$L/check.log" 2>&1
 echo "check: $(seconds "$start") s, $(grep -c ': error: ' "$L/check.log") errors (logs/check.log)"

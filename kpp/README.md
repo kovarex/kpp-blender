@@ -51,12 +51,20 @@ GPL-2.0-or-later, as Blender is.
   (`pxr` 2,793, `tbb` 591, `Eigen` 461, `fmt` 382, `Alembic` 328, ...), 2,380 arguments in braces that name no type,
   about 1,760 argument lists of the shader create infos, 1,373 `0`s as pointers, 518 `break;`s ending a case (kpp's fix
   passes write the fixes of the braces, the `0`s and the `break;`s) and 211 uses of `DNA_struct_member_exists`.
+- 2026-12-08, kpp's fix passes (`tools/fixpasses.sh`, step 6 of `run.sh`) on that conversion: 8,068 fixes of `this`,
+  1,393 `nullptr`s, 8,408 unused names kept, 465 `override`s and 80 static members, and the arguments' braces named
+  (their errors 2,839 to 391): kpp's check has 34,553 errors (from 47,273). With kovarex/kpp#253's resolver commit
+  (a using-directive's names where C++ finds them), 32,878: shader_tool's `Vector<T>`, which kpp took for lexit's
+  own, is blender's (1,995 errors), and names a source file declares in `namespace blender` that the program sees
+  everywhere hide lexit's or are ambiguous (348, the converter's next gap, beside a header's macro constants inside a
+  namespace, `NODE_CLASS_*` and `UI_*`, about 1,000).
 
 ## The pipeline
 
 `BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, of kovarex/kpp#253 or
-later; clang 19, lld 19, cmake, ninja, python3; about 40 minutes on 4 cores, most of it `tools/tree.py`'s
-preprocessing of every source):
+later, at compiler/build/kpp of a kovarex/kpp checkout, whose scripts the fix passes run, or KPP_ROOT=CHECKOUT; clang
+19, lld 19, cmake, ninja, python3; about an hour on 4 cores, most of it `tools/tree.py`'s preprocessing of every source
+and the fix passes' checks):
 
 1. Blender's CMake, the full configuration in Debug without its unity build and precompiled headers
    (`compile_commands.json`), and the files its generators write (makesdna, makesrna, datatoc, the shader tools).
@@ -68,7 +76,11 @@ preprocessing of every source):
    other settings: the X-macro headers written in place (`in-place-includes.txt`), edits of the C++ before the
    conversion reads it (`source-edits.txt`) and Python's C API macros (`python-macros.h`, which kpp's import of
    Python's headers does not carry), written out wherever Blender uses them before the conversion reads the code.
-5. `kpp --convert` of the tree, then `kpp --check` of what it wrote; the logs are in WORKDIR/logs.
+5. `kpp --convert` of the tree.
+6. kpp's fix passes (`tools/fixpasses.sh`, as OpenTTD's and Unreal's pipelines run them): each checks the converted
+   tree and writes the fixes its errors name, where the converter, reading C++, could not know them (a braced
+   argument's type, `nullptr` for a literal 0, `this` written as kpp has it, unused names kept, `override`).
+7. `kpp --check` of the result; the logs are in WORKDIR/logs.
 
 ## The plan
 
