@@ -79,12 +79,23 @@ def addObjects(output):
 
 
 addObjects('bin/blender')
+# The C++ libraries converted with Blender (tools/libraries.py's WORKDIR/libraries.txt, `NAME PREBUILT_INCLUDE SOURCE
+# COMMANDS`): their sources are the tree's too, at lib/NAME/, each compiled as the library's own build compiles it, and
+# Blender's sources find the library's headers in its source's include folder, which takes the place of the prebuilt
+# library's on their command lines (oneTBB's are the same files)
+converted = []
+if os.path.exists(os.path.join(work, 'libraries.txt')):
+    for line in open(os.path.join(work, 'libraries.txt')):
+        name, prebuilt, source, built = line.split()
+        converted.append((name, os.path.normpath(prebuilt), os.path.realpath(source), built))
 commands = {}
 for entry in json.load(open(os.path.join(build, 'compile_commands.json'))):
     output = entry.get('output')
     if output is None:
         arguments = shlex.split(entry['command'])
         output = arguments[arguments.index('-o') + 1]
+    for name, prebuilt, source, built in converted:
+        entry['command'] = re.sub(re.escape(prebuilt) + r'(?=[\s"]|$)', os.path.join(source, 'include'), entry['command'])
     commands[output] = entry
 cxx, c = [], []
 for o in objects:
@@ -93,14 +104,22 @@ for o in objects:
         sys.exit(f'tree.py: no compile command for {o}')
     (c if entry['file'].endswith('.c') else cxx).append(entry)
 print(f'blender: {len(objects)} objects, {len(cxx)} C++ sources, {len(c)} C sources')
+for name, prebuilt, source, built in converted:
+    entries = [e for e in json.load(open(built)) if not e['file'].endswith('.c')]
+    cxx += entries
+    print(f'libraries: {name}, {len(entries)} C++ sources, its headers in {os.path.join(source, "include")}')
 
 
 def own(path):
-    # a file of the tree: Blender's own (not its prebuilt libraries') or generated
-    return (path.startswith(checkout + '/') and not path.startswith(libraries)) or path.startswith(build + '/')
+    # a file of the tree: Blender's own (not its prebuilt libraries'), generated, or a converted library's
+    return (path.startswith(checkout + '/') and not path.startswith(libraries)) or path.startswith(build + '/') or \
+        any(path.startswith(source + '/') for name, prebuilt, source, built in converted)
 
 
 def relative(path):
+    for name, prebuilt, source, built in converted:
+        if path.startswith(source + '/'):
+            return os.path.join('lib', name, os.path.relpath(path, source))
     return os.path.relpath(path, build if path.startswith(build + '/') else checkout)
 
 

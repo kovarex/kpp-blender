@@ -17,8 +17,19 @@ checkout, build, tree, work = (os.path.realpath(a) for a in sys.argv[1:5])
 out = sys.argv[5]
 
 
+# (the C++ libraries converted with Blender, tools/libraries.py's: their files are the tree's at lib/NAME/)
+converted = []
+if os.path.exists(os.path.join(work, 'libraries.txt')):
+    for line in open(os.path.join(work, 'libraries.txt')):
+        name, prebuilt, source, built = line.split()
+        converted.append((name, os.path.realpath(source)))
+
+
 def relative(path):
     # (tree.py's: a file's path in the tree)
+    for name, source in converted:
+        if path.startswith(source + '/'):
+            return os.path.join('lib', name, os.path.relpath(path, source))
     return os.path.relpath(path, build if path.startswith(build + '/') else checkout)
 
 

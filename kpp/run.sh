@@ -53,6 +53,11 @@ start=$(date +%s%N)
 (cd "$B" && ninja $(cat "$W/generated.txt") > "$L/cmake-generate.log" 2>&1) || { tail -20 "$L/cmake-generate.log"; exit 1; }
 echo "cmake: $(wc -l < "$W/generated.txt") generated files made in $(seconds "$start") s"
 
+# 1b. The C++ libraries converted with Blender (libraries.txt): each one's source, the archive Blender's build of its
+#    prebuilt libraries takes (versions.cmake), from Blender's mirror, configured with CMake for its compile commands
+#    (tools/libraries.py: WORKDIR/libraries/, and libraries.txt for tree.py)
+python3 -I "$HERE/tools/libraries.py" "$O" "$HERE/libraries.txt" "$W"
+
 # 2. The tree: the C++ sources of the blender executable and the files they include, Blender's own and generated,
 #    every include of one of them written as its path in the tree (tools/tree.py); and which libraries' headers they
 #    include. The C sources (Blender's C libraries: xxhash, rangetree, ..., and its data, icons, shaders and fonts
@@ -61,7 +66,7 @@ T=$W/tree
 rm -rf "$T"
 start=$(date +%s%N)
 python3 -I "$HERE/tools/tree.py" "$O" "$B" "$T" "$W" "$(nproc)" > "$L/tree.log"
-grep -E '^(blender|tree):' "$L/tree.log"
+grep -E '^(blender|libraries|tree):' "$L/tree.log"
 echo "tree: $(seconds "$start") s"
 
 # 3. The predefined macros: clang's, for the build's target (-march=x86-64-v2, -funsigned-char as Blender compiles
@@ -117,7 +122,7 @@ start=$(date +%s%N)
 # (the tree's top directories as the roots, each written at its path below the tree: a root that is the base itself
 # writes its files below its own name, and kpp calls each of them written elsewhere than at its path)
 "$K" --no-std --convert "$W/out" --convert-base "$T" --convert-platform linux --convert-predefines "$W/predefines.txt" \
-  --overrides "$V" --ext .cc,.cpp,.hh,.h,.hpp,.inl,.info,.tables "$T/extern" "$T/intern" "$T/source" > "$L/convert.log" 2>&1
+  --overrides "$V" --ext .cc,.cpp,.hh,.h,.hpp,.inl,.info,.tables "$T/extern" "$T/intern" "$T/source" "$T/lib" > "$L/convert.log" 2>&1
 status=$?
 echo "convert: exit $status, $(seconds "$start") s; $(grep -E 'parse errors|[Ff]iles written' "$L/convert.log" | tr '\n' ' ')"
 # (an error of the conversion, a file it could not write as C++ reads it, is counted, not the end: the check shows the rest)
