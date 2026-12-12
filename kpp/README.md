@@ -63,7 +63,7 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
 
 ## The pipeline
 
-`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, of kovarex/kpp#253 or
+`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, of kovarex/kpp#319 or
 later, at compiler/build/kpp of a kovarex/kpp checkout, whose scripts the fix passes run, or KPP_ROOT=CHECKOUT; clang
 19, lld 19, cmake, ninja, python3; about an hour on 4 cores, most of it `tools/tree.py`'s preprocessing of every source
 and the fix passes' checks):
