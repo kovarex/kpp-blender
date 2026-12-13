@@ -21,7 +21,7 @@ out = sys.argv[5]
 converted = []
 if os.path.exists(os.path.join(work, 'libraries.txt')):
     for line in open(os.path.join(work, 'libraries.txt')):
-        name, prebuilt, source, built = line.split()
+        name, prebuilt, source, built, headers = line.split()
         converted.append((name, os.path.realpath(source)))
 
 

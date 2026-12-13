@@ -129,11 +129,12 @@ start=$(date +%s%N)
 # (the tree's top directories as the roots, each written at its path below the tree: a root that is the base itself
 # writes its files below its own name, and kpp calls each of them written elsewhere than at its path; the {fmt} of
 # Blender's libraries, versions.cmake's FMT_VERSION, whose major version says how a field's precision cuts a text:
-# display columns from {fmt} 12 on, code points before)
+# display columns from {fmt} 12 on, code points before; --ext's trailing comma picks up the files with no extension too,
+# Eigen's module headers Eigen/Core, Eigen/Dense ..., the tree's only such files)
 FMT=$(sed -n 's/^set(FMT_VERSION \([0-9]*\)\..*/\1/p' "$O/build_files/build_environment/cmake/versions.cmake")
 [ -n "$FMT" ] || { echo "kpp/run.sh: versions.cmake names no FMT_VERSION"; exit 1; }
 "$K" --no-std --convert "$W/out" --convert-base "$T" --convert-platform linux --convert-predefines "$W/predefines.txt" \
-  --overrides "$V" --convert-fmt-version "$FMT" --ext .cc,.cpp,.hh,.h,.hpp,.inl,.info,.tables \
+  --overrides "$V" --convert-fmt-version "$FMT" --ext .cc,.cpp,.hh,.h,.hpp,.inl,.info,.tables, \
   "$T/extern" "$T/intern" "$T/source" "$T/lib" > "$L/convert.log" 2>&1
 status=$?
 echo "convert: exit $status, $(seconds "$start") s; $(grep -E 'parse errors|[Ff]iles written' "$L/convert.log" | tr '\n' ' ')"

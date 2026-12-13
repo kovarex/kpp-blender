@@ -80,22 +80,22 @@ def addObjects(output):
 
 addObjects('bin/blender')
 # The C++ libraries converted with Blender (tools/libraries.py's WORKDIR/libraries.txt, `NAME PREBUILT_INCLUDE SOURCE
-# COMMANDS`): their sources are the tree's too, at lib/NAME/, each compiled as the library's own build compiles it, and
-# Blender's sources find the library's headers in its source's include folder, which takes the place of the prebuilt
-# library's on their command lines (oneTBB's are the same files)
+# COMMANDS HEADERS`): their sources are the tree's too, at lib/NAME/, each compiled as the library's own build compiles
+# it, and Blender's sources find the library's headers in its source's folder of them (oneTBB's include, Eigen's top
+# folder), which takes the place of the prebuilt library's on their command lines (they are the same files)
 converted = []
 if os.path.exists(os.path.join(work, 'libraries.txt')):
     for line in open(os.path.join(work, 'libraries.txt')):
-        name, prebuilt, source, built = line.split()
-        converted.append((name, os.path.normpath(prebuilt), os.path.realpath(source), built))
+        name, prebuilt, source, built, headers = line.split()
+        converted.append((name, os.path.normpath(prebuilt), os.path.realpath(source), built, os.path.normpath(headers)))
 commands = {}
 for entry in json.load(open(os.path.join(build, 'compile_commands.json'))):
     output = entry.get('output')
     if output is None:
         arguments = shlex.split(entry['command'])
         output = arguments[arguments.index('-o') + 1]
-    for name, prebuilt, source, built in converted:
-        entry['command'] = re.sub(re.escape(prebuilt) + r'(?=[\s"]|$)', os.path.join(source, 'include'), entry['command'])
+    for name, prebuilt, source, built, headers in converted:
+        entry['command'] = re.sub(re.escape(prebuilt) + r'(?=[\s"]|$)', headers, entry['command'])
     commands[output] = entry
 cxx, c = [], []
 for o in objects:
@@ -104,20 +104,20 @@ for o in objects:
         sys.exit(f'tree.py: no compile command for {o}')
     (c if entry['file'].endswith('.c') else cxx).append(entry)
 print(f'blender: {len(objects)} objects, {len(cxx)} C++ sources, {len(c)} C sources')
-for name, prebuilt, source, built in converted:
+for name, prebuilt, source, built, headers in converted:
     entries = [e for e in json.load(open(built)) if not e['file'].endswith('.c')]
     cxx += entries
-    print(f'libraries: {name}, {len(entries)} C++ sources, its headers in {os.path.join(source, "include")}')
+    print(f'libraries: {name}, {len(entries)} C++ sources, its headers in {headers}')
 
 
 def own(path):
     # a file of the tree: Blender's own (not its prebuilt libraries'), generated, or a converted library's
     return (path.startswith(checkout + '/') and not path.startswith(libraries)) or path.startswith(build + '/') or \
-        any(path.startswith(source + '/') for name, prebuilt, source, built in converted)
+        any(path.startswith(source + '/') for name, prebuilt, source, built, headers in converted)
 
 
 def relative(path):
-    for name, prebuilt, source, built in converted:
+    for name, prebuilt, source, built, headers in converted:
         if path.startswith(source + '/'):
             return os.path.join('lib', name, os.path.relpath(path, source))
     return os.path.relpath(path, build if path.startswith(build + '/') else checkout)
@@ -153,34 +153,48 @@ def preprocess(entry):
 children = collections.defaultdict(set)  # includer -> {(as found, normalized)}
 reached = set()
 failed = []
-# (the preprocessor's findings, kept in WORKDIR for a next run of the same build: KPP_TREE_CACHE=1)
-cache = os.path.join(work, 'includes.pickle')
+# (the preprocessor's findings for each C++ source, kept in WORKDIR for a next run of the same build, KPP_TREE_CACHE=1, by
+# its folder and command line: only a source whose command line is not the same is preprocessed again, those that find
+# the headers of a library converted with Blender since in its source, not in the prebuilt library)
+cache = os.path.join(work, 'includes-by-command.pickle')
+findings = {}
 if os.environ.get('KPP_TREE_CACHE') == '1' and os.path.exists(cache) and \
         os.path.getmtime(cache) > os.path.getmtime(os.path.join(build, 'compile_commands.json')):
     import pickle
-    children, reached = pickle.load(open(cache, 'rb'))
-    cxx_ = []
-else:
-    cxx_ = cxx
+    findings = pickle.load(open(cache, 'rb'))
+
+
+def key(entry):
+    return entry['directory'] + '\n' + entry['command']
+
+
+findings = {key(e): findings[key(e)] for e in cxx if key(e) in findings}
+cxx_ = [e for e in cxx if key(e) not in findings]
+if findings:
+    print(f'  {len(findings)} of {len(cxx)} sources preprocessed as the last run found them ({os.path.basename(cache)})')
 with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
     for n, (entry, found, error) in enumerate(pool.map(preprocess, cxx_)):
         if found is None:
             failed.append((entry['file'], error))
             continue
-        for includer, path, normal in found:
-            children[includer].add((path, normal))
-            if own(normal):
-                reached.add(normal)
+        findings[key(entry)] = found
         if (n + 1) % 500 == 0:
-            print(f'  preprocessed {n + 1} of {len(cxx)}', flush=True)
+            print(f'  preprocessed {n + 1} of {len(cxx_)}', flush=True)
 if failed:
     for f, error in failed[:5]:
         print(f'tree.py: {f} does not preprocess:\n{error}')
     sys.exit(f'tree.py: {len(failed)} sources do not preprocess')
+for found in findings.values():
+    for includer, path, normal in found:
+        children[includer].add((path, normal))
+        if own(normal):
+            reached.add(normal)
+import pickle
+os.makedirs(work, exist_ok=True)
 if cxx_:
-    import pickle
-    os.makedirs(work, exist_ok=True)
-    pickle.dump((children, reached), open(cache, 'wb'))
+    pickle.dump(findings, open(cache, 'wb'))
+# (and what every source found, together: file-undefines.py's includes.pickle)
+pickle.dump((children, reached), open(os.path.join(work, 'includes.pickle'), 'wb'))
 
 # The folders clang searches for an include, of every C++ source's command line: an include reaches a file found as a
 # folder of these, or as its includer's own folder for a quoted include, and the include as written (device/cpu/device_impl.cpp's

@@ -31,7 +31,9 @@ import concurrent.futures, os, re, subprocess, sys
 
 tree, work, out = sys.argv[1:4]
 jobs = int(sys.argv[4]) if len(sys.argv) > 4 else os.cpu_count()
-extensions = ('.cc', '.cpp', '.hh', '.h', '.hpp', '.inl', '.info', '.tables')
+# (the tree's sources and headers: those of these extensions, and those of none, Eigen's Eigen/Core and the other module
+# headers, as the C++ library's; .inc, Eigen's plugins, written in place in its classes)
+extensions = ('.cc', '.cpp', '.hh', '.h', '.hpp', '.inl', '.info', '.tables', '.inc')
 
 # The names the tree's #if lines test, and the headers its #include lines and __has_include name.
 condition = re.compile(r'^\s*#\s*(?:if|ifdef|ifndef|elif|elifdef|elifndef)\b(.*)$')
@@ -64,7 +66,7 @@ for root, dirs, names in os.walk(tree):
 for root, dirs, names in os.walk(tree):
     for name in names:
         path = os.path.join(root, name)
-        if not name.endswith(extensions):
+        if not name.endswith(extensions) and '.' in name:
             continue
         lines = open(path, errors='replace').read().split('\n')
         for i, line in enumerate(lines):

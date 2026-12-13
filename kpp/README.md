@@ -95,10 +95,16 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   OCIO, OIIO, OpenEXR), the functions C++ keeps to their file inside `namespace blender` (kovarex/kpp#387 waits for
   kovarex's answer), `LaplacianSystem`'s 341, mantaflow's names declared in two preprocessed files (332 in
   grid.h.reg), 262 brace initializations that narrow to `char` and lexit's 315.
+- 2026-12-13: Eigen converted with the tree (`lib/eigen`, its source with Blender's oneTBB patch, as Blender's build
+  of it has it), with kovarex/kpp#408 (a class template's member whose type needs itself under the same arguments,
+  Eigen's `h_array_reduce`, had kpp's conversion pass 10 GB in 80 s): kpp's check of the conversion has 20,669 errors
+  (from 20,816). The code that uses Eigen (quadriflow, slim, itasc, libmv, iksolver, ...) has 790 fewer, Eigen's own
+  code 630: `std::complex` (142), `0` for a null pointer (101), its functions' names in parentheses in its macros
+  (70), its `numext::uint16_t`-like typedefs, `true_type` and `false_type`, `numeric_limits`.
 
 ## The pipeline
 
-`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, of kovarex/kpp#398 or
+`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, of kovarex/kpp#408 or
 later, at compiler/build/kpp of a kovarex/kpp checkout, whose scripts the fix passes run, or KPP_ROOT=CHECKOUT; clang
 19, lld 19, cmake, ninja, python3; about an hour on 4 cores, most of it `tools/tree.py`'s preprocessing of every source
 and the fix passes' checks):
