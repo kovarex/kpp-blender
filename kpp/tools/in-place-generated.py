@@ -7,7 +7,7 @@
 # each header once, at its own file's scope, where it named none of them (7,400 errors of kpp's check); written in place,
 # the functions are the includer's own code in its namespace. So each list's includes are written in place in the list,
 # and then each list in gpu_shader_dependency.cc (a header written in place in another header comes before that
-# header's own entries).
+# header's own entries). And the RNA sources in the files makesrna generates, which include them (below).
 # usage: in-place-generated.py TREE OVERRIDES   (appends to OVERRIDES/in-place-includes.txt, which run.sh copied there)
 import os, re, sys
 
@@ -40,6 +40,25 @@ for listed in lists:
         written += 1
 for listed in lists:
     lines.append(includer + ': ' + listed)
+# And makesrna's: it writes rna_NAME_gen.cc for each RNA source, which includes rna_NAME.cc (rna_space_gen.cc
+# rna_space_api.cc too) with RNA_RUNTIME defined and then names the sources' static functions, the properties' getters,
+# setters and update callbacks, in the tables it writes after them. The build compiles the sources there only: each
+# generated file and its sources are one translation unit of C++'s, so the sources are written in place in it, their
+# statics private to it. Each a file of its own, the generated file named another file's private names (12,265 uses in
+# the 83 generated files once kpp has private in a namespace, "'rna_Modifier_name_set' is private to rna_modifier.kpp"),
+# and two sources keep statics of one name (rna_grease_pencil_update in rna_grease_pencil.cc and rna_object.cc), which
+# neither could make global for its generated file.
+rna = 'source/blender/makesrna/intern'
+generated = sorted(f for f in os.listdir(os.path.join(tree, rna)) if f.endswith('_gen.cc'))
+lines += ['', "# (in-place-generated.py) makesrna's generated files, each with the RNA sources it includes: one translation",
+          '# unit of the build']
+sources = 0
+for gen in generated:
+    for source in includes(rna + '/' + gen, r'\.cc$'):
+        if os.path.exists(os.path.join(tree, source)):
+            lines.append(rna + '/' + gen + ': ' + source)
+            sources += 1
 with open(os.path.join(overrides, 'in-place-includes.txt'), 'a', encoding='utf-8') as out:
     out.write('\n'.join(lines) + '\n')
-print('in-place-generated.py: %d metadata lists, %d generated files written in place' % (len(lists), written))
+print('in-place-generated.py: %d metadata lists, %d generated files written in place; %d RNA sources in their %d '
+      'generated files' % (len(lists), written, sources, len(generated)))

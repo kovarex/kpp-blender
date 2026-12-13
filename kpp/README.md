@@ -76,6 +76,13 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   largest groups left are those above: 1,393 `0`s as pointers, 1,081 functions that C++ keeps to their file inside
   `namespace blender` (kovarex/kpp's `private` in a namespace, prepared, waits for kovarex's answer), the C++
   libraries, `LaplacianSystem`'s 341 and lexit's 315.
+- 2026-12-13, makesrna's generated files written with the RNA sources they include in place, one translation unit
+  each, as the build compiles them (`tools/in-place-generated.py`): kpp's check of the conversion, before the fix
+  passes, has 24,121 errors with kovarex/kpp#381 (9 fewer: rna_blender_project_gen.cc's `BlenderProject`, which it
+  names through its source's `using namespace bke;`), and 21,419 with kovarex/kpp#387, `private` in a named namespace,
+  which waits for kovarex's answer (14 functions defined twice of the 1,081, 182 names declared in two files of 866,
+  304 members not found of 757, lexit's 315 gone; new: 40 of makesrna's prototypes, repeated after the calls with
+  other parameters, which the calls take better than the file's own function).
 
 ## The pipeline
 

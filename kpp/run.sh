@@ -102,7 +102,8 @@ cp -r "$HERE"/overrides/added "$V"/
 #    (but the entries of in-place-includes.txt whose files this configuration does not build: tools/in-place-in-tree.py)
 python3 -I "$HERE/tools/in-place-in-tree.py" "$T" "$V"
 #    The build's generated headers that a file includes inside its namespace are written in place there too: the
-#    shader metadata, which gpu_shader_dependency.cc includes in namespace blender::gpu::shader (tools/in-place-generated.py).
+#    shader metadata, which gpu_shader_dependency.cc includes in namespace blender::gpu::shader; and the RNA sources in
+#    the files makesrna generates, which include them, one translation unit each (tools/in-place-generated.py).
 python3 -I "$HERE/tools/in-place-generated.py" "$T" "$V"
 #    And the source edits a rule makes: Bullet's alignment macros written as Linux's preprocessor writes them
 #    (tools/source-edits-generated.py).
