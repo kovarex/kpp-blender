@@ -70,10 +70,16 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   `private` (the modifiers' `panel_draw`, `init_data`, ...), the C++ libraries (`Eigen` 460, `OCIO_NAMESPACE` 173,
   `OIIO` 73, Vulkan Memory Allocator 88), four files' own `LaplacianSystem` (341 members not found) and the names a
   source file declares in `namespace blender` that hide lexit's (206 case labels, 109 comparisons).
+- 2026-12-13, with kovarex/kpp#381 (an object-like macro that names the place of its use, `AT`'s `__FILE__` and
+  `__LINE__`, written out at its uses; a pointer to an array after a type's plain name, `uint (*tris)[3]`, declares):
+  kpp's check of the conversion, before the fix passes, has 24,130 errors (from 24,383 with kovarex/kpp#378). The
+  largest groups left are those above: 1,393 `0`s as pointers, 1,081 functions that C++ keeps to their file inside
+  `namespace blender` (kovarex/kpp's `private` in a namespace, prepared, waits for kovarex's answer), the C++
+  libraries, `LaplacianSystem`'s 341 and lexit's 315.
 
 ## The pipeline
 
-`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, of kovarex/kpp#378 or
+`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, of kovarex/kpp#381 or
 later, at compiler/build/kpp of a kovarex/kpp checkout, whose scripts the fix passes run, or KPP_ROOT=CHECKOUT; clang
 19, lld 19, cmake, ninja, python3; about an hour on 4 cores, most of it `tools/tree.py`'s preprocessing of every source
 and the fix passes' checks):
