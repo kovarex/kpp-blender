@@ -83,10 +83,22 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   which waits for kovarex's answer (14 functions defined twice of the 1,081, 182 names declared in two files of 866,
   304 members not found of 757, lexit's 315 gone; new: 40 of makesrna's prototypes, repeated after the calls with
   other parameters, which the calls take better than the file's own function).
+- 2026-12-13, with kovarex/kpp#392 (a converted declaration of a function defined nowhere goes when the file names it
+  only before it: makesrna's prototypes, repeated after the calls with other parameters), #393 (std's Invocable,
+  RegularInvocable and Predicate, and character traits), #394 (an operator on enumeration operands ranked beside the
+  built-in one, as C++ ranks it) and #398 (a macro naming a type is that type's alias beside a class's enumerator of
+  its name: listbase's `SORT_IMPL_LINKTYPE`), Vulkan Memory Allocator's handle types written out as C expands them,
+  audaspace's PulseAudio and JACK symbol lists in place and GHOST's `ARRAY_SIZE` named `GHOST_ARRAY_SIZE`: kpp's check
+  of the conversion, before the fix passes, has 20,815 errors (from 24,121 with kovarex/kpp#381; kovarex/kpp#399,
+  enumerations compared through C++20's rewritten `operator==`, changes none of them). The largest groups left: 2,463
+  braces and 1,393 `0`s that the fix passes write, 2,849 names not declared (the C++ libraries among them: Eigen,
+  OCIO, OIIO, OpenEXR), the functions C++ keeps to their file inside `namespace blender` (kovarex/kpp#387 waits for
+  kovarex's answer), `LaplacianSystem`'s 341, mantaflow's names declared in two preprocessed files (332 in
+  grid.h.reg), 262 brace initializations that narrow to `char` and lexit's 315.
 
 ## The pipeline
 
-`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, of kovarex/kpp#381 or
+`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, of kovarex/kpp#398 or
 later, at compiler/build/kpp of a kovarex/kpp checkout, whose scripts the fix passes run, or KPP_ROOT=CHECKOUT; clang
 19, lld 19, cmake, ninja, python3; about an hour on 4 cores, most of it `tools/tree.py`'s preprocessing of every source
 and the fix passes' checks):
