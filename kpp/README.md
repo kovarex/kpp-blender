@@ -60,10 +60,20 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   own, is blender's (1,995 errors), and names a source file declares in `namespace blender` that the program sees
   everywhere hide lexit's or are ambiguous (348, the converter's next gap, beside a header's macro constants inside a
   namespace, `NODE_CLASS_*` and `UI_*`, about 1,000).
+- 2026-12-13, with kovarex/kpp#373 (a pointer to an array after a number type's name declares) and kovarex/kpp#378
+  (computed includes, a C macro of a variable, ELEM's glued calls, GNU's named variadic macros, __func__ as GCC and
+  Clang give it), the computed includes' headers in the tree (`tools/tree.py`, `tools/system-macros.py`), the fork's
+  own kpp files (`overrides/added`: toStringAsStd, the C headers' function-like macros that Blender calls, the C
+  import's `FFTW_NO_Complex`) and gpu_matrix.cc's `#undef`s: kpp's check of the conversion, before the fix passes, has
+  24,383 errors (from 27,770 with kovarex/kpp#367). The largest groups left: 1,393 `0`s as pointers (the fix passes
+  write `nullptr`), 1,081 functions that C++ keeps to their file inside `namespace blender`, where kpp has no
+  `private` (the modifiers' `panel_draw`, `init_data`, ...), the C++ libraries (`Eigen` 460, `OCIO_NAMESPACE` 173,
+  `OIIO` 73, Vulkan Memory Allocator 88), four files' own `LaplacianSystem` (341 members not found) and the names a
+  source file declares in `namespace blender` that hide lexit's (206 case labels, 109 comparisons).
 
 ## The pipeline
 
-`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, of kovarex/kpp#319 or
+`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, of kovarex/kpp#378 or
 later, at compiler/build/kpp of a kovarex/kpp checkout, whose scripts the fix passes run, or KPP_ROOT=CHECKOUT; clang
 19, lld 19, cmake, ninja, python3; about an hour on 4 cores, most of it `tools/tree.py`'s preprocessing of every source
 and the fix passes' checks):
