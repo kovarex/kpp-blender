@@ -11,7 +11,10 @@
 # build, and `__has_include(<endian.h>)` answered no.
 # Only the macros an #if of the tree tests are written, the string macros its code names (inttypes.h's PRId64, which
 # the converter writes at their uses as their literals), and those their bodies name in turn (XR_CURRENT_API_VERSION's
-# XR_MAKE_VERSION), of each header: those it defines beyond the predefines, or otherwise. A header that clang does not
+# XR_MAKE_VERSION), of each header: those it defines beyond the predefines, or otherwise. A computed include's macro
+# (FreeType's `#include FT_GLYPH_H`, the macros ft2build.h defines) is one an #if tests, and the header its body names
+# (`<freetype/ftglyph.h>`; BLI_system.h's BLI_SYSTEM_PID_H, `<unistd.h>`) is one the tree includes: the converter
+# imports it as an #include of its name. A header that clang does not
 # find is `missing <H>` (Windows' and macOS' headers: the converter's error, where its configuration takes a branch that
 # includes one, is a branch the build does not take), and one that does not compile alone `failing <H>` where its text,
 # or a header of its folder that it names, defines a name the tree tests (an error at an #include of it that the
@@ -34,6 +37,10 @@ extensions = ('.cc', '.cpp', '.hh', '.h', '.hpp', '.inl', '.info', '.tables')
 condition = re.compile(r'^\s*#\s*(?:if|ifdef|ifndef|elif|elifdef|elifndef)\b(.*)$')
 include = re.compile(r'^\s*#\s*include\s*<([^>]+)>')
 quoted = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
+# (a computed include, `#include FT_FREETYPE_H`: the macro is tested, so that the header that defines it has it, and
+# the header its body names is one of the tree's, below)
+computed_include = re.compile(r'^\s*#\s*include\s+([A-Za-z_]\w*)\s*(?:/[/*].*)?$')
+computed_names = set()
 has_include = re.compile(r'__has_include\s*\(\s*[<"]([^>"]+)[>"]\s*\)')
 word = re.compile(r'\b[A-Za-z_]\w*\b')
 tested, headers, files, named = set(), set(), set(), set()
@@ -83,6 +90,11 @@ for root, dirs, names in os.walk(tree):
                 macro_bodies.setdefault(m.group(1), []).append((parameters(m.group(2)), body))
             if '#' not in line or not line.lstrip().startswith('#'):
                 named.update(word.findall(line))  # (the names its code uses: a string macro's, written out there)
+                continue
+            m = computed_include.match(line)
+            if m:
+                tested.add(m.group(1))
+                computed_names.add(m.group(1))
                 continue
             m = include.match(line) or quoted.match(line)
             if m:
@@ -203,6 +215,25 @@ results = {}
 with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
     for header, new, error in pool.map(one, sorted(headers)):
         results[header] = (new, error)
+    # (and the headers the computed includes name: a body `<freetype/ftglyph.h>` of a system header's macro, ft2build.h's
+    # FT_GLYPH_H, or of the tree's own, BLI_system.h's `#define BLI_SYSTEM_PID_H <unistd.h>`, until no new one is named)
+    named_headers = re.compile(r'^\s*<([^<>"]+)>\s*$|^\s*"([^<>"]+)"\s*$')
+    while True:
+        bodies = [body for name in computed_names for params, body in macro_bodies.get(name, []) if params is None]
+        for header in results:
+            new = results[header][0]
+            bodies += [new[name][1] for name in computed_names if new is not None and name in new and not new[name][0]]
+        more = set()
+        for body in bodies:
+            m = named_headers.match(body)
+            header = m and (m.group(1) or m.group(2))
+            if header and header not in results and header not in tails:
+                more.add(header)
+        if not more:
+            break
+        headers.update(more)
+        for header, new, error in pool.map(one, sorted(more)):
+            results[header] = (new, error)
 lines = ['// The system headers of Blender\'s C++ build, as kpp/tools/system-macros.py writes them (kpp/run.sh, step 4): for',
          '// each, the macros an #include of it defines that the tree\'s #if lines test or its code names as string macros.']
 

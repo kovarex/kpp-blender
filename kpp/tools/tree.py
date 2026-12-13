@@ -211,6 +211,8 @@ for f in files:
 inTree = set(files)
 
 include = re.compile(r'^([ \t]*#[ \t]*include[ \t]*)([<"])([^>"\n]+)[>"]', re.M)
+computed = re.compile(r'^[ \t]*#[ \t]*include[ \t]+[A-Za-z_]\w*', re.M)
+searchedFolders = folders | {'/usr/include', '/usr/include/x86_64-linux-gnu', '/usr/local/include'}
 rewritten = 0
 ambiguous = []
 # The includes of the libraries' headers, as written, and the library each reached: a folder of lib/ (its prebuilt
@@ -261,6 +263,22 @@ for f in files:
         return f'{m.group(1)}"{paths[target]}"'
 
     text = include.sub(rewrite, text)
+    # A computed include, `#include FT_FREETYPE_H` (ft2build.h's macros, each naming one of FreeType's headers:
+    # `<freetype/freetype.h>`; BLI_system.h's BLI_SYSTEM_PID_H, `<unistd.h>`), names no header in its text: a library's
+    # header that the file includes and that no include of its text names is one of them, written as its path below the
+    # folder clang found it in (a folder of the commands, the system's or the compiler's), so that the converter imports
+    # it where the computed include stands.
+    if computed.search(text):
+        writtenNames = [m.group(3).strip() for m in include.finditer(text)]
+        for path, normal in found:
+            library = libraryOf(normal)
+            if not library or normal in inTree or any(path.endswith('/' + w) or path == w for w in writtenNames):
+                continue
+            base = max((d for d in searchedFolders if normal.startswith(d + '/')), key=len, default=None)
+            m = re.match(r'(/usr/lib/llvm[^/]*/lib/clang/[^/]+/include)/', normal)
+            base = base or (m and m.group(1))
+            if base:
+                external[normal[len(base) + 1:]].add((library, base))
     out = os.path.join(tree, paths[f])
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, 'w', encoding='utf-8', errors='surrogateescape') as o:
