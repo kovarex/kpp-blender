@@ -1,32 +1,34 @@
 #!/usr/bin/env python3
 # The C++ libraries converted with Blender (kpp/run.sh, kpp/libraries.txt): each one's source, as Blender's build of
 # its prebuilt libraries takes it (build_files/build_environment/cmake/versions.cmake: the archive and its hash, from
-# Blender's mirror of the libraries' sources), configured with CMake as the tree's other C++ is built (clang 19, C++20)
-# for its compile commands, which tools/tree.py adds to the executable's: the library's sources and headers are files
-# of the tree (lib/NAME/...), converted with Blender's. The files that include its headers as the prebuilt library has
-# them (Blender's own sources, and those of another library converted, which Blender's build configures against the
-# prebuilt one) find the source's in libraries/NAME/include, which takes the place of lib/linux_x64/NAME/include on
-# their command lines: a link at each of the prebuilt headers' paths to the file of the source, or the one CMake wrote
-# in the build folder (Imath's ImathConfig.h), that Blender's build of the library installs there. So a library may
-# have its headers anywhere in its source: Eigen's in its top folder, prebuilt in include/eigen3; OpenEXR's in three
-# folders, prebuilt in one.
+# Blender's mirror of the libraries' sources), configured with CMake, or Meson, as the tree's other C++ is built (clang
+# 19, C++20) for its compile commands, which tools/tree.py adds to the executable's: the library's sources and headers
+# are files of the tree (lib/NAME/...), converted with Blender's. The files that include its headers as the prebuilt
+# library has them (Blender's own sources, and those of another library converted, which Blender's build configures
+# against the prebuilt one) find the source's in libraries/NAME/include, which takes the place of
+# lib/linux_x64/NAME/include on their command lines: a link at each of the prebuilt headers' paths to the file of the
+# source, or the one CMake wrote in the build folder (Imath's ImathConfig.h), that Blender's build of the library
+# installs there. So a library may have its headers anywhere in its source: Eigen's in its top folder, prebuilt in
+# include/eigen3; OpenEXR's in three folders, prebuilt in one.
 # usage: libraries.py CHECKOUT LIST WORKDIR
 #   LIST     kpp/libraries.txt: `NAME PREFIX OPTION...` per library: its folder in lib/linux_x64, the prefix of its
 #            variables in versions.cmake, the options of its CMake configuration (${LIBDIR} in one is the checkout's
-#            lib/linux_x64, as in Blender's NAME.cmake); `NAME without FLAG...`, the flags its compile commands are
-#            converted without; and `NAME patch DIFF...`, the patches of build_files/build_environment/patches Blender's
-#            build of the library applies to its source (build_files/build_environment/cmake/NAME.cmake's PATCH_COMMAND),
-#            applied the same way;
-#            `NAME targets TARGET...`, the targets of its CMake to convert, with those they link, directly or not (abseil's
-#            that ceres links), where not all of them are; `NAME also PATH...`, files that the prebuilt library's headers
-#            include and it does not have (abseil's .inc, of which Blender's build keeps the .h alone), linked as its headers;
-#            `NAME installed`, a library that lib/linux_x64 does not have, since Blender's build links it into another's
-#            (yaml-cpp and pystring, in OpenColorIO's): it is built and installed, with CMake, in libraries/NAME/installed,
-#            which takes the place of the prebuilt one: ${INSTALLED}/NAME/installed in the options of a library after it;
-#            `NAME imported`, such a library that is C (expat, minizip-ng): installed the same, not converted, its headers
-#            imported as those of kpp/c-libraries.txt; `NAME cmakelists FILE`, the CMakeLists.txt that Blender's build gives
-#            a library without one, of the same patches folder; and `NAME folder PATH`, the folder of its source with its
-#            CMakeLists.txt, where that is not the top one (NAME.cmake's SOURCE_SUBDIR)
+#            lib/linux_x64, as in Blender's NAME.cmake), or after the word `meson` those of its Meson one (ThorVG's;
+#            the meson program is the one MESON names, or the PATH's); `NAME without FLAG...`, the flags its compile
+#            commands are converted without (-DMACRO also with any value, -DMACRO=VALUE); and `NAME patch DIFF...`, the
+#            patches of build_files/build_environment/patches Blender's build of the library applies to its source
+#            (build_files/build_environment/cmake/NAME.cmake's PATCH_COMMAND), applied the same way; `NAME targets
+#            TARGET...`, the targets of its CMake to convert, with those they link, directly or not (abseil's that
+#            ceres links), where not all of them are; `NAME also PATH...`, files that the prebuilt library's headers
+#            include and it does not have (abseil's .inc, of which Blender's build keeps the .h alone), linked as its
+#            headers; `NAME installed`, a library that lib/linux_x64 does not have, since Blender's build links it into
+#            another's (yaml-cpp and pystring, in OpenColorIO's): it is built and installed, with CMake, in
+#            libraries/NAME/installed, which takes the place of the prebuilt one: ${INSTALLED}/NAME/installed in the
+#            options of a library after it; `NAME imported`, such a library that is C (expat, minizip-ng): installed
+#            the same, not converted, its headers imported as those of kpp/c-libraries.txt; `NAME cmakelists FILE`, the
+#            CMakeLists.txt that Blender's build gives a library without one, of the same patches folder; and `NAME
+#            folder PATH`, the folder of its source with its CMakeLists.txt, where that is not the top one
+#            (NAME.cmake's SOURCE_SUBDIR)
 #   WORKDIR  written: libraries/downloads/ (the archives), libraries/NAME/source, build and commands.json (its compile
 #            commands, without those flags; none for a library of headers alone), include (the links), and libraries.txt
 #            (for tree.py: `NAME PREBUILT_INCLUDE SOURCE COMMANDS HEADERS BUILD` per library, HEADERS the links' folder)
@@ -122,6 +124,22 @@ def linkedTargets(name, graph):
     return taken
 
 
+def absolute(arguments, directory):
+    # Meson's command line as CMake writes one: its -I folders, relative to the build's, as full paths (tree.py compares
+    # them with the folders clang found the headers in), and without the dependency file (-MD -MQ TARGET -MF FILE)
+    out, i = [], 0
+    while i < len(arguments):
+        a = arguments[i]
+        if a in ('-MQ', '-MF'):
+            i += 1
+        elif a.startswith('-I') and len(a) > 2:
+            out.append('-I' + os.path.normpath(os.path.join(directory, a[2:])))
+        elif a != '-MD':
+            out.append(a)
+        i += 1
+    return out
+
+
 downloads = os.path.join(work, 'libraries', 'downloads')
 os.makedirs(downloads, exist_ok=True)
 written = []
@@ -182,12 +200,19 @@ for name, prefix, options in libraries:
                 sys.exit(f'libraries.py: {diff} does not apply to {name}:\n{result.stdout[-2000:]}{result.stderr[-2000:]}')
         if name in cmakelists:
             shutil.copy(os.path.join(checkout, 'build_files/build_environment/patches', cmakelists[name]), os.path.join(source, 'CMakeLists.txt'))
-        result = subprocess.run(['cmake', '-S', os.path.join(source, subfolders.get(name, '')), '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-                                 '-DCMAKE_C_COMPILER=clang-19', '-DCMAKE_CXX_COMPILER=clang++-19', '-DCMAKE_CXX_STANDARD=20',
-                                 '-DCMAKE_CXX_SCAN_FOR_MODULES=OFF', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON'] + options
-                                + ([f'-DCMAKE_INSTALL_PREFIX={os.path.join(folder, "installed")}'] if name in installed else [])
-                                + ([f'--graphviz={graph}'] if name in targets else []),
-                                capture_output=True, text=True)
+        if options[:1] == ['meson']:
+            configure = [os.environ.get('MESON', 'meson'), 'setup', '--prefix', os.path.join(folder, 'install'), '--libdir', 'lib',
+                         '--default-library', 'static', '-Dbuildtype=release', '-Dcpp_std=c++20'] + options[1:] + [build, source]
+        else:
+            configure = ['cmake', '-S', os.path.join(source, subfolders.get(name, '')), '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+                         '-DCMAKE_C_COMPILER=clang-19', '-DCMAKE_CXX_COMPILER=clang++-19', '-DCMAKE_CXX_STANDARD=20',
+                         '-DCMAKE_CXX_SCAN_FOR_MODULES=OFF', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON'] + options \
+                + ([f'-DCMAKE_INSTALL_PREFIX={os.path.join(folder, "installed")}'] if name in installed else []) \
+                + ([f'--graphviz={graph}'] if name in targets else [])
+        try:
+            result = subprocess.run(configure, capture_output=True, text=True, env=dict(os.environ, CC='clang-19', CXX='clang++-19'))
+        except FileNotFoundError:
+            sys.exit(f'libraries.py: {name} needs the program {configure[0]} (kpp/README.md, the pipeline)')
         if result.returncode != 0:
             sys.exit(f'libraries.py: {name} does not configure:\n{result.stdout[-2000:]}{result.stderr[-2000:]}')
         if name in installed:
@@ -208,7 +233,10 @@ for name, prefix, options in libraries:
         # (the object's folder is its target's: absl/log/CMakeFiles/log_globals.dir/globals.cc.o)
         if taken is not None and re.search(r'CMakeFiles/([^/]+)\.dir/', arguments[arguments.index('-o') + 1]).group(1) not in taken:
             continue
-        kept = [a for a in arguments if a not in without.get(name, set())]
+        dropped = without.get(name, set())
+        kept = [a for a in arguments if a not in dropped and not (a.startswith('-D') and a.partition('=')[0] in dropped)]
+        if options[:1] == ['meson']:
+            kept = absolute(kept, entry['directory'])
         commands.append(dict(entry, command=shlex.join(kept)))
     with open(os.path.join(folder, 'commands.json'), 'w') as out:
         json.dump(commands, out, indent=0)

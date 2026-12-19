@@ -6,7 +6,8 @@
 #   WORKDIR  Blender's CMake build, the tree, the converted tree and the logs; the CMake build is kept between runs
 # BLENDER is a checkout of the commit kpp/upstream.txt names, its prebuilt libraries in lib/linux_x64 (a submodule of
 # projects.blender.org's, with its LFS files) and its own LFS files. Needs clang 19 and lld 19 (clang-19, clang++-19,
-# ld.lld-19: Blender's main needs a newer clang than Ubuntu 24.04's default), cmake, ninja and python3.
+# ld.lld-19: Blender's main needs a newer clang than Ubuntu 24.04's default), cmake, ninja, python3 and, for ThorVG's
+# build, meson (MESON=PROGRAM, or the PATH's; versions.cmake's MESON_VERSION, 1.9.0: pip install meson==1.9.0).
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 O=$(realpath "${BLENDER:?BLENDER names the C++ checkout of Blender, with its libraries in lib/linux_x64}")
@@ -54,8 +55,8 @@ start=$(date +%s%N)
 echo "cmake: $(wc -l < "$W/generated.txt") generated files made in $(seconds "$start") s"
 
 # 1b. The C++ libraries converted with Blender (libraries.txt): each one's source, the archive Blender's build of its
-#    prebuilt libraries takes (versions.cmake), from Blender's mirror, configured with CMake for its compile commands
-#    (tools/libraries.py: WORKDIR/libraries/, and libraries.txt for tree.py)
+#    prebuilt libraries takes (versions.cmake), from Blender's mirror, configured with CMake, or Meson, for its compile
+#    commands (tools/libraries.py: WORKDIR/libraries/, and libraries.txt for tree.py)
 python3 -I "$HERE/tools/libraries.py" "$O" "$HERE/libraries.txt" "$W"
 
 # 2. The tree: the C++ sources of the blender executable and the files they include, Blender's own and generated,

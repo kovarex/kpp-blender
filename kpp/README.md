@@ -126,12 +126,21 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   32 of these 63 are the stream types' names the converter does not map (`std::ios`, `std::ios_base`,
   `std::streampos`), 10 `std::locale`, 4 an `override` the converter leaves out (`CDLRendererFwd`, `CDLRendererRev`),
   4 `traits_type` and `int_type` of a stream, 3 `std::valarray`, 2 OpenColorIO's xxHash beside Blender's.
+- 2026-12-20: ThorVG converted with the tree (`lib/thorvg`, 1.0.3 with Blender's patch, configured with Meson as
+  Blender's build of it is: the software engine and the SVG loader). The 48 errors that name `tvg::` in Blender's two
+  SVG files are gone, and the 6 others ThorVG's absence caused there; kpp's check of the conversion after the fix
+  passes (kovarex/kpp cebec31c) has 2,060 errors (from 2,099 without ThorVG): 16 in ThorVG's own code, 55 fewer in
+  the rest. 15 of the 16 are structs not written as classes after `TVG_API`, a macro that is empty here but a name in a
+  branch not taken (the conversion's 7 new parse errors, in thorvg.h, too), the other X11's `Status`. A kpp before
+  e10d8b4b, where the `using namespace tvg;` of ThorVG's tvgCommon.h reaches the whole program, has about 200 more:
+  ThorVG's `Matrix`, `Array`, `None` and `Invalid` are ambiguous with Eigen's, X11's and shader_tool's.
 
 ## The pipeline
 
 `BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, of kovarex/kpp#408 or
 later, at compiler/build/kpp of a kovarex/kpp checkout, whose scripts the fix passes run, or KPP_ROOT=CHECKOUT; clang
-19, lld 19, cmake, ninja, python3; about an hour on 4 cores, most of it `tools/tree.py`'s preprocessing of every source
+19, lld 19, cmake, ninja, python3 and, for ThorVG's build, meson 1.9.0, `pip install meson==1.9.0`, on the PATH or
+named by MESON; about an hour on 4 cores, most of it `tools/tree.py`'s preprocessing of every source
 and the fix passes' checks):
 
 1. Blender's CMake, the full configuration but the features of `features-off.txt`, in Debug without its unity build
