@@ -27,7 +27,7 @@
 # fallback, and toml.hpp's and Cycles' math_base.h's `#define __has_builtin(x) 0`, where clang has each; it refuses a
 # query of a defined test that the file does not answer.
 # usage: system-macros.py TREE WORKDIR OUT [JOBS]   (WORKDIR: tree.py's, with run.sh's predefines.txt; writes OUT)
-import concurrent.futures, os, re, subprocess, sys
+import concurrent.futures, json, os, re, shlex, subprocess, sys
 
 tree, work, out = sys.argv[1:4]
 jobs = int(sys.argv[4]) if len(sys.argv) > 4 else os.cpu_count()
@@ -125,6 +125,16 @@ for line in open(os.path.join(work, 'library-includes.txt')):
     folder = line.split()[1]
     if '/lib/linux_x64/' in folder and folder not in folders:
         folders.append(folder)
+# (and the folders of the libraries converted with Blender, as the commands have them, libraries.py's links: the prebuilt
+# headers include them, OpenEXR's and OpenImageIO's Imath's, and do not compile without)
+views = []
+if os.path.exists(os.path.join(work, 'libraries.txt')):
+    views = [line.split()[4] for line in open(os.path.join(work, 'libraries.txt'))]
+for entry in json.load(open(os.path.join(work, 'commands.json'))):
+    for argument in shlex.split(entry['command']):
+        folder = re.sub(r'^(-isystem|-I)', '', argument)
+        if folder not in folders and any(folder == view or folder.startswith(view + '/') for view in views):
+            folders.append(folder)
 for line in open(os.path.join(work, 'cinclude.txt')):
     folder = line.strip()
     if folder and folder not in folders and os.path.isdir(folder):

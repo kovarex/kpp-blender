@@ -101,6 +101,13 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   (from 20,816). The code that uses Eigen (quadriflow, slim, itasc, libmv, iksolver, ...) has 790 fewer, Eigen's own
   code 630: `std::complex` (142), `0` for a null pointer (101), its functions' names in parentheses in its macros
   (70), its `numext::uint16_t`-like typedefs, `true_type` and `false_type`, `numeric_limits`.
+- 2026-12-20: Imath converted with the tree (`lib/imath`), the base of OpenEXR, OpenColorIO and OpenImageIO, and the
+  pipeline made ready for them: a converted library's headers are found at the prebuilt library's paths, through links
+  to its source's files and to those its CMake writes (`tools/libraries.py`), on the other converted libraries' command
+  lines too, and a header that only a prebuilt library's headers include stays in the tree (`tools/tree.py`). kpp's
+  check of the conversion (kovarex/kpp 34110acdf) has 2,876 errors (from 2,830): 12 fewer in the code that uses Imath,
+  58 in Imath's own, 29 of them one gap of the converter (`enable_if_t` from a macro that writes a whole template
+  parameter, `IMATH_ENABLE_IF`), 11 `std::domain_error`.
 
 ## The pipeline
 

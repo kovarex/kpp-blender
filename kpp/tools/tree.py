@@ -80,23 +80,33 @@ def addObjects(output):
 
 addObjects('bin/blender')
 # The C++ libraries converted with Blender (tools/libraries.py's WORKDIR/libraries.txt, `NAME PREBUILT_INCLUDE SOURCE
-# COMMANDS HEADERS`): their sources are the tree's too, at lib/NAME/, each compiled as the library's own build compiles
-# it, and Blender's sources find the library's headers in its source's folder of them (oneTBB's include, Eigen's top
-# folder), which takes the place of the prebuilt library's on their command lines (they are the same files)
+# COMMANDS HEADERS BUILD`): their sources are the tree's too, at lib/NAME/, each compiled as the library's own build
+# compiles it, and a header that CMake wrote in its BUILD folder (Imath's ImathConfig.h) at lib/NAME/generated/. Blender's
+# sources, and those of the other libraries converted (OpenEXR's, configured with the prebuilt Imath), find the library's
+# headers in HEADERS, links to them at the prebuilt ones' paths, which takes the place of the prebuilt library's include
+# folder, and of the folders below it, on their command lines
 converted = []
 if os.path.exists(os.path.join(work, 'libraries.txt')):
     for line in open(os.path.join(work, 'libraries.txt')):
-        name, prebuilt, source, built, headers = line.split()
-        converted.append((name, os.path.normpath(prebuilt), os.path.realpath(source), built, os.path.normpath(headers)))
+        name, prebuilt, source, built, headers, configured = line.split()
+        converted.append((name, os.path.normpath(prebuilt), os.path.realpath(source), built, os.path.normpath(headers),
+                          os.path.realpath(configured)))
+
+
+def asConverted(command):
+    # (a compile command, with the headers of the libraries converted in the place of the prebuilt ones)
+    for name, prebuilt, source, built, headers, configured in converted:
+        command = re.sub(re.escape(prebuilt) + r'(?=[\s"/]|$)', lambda m: headers, command)
+    return command
+
+
 commands = {}
 for entry in json.load(open(os.path.join(build, 'compile_commands.json'))):
     output = entry.get('output')
     if output is None:
         arguments = shlex.split(entry['command'])
         output = arguments[arguments.index('-o') + 1]
-    for name, prebuilt, source, built, headers in converted:
-        entry['command'] = re.sub(re.escape(prebuilt) + r'(?=[\s"]|$)', headers, entry['command'])
-    commands[output] = entry
+    commands[output] = dict(entry, command=asConverted(entry['command']))
 cxx, c = [], []
 for o in objects:
     entry = commands.get(o)
@@ -104,8 +114,8 @@ for o in objects:
         sys.exit(f'tree.py: no compile command for {o}')
     (c if entry['file'].endswith('.c') else cxx).append(entry)
 print(f'blender: {len(objects)} objects, {len(cxx)} C++ sources, {len(c)} C sources')
-for name, prebuilt, source, built, headers in converted:
-    entries = [e for e in json.load(open(built)) if not e['file'].endswith('.c')]
+for name, prebuilt, source, built, headers, configured in converted:
+    entries = [dict(e, command=asConverted(e['command'])) for e in json.load(open(built)) if not e['file'].endswith('.c')]
     cxx += entries
     print(f'libraries: {name}, {len(entries)} C++ sources, its headers in {headers}')
 
@@ -113,14 +123,19 @@ for name, prebuilt, source, built, headers in converted:
 def own(path):
     # a file of the tree: Blender's own (not its prebuilt libraries'), generated, or a converted library's
     return (path.startswith(checkout + '/') and not path.startswith(libraries)) or path.startswith(build + '/') or \
-        any(path.startswith(source + '/') for name, prebuilt, source, built, headers in converted)
+        any(path.startswith((source + '/', configured + '/')) for name, prebuilt, source, built, headers, configured in converted)
 
 
 def relative(path):
-    for name, prebuilt, source, built, headers in converted:
+    for name, prebuilt, source, built, headers, configured in converted:
         if path.startswith(source + '/'):
             return os.path.join('lib', name, os.path.relpath(path, source))
+        if path.startswith(configured + '/'):
+            return os.path.join('lib', name, 'generated', os.path.relpath(path, configured))
     return os.path.relpath(path, build if path.startswith(build + '/') else checkout)
+
+
+views = tuple(headers + '/' for name, prebuilt, source, built, headers, configured in converted)
 
 
 def preprocess(entry):
@@ -134,7 +149,9 @@ def preprocess(entry):
         return entry, None, result.stderr[-2000:]
     main = os.path.realpath(os.path.join(entry['directory'], entry['file']))
     stack = [main]
-    found = []  # (includer, the file as clang found it)
+    found = []  # (includer, the file as clang found it, the file, None); and, of a file of the tree that a prebuilt
+    #             library's header includes (OpenImageIO's Imath.h: Imath's), (the tree's file that reached it, ..., the
+    #             prebuilt header that file includes)
     for line in result.stderr.splitlines():
         m = re.match(r'(\.+) (.*)$', line)
         if not m:
@@ -144,13 +161,20 @@ def preprocess(entry):
         includer = stack[depth - 1]
         path = m.group(2)
         normal = os.path.normpath(path if path.startswith('/') else os.path.join(entry['directory'], path))
+        if normal.startswith(views):
+            normal = os.path.realpath(normal)
         stack.append(normal)
         if own(includer):
-            found.append((includer, path, normal))
+            found.append((includer, path, normal, None))
+        elif own(normal):
+            at = max(i for i, f in enumerate(stack[:-1]) if own(f))
+            found.append((stack[at], path, normal, stack[at + 1]))
     return entry, found, None
 
 
 children = collections.defaultdict(set)  # includer -> {(as found, normalized)}
+through = collections.defaultdict(set)  # a file of the tree -> {(a prebuilt header it includes, a file of the tree that one includes)}
+foundAt = collections.defaultdict(set)  # a file of the tree -> {the folders clang found it in, a library's links' too}
 reached = set()
 failed = []
 # (the preprocessor's findings for each C++ source, kept in WORKDIR for a next run of the same build, KPP_TREE_CACHE=1, by
@@ -185,8 +209,12 @@ if failed:
         print(f'tree.py: {f} does not preprocess:\n{error}')
     sys.exit(f'tree.py: {len(failed)} sources do not preprocess')
 for found in findings.values():
-    for includer, path, normal in found:
-        children[includer].add((path, normal))
+    for includer, path, normal, via in found:
+        if via is None:
+            children[includer].add((path, normal))
+        else:
+            through[includer].add((via, normal))
+        foundAt[normal].add(os.path.normpath(os.path.dirname(path)))
         if own(normal):
             reached.add(normal)
 import pickle
@@ -194,7 +222,7 @@ os.makedirs(work, exist_ok=True)
 if cxx_:
     pickle.dump(findings, open(cache, 'wb'))
 # (and what every source found, together: file-undefines.py's includes.pickle)
-pickle.dump((children, reached), open(os.path.join(work, 'includes.pickle'), 'wb'))
+pickle.dump((children, reached, through), open(os.path.join(work, 'includes.pickle'), 'wb'))
 
 # The folders clang searches for an include, of every C++ source's command line: an include reaches a file found as a
 # folder of these, or as its includer's own folder for a quoted include, and the include as written (device/cpu/device_impl.cpp's
@@ -223,12 +251,18 @@ for f in files:
         sys.exit(f'tree.py: {r} is both a file of the checkout and a generated file')
     paths[f] = r
 inTree = set(files)
+# The files that only prebuilt headers include (Imath's ImathBox.h, OpenEXR's ImfBoxAttribute.h's, until OpenEXR is
+# converted too): the converter leaves out a header that no file of the tree includes, so the #include of such a
+# prebuilt header is followed by theirs
+included = {normal for found in children.values() for path, normal in found}
+unincluded = reached - included - set(sources)
 
 include = re.compile(r'^([ \t]*#[ \t]*include[ \t]*)([<"])([^>"\n]+)[>"]', re.M)
 computed = re.compile(r'^[ \t]*#[ \t]*include[ \t]+[A-Za-z_]\w*', re.M)
 searchedFolders = folders | {'/usr/include', '/usr/include/x86_64-linux-gnu', '/usr/local/include'}
 rewritten = 0
 ambiguous = []
+addedIncludes = set()
 # The includes of the libraries' headers, as written, and the library each reached: a folder of lib/ (its prebuilt
 # libraries), `system` (/usr/include, but not C++'s standard library) or `compiler` (clang's own headers)
 external = collections.defaultdict(set)
@@ -257,7 +291,8 @@ for f in files:
                 # (the includer's own folder only for a quoted include: clang looks for an <include> in the command's
                 # folders alone, and Cycles' util/windows.cpp's `#include <windows.h>`, in its _WIN32 branch, is not
                 # the util/windows.h beside it that its "util/windows.h" includes)
-                if not own(normal) or (m.group(2) == '"' and folder == os.path.dirname(f)) or folder in folders:
+                beside = folder == os.path.dirname(f) or folder in foundAt[f]
+                if not own(normal) or (m.group(2) == '"' and beside) or folder in folders:
                     candidates.add(normal)
                     foundIn[normal] = folder
             elif path == written:
@@ -272,7 +307,9 @@ for f in files:
             library = libraryOf(target)
             if library and target in foundIn:
                 external[written].add((library, foundIn[target]))
-            return m.group(0)
+            added = sorted(paths[n] for via, n in through.get(f, ()) if via == target and n in unincluded)
+            addedIncludes.update(added)
+            return m.group(0) + ''.join(f'\n#include "{a}"' for a in added)
         rewritten += 1
         return f'{m.group(1)}"{paths[target]}"'
 
@@ -331,3 +368,8 @@ with open(os.path.join(work, 'defines-report.txt'), 'w') as o:
 extensions = collections.Counter(os.path.splitext(f)[1] for f in files)
 print(f'tree: {len(sources)} sources, {len(headers)} headers ({", ".join(f"{e} {n}" for e, n in extensions.most_common())}); '
       f'{rewritten} includes rewritten, {len(ambiguous)} reaching several files (includes-report.txt)')
+if addedIncludes:
+    print(f'tree: included by prebuilt headers alone, their includes written after those: {", ".join(sorted(addedIncludes))}')
+left = sorted(paths[f] for f in unincluded if paths[f] not in addedIncludes)
+if left:
+    print(f'tree: included by prebuilt headers alone, and by no include written: {", ".join(left)}')

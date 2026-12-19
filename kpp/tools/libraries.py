@@ -3,18 +3,23 @@
 # its prebuilt libraries takes it (build_files/build_environment/cmake/versions.cmake: the archive and its hash, from
 # Blender's mirror of the libraries' sources), configured with CMake as the tree's other C++ is built (clang 19, C++20)
 # for its compile commands, which tools/tree.py adds to the executable's: the library's sources and headers are files
-# of the tree (lib/NAME/...), converted with Blender's, and Blender's own sources find its headers in the source's
-# include folder, which takes the place of the prebuilt library's (lib/linux_x64/NAME/include) on their command lines.
+# of the tree (lib/NAME/...), converted with Blender's. The files that include its headers as the prebuilt library has
+# them (Blender's own sources, and those of another library converted, which Blender's build configures against the
+# prebuilt one) find the source's in libraries/NAME/include, which takes the place of lib/linux_x64/NAME/include on
+# their command lines: a link at each of the prebuilt headers' paths to the file of the source, or the one CMake wrote
+# in the build folder (Imath's ImathConfig.h), that Blender's build of the library installs there. So a library may
+# have its headers anywhere in its source: Eigen's in its top folder, prebuilt in include/eigen3; OpenEXR's in three
+# folders, prebuilt in one.
 # usage: libraries.py CHECKOUT LIST WORKDIR
 #   LIST     kpp/libraries.txt: `NAME PREFIX OPTION...` per library: its folder in lib/linux_x64, the prefix of its
-#            variables in versions.cmake, the options of its CMake configuration; `NAME without FLAG...`, the flags its
-#            compile commands are converted without; and `NAME headers PREBUILT SOURCE`, the folder of its headers in the
-#            prebuilt library and in its source, where they are not include and include (Eigen's: include/eigen3 and .);
-#            and `NAME patch DIFF...`, the patches of build_files/build_environment/patches Blender's build of the library
-#            applies to its source (build_files/build_environment/cmake/NAME.cmake's PATCH_COMMAND), applied the same way
+#            variables in versions.cmake, the options of its CMake configuration (${LIBDIR} in one is the checkout's
+#            lib/linux_x64, as in Blender's NAME.cmake); `NAME without FLAG...`, the flags its compile commands are
+#            converted without; and `NAME patch DIFF...`, the patches of build_files/build_environment/patches Blender's
+#            build of the library applies to its source (build_files/build_environment/cmake/NAME.cmake's PATCH_COMMAND),
+#            applied the same way
 #   WORKDIR  written: libraries/downloads/ (the archives), libraries/NAME/source, build and commands.json (its compile
-#            commands, without those flags; none for a library of headers alone), and libraries.txt (for tree.py: `NAME
-#            PREBUILT_INCLUDE SOURCE COMMANDS HEADERS` per library, HEADERS the source's folder of its headers)
+#            commands, without those flags; none for a library of headers alone), include (the links), and libraries.txt
+#            (for tree.py: `NAME PREBUILT_INCLUDE SOURCE COMMANDS HEADERS BUILD` per library, HEADERS the links' folder)
 import hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile
 
 checkout, listed, work = sys.argv[1:4]
@@ -33,20 +38,67 @@ def value(name):
     return text
 
 
+def linkHeaders(name, prebuilt, roots, view):
+    # The links of VIEW: for each prebuilt header, the file of ROOTS (the source, the build folder) with its name and
+    # its text, the one whose path ends most as the header's where several have them (Eigen's InternalHeaderCheck.h, one
+    # in each module). A header whose text no file has is linked to the one of its name, and printed (a file that CMake
+    # writes otherwise for the options of libraries.txt); one that no file is named as is left out, and printed: a
+    # source that includes it does not preprocess then (tree.py), so that none is taken from the prebuilt library.
+    files = {}
+    for root in roots:
+        for folder, _, names in os.walk(root):
+            for n in names:
+                files.setdefault(n, []).append(os.path.join(folder, n))
+
+    def content(path):
+        with open(path, 'rb') as f:
+            return f.read()
+
+    def common(a, b):
+        return len(os.path.commonprefix([a.split('/')[::-1], b.split('/')[::-1]]))
+
+    if os.path.exists(view):
+        shutil.rmtree(view)
+    count = 0
+    for folder, _, names in os.walk(prebuilt):
+        for n in sorted(names):
+            header = os.path.join(folder, n)
+            path = os.path.relpath(header, prebuilt)
+            named = [f for f in files.get(n, []) if os.path.isfile(f)]
+            same = [f for f in named if content(f) == content(header)]
+            if not named:
+                print(f'libraries: {name}: no file of the source or the build is the prebuilt {path}')
+                continue
+            best = max(common(header, f) for f in same or named)
+            found = [f for f in same or named if common(header, f) == best]
+            # (one of the source that its CMake copies to the build folder too, OpenEXR's openexr_version.h: the source's,
+            # which the headers beside it include)
+            if len(found) > 1 and same:
+                found = [f for f in found if f.startswith(roots[0] + '/')] or found
+            if len(found) > 1:
+                sys.exit(f'libraries.py: {name}: the prebuilt {path} may be any of {", ".join(found)}')
+            if not same:
+                print(f'libraries: {name}: {found[0]} is not as the prebuilt {path}')
+            link = os.path.join(view, path)
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            os.symlink(found[0], link)
+            count += 1
+    return count
+
+
 downloads = os.path.join(work, 'libraries', 'downloads')
 os.makedirs(downloads, exist_ok=True)
 written = []
-libraries, without, headers, patches = [], {}, {}, {}
+libraries, without, patches = [], {}, {}
 for line in open(listed):
     words = line.split('#', 1)[0].split()
     if len(words) > 1 and words[1] == 'without':
         without.setdefault(words[0], set()).update(words[2:])
-    elif len(words) == 4 and words[1] == 'headers':
-        headers[words[0]] = (words[2], words[3])
     elif len(words) > 2 and words[1] == 'patch':
         patches.setdefault(words[0], []).extend(words[2:])
     elif words:
-        libraries.append((words[0], words[1], words[2:]))
+        libdir = os.path.join(checkout, 'lib', 'linux_x64')
+        libraries.append((words[0], words[1], [w.replace('${LIBDIR}', libdir) for w in words[2:]]))
 for name, prefix, options in libraries:
     archive, digest, kind = value(prefix + '_FILE'), value(prefix + '_HASH').lower(), value(prefix + '_HASH_TYPE').lower()
     path = os.path.join(downloads, archive)
@@ -90,11 +142,10 @@ for name, prefix, options in libraries:
         commands.append(dict(entry, command=shlex.join(kept)))
     with open(os.path.join(folder, 'commands.json'), 'w') as out:
         json.dump(commands, out, indent=0)
-    inPrebuilt, inSource = headers.get(name, ('include', 'include'))
-    prebuilt = os.path.normpath(os.path.join(checkout, 'lib', 'linux_x64', name, inPrebuilt))
-    written.append(f'{name} {prebuilt} {source} {os.path.join(folder, "commands.json")} '
-                   f'{os.path.normpath(os.path.join(source, inSource))}\n')
-    print(f'libraries: {name} {archive}, configured in {os.path.relpath(build, work)}, {len(commands)} compile commands'
+    prebuilt, view = os.path.join(checkout, 'lib', 'linux_x64', name, 'include'), os.path.join(folder, 'include')
+    linked = linkHeaders(name, prebuilt, (source, build), view)
+    written.append(f'{name} {prebuilt} {source} {os.path.join(folder, "commands.json")} {view} {build}\n')
+    print(f'libraries: {name} {archive}, configured in {os.path.relpath(build, work)}, {linked} headers, {len(commands)} compile commands'
           + (f' without {" ".join(sorted(without[name]))}' if name in without else ''))
 with open(os.path.join(work, 'libraries.txt'), 'w') as out:
     out.writelines(written)

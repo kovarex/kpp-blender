@@ -21,15 +21,16 @@ out = sys.argv[5]
 converted = []
 if os.path.exists(os.path.join(work, 'libraries.txt')):
     for line in open(os.path.join(work, 'libraries.txt')):
-        name, prebuilt, source, built, headers = line.split()
-        converted.append((name, os.path.realpath(source)))
+        name, prebuilt, source, built, headers, configured = line.split()
+        converted.append((os.path.join('lib', name), os.path.realpath(source)))
+        converted.append((os.path.join('lib', name, 'generated'), os.path.realpath(configured)))
 
 
 def relative(path):
     # (tree.py's: a file's path in the tree)
-    for name, source in converted:
+    for folder, source in converted:
         if path.startswith(source + '/'):
-            return os.path.join('lib', name, os.path.relpath(path, source))
+            return os.path.join(folder, os.path.relpath(path, source))
     return os.path.relpath(path, build if path.startswith(build + '/') else checkout)
 
 
@@ -48,7 +49,7 @@ for entry in json.load(open(os.path.join(work, 'commands.json'))):
         elif a.startswith('-D'):
             flags.add(a[2:].partition('=')[0])
     missing[entry['path']] = program - flags
-children, reached = pickle.load(open(os.path.join(work, 'includes.pickle'), 'rb'))
+children, reached, through = pickle.load(open(os.path.join(work, 'includes.pickle'), 'rb'))
 includes = collections.defaultdict(set)  # file -> the files of the tree it includes
 for includer, found in children.items():
     if not os.path.exists(os.path.join(tree, relative(includer))):
@@ -56,6 +57,9 @@ for includer, found in children.items():
     for path, normal in found:
         if os.path.exists(os.path.join(tree, relative(normal))):
             includes[relative(includer)].add(relative(normal))
+# (and those that a prebuilt library's header it includes includes: OpenImageIO's, Imath's)
+for includer, found in through.items():
+    includes[relative(includer)].update(relative(normal) for prebuilt, normal in found)
 
 
 def closure(start):
