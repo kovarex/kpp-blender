@@ -264,13 +264,16 @@ rewritten = 0
 ambiguous = []
 addedIncludes = set()
 # The includes of the libraries' headers, as written, and the library each reached: a folder of lib/ (its prebuilt
-# libraries), `system` (/usr/include, but not C++'s standard library) or `compiler` (clang's own headers)
+# libraries), a C library that libraries.py installed (WORKDIR/libraries/NAME/installed: expat), `system` (/usr/include, but not C++'s standard library) or `compiler` (clang's own headers)
 external = collections.defaultdict(set)
 
 
 def libraryOf(path):
     if path.startswith(libraries):
         return path[len(libraries):].split('/')[1]
+    m = re.match(re.escape(os.path.join(work, 'libraries')) + r'/([^/]+)/installed/', path)
+    if m:
+        return m.group(1)
     if path.startswith('/usr/include/') and '/c++/' not in path:
         return 'system'
     if path.startswith('/usr/lib/llvm'):

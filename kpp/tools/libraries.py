@@ -19,7 +19,14 @@
 #            applied the same way;
 #            `NAME targets TARGET...`, the targets of its CMake to convert, with those they link, directly or not (abseil's
 #            that ceres links), where not all of them are; `NAME also PATH...`, files that the prebuilt library's headers
-#            include and it does not have (abseil's .inc, of which Blender's build keeps the .h alone), linked as its headers
+#            include and it does not have (abseil's .inc, of which Blender's build keeps the .h alone), linked as its headers;
+#            `NAME installed`, a library that lib/linux_x64 does not have, since Blender's build links it into another's
+#            (yaml-cpp and pystring, in OpenColorIO's): it is built and installed, with CMake, in libraries/NAME/installed,
+#            which takes the place of the prebuilt one: ${INSTALLED}/NAME/installed in the options of a library after it;
+#            `NAME imported`, such a library that is C (expat, minizip-ng): installed the same, not converted, its headers
+#            imported as those of kpp/c-libraries.txt; `NAME cmakelists FILE`, the CMakeLists.txt that Blender's build gives
+#            a library without one, of the same patches folder; and `NAME folder PATH`, the folder of its source with its
+#            CMakeLists.txt, where that is not the top one (NAME.cmake's SOURCE_SUBDIR)
 #   WORKDIR  written: libraries/downloads/ (the archives), libraries/NAME/source, build and commands.json (its compile
 #            commands, without those flags; none for a library of headers alone), include (the links), and libraries.txt
 #            (for tree.py: `NAME PREBUILT_INCLUDE SOURCE COMMANDS HEADERS BUILD` per library, HEADERS the links' folder)
@@ -119,6 +126,8 @@ downloads = os.path.join(work, 'libraries', 'downloads')
 os.makedirs(downloads, exist_ok=True)
 written = []
 libraries, without, patches, targets, also = [], {}, {}, {}, {}
+cmakelists, subfolders = {}, {}
+installed, imported = set(), set()
 for line in open(listed):
     words = line.split('#', 1)[0].split()
     if len(words) > 1 and words[1] == 'without':
@@ -129,9 +138,18 @@ for line in open(listed):
         targets.setdefault(words[0], []).extend(words[2:])
     elif len(words) > 2 and words[1] == 'also':
         also.setdefault(words[0], []).extend(words[2:])
+    elif len(words) == 3 and words[1] == 'cmakelists':
+        cmakelists[words[0]] = words[2]
+    elif len(words) == 3 and words[1] == 'folder':
+        subfolders[words[0]] = words[2]
+    elif len(words) == 2 and words[1] in ('installed', 'imported'):
+        installed.add(words[0])
+        if words[1] == 'imported':
+            imported.add(words[0])
     elif words:
         libdir = os.path.join(checkout, 'lib', 'linux_x64')
-        libraries.append((words[0], words[1], [w.replace('${LIBDIR}', libdir) for w in words[2:]]))
+        libraries.append((words[0], words[1], [w.replace('${LIBDIR}', libdir).replace('${INSTALLED}', os.path.join(work, 'libraries'))
+                                               for w in words[2:]]))
 for name, prefix, options in libraries:
     archive, digest, kind = value(prefix + '_FILE'), value(prefix + '_HASH').lower(), value(prefix + '_HASH_TYPE').lower()
     path = os.path.join(downloads, archive)
@@ -144,7 +162,9 @@ for name, prefix, options in libraries:
     source, build = os.path.join(folder, 'source'), os.path.join(folder, 'build')
     stamp, graph = os.path.join(folder, 'configured.txt'), os.path.join(folder, 'targets.dot')
     configuration = archive + ' ' + ' '.join(options) + ''.join(' patch ' + p for p in patches.get(name, [])) \
-        + (' targets' if name in targets else '')
+        + (' targets' if name in targets else '') \
+        + ''.join(f' {word} {of[name]}' for word, of in (('cmakelists', cmakelists), ('folder', subfolders)) if name in of) \
+        + (' installed' if name in installed else '')
     if not os.path.exists(stamp) or open(stamp).read() != configuration:
         if os.path.exists(folder):
             shutil.rmtree(folder)
@@ -160,14 +180,24 @@ for name, prefix, options in libraries:
                 result = subprocess.run(['patch', '-p', '1', '-d', source], stdin=text, capture_output=True, text=True)
             if result.returncode != 0:
                 sys.exit(f'libraries.py: {diff} does not apply to {name}:\n{result.stdout[-2000:]}{result.stderr[-2000:]}')
-        result = subprocess.run(['cmake', '-S', source, '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+        if name in cmakelists:
+            shutil.copy(os.path.join(checkout, 'build_files/build_environment/patches', cmakelists[name]), os.path.join(source, 'CMakeLists.txt'))
+        result = subprocess.run(['cmake', '-S', os.path.join(source, subfolders.get(name, '')), '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
                                  '-DCMAKE_C_COMPILER=clang-19', '-DCMAKE_CXX_COMPILER=clang++-19', '-DCMAKE_CXX_STANDARD=20',
                                  '-DCMAKE_CXX_SCAN_FOR_MODULES=OFF', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON'] + options
+                                + ([f'-DCMAKE_INSTALL_PREFIX={os.path.join(folder, "installed")}'] if name in installed else [])
                                 + ([f'--graphviz={graph}'] if name in targets else []),
                                 capture_output=True, text=True)
         if result.returncode != 0:
             sys.exit(f'libraries.py: {name} does not configure:\n{result.stdout[-2000:]}{result.stderr[-2000:]}')
+        if name in installed:
+            result = subprocess.run(['cmake', '--build', build, '--target', 'install'], capture_output=True, text=True)
+            if result.returncode != 0:
+                sys.exit(f'libraries.py: {name} does not build:\n{result.stdout[-2000:]}{result.stderr[-2000:]}')
         open(stamp, 'w').write(configuration)
+    if name in imported:
+        print(f'libraries: {name} {archive}, C, installed in {os.path.relpath(os.path.join(folder, "installed"), work)}')
+        continue
     commands = []
     # (a library of headers alone, Eigen, compiles nothing: CMake writes no compile commands for it)
     compiled = os.path.join(build, 'compile_commands.json')
@@ -182,7 +212,8 @@ for name, prefix, options in libraries:
         commands.append(dict(entry, command=shlex.join(kept)))
     with open(os.path.join(folder, 'commands.json'), 'w') as out:
         json.dump(commands, out, indent=0)
-    prebuilt, view = os.path.join(checkout, 'lib', 'linux_x64', name, 'include'), os.path.join(folder, 'include')
+    prebuilt = os.path.join(folder, 'installed') if name in installed else os.path.join(checkout, 'lib', 'linux_x64', name)
+    prebuilt, view = os.path.join(prebuilt, 'include'), os.path.join(folder, 'include')
     linked = linkHeaders(name, prebuilt, (source, build), view)
     written.append(f'{name} {prebuilt} {source} {os.path.join(folder, "commands.json")} {view} {build}\n')
     print(f'libraries: {name} {archive}, configured in {os.path.relpath(build, work)}, {linked} headers, {len(commands)} compile commands'

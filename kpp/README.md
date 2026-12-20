@@ -115,6 +115,17 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   Eigen's, mostly partial specializations of `Assignment` for ceres' matrix products that kpp finds ambiguous. About 110 of
   ceres' and abseil's name C++'s streams, which kpp does not have. A kpp before 0f97fe62c does not end the check of
   Eigen's products in ceres, and one before 9cae47417 may run out of memory in it.
+- 2026-12-20: OpenColorIO converted with the tree (`lib/opencolorio`, 191 sources), with the two C++ libraries Blender's
+  build links into it (`lib/yamlcpp`, 29, and `lib/pystring`, 1); the two C ones, expat and minizip-ng, are built and
+  their headers imported. Its SIMD code is that of SSE 4.2: its AVX, AVX2 and AVX-512 functions, in files compiled each
+  for its own instructions, would add 269 errors (766 in the libraries' own check, from 497), since kpp compiles a
+  program's functions for one target. At kovarex/kpp's c307181db, whose library has small streams, with its pull
+  requests 603 and 604, none of Blender's errors is for a name of OpenColorIO that is missing (from 173 for
+  `OCIO_NAMESPACE` alone), and kpp's check of the whole conversion has 2,513 errors, from 3,350 without the three
+  libraries and those streams: 1,978 outside `lib/` (from 2,655), OpenColorIO's own 40, yaml-cpp's 23, pystring's none.
+  32 of these 63 are the stream types' names the converter does not map (`std::ios`, `std::ios_base`,
+  `std::streampos`), 10 `std::locale`, 4 an `override` the converter leaves out (`CDLRendererFwd`, `CDLRendererRev`),
+  4 `traits_type` and `int_type` of a stream, 3 `std::valarray`, 2 OpenColorIO's xxHash beside Blender's.
 
 ## The pipeline
 
