@@ -134,6 +134,14 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   branch not taken (the conversion's 7 new parse errors, in thorvg.h, too), the other X11's `Status`. A kpp before
   e10d8b4b, where the `using namespace tvg;` of ThorVG's tvgCommon.h reaches the whole program, has about 200 more:
   ThorVG's `Matrix`, `Array`, `None` and `Invalid` are ambiguous with Eigen's, X11's and shader_tool's.
+- 2026-12-21: OpenEXR converted with the tree (`lib/openexr`, the 109 C++ sources of its library, Iex and IlmThread),
+  with OpenJPH (`lib/openjph`, 28 sources: its SSE code, not AVX's). OpenEXR's C core (37 sources) and libdeflate (11)
+  stay C. At kovarex/kpp's 299e39905, after the fix passes, kpp's check of the whole conversion has 1,677 errors, from
+  1,920 without the two libraries: the 243 of openexr_api.cpp, where Blender uses OpenEXR, are gone, and neither library
+  has one of its own. A kpp before 32c8a1177 has 6 more: 3 of a string stream that is an input one alone, 2 of file
+  streams opened with a filesystem::path, 1 of a char assigned to a string. One before 25fda0459 has about 150 more: it
+  takes neither the name `when` in Iex nor OpenEXR's namespace, one of using-directives alone (`Imf`), as the C++ means
+  them.
 
 ## The pipeline
 

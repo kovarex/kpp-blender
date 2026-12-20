@@ -16,8 +16,9 @@
 #   BUILD     Blender's CMake build of the configuration, without unity build or precompiled headers, its generated
 #             files made (kpp/run.sh)
 #   TREE      written: the tree
-#   WORKDIR   written: sources.txt (the tree's C++ sources), c-sources.txt (the executable's C sources, which stay C),
-#             headers.txt, defines.txt (the -D flags of the C++ sources: `#define` lines, the most common value of each),
+#   WORKDIR   written: sources.txt (the tree's C++ sources), c-sources.txt (the executable's C sources and those of
+#             the libraries converted, which stay C), headers.txt, defines.txt (the -D flags of the C++ sources:
+#             `#define` lines, the most common value of each),
 #             defines-report.txt (the -D flags some C++ sources have and others not, or with other values),
 #             includes-report.txt (includes that reached several files), library-includes.txt (`LIBRARY FOLDER INCLUDE`:
 #             each include of a library's header, the library and the folder clang found it in), commands.json (each
@@ -115,9 +116,12 @@ for o in objects:
     (c if entry['file'].endswith('.c') else cxx).append(entry)
 print(f'blender: {len(objects)} objects, {len(cxx)} C++ sources, {len(c)} C sources')
 for name, prebuilt, source, built, headers, configured in converted:
-    entries = [dict(e, command=asConverted(e['command'])) for e in json.load(open(built)) if not e['file'].endswith('.c')]
-    cxx += entries
-    print(f'libraries: {name}, {len(entries)} C++ sources, its headers in {headers}')
+    entries = [dict(e, command=asConverted(e['command'])) for e in json.load(open(built))]
+    # (a library's C sources, OpenEXR's core and libdeflate, stay C beside the executable's)
+    inC = [e for e in entries if e['file'].endswith('.c')]
+    cxx += [e for e in entries if not e['file'].endswith('.c')]
+    c += inC
+    print(f'libraries: {name}, {len(entries) - len(inC)} C++ sources' + (f', {len(inC)} C sources' if inC else '') + f', its headers in {headers}')
 
 
 def own(path):
