@@ -16,7 +16,10 @@
 #            lib/linux_x64, as in Blender's NAME.cmake); `NAME without FLAG...`, the flags its compile commands are
 #            converted without; and `NAME patch DIFF...`, the patches of build_files/build_environment/patches Blender's
 #            build of the library applies to its source (build_files/build_environment/cmake/NAME.cmake's PATCH_COMMAND),
-#            applied the same way
+#            applied the same way;
+#            `NAME targets TARGET...`, the targets of its CMake to convert, with those they link, directly or not (abseil's
+#            that ceres links), where not all of them are; `NAME also PATH...`, files that the prebuilt library's headers
+#            include and it does not have (abseil's .inc, of which Blender's build keeps the .h alone), linked as its headers
 #   WORKDIR  written: libraries/downloads/ (the archives), libraries/NAME/source, build and commands.json (its compile
 #            commands, without those flags; none for a library of headers alone), include (the links), and libraries.txt
 #            (for tree.py: `NAME PREBUILT_INCLUDE SOURCE COMMANDS HEADERS BUILD` per library, HEADERS the links' folder)
@@ -75,6 +78,10 @@ def linkHeaders(name, prebuilt, roots, view):
             # which the headers beside it include)
             if len(found) > 1 and same:
                 found = [f for f in found if f.startswith(roots[0] + '/')] or found
+            # (and where none has its text, the one CMake wrote in the build folder, ceres' export.h, not the one its source
+            # has for builds without CMake)
+            if len(found) > 1 and not same:
+                found = [f for f in found if f.startswith(roots[1] + '/')] or found
             if len(found) > 1:
                 sys.exit(f'libraries.py: {name}: the prebuilt {path} may be any of {", ".join(found)}')
             if not same:
@@ -83,19 +90,45 @@ def linkHeaders(name, prebuilt, roots, view):
             os.makedirs(os.path.dirname(link), exist_ok=True)
             os.symlink(found[0], link)
             count += 1
+    for path in also.get(name, []):
+        os.symlink(os.path.join(roots[0], path), os.path.join(view, path))
     return count
+
+
+def linkedTargets(name, graph):
+    # the targets of libraries.txt's `NAME targets` and all they link: CMake's own graph of the targets (--graphviz), a
+    # node for each (its label the target's name, then its aliases), an edge to each target it links
+    text = open(graph).read()
+    names = dict(re.findall(r'^\s*"(node\d+)"\s*\[\s*label\s*=\s*"([^"\\]+)', text, re.M))
+    links = {}
+    for a, b in re.findall(r'^\s*"(node\d+)"\s*->\s*"(node\d+)"', text, re.M):
+        links.setdefault(names[a], set()).add(names[b])
+    taken, left = set(), list(targets[name])
+    for target in left:
+        if target not in names.values():
+            sys.exit(f'libraries.py: {name} has no target {target}')
+    while left:
+        target = left.pop()
+        if target not in taken:
+            taken.add(target)
+            left.extend(links.get(target, ()))
+    return taken
 
 
 downloads = os.path.join(work, 'libraries', 'downloads')
 os.makedirs(downloads, exist_ok=True)
 written = []
-libraries, without, patches = [], {}, {}
+libraries, without, patches, targets, also = [], {}, {}, {}, {}
 for line in open(listed):
     words = line.split('#', 1)[0].split()
     if len(words) > 1 and words[1] == 'without':
         without.setdefault(words[0], set()).update(words[2:])
     elif len(words) > 2 and words[1] == 'patch':
         patches.setdefault(words[0], []).extend(words[2:])
+    elif len(words) > 2 and words[1] == 'targets':
+        targets.setdefault(words[0], []).extend(words[2:])
+    elif len(words) > 2 and words[1] == 'also':
+        also.setdefault(words[0], []).extend(words[2:])
     elif words:
         libdir = os.path.join(checkout, 'lib', 'linux_x64')
         libraries.append((words[0], words[1], [w.replace('${LIBDIR}', libdir) for w in words[2:]]))
@@ -109,8 +142,9 @@ for name, prefix, options in libraries:
         sys.exit(f'libraries.py: {archive} is not the archive versions.cmake names ({kind} {digest})')
     folder = os.path.join(work, 'libraries', name)
     source, build = os.path.join(folder, 'source'), os.path.join(folder, 'build')
-    stamp = os.path.join(folder, 'configured.txt')
-    configuration = archive + ' ' + ' '.join(options) + ''.join(' patch ' + p for p in patches.get(name, []))
+    stamp, graph = os.path.join(folder, 'configured.txt'), os.path.join(folder, 'targets.dot')
+    configuration = archive + ' ' + ' '.join(options) + ''.join(' patch ' + p for p in patches.get(name, [])) \
+        + (' targets' if name in targets else '')
     if not os.path.exists(stamp) or open(stamp).read() != configuration:
         if os.path.exists(folder):
             shutil.rmtree(folder)
@@ -128,7 +162,8 @@ for name, prefix, options in libraries:
                 sys.exit(f'libraries.py: {diff} does not apply to {name}:\n{result.stdout[-2000:]}{result.stderr[-2000:]}')
         result = subprocess.run(['cmake', '-S', source, '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
                                  '-DCMAKE_C_COMPILER=clang-19', '-DCMAKE_CXX_COMPILER=clang++-19', '-DCMAKE_CXX_STANDARD=20',
-                                 '-DCMAKE_CXX_SCAN_FOR_MODULES=OFF', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON'] + options,
+                                 '-DCMAKE_CXX_SCAN_FOR_MODULES=OFF', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON'] + options
+                                + ([f'--graphviz={graph}'] if name in targets else []),
                                 capture_output=True, text=True)
         if result.returncode != 0:
             sys.exit(f'libraries.py: {name} does not configure:\n{result.stdout[-2000:]}{result.stderr[-2000:]}')
@@ -136,8 +171,13 @@ for name, prefix, options in libraries:
     commands = []
     # (a library of headers alone, Eigen, compiles nothing: CMake writes no compile commands for it)
     compiled = os.path.join(build, 'compile_commands.json')
-    for entry in json.load(open(compiled)) if os.path.exists(compiled) else []:
+    entries = json.load(open(compiled)) if os.path.exists(compiled) else []
+    taken = linkedTargets(name, graph) if name in targets else None
+    for entry in entries:
         arguments = shlex.split(entry['command'])
+        # (the object's folder is its target's: absl/log/CMakeFiles/log_globals.dir/globals.cc.o)
+        if taken is not None and re.search(r'CMakeFiles/([^/]+)\.dir/', arguments[arguments.index('-o') + 1]).group(1) not in taken:
+            continue
         kept = [a for a in arguments if a not in without.get(name, set())]
         commands.append(dict(entry, command=shlex.join(kept)))
     with open(os.path.join(folder, 'commands.json'), 'w') as out:
@@ -146,6 +186,7 @@ for name, prefix, options in libraries:
     linked = linkHeaders(name, prebuilt, (source, build), view)
     written.append(f'{name} {prebuilt} {source} {os.path.join(folder, "commands.json")} {view} {build}\n')
     print(f'libraries: {name} {archive}, configured in {os.path.relpath(build, work)}, {linked} headers, {len(commands)} compile commands'
+          + (f' of {len(entries)}, those of {len(taken)} targets' if taken is not None else '')
           + (f' without {" ".join(sorted(without[name]))}' if name in without else ''))
 with open(os.path.join(work, 'libraries.txt'), 'w') as out:
     out.writelines(written)

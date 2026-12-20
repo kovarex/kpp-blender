@@ -108,6 +108,13 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   check of the conversion (kovarex/kpp 34110acdf) has 2,876 errors (from 2,830): 12 fewer in the code that uses Imath,
   58 in Imath's own, 29 of them one gap of the converter (`enable_if_t` from a macro that writes a whole template
   parameter, `IMATH_ENABLE_IF`), 11 `std::domain_error`.
+- 2026-12-20: ceres converted with the tree (`lib/ceres`, its 156 sources), with what it links of abseil (`lib/abseil`,
+  125 of 154 sources, configured without `__int128`, which kpp does not have). At kovarex/kpp's 516b2f52c, after the
+  fix passes, none of Blender's errors names ceres (from 91; its errors in all 2,632, from 2,723), and kpp's check of
+  the whole conversion has 3,350 errors, from 2,882 without the two: ceres' own 82, abseil's 456, and 21 more in
+  Eigen's, mostly partial specializations of `Assignment` for ceres' matrix products that kpp finds ambiguous. About 110 of
+  ceres' and abseil's name C++'s streams, which kpp does not have. A kpp before 0f97fe62c does not end the check of
+  Eigen's products in ceres, and one before 9cae47417 may run out of memory in it.
 
 ## The pipeline
 
