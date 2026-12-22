@@ -200,6 +200,8 @@ and the fix passes' checks):
    `tools/system-macros.py` writes the headers that are no file of the tree as the build finds them
    (`system-macros-linux.txt`: the macros an #include of each defines, which the #if lines after it test, as clang's
    -dM of the header with the build's flags prints them, and the headers it does not find, for `__has_include`).
+   `tools/shader-infos.py` writes the shader descriptions that the build generates, `glsl_*_infos_list.hh`, as the
+   statements that the preprocessor makes of them inside the functions of gpu_shader_create_info.cc.
    `tools/file-undefines.py` lists the -D flags of other targets that a file's build lacks (`file-undefines.txt`:
    quadriflow's sources have no WITH_TBB, wm_draw.cc no WITH_OPENSUBDIV), which the converter leaves undefined there.
 5. `kpp --convert` of the tree.

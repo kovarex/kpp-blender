@@ -106,6 +106,9 @@ python3 -I "$HERE/tools/in-place-in-tree.py" "$T" "$V"
 #    shader metadata, which gpu_shader_dependency.cc includes in namespace blender::gpu::shader; and the RNA sources in
 #    the files makesrna generates, which include them, one translation unit each (tools/in-place-generated.py).
 python3 -I "$HERE/tools/in-place-generated.py" "$T" "$V"
+#    The shader descriptions that gpu_shader_create_info.cc includes inside functions, 1,994 of them, as the statements
+#    that the preprocessor makes of them there (tools/shader-infos.py).
+python3 -I "$HERE/tools/shader-infos.py" "$B" "$T" "$V"
 #    And the source edits a rule makes: Bullet's alignment macros written as Linux's preprocessor writes them
 #    (tools/source-edits-generated.py).
 python3 -I "$HERE/tools/source-edits-generated.py" "$T" "$V"
@@ -135,7 +138,7 @@ start=$(date +%s%N)
 FMT=$(sed -n 's/^set(FMT_VERSION \([0-9]*\)\..*/\1/p' "$O/build_files/build_environment/cmake/versions.cmake")
 [ -n "$FMT" ] || { echo "kpp/run.sh: versions.cmake names no FMT_VERSION"; exit 1; }
 "$K" --no-std --convert "$W/out" --convert-base "$T" --convert-platform linux --convert-predefines "$W/predefines.txt" \
-  --overrides "$V" --convert-fmt-version "$FMT" --ext .cc,.cpp,.hh,.h,.hpp,.inl,.info,.tables, \
+  --overrides "$V" --convert-fmt-version "$FMT" --ext .cc,.cpp,.hh,.h,.hpp,.inl,.tables, \
   "$T/extern" "$T/intern" "$T/source" "$T/lib" > "$L/convert.log" 2>&1
 status=$?
 echo "convert: exit $status, $(seconds "$start") s; $(grep -E 'parse errors|[Ff]iles written' "$L/convert.log" | tr '\n' ' ')"
