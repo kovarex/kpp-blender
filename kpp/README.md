@@ -151,6 +151,13 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   shaderc's C++ header, converted now) and 111 of about 30 single places. One is new, hidden before: abseil's
   `FormatConvertImpl(long double)` is its `double` one in kpp. At 1778ae311, where the macro constants that a source file
   defines in a namespace are its own, it has 1,240.
+- 2026-12-22: 42 more edits of the C++, each of a single place or two: a header's macros that name what only its
+  includers include (`UI_UNIT_X`, a value that changes, so no constant), attributes that kpp does not read (abseil's),
+  seven switches that leave out the enumerators C++ declares only with `DNA_DEPRECATED_ALLOW`, and the library's
+  `to_string` and `sqrt` that Cycles' own hide in kpp (about 35 errors). At 1778ae311 with kovarex/kpp's pull requests
+  690 to 696, which came of this conversion, kpp's check of the whole conversion has 858 errors, from 1,240 at 1778ae311
+  without them and without these edits. A kpp without 690 is not only short of that: 140 calls lose arguments in the
+  conversion and nothing says so, 108 of `GPU_link` and 32 of BMesh's operators.
 
 ## The pipeline
 
