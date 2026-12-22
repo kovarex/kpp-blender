@@ -142,6 +142,15 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   streams opened with a filesystem::path, 1 of a char assigned to a string. One before 25fda0459 has about 150 more: it
   takes neither the name `when` in Iex nor OpenEXR's namespace, one of using-directives alone (`Imf`), as the C++ means
   them.
+- 2026-12-22: four steps by edits of the C++ (`source-edits.txt`) and of the lists of libraries. At kovarex/kpp's
+  299e39905, after the fix passes, kpp's check of the whole conversion has 1,285 errors, from 1,677. 85 were of names
+  that two files declare, which no C++ file sees both of (the key codes of three text editors, two structs
+  `TimeMapping`, Cycles' `KernelGlobals` of the CPU and of the GPUs), 69 abseil's (a case label inside a do-while in its
+  Rust demangler; the command line flags of its log, named as glog's, now left out), 128 of the platform's parts (what
+  an import of a C header does not carry: Vulkan's empty macros, glibc's `si_addr`, OpenXR's types of X11 and Wayland;
+  shaderc's C++ header, converted now) and 111 of about 30 single places. One is new, hidden before: abseil's
+  `FormatConvertImpl(long double)` is its `double` one in kpp. At 1778ae311, where the macro constants that a source file
+  defines in a namespace are its own, it has 1,240.
 
 ## The pipeline
 
