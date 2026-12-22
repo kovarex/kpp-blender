@@ -167,6 +167,16 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   are 3, and toml11, glog and yaml-cpp have none. 165 of the 462 are in Cycles, nearly all of OpenImageIO's names.
   48 are new, hidden before, in Eigen: construct_at, destroy_at and make_unsigned, which its namespace `internal` has
   from std by using-declarations.
+- 2026-12-22: OpenImageIO converted with the tree (`lib/openimageio`, the 118 sources of its library and of the formats
+  it has in it), with pugixml (`lib/pugixml`) and robin-map (`lib/robinmap`, headers alone). libtiff, libheif and
+  libwebp stay C, built and imported as expat is, but for libheif's C++ header, classes over its C interface. {fmt} is
+  kpp's library's: OpenImageIO's functions that format a text take its pattern at run time, as they do in C++ below
+  their templates, and its printf-like ones have each conversion written as {fmt}'s field. 151 edits of the C++ go with
+  it (`source-edits.txt`): the texts of its classes for {fmt}, a namespace that a macro of its headers opens, what kpp's
+  library does not have (std::bind, timed mutexes, wide streams, locales). With kovarex/kpp's pull requests 712 to 720,
+  after the fix passes, kpp's check of the whole conversion has 192 errors, from 462 without the three libraries:
+  Cycles' 165 are 3, Blender's own 135 are 36, and none is in OpenImageIO's own files, which had 915 of 1,950 at the
+  first count. 63 of the 192 are Eigen's, 19 audaspace's, 17 abseil's.
 
 ## The pipeline
 

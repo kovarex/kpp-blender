@@ -21,7 +21,9 @@
 #            TARGET...`, the targets of its CMake to convert, with those they link, directly or not (abseil's that
 #            ceres links), where not all of them are; `NAME also PATH...`, files that the prebuilt library's headers
 #            include and it does not have (abseil's .inc, of which Blender's build keeps the .h alone), linked as its
-#            headers; `NAME installed`, a library that lib/linux_x64 does not have, since Blender's build links it into
+#            headers; `NAME finds LIBRARY...`, other libraries of lib/linux_x64 whose headers its own include, where the
+#            prebuilt library's have a copy of them (OpenImageIO's {fmt}), linked beside its headers, for the commands that
+#            find those; `NAME installed`, a library that lib/linux_x64 does not have, since Blender's build links it into
 #            another's (yaml-cpp and pystring, in OpenColorIO's): it is built and installed, with CMake, in
 #            libraries/NAME/installed, which takes the place of the prebuilt one: ${INSTALLED}/NAME/installed in the
 #            options of a library after it; `NAME imported`, such a library that is C (expat, minizip-ng): installed
@@ -103,6 +105,10 @@ def linkHeaders(name, prebuilt, roots, view):
             count += 1
     for path in also.get(name, []):
         os.symlink(os.path.join(roots[0], path), os.path.join(view, path))
+    for library in finds.get(name, []):
+        include = os.path.join(checkout, 'lib', 'linux_x64', library, 'include')
+        for n in os.listdir(include):
+            os.symlink(os.path.join(include, n), os.path.join(view, n))
     return count
 
 
@@ -167,7 +173,7 @@ def absolute(arguments, directory):
 downloads = os.path.join(work, 'libraries', 'downloads')
 os.makedirs(downloads, exist_ok=True)
 written = []
-libraries, without, patches, targets, also, cxxHeaders = [], {}, {}, {}, {}, {}
+libraries, without, patches, targets, also, finds, cxxHeaders = [], {}, {}, {}, {}, {}, {}
 cmakelists, subfolders = {}, {}
 installed, imported = set(), set()
 for line in open(listed):
@@ -180,6 +186,8 @@ for line in open(listed):
         targets.setdefault(words[0], []).extend(words[2:])
     elif len(words) > 2 and words[1] == 'also':
         also.setdefault(words[0], []).extend(words[2:])
+    elif len(words) > 2 and words[1] == 'finds':
+        finds.setdefault(words[0], []).extend(words[2:])
     elif len(words) > 2 and words[1] == 'headers':
         cxxHeaders.setdefault(words[0], []).extend(words[2:])
     elif len(words) == 3 and words[1] == 'cmakelists':
