@@ -177,6 +177,15 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   after the fix passes, kpp's check of the whole conversion has 192 errors, from 462 without the three libraries:
   Cycles' 165 are 3, Blender's own 135 are 36, and none is in OpenImageIO's own files, which had 915 of 1,950 at the
   first count. 63 of the 192 are Eigen's, 19 audaspace's, 17 abseil's.
+- 2026-12-22: code that was missing from the conversion without an error, and single places. The 1,994 descriptions of
+  Blender's shaders, which the build generates, were in no converted file, nor were the function bodies that one file
+  gives a library by defining a macro before it includes the library's header (Vulkan's memory allocator, volk, JACK,
+  PulseAudio, OpenImageIO's two functions for half): they are now. Rubber Band's class is written over its library's C
+  functions, numpy's macros as functions, and Grease Pencil's SVG import and export are back on. 57 more edits of the C++
+  are of a single place or two; 22 are gone, which kpp needs no longer. With kovarex/kpp's pull requests 738 to 745 and
+  the changes after them that this conversion led to, kpp's check of the whole conversion has 23 errors, from 192: 13 of
+  one macro of gflags, a private using-declaration in a namespace, 6 of macros of Vulkan's and Xlib's headers, which are
+  written since, 3 of abseil's and one of Blender's own.
 
 ## The pipeline
 
