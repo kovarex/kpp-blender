@@ -158,3 +158,17 @@
 #define PyRun_File(fp, p, s, g, l) PyRun_FileExFlags((fp), (p), (s), (g), (l), 0, nullptr)
 #define PyRun_SimpleString(s) PyRun_SimpleStringFlags((s), nullptr)
 #define Py_CompileString(str, p, s) Py_CompileStringExFlags((str), (p), (s), nullptr, -1)
+
+/* internal/pycore_code.h */
+#define _Py_OPCODE(word) ((word).op.code)
+
+/* numpy/__multiarray_api.h: numpy's array type, an entry of the table that import_array1 fills, which returns from the
+ * function that calls it where numpy cannot be imported (its functions: overrides/added's c_library_macros.kpp) */
+#define PyArray_Type (*(PyTypeObject *)PyArray_API[2])
+#define import_array1(ret) { \
+  if (_import_array() < 0) { \
+    PyErr_Print(); \
+    PyErr_SetString(PyExc_ImportError, "numpy._core.multiarray failed to import"); \
+    return ret; \
+  } \
+}
