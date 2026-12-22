@@ -158,6 +158,15 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   690 to 696, which came of this conversion, kpp's check of the whole conversion has 858 errors, from 1,240 at 1778ae311
   without them and without these edits. A kpp without 690 is not only short of that: 140 calls lose arguments in the
   conversion and nothing says so, 108 of `GPU_link` and 32 of BMesh's operators.
+- 2026-12-22: the libraries' own code in terms of kpp's library, by 159 more edits of the C++, one commit each for
+  toml11, nlohmann's JSON and Bullet, for oneTBB and ceres, for abseil, and for glog, yaml-cpp and about 30 single
+  places. Most are of what kpp's library does without: stream buffers (a class derived from std::ostream takes the bytes
+  itself), strings of any character type, allocators of one's own, `long double`; or of its operators (`a != b` is
+  `!(a == b)`). With kovarex/kpp's pull requests 712 to 720, which came of this conversion, kpp's check of the whole
+  conversion has 462 errors, from 858: 303 of Blender's own are 135, abseil's 111 are 17, oneTBB's 55 are 10, ceres' 36
+  are 3, and toml11, glog and yaml-cpp have none. 165 of the 462 are in Cycles, nearly all of OpenImageIO's names.
+  48 are new, hidden before, in Eigen: construct_at, destroy_at and make_unsigned, which its namespace `internal` has
+  from std by using-declarations.
 
 ## The pipeline
 
