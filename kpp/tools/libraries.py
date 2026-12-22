@@ -25,10 +25,12 @@
 #            another's (yaml-cpp and pystring, in OpenColorIO's): it is built and installed, with CMake, in
 #            libraries/NAME/installed, which takes the place of the prebuilt one: ${INSTALLED}/NAME/installed in the
 #            options of a library after it; `NAME imported`, such a library that is C (expat, minizip-ng): installed
-#            the same, not converted, its headers imported as those of kpp/c-libraries.txt; `NAME cmakelists FILE`, the
-#            CMakeLists.txt that Blender's build gives a library without one, of the same patches folder; and `NAME
-#            folder PATH`, the folder of its source with its CMakeLists.txt, where that is not the top one
-#            (NAME.cmake's SOURCE_SUBDIR)
+#            the same, not converted, its headers imported as those of kpp/c-libraries.txt; `NAME headers PATH...`, the
+#            C++ headers of a C library, classes over its C functions (shaderc's shaderc.hpp), converted: copies of them
+#            are the library's source, its other headers stay imported; the library is an `imported` one, or a prebuilt
+#            one of lib/linux_x64 that has no line of its own; `NAME cmakelists FILE`, the CMakeLists.txt that Blender's
+#            build gives a library without one, of the same patches folder; and `NAME folder PATH`, the folder of its
+#            source with its CMakeLists.txt, where that is not the top one (NAME.cmake's SOURCE_SUBDIR)
 #   WORKDIR  written: libraries/downloads/ (the archives), libraries/NAME/source, build and commands.json (its compile
 #            commands, without those flags; none for a library of headers alone), include (the links), and libraries.txt
 #            (for tree.py: `NAME PREBUILT_INCLUDE SOURCE COMMANDS HEADERS BUILD` per library, HEADERS the links' folder)
@@ -104,6 +106,28 @@ def linkHeaders(name, prebuilt, roots, view):
     return count
 
 
+def convertedHeaders(name, include):
+    # The line of libraries.txt for the C++ headers of a C library, `NAME headers`: copies of them below cxx/, the source
+    # tree.py converts, and the links of its headers, to those copies and, for its C headers, to the library's own files,
+    # which are no file of a source: imported.
+    folder = os.path.join(work, 'libraries', name)
+    copies, view, built = os.path.join(folder, 'cxx'), os.path.join(folder, 'include'), os.path.join(folder, 'commands.json')
+    for old in (copies, view):
+        if os.path.exists(old):
+            shutil.rmtree(old)
+    for path in cxxHeaders[name]:
+        os.makedirs(os.path.dirname(os.path.join(copies, path)), exist_ok=True)
+        shutil.copy(os.path.join(include, path), os.path.join(copies, path))
+    for directory, _, names in os.walk(include):
+        for n in names:
+            path = os.path.relpath(os.path.join(directory, n), include)
+            os.makedirs(os.path.dirname(os.path.join(view, path)), exist_ok=True)
+            os.symlink(os.path.join(copies if path in cxxHeaders[name] else include, path), os.path.join(view, path))
+    with open(built, 'w') as out:
+        json.dump([], out)
+    return f'{name} {include} {copies} {built} {view} {copies}\n'
+
+
 def linkedTargets(name, graph):
     # the targets of libraries.txt's `NAME targets` and all they link: CMake's own graph of the targets (--graphviz), a
     # node for each (its label the target's name, then its aliases), an edge to each target it links
@@ -143,7 +167,7 @@ def absolute(arguments, directory):
 downloads = os.path.join(work, 'libraries', 'downloads')
 os.makedirs(downloads, exist_ok=True)
 written = []
-libraries, without, patches, targets, also = [], {}, {}, {}, {}
+libraries, without, patches, targets, also, cxxHeaders = [], {}, {}, {}, {}, {}
 cmakelists, subfolders = {}, {}
 installed, imported = set(), set()
 for line in open(listed):
@@ -156,6 +180,8 @@ for line in open(listed):
         targets.setdefault(words[0], []).extend(words[2:])
     elif len(words) > 2 and words[1] == 'also':
         also.setdefault(words[0], []).extend(words[2:])
+    elif len(words) > 2 and words[1] == 'headers':
+        cxxHeaders.setdefault(words[0], []).extend(words[2:])
     elif len(words) == 3 and words[1] == 'cmakelists':
         cmakelists[words[0]] = words[2]
     elif len(words) == 3 and words[1] == 'folder':
@@ -221,7 +247,10 @@ for name, prefix, options in libraries:
                 sys.exit(f'libraries.py: {name} does not build:\n{result.stdout[-2000:]}{result.stderr[-2000:]}')
         open(stamp, 'w').write(configuration)
     if name in imported:
-        print(f'libraries: {name} {archive}, C, installed in {os.path.relpath(os.path.join(folder, "installed"), work)}')
+        print(f'libraries: {name} {archive}, C, installed in {os.path.relpath(os.path.join(folder, "installed"), work)}'
+              + (f', {" ".join(cxxHeaders[name])} converted' if name in cxxHeaders else ''))
+        if name in cxxHeaders:
+            written.append(convertedHeaders(name, os.path.join(folder, 'installed', 'include')))
         continue
     commands = []
     # (a library of headers alone, Eigen, compiles nothing: CMake writes no compile commands for it)
@@ -247,5 +276,11 @@ for name, prefix, options in libraries:
     print(f'libraries: {name} {archive}, configured in {os.path.relpath(build, work)}, {linked} headers, {len(commands)} compile commands'
           + (f' of {len(entries)}, those of {len(taken)} targets' if taken is not None else '')
           + (f' without {" ".join(sorted(without[name]))}' if name in without else ''))
+for name in cxxHeaders:
+    if name not in imported:
+        if any(name == library[0] for library in libraries):
+            sys.exit(f'libraries.py: {name} is converted itself: `{name} headers` is for a C library')
+        written.append(convertedHeaders(name, os.path.join(checkout, 'lib', 'linux_x64', name, 'include')))
+        print(f'libraries: {name}, prebuilt, C, {" ".join(cxxHeaders[name])} converted')
 with open(os.path.join(work, 'libraries.txt'), 'w') as out:
     out.writelines(written)

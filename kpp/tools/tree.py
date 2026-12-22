@@ -312,6 +312,14 @@ for f in files:
         (target,) = candidates
         if target not in inTree:
             library = libraryOf(target)
+            if library and target in foundIn and foundIn[target] not in searchedFolders:
+                # (a C header that a converted C++ header of its library includes from beside itself, shaderc.hpp's
+                # "shaderc.h": by its path below the folder of the commands, which an import of it finds)
+                base = max((d for d in folders if foundIn[target].startswith(d + '/')), key=len, default=None)
+                if base:
+                    written = os.path.relpath(os.path.join(foundIn[target], written), base)
+                    external[written].add((library, base))
+                    return f'{m.group(1)}"{written}"'
             if library and target in foundIn:
                 external[written].add((library, foundIn[target]))
             added = sorted(paths[n] for via, n in through.get(f, ()) if via == target and n in unincluded)
