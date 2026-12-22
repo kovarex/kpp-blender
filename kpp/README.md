@@ -198,6 +198,8 @@ and the fix passes' checks):
    other settings: the X-macro headers written in place (`in-place-includes.txt`), edits of the C++ before the
    conversion reads it (`source-edits.txt`) and Python's C API macros (`python-macros.h`, which kpp's import of
    Python's headers does not carry), written out wherever Blender uses them before the conversion reads the code.
+   A library's function bodies that one file brings in by defining a macro before it includes the library's header
+   (`VMA_IMPLEMENTATION`) are converted with the header, by an edit: kpp converts a header once.
    `tools/system-macros.py` writes the headers that are no file of the tree as the build finds them
    (`system-macros-linux.txt`: the macros an #include of each defines, which the #if lines after it test, as clang's
    -dM of the header with the build's flags prints them, and the headers it does not find, for `__has_include`).

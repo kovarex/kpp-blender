@@ -68,6 +68,10 @@ rm -rf "$T"
 start=$(date +%s%N)
 python3 -I "$HERE/tools/tree.py" "$O" "$B" "$T" "$W" "$(nproc)" > "$L/tree.log"
 grep -E '^(blender|libraries|tree):' "$L/tree.log"
+#    (volk.c, the only C source that a file of the tree includes: volk.h does, where volk_impl.cc defines
+#    VOLK_IMPLEMENTATION. The conversion takes no C source, and volk.h once, alike for every file: volk.c under a name that
+#    it takes, which volk_impl.cc includes by an edit of source-edits.txt, written in place there, in-place-includes.txt)
+[ ! -f "$T/extern/volk/volk.c" ] || cp "$T/extern/volk/volk.c" "$T/extern/volk/volk_source.inl"
 echo "tree: $(seconds "$start") s"
 
 # 3. The predefined macros: clang's, for the build's target (-march=x86-64-v2, -funsigned-char as Blender compiles
