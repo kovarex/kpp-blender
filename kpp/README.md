@@ -191,7 +191,8 @@ and the fix passes' checks):
    datatoc, the shader tools).
 2. `tools/tree.py`: the sources of `bin/blender` and every header they include, Blender's and generated, copied into
    one tree, each `#include "..."` written as the tree's path of the file Clang found (`-H`), and the -D flags.
-3. The predefined macros: clang's, the -D flags, and two macros some files define before their includes.
+3. The predefined macros: clang's but `__SIZEOF_INT128__` (kpp has no 128-bit integer type), the -D flags, and the
+   macros some files define before their includes.
 4. `tools/c-imports.py`: the C libraries' headers (`c-libraries.txt`: Python, FFmpeg, FreeType, Wayland, Vulkan,
    zlib, ...), imported as they are, and the folders `kpp --check` finds them in. `overrides/` holds the converter's
    other settings: the X-macro headers written in place (`in-place-includes.txt`), edits of the C++ before the

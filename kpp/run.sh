@@ -78,7 +78,10 @@ echo "tree: $(seconds "$start") s"
 #    define it). GHASH_INTERNAL_API: BLI_ghash.hh's flag for a GHash used as a GSet (BLI_ghash.cc defines it).
 #    DNA_GENFILE_VERSIONING_MACROS_LEGACY: DNA_genfile.h's DNA_struct_exists and DNA_struct_member_exists, which the
 #    versioning files of older .blend files call (11 files define it; without it, 223 errors of kpp's check).
-clang++-19 -std=c++20 -march=x86-64-v2 -funsigned-char -fPIC -dM -E -x c++ /dev/null > "$W/predefines.txt"
+#    But not __SIZEOF_INT128__, which says that the compiler has a 128-bit integer type: kpp has none, and each library
+#    has its code for a compiler without one (abseil's int128, fast_float, xxHash).
+clang++-19 -std=c++20 -march=x86-64-v2 -funsigned-char -fPIC -dM -E -x c++ /dev/null \
+  | grep -v __SIZEOF_INT128__ > "$W/predefines.txt"
 cat "$W/defines.txt" >> "$W/predefines.txt"
 printf '#define DNA_DEPRECATED_ALLOW\n#define GHASH_INTERNAL_API\n#define DNA_GENFILE_VERSIONING_MACROS_LEGACY\n' >> "$W/predefines.txt"
 
