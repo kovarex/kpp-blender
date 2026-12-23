@@ -220,7 +220,8 @@ and the fix passes' checks):
 5. `kpp --convert` of the tree.
 6. kpp's fix passes (`tools/fixpasses.sh`, as OpenTTD's and Unreal's pipelines run them): each checks the converted
    tree and writes the fixes its errors name, where the converter, reading C++, could not know them (a braced
-   argument's type, `nullptr` for a literal 0, `this` written as kpp has it, unused names kept, `override`).
+   argument's type, `nullptr` for a literal 0, `this` written as kpp has it, unused names kept, `override`). The last
+   one goes on to the code generation, for what only the instances of a template show, until a check names no fix more.
 7. `kpp --check` of the result; the logs are in WORKDIR/logs.
 
 ## The plan

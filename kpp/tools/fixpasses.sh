@@ -1,15 +1,17 @@
 #!/bin/bash
 # kpp's fix passes over the converted tree, in the order kovarex/OpenTTD's kpp/tools/fixpasses.sh and
 # kpp-UnrealEngine's kpp/run-core.sh run them: explicit by default twice, null, this, this as a reference, unused,
-# static members and overrides twice. Each pass checks the tree (a test build's, --tests, with the C imports' folders)
-# and writes the fixes its errors name: kpp's errors end with the fix where the converter, reading C++, could not
-# know it (a braced argument's type, a conversion that kpp takes only when marked implicit). A fix whose text is not
-# where its error points is not applied (the tools' rule: never a guess).
+# static members and overrides twice; then explicit by default and null in the instances of the templates. Each pass
+# checks the tree (a test build's, --tests, with the C imports' folders) and writes the fixes its errors name: kpp's
+# errors end with the fix where the converter, reading C++, could not know it (a braced argument's type, a conversion
+# that kpp takes only when marked implicit). A fix whose text is not where its error points is not applied (the tools'
+# rule: never a guess).
 # usage: fixpasses.sh KPP KPP_CHECKOUT OUT LOGDIR CINCLUDE_LIST   (OUT is changed in place)
 #   KPP_CHECKOUT  a checkout of kovarex/kpp: programs/factorio/apply-fixes.py, tools/ports/fix-null.py,
 #                 tools/unused/fix.py
 #   CINCLUDE_LIST the folders kpp --check imports the C libraries' headers from, one per line (run.sh's cinclude.txt)
-# Unlike OpenTTD's, no pass builds the IR: kpp generates no code for a program the front end finds errors in.
+# The last pass goes on to the code generation (--keep-going), whatever the front end found: it makes the instances of
+# the templates, 20 to 30 seconds and 13 GB for the whole of Blender each time.
 [ $# -eq 5 ] || { echo "usage: fixpasses.sh KPP KPP_CHECKOUT OUT LOGDIR CINCLUDE_LIST"; exit 2; }
 K=$1; F=$2/programs/factorio; U=$2/tools/unused/fix.py; NULLS=$2/tools/ports/fix-null.py; OUT=$3; L=$4
 mkdir -p "$L"
@@ -35,4 +37,18 @@ for r in 1 2; do
   grep -E "overrides a virtual function: write|where its C function takes a .*: write" "$L/fix-static-$r.txt" \
     | sed 's/$/ (design.md "Explicit by default")/' > "$L/fix-override-$r.txt"
   echo "overrides $r: $(python3 -I "$F/apply-fixes.py" "$L/fix-override-$r.txt" | tail -1)"
+done
+# What only an instance shows: an argument's braces whose type its template's parameters name, a `+=` on a string, a
+# literal 0 for a pointer. A function that a fix repaired makes its own calls' instances only then, so until a check names
+# no fix more. The two kinds of fixes in turns: each is written at the columns of the check that named it.
+for r in 1 2 3 4 5 6; do
+  check --keep-going 2> "$L/fix-instances-$r.txt"
+  fixes=$(python3 -I "$F/apply-fixes.py" "$L/fix-instances-$r.txt" | grep ' fixes applied in ')
+  echo "in templates' instances $r: $fixes"
+  [[ $fixes == *": 0 fixes applied"* ]] || continue
+  sed -n 's/: error: \(the literal 0\|an integer 0, `[A-Za-z_0-9]*`,\) is no pointer/: warning: \1 is no pointer/p' \
+    "$L/fix-instances-$r.txt" > "$L/fix-instances-$r-null.txt"
+  zeros=$(python3 -I "$NULLS" "$L/fix-instances-$r-null.txt" "$OUT" | tail -1)
+  echo "null in templates' instances $r: $zeros"
+  [[ $zeros == *": 0 literal 0s written"* ]] && break
 done
