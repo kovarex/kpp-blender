@@ -114,7 +114,11 @@ tails = set()
 for path in files:
     parts = path.split('/')
     tails.update('/'.join(parts[i:]) for i in range(len(parts)))
-headers = {header for header in headers if header not in tails}
+# (but one that Clang found in a library's folder or the system's at an #include of the build is that one, whatever file of
+# the tree ends so: `<fmt/format.h>` beside OpenImageIO's own detail/fmt/format.h, whose one line includes it, `<string.h>`)
+outside = {line.split()[2] for line in open(os.path.join(work, 'library-includes.txt'))}
+tails -= outside
+headers -= tails
 
 # The build's flags: clang's for the target, the C++ sources' -D flags, the libraries' folders before the system's.
 defines = os.path.join(work, 'system-macros-defines.h')
