@@ -199,7 +199,8 @@ and the fix passes' checks):
    and precompiled headers (`compile_commands.json`), and the files its generators write (makesdna, makesrna,
    datatoc, the shader tools).
 2. `tools/tree.py`: the sources of `bin/blender` and every header they include, Blender's and generated, copied into
-   one tree, each `#include "..."` written as the tree's path of the file Clang found (`-H`), and the -D flags.
+   one tree, each `#include "..."` written as the tree's path of the file Clang found (`-H`), and the -D flags. With them
+   go the few sources that the build compiles nowhere though a header uses what they define (`sources-beside.txt`).
 3. The predefined macros: clang's but `__SIZEOF_INT128__` (kpp has no 128-bit integer type), the -D flags, and the
    macros some files define before their includes.
 4. `tools/c-imports.py`: the C libraries' headers (`c-libraries.txt`: Python, FFmpeg, FreeType, Wayland, Vulkan,

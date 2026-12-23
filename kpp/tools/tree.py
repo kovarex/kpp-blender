@@ -115,6 +115,16 @@ for o in objects:
         sys.exit(f'tree.py: no compile command for {o}')
     (c if entry['file'].endswith('.c') else cxx).append(entry)
 print(f'blender: {len(objects)} objects, {len(cxx)} C++ sources, {len(c)} C sources')
+# The sources that Blender's build compiles nowhere though a header of the program uses what they define
+# (kpp/sources-beside.txt, `SOURCE LIKE`): each is compiled as the program's source LIKE is
+beside = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'sources-beside.txt')
+for source, like in (l.split() for l in open(beside) if l.strip() and not l.startswith('#')):
+    source, like = (os.path.join(checkout, f) for f in (source, like))
+    if not os.path.exists(source):
+        sys.exit(f'tree.py: {beside} names {source}, which does not exist')
+    for entry in [e for e in cxx if os.path.join(e['directory'], e['file']) == like]:
+        cxx.append(dict(entry, file=source, command=entry['command'].replace(like, source)))
+        print(f'beside them: {os.path.relpath(source, checkout)}')
 for name, prebuilt, source, built, headers, configured in converted:
     entries = [dict(e, command=asConverted(e['command'])) for e in json.load(open(built))]
     # (a library's C sources, OpenEXR's core and libdeflate, stay C beside the executable's)
