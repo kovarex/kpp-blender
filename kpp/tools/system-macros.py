@@ -108,6 +108,16 @@ for root, dirs, names in os.walk(tree):
                     continue
                 headers.add(header)
 tested.discard('defined')
+# (and the names that the text of a macro of the tree's own names, where an #if tests that macro: OpenImageIO's `#if
+# OIIO_TIFFLIB_VERSION >= 40500` of `(TIFFLIB_MAJOR_VERSION * 10000 + TIFFLIB_MINOR_VERSION * 100 + TIFFLIB_MICRO_VERSION)`:
+# without the minor version the converter took it for 40000, and the Exif data of TIFF files was left out without a word)
+through = sorted(tested)
+while through:
+    for params, body in macro_bodies.get(through.pop(), []):
+        for used in word.findall(re.sub(r'"(?:[^"\\]|\\.)*"', ' ', body)):
+            if used not in tested and used not in (params or ()):
+                tested.add(used)
+                through.append(used)
 # (and not one that names a file of the tree by its path's end: Blender's own headers, which its build finds by its -I
 # folders, `#include <BLI_utildefines.h>`, and Cycles' `#include <bvh/bvh.h>`, which the converter takes for the tree's)
 tails = set()
