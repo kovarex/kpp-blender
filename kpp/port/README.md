@@ -23,7 +23,7 @@ kpp
 
 | Command | Does |
 |---|---|
-| `kpp release` | builds Blender in release: `bin/blender` |
+| `kpp release` | builds Blender in release: `bin/blender`, its debug information beside it (`bin/blender.debug`) |
 | `kpp debug` | builds it in debug, with its assertions: `bin/blender-debug` |
 | `kpp release --run` | builds it in release and starts it; so does `kpp debug --run` in debug |
 
@@ -45,7 +45,7 @@ It needs
     libpulse dbus`
   - Ubuntu 24.04: `sudo apt install clang-19 lld-19 llvm-19 libx11-dev libxrender-dev libxfixes-dev libxi-dev
     libxkbcommon-dev libwayland-dev libjack-jackd2-dev libpulse-dev libdbus-1-dev`
-- memory: 44 GB for the debug build and 56 GB for the release build, on 32 threads; with `--no-server` 22 GB and 26 GB.
+- memory: 45 GB for the debug build and 57 GB for the release build, on 32 threads; with `--no-server` 22 GB and 26 GB.
 
 Blender runs from `bin/`, beside its data files, scripts and Python (`bin/5.4/`) and its shared libraries (`bin/lib/`),
 and keeps its settings where every Blender 5.4 does, in `~/.config/blender/5.4`.
