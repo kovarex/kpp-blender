@@ -273,6 +273,59 @@ That tree is the branch [converted](https://github.com/kovarex/kpp-blender/tree/
 `kpp` alone. It holds nothing of Blender's history, and no C++ but the kernels that Cycles compiles for a graphics card
 when it runs; each conversion is one commit there, whose message names the commit of this branch that wrote it.
 
+## Against the C++ build
+
+`BLENDER=CHECKOUT kpp/compare/reference.sh WORKDIR` builds the C++ Blender with the pipeline's configuration (once, in
+WORKDIR/reference; 6 minutes on 32 cores), and `BLENDER=CHECKOUT kpp/compare.sh WORKDIR [AREA...]` runs the scripts of
+`kpp/compare/` with both programs and compares what they print: positions, attributes, animated values, properties and
+pictures, each as a hash of its bytes with its first values and its sum. The C++ program runs twice beside the
+converted one, and a case that differs four times more with both: what the C++ program gives in one run and not in the
+other (an order of threads, a hash of an address, a seed taken from the time) is no difference.
+
+| Area | Cases | What runs |
+|---|---|---|
+| `gnodes` | 1,622 | every node of geometry nodes, with each value of its enumerations and switches |
+| `modifiers`, `bmops` | 1,710 | every mesh modifier and mesh operator (bmesh.ops), with their settings |
+| `ops`, `allops` | 15,195 | every operator that works on data, in 18 modes, with each of its settings |
+| `anim` | 378 | F-curves, drivers, constraints, inverse kinematics, rigid bodies, cloth, particles |
+| `gpencil` | 1,196 | grease pencil's modifiers, operators and line art |
+| `compositor`, `images`, `sequencer` | 1,663 | the compositor's nodes, image formats, colour spaces and views, the video sequencer |
+| `shaders` | 406 | Cycles on the processor: every shader node, lights, cameras, passes, hair, volumes, baking |
+| `eevee` | 767 | the same with EEVEE, and the viewport's solid shading; only where it is named, on a machine with a Vulkan driver |
+| `blends`, `files` | 370 | Blender's own .blend files, read, saved and read again; OBJ, PLY, STL, FBX, glTF, SVG and BVH |
+| `sound` | 236 | audaspace through its Python module and the sequencer: tones, filters, effects, mixing, sound files |
+| `fluid` | 36 | Mantaflow: gas, fire and liquid with their settings, baked, and what their caches hold |
+| `tracking` | 52 | motion tracking: markers followed through a clip, cameras solved with each lens model, stabilization |
+| `bakes` | 46 | geometry nodes' bakes and simulations, written to files and read again |
+| `maths` | 83 | mathutils, noise, kd-trees, BVH trees |
+| `python_tests` | 49 | Blender's own Python tests that need no test files |
+
+They are alike to the last bit, but for `python_tests`' AVIF file (above) and the last digits of a few solved cameras.
+What would differ and is no difference of the converted code, `reference.sh` and `compare.sh` take out of the C++ side:
+
+- Cycles is compiled with `-freciprocal-math` and `-fno-signed-zeros`, by which Clang turns `a / b` into `a * (1 / b)`;
+  kpp divides, as IEEE 754 says. The reference is built without the two.
+- QuadriFlow, the remesher, shuffles with std::shuffle and pops equal elements from a std::priority_queue, whose order
+  each library chooses. The reference has kpp's two algorithms there (`compare/quadriflow.h`).
+- `std::hypot(x, y, z)` of three floats computes with floats in libstdc++ and with doubles in kpp, which changes a last
+  digit in fluids. The reference compiles Mantaflow with kpp's (`compare/mantaflow.h`).
+- The prebuilt OpenColorIO chooses AVX2 code when it runs, the pipeline's has SSE4.2's alone. The reference runs with
+  one that Clang built from the same source with the pipeline's settings (`compare/opencolorio.py`), and with the
+  float functions of `<cmath>`: `log2(x)` of a float, unqualified and with `<cmath>` alone, is C's function of a
+  double with libstdc++ and the float one with kpp, as with Microsoft's library.
+- The prebuilt OpenImageIO is compiled for SSE2 and rounds a half away from zero, the pipeline's for SSE4.1 (`roundps`),
+  which rounds it to the even number: one step of a 16-bit PNG's 65,535 in a few pixels. The reference reads and writes
+  images with a roundf that does as roundps (`compare/roundf.c`).
+- Memory that Blender never sets (the Bézier handles of the strokes that grease pencil's interpolation makes, the mask
+  of a stroke of one point) is zero in the converted program, whose new objects are zero where nothing initializes
+  them, and whatever it was in the C++ one. The scripts leave it out.
+
+`PROGRAM=CLONE/bin/blender BLENDER=CHECKOUT kpp/compare.sh WORKDIR` compares the release build of a clone of the branch
+`converted` instead, both programs with the data files beside it. The C++ side stays a debug build, so there it ends at
+an assertion of its own in some forty cases where the release goes on (`transform.vert_slide` and `paint.weight_gradient`
+without a view, `object.data_transfer`, ...), and `anim.debug_channel_list` is an operator of debug builds alone. The
+other 22,900 cases are alike there too.
+
 ## The plan
 
 1. The conversion: Blender's own CMake, configured as the full build without its unity build and precompiled headers,
