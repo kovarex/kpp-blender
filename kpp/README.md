@@ -232,12 +232,18 @@ the fix passes run, or KPP_ROOT=CHECKOUT; clang 19, lld 19, cmake, ninja, python
    statements that the preprocessor makes of them inside the functions of gpu_shader_create_info.cc.
    `tools/file-undefines.py` lists the -D flags of other targets that a file's build lacks (`file-undefines.txt`:
    quadriflow's sources have no WITH_TBB, wm_draw.cc no WITH_OPENSUBDIV), which the converter leaves undefined there.
-5. `kpp --convert` of the tree.
+5. `kpp --convert` of the tree, twice: as Blender's debug build preprocesses it and as its release build does, which
+   defines NDEBUG. `kpp --convert-merge` makes one text of the two, which builds in both: the asserts are kpp's own, and
+   what the debug build alone has stands in `when (config::debug)` or `if constexpr (config::debug)`. Where the two
+   differ inside an expression, `source-edits.txt` gives them one text.
 6. kpp's fix passes (`tools/fixpasses.sh`, as OpenTTD's and Unreal's pipelines run them): each checks the converted
-   tree and writes the fixes its errors name, where the converter, reading C++, could not know them (a braced
-   argument's type, `nullptr` for a literal 0, `this` written as kpp has it, unused names kept, `override`). The last
-   one goes on to the code generation, for what only the instances of a template show, until a check names no fix more.
-7. `kpp --check` of the result; the logs are in WORKDIR/logs.
+   tree in both configurations and writes the fixes the errors name, where the converter, reading C++, could not know
+   them (a braced argument's type, `nullptr` for a literal 0, `this` written as kpp has it, unused names kept,
+   `override`). The last one goes on to the code generation, for what only the instances of a template show, until a
+   check names no fix more.
+7. `kpp --check` of the result in both configurations; the logs are in WORKDIR/logs. Steps 5 to 7 are `kpp/convert.sh
+   KPP WORKDIR`, which by itself converts the tree of an earlier run again, with another kpp or after a change of
+   WORKDIR/overrides.
 8. `kpp/link.sh KPP WORKDIR`, on its own: the C sources compiled by Clang into one archive (`tools/c-objects.py`:
    Blender's C libraries, its data, icons, shaders and fonts as C arrays), the link line of Blender's build without what
    kpp compiles (`tools/link-arguments.py`), and the executable WORKDIR/blender. A function that kpp does not compile

@@ -133,35 +133,5 @@ python3 -I "$HERE/tools/system-macros.py" "$T" "$W" "$V/system-macros-linux.txt"
 #    of the file or of a file it reaches tests (tools/file-undefines.py); the converter preprocesses each without them.
 python3 -I "$HERE/tools/file-undefines.py" "$O" "$B" "$T" "$W" "$V/file-undefines.txt"
 
-# 5. The conversion
-set +e
-rm -rf "$W/out"
-start=$(date +%s%N)
-# (the tree's top directories as the roots, each written at its path below the tree: a root that is the base itself
-# writes its files below its own name, and kpp calls each of them written elsewhere than at its path; the {fmt} of
-# Blender's libraries, versions.cmake's FMT_VERSION, whose major version says how a field's precision cuts a text:
-# display columns from {fmt} 12 on, code points before; --ext's trailing comma picks up the files with no extension too,
-# Eigen's module headers Eigen/Core, Eigen/Dense ..., the tree's only such files)
-FMT=$(sed -n 's/^set(FMT_VERSION \([0-9]*\)\..*/\1/p' "$O/build_files/build_environment/cmake/versions.cmake")
-[ -n "$FMT" ] || { echo "kpp/run.sh: versions.cmake names no FMT_VERSION"; exit 1; }
-"$K" --no-std --convert "$W/out" --convert-base "$T" --convert-platform linux --convert-predefines "$W/predefines.txt" \
-  --overrides "$V" --convert-fmt-version "$FMT" --ext .cc,.cpp,.hh,.h,.hpp,.inl,.tables, \
-  "$T/extern" "$T/intern" "$T/source" "$T/lib" > "$L/convert.log" 2>&1
-status=$?
-echo "convert: exit $status, $(seconds "$start") s; $(grep -E 'parse errors|[Ff]iles written' "$L/convert.log" | tr '\n' ' ')"
-# (an error of the conversion, a file it could not write as C++ reads it, is counted, not the end: the check shows the rest)
-echo "convert: $(grep -c 'error: ' "$L/convert.log") errors (logs/convert.log)"
-[ -d "$W/out" ] || exit 1
-
-# 6. kpp's fix passes (tools/fixpasses.sh): the fixes kpp's errors name, written into the converted tree, which
-#    ends with `this` a reference, as kpp has it
-start=$(date +%s%N)
-bash "$HERE/tools/fixpasses.sh" "$K" "$KROOT" "$W/out" "$L" "$W/cinclude.txt"
-echo "fix passes: $(seconds "$start") s"
-
-# 7. The check of the converted tree, its C imports from the folders the C++ build found them in
-folders=()
-while read -r folder; do folders+=(--cinclude "$folder"); done < "$W/cinclude.txt"
-start=$(date +%s%N)
-"$K" "${folders[@]}" --tests --check --errors 0 "$W/out" > "$L/check.log" 2>&1
-echo "check: $(seconds "$start") s, $(grep -c ': error: ' "$L/check.log") errors (logs/check.log)"
+# 5 to 7. The conversion, kpp's fix passes and the check of the converted tree (convert.sh)
+bash "$HERE/convert.sh" "$K" "$W"
