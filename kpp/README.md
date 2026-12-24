@@ -10,6 +10,9 @@ Open Image Denoise, ...), and each comes back on once its library converts, afte
 (fmt, OpenImageIO, OpenColorIO, TBB, Eigen). Blender's C++ of the commit `upstream.txt` names (main of 2026-12-07,
 Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-later, as Blender is.
 
+The result is the branch [converted](https://github.com/kovarex/kpp-blender/tree/converted): Blender in kpp with its
+`build.kpp`, which a clone builds with `kpp` alone. This branch holds what makes it.
+
 ## Status
 
 - 2026-12-07: the fork and this directory; the C++ baseline below.
@@ -201,6 +204,14 @@ Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-l
   Cycles pixel for pixel as the C++ build does. Of the 49 of Blender's Python tests that need no test data 48 end as
   with the C++ build; the last one writes an AVIF file, whose AV1 codec the pipeline's libheif is built without
   (`libraries.txt`).
+- 2026-12-24: debug and release from one text (steps 5 to 7 below): each of the 8,009 files is converted as Blender's
+  debug build and as its release build preprocesses it, and the two are merged; 452 groups of lines differ, 438 of them
+  by asserts alone, and none is left to merge by hand, with 53 edits of the C++ where kpp cannot say a choice. No error
+  in either. And the branch `converted` ("The converted tree" below): `kpp debug` in a clone of it takes 38 seconds and
+  `kpp release` 3 minutes 43 seconds on 16 cores, with its C libraries, debug information and link; the release program
+  renders the default scene with Cycles and with EEVEE pixel for pixel as the C++ build does, and of 74 screens of its
+  window (the workspaces, editors, preferences, modes and kinds of shading) 72 have the C++ build's pixels and two differ
+  as they do between two runs of the C++ build.
 
 ## The pipeline
 
@@ -250,6 +261,18 @@ the fix passes run, or KPP_ROOT=CHECKOUT; clang 19, lld 19, cmake, ninja, python
    yet is a stub that prints its name and ends the program; `logs/link.log` names it. `BLENDER=CHECKOUT kpp/blender.sh
    WORKDIR ARGS...` runs the executable with the checkout's data files, scripts and prebuilt Python.
 
+## The converted tree
+
+`kpp/port.py CHECKOUT WORKDIR OUT` writes a tree that builds by itself from a WORKDIR that `run.sh` and `link.sh` are
+through with: the converted code, the C sources that stay C with their headers, what Blender's build generates in C, the
+prebuilt libraries that the program links and the headers of them that it imports, Blender's data files, scripts and
+Python beside the place where the program is linked, and from `kpp/port/` its `build.kpp`, `README.md` and `.gitignore`.
+`build.kpp`'s lists of C libraries, header folders and libraries come from the command lines of Blender's own build.
+
+That tree is the branch [converted](https://github.com/kovarex/kpp-blender/tree/converted): a clone of it builds with
+`kpp` alone. It holds nothing of Blender's history, and no C++ but the kernels that Cycles compiles for a graphics card
+when it runs; each conversion is one commit there, whose message names the commit of this branch that wrote it.
+
 ## The plan
 
 1. The conversion: Blender's own CMake, configured as the full build without its unity build and precompiled headers,
@@ -261,9 +284,9 @@ the fix passes run, or KPP_ROOT=CHECKOUT; clang 19, lld 19, cmake, ninja, python
    at a time: first those the core build needs (fmt, whose calls become kpp's text pieces, OpenImageIO, OpenColorIO,
    TBB, Eigen, OpenEXR and Imath), then each of `features-off.txt`'s (USD, OpenVDB, Alembic, OSL, MaterialX, ...),
    whose feature comes back on with it.
-3. blenlib and its tests first (GoogleTest's tests become kpp's `test`s), then the whole of Blender, run headless with
-   its Python tests against the C++ build; then this branch as the kpp tree with `build.kpp`, the GUI, Windows and
-   macOS. Blender's code generators (makesdna, makesrna, the shader tool, datatoc) become kpp programs that
+3. The whole of Blender, run headless with its Python tests against the C++ build, and blenlib's own tests
+   (GoogleTest's tests become kpp's `test`s); the kpp tree with `build.kpp` (the branch `converted`); the GUI, Windows
+   and macOS. Blender's code generators (makesdna, makesrna, the shader tool, datatoc) become kpp programs that
    `build.kpp`'s steps run.
 
 ## Build times
