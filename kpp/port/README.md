@@ -78,9 +78,9 @@ cmake --build compiler/build
   the float solver is there), denoising (OpenImageDenoise), path guiding, Open Shading Language, USD, Hydra and
   MaterialX, Alembic, OpenTimelineIO.
 - AVIF pictures, and Draco, meshopt and KTX2 compression in glTF files.
+- The Python module OpenImageIO, which scripts of the C++ build can import.
 - Cycles on Intel's graphics cards (oneAPI), and its ready-made kernels for NVIDIA's and AMD's.
 - Windows and macOS.
-- Following a marker in motion tracking stops the program: a fault of kpp @KPP@, repaired in the version after it.
 
 ## License
 

@@ -24,6 +24,11 @@ seconds() { local t=$(( $(date +%s%N) - $1 )); echo "$((t / 1000000000)).$(print
 # Eigen's module headers Eigen/Core, Eigen/Dense ..., the tree's only such files)
 FMT=$(sed -n 's/^set(FMT_VERSION \([0-9]*\)\..*/\1/p' "$O/build_files/build_environment/cmake/versions.cmake")
 [ -n "$FMT" ] || { echo "kpp/convert.sh: versions.cmake names no FMT_VERSION"; exit 1; }
+# (a header written in place takes its edits of source-edits.txt only where it is an input of its own, so one that --ext
+# leaves out, Eigen's .inc, is named beside the roots)
+edited=()
+while read -r file; do edited+=("$T/$file"); done < <(sed -n 's/^@ \([^:]*\): .*/\1/p' "$V/source-edits.txt" | sort -u \
+  | grep -vE '\.(cc|cpp|hh|h|hpp|inl|tables)$|/[^./]*$')
 rm -rf "$W/out" "$W/out-debug" "$W/out-release" "$W/overrides-release"
 cp -r "$V" "$W/overrides-release"
 sed -E 's/ NDEBUG\b//; /:$/d' "$V/file-undefines.txt" > "$W/overrides-release/file-undefines.txt"
@@ -32,7 +37,7 @@ for configuration in debug release; do
   settings=$V; [ $configuration = debug ] || settings=$W/overrides-release
   "$K" --no-std --convert "$W/out-$configuration" --convert-marks --convert-base "$T" --convert-platform linux \
     --convert-predefines "$W/predefines.txt" --overrides "$settings" --convert-fmt-version "$FMT" \
-    --ext .cc,.cpp,.hh,.h,.hpp,.inl,.tables, "$T/extern" "$T/intern" "$T/source" "$T/lib" \
+    --ext .cc,.cpp,.hh,.h,.hpp,.inl,.tables, "$T/extern" "$T/intern" "$T/source" "$T/lib" "${edited[@]}" \
     > "$L/convert-$configuration.log" 2>&1 &
 done
 wait
