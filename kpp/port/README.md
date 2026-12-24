@@ -27,10 +27,11 @@ kpp
 | `kpp debug` | builds it in debug, with its assertions: `bin/blender-debug` |
 | `kpp release --run` | builds it in release and starts it; so does `kpp debug --run` in debug |
 
-From nothing the release build takes 3 minutes 43 seconds on 16 cores (Ryzen 9 9950X) and the debug build 38 seconds,
-with its debug information. After an edit `kpp debug` compiles only what the edit changed: a compile server keeps the
-program in memory for that, for an hour after its last build (`kpp debug --stop-server` ends it, and `--no-server` builds
-without one).
+From nothing the release build takes 3 minutes 52 seconds on 16 cores (Ryzen 9 9950X) and the debug build 57 seconds,
+with its debug information. Both go through a compile server, which keeps the program in memory, about 40 GB, for an
+hour after its last build: after an edit only what the edit changed is compiled, in debug 3 seconds for one function's
+body. `kpp debug --stop-server` and `kpp release --stop-server` end it. `--no-server` builds without one and with less
+memory: 38 seconds in debug, 3 minutes 43 seconds in release.
 
 It needs
 
@@ -44,7 +45,7 @@ It needs
     libpulse dbus`
   - Ubuntu 24.04: `sudo apt install clang-19 lld-19 llvm-19 libx11-dev libxrender-dev libxfixes-dev libxi-dev
     libxkbcommon-dev libwayland-dev libjack-jackd2-dev libpulse-dev libdbus-1-dev`
-- memory: 22 GB for the debug build and 26 GB for the release build, on 32 threads.
+- memory: 44 GB for the debug build and 56 GB for the release build, on 32 threads; with `--no-server` 22 GB and 26 GB.
 
 Blender runs from `bin/`, beside its data files, scripts and Python (`bin/5.4/`) and its shared libraries (`bin/lib/`),
 and keeps its settings where every Blender 5.4 does, in `~/.config/blender/5.4`.
@@ -79,6 +80,7 @@ cmake --build compiler/build
 - AVIF pictures, and Draco, meshopt and KTX2 compression in glTF files.
 - Cycles on Intel's graphics cards (oneAPI), and its ready-made kernels for NVIDIA's and AMD's.
 - Windows and macOS.
+- Following a marker in motion tracking stops the program: a fault of kpp @KPP@, repaired in the version after it.
 
 ## License
 
