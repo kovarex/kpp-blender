@@ -1,0 +1,454 @@
+/* SPDX-FileCopyrightText: 2005 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+namespace blender::nodes::node_geo_image_texture_cc {
+[[maybe_unused]] NodeGeometryImageTexture &node_storage(bNode &node) { return *static_cast<NodeGeometryImageTexture *>(node.storage); } [[maybe_unused]] const NodeGeometryImageTexture &node_storage(const bNode &node) { return *static_cast<const NodeGeometryImageTexture *>(node.storage); }
+
+private void node_declare(NodeDeclarationBuilder &b)
+{
+  b.add_input<decl::Image>("Image"_ustr).optional_label();
+  b.add_input<decl::Vector>("Vector"_ustr)
+      .structure_type(StructureType::Dynamic)
+      .default_input_type(NODE_DEFAULT_INPUT_POSITION_FIELD)
+      .description("Texture coordinates from 0 to 1");
+  b.add_input<decl::Int>("Frame"_ustr).min(0).max(MAXFRAMEF);
+  b.add_output<decl::Color>("Color"_ustr)
+      .no_muted_links()
+      .inferred_structure_type()
+      .propagate_references();
+  b.add_output<decl::Float>("Alpha"_ustr)
+      .no_muted_links()
+      .inferred_structure_type()
+      .propagate_references();
+}
+
+private void node_layout(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
+{
+  layout.prop(ptr, "interpolation", ui::ITEM_R_SPLIT_EMPTY_NAME, "", ICON_NONE);
+  layout.prop(ptr, "extension", ui::ITEM_R_SPLIT_EMPTY_NAME, "", ICON_NONE);
+}
+
+private void node_init(bNodeTree * /*tree*/, bNode *node)
+{
+  NodeGeometryImageTexture *tex = MEM_new<NodeGeometryImageTexture>("node_init");
+  tex->interpolation = SHD_INTERP_LINEAR;
+  tex->extension = SHD_IMAGE_EXTENSION_REPEAT;
+  node->storage = tex;
+}
+
+class ImageFieldsFunction : public mf::MultiFunction {
+ private:
+  const i8 interpolation_;
+  const i8 extension_;
+  Image &image_;
+  ImageUser image_user_;
+  void *image_lock_;
+  ImBuf *image_buffer_;
+  ColormanageProcessor byte_to_scene_linear_;
+  enum class ByteColorSpace { Data, sRGB, Processor } byte_colorspace_;
+  bool byte_premultiply_ = false;
+
+ public:
+  ImageFieldsFunction(const i8 interpolation,
+                      const i8 extension,
+                      Image &image,
+                      ImageUser image_user)
+      : interpolation_(interpolation),
+        extension_(extension),
+        image_(image),
+        image_user_(image_user)
+  {
+    static const mf::Signature signature = []() {
+      mf::Signature signature;
+      mf::SignatureBuilder builder{"ImageFunction", signature};
+      builder.single_input<float3>("Vector");
+      builder.single_output<ColorGeometry4f>("Color");
+      builder.single_output<f32>("Alpha", mf::ParamFlag::SupportsUnusedOutput);
+      return signature;
+    }();
+    this.set_signature(&signature);
+
+    this.image_buffer_ = BKE_image_acquire_ibuf(&this.image_, &this.image_user_, &this.image_lock_);
+    if (this.image_buffer_ == nullptr) {
+      throw std::RuntimeError("cannot acquire image buffer");
+    }
+
+    /* Float images are already scene linear, byte needs conversion. */
+    if (this.image_buffer_->byte_data()) {
+      const ColorSpace &colorspace = this.image_buffer_->byte_colorspace();
+      this.byte_colorspace_ = IMB_colormanagement_space_is_srgb(&colorspace) ?
+                             ByteColorSpace::sRGB :
+                         IMB_colormanagement_space_is_data(&colorspace) ?
+                             ByteColorSpace::Data :
+                             ByteColorSpace::Processor;
+      if (this.byte_colorspace_ == ByteColorSpace::Processor) {
+        this.byte_to_scene_linear_ = ColormanageProcessor::colorspace_processor_to_scene_linear_new(
+            colorspace);
+      }
+      this.byte_premultiply_ = IMB_alpha_affects_rgb(this.image_buffer_);
+    }
+  }
+
+  ~ImageFieldsFunction() override { BKE_image_release_ibuf(&this.image_, this.image_buffer_, this.image_lock_); }
+
+  static i32 wrap_periodic(i32 x, const i32 width)
+  {
+    x %= width;
+    if (x < 0) {
+      x += width;
+    }
+    return x;
+  }
+
+  static i32 wrap_clamp(const i32 x, const i32 width) { return std::clamp(x, 0, width - 1); }
+
+  static i32 wrap_mirror(const i32 x, const i32 width)
+  {
+    const i32 m = std::abs(x + (x < 0)) % (2 * width);
+    if (m >= width) {
+      return 2 * width - m - 1;
+    }
+    return m;
+  }
+
+  static float4 image_pixel_lookup(
+      const f32 *buffer, const i32 width, const i32 height, const i32 px, const i32 py)
+  {
+    if (px < 0 || py < 0 || px >= width || py >= height) {
+      return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    return ((const float4 *)buffer)[usize(px) + usize(py) * usize(width)];
+  }
+
+  float4 image_pixel_lookup(
+      const u8 *buffer, const i32 width, const i32 height, const i32 px, const i32 py) const
+  {
+    if (px < 0 || py < 0 || px >= width || py >= height) {
+      return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    float4 float_array;
+    const u8 *pixel_start = &buffer[(usize(px) + usize(py) * usize(width)) * 4];
+
+    if (this.byte_colorspace_ == ByteColorSpace::sRGB) {
+      /* Common sRGB fast path. */
+      srgb_to_linearrgb_uchar4(float_array, pixel_start);
+      IMB_colormanagement_rec709_to_scene_linear(float_array, float_array);
+    }
+    else {
+      rgba_uchar_to_float(float_array, pixel_start);
+      if (this.byte_colorspace_ == ByteColorSpace::Processor) {
+        this.byte_to_scene_linear_.apply_v4(float_array);
+      }
+    }
+
+    if (this.byte_premultiply_) {
+      straight_to_premul_v4(float_array);
+    }
+    return float_array;
+  }
+
+  static f32 frac(const f32 x, i32 *ix)
+  {
+    const i32 i = i32(x) - ((x < 0.0f) ? 1 : 0);
+    *ix = i;
+    return x - f32(i);
+  }
+
+  template<typename BufferT>
+  float4 image_cubic_texture_lookup(const BufferT *buffer,
+                                    const i32 width,
+                                    const i32 height,
+                                    const float2 coord,
+                                    const i32 extension) const
+  {
+    i32 pix, piy, nix, niy;
+    const f32 tx = This::frac(coord.x * f32(width) - 0.5f, &pix);
+    const f32 ty = This::frac(coord.y * f32(height) - 0.5f, &piy);
+    i32 ppix, ppiy, nnix, nniy;
+
+    switch (extension) {
+      case SHD_IMAGE_EXTENSION_REPEAT: {
+        pix = This::wrap_periodic(pix, width);
+        piy = This::wrap_periodic(piy, height);
+        ppix = This::wrap_periodic(pix - 1, width);
+        ppiy = This::wrap_periodic(piy - 1, height);
+        nix = This::wrap_periodic(pix + 1, width);
+        niy = This::wrap_periodic(piy + 1, height);
+        nnix = This::wrap_periodic(pix + 2, width);
+        nniy = This::wrap_periodic(piy + 2, height);
+      }
+      case SHD_IMAGE_EXTENSION_CLIP: {
+        ppix = pix - 1;
+        ppiy = piy - 1;
+        nix = pix + 1;
+        niy = piy + 1;
+        nnix = pix + 2;
+        nniy = piy + 2;
+      }
+      case SHD_IMAGE_EXTENSION_EXTEND: {
+        ppix = This::wrap_clamp(pix - 1, width);
+        ppiy = This::wrap_clamp(piy - 1, height);
+        nix = This::wrap_clamp(pix + 1, width);
+        niy = This::wrap_clamp(piy + 1, height);
+        nnix = This::wrap_clamp(pix + 2, width);
+        nniy = This::wrap_clamp(piy + 2, height);
+        pix = This::wrap_clamp(pix, width);
+        piy = This::wrap_clamp(piy, height);
+      }
+      case SHD_IMAGE_EXTENSION_MIRROR: {
+        ppix = This::wrap_mirror(pix - 1, width);
+        ppiy = This::wrap_mirror(piy - 1, height);
+        nix = This::wrap_mirror(pix + 1, width);
+        niy = This::wrap_mirror(piy + 1, height);
+        nnix = This::wrap_mirror(pix + 2, width);
+        nniy = This::wrap_mirror(piy + 2, height);
+        pix = This::wrap_mirror(pix, width);
+        piy = This::wrap_mirror(piy, height);
+      }
+      default:
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    const i32 xc[4] = {ppix, pix, nix, nnix};
+    const i32 yc[4] = {ppiy, piy, niy, nniy};
+    f32 u[4], v[4];
+
+    u[0] = (((-1.0f / 6.0f) * tx + 0.5f) * tx - 0.5f) * tx + (1.0f / 6.0f);
+    u[1] = ((0.5f * tx - 1.0f) * tx) * tx + (2.0f / 3.0f);
+    u[2] = ((-0.5f * tx + 0.5f) * tx + 0.5f) * tx + (1.0f / 6.0f);
+    u[3] = (1.0f / 6.0f) * tx * tx * tx;
+
+    v[0] = (((-1.0f / 6.0f) * ty + 0.5f) * ty - 0.5f) * ty + (1.0f / 6.0f);
+    v[1] = ((0.5f * ty - 1.0f) * ty) * ty + (2.0f / 3.0f);
+    v[2] = ((-0.5f * ty + 0.5f) * ty + 0.5f) * ty + (1.0f / 6.0f);
+    v[3] = (1.0f / 6.0f) * ty * ty * ty;
+
+    return (v[0] * (u[0] * this.image_pixel_lookup(buffer, width, height, xc[0], yc[0]) +
+                    u[1] * this.image_pixel_lookup(buffer, width, height, xc[1], yc[0]) +
+                    u[2] * this.image_pixel_lookup(buffer, width, height, xc[2], yc[0]) +
+                    u[3] * this.image_pixel_lookup(buffer, width, height, xc[3], yc[0]))) +
+           (v[1] * (u[0] * this.image_pixel_lookup(buffer, width, height, xc[0], yc[1]) +
+                    u[1] * this.image_pixel_lookup(buffer, width, height, xc[1], yc[1]) +
+                    u[2] * this.image_pixel_lookup(buffer, width, height, xc[2], yc[1]) +
+                    u[3] * this.image_pixel_lookup(buffer, width, height, xc[3], yc[1]))) +
+           (v[2] * (u[0] * this.image_pixel_lookup(buffer, width, height, xc[0], yc[2]) +
+                    u[1] * this.image_pixel_lookup(buffer, width, height, xc[1], yc[2]) +
+                    u[2] * this.image_pixel_lookup(buffer, width, height, xc[2], yc[2]) +
+                    u[3] * this.image_pixel_lookup(buffer, width, height, xc[3], yc[2]))) +
+           (v[3] * (u[0] * this.image_pixel_lookup(buffer, width, height, xc[0], yc[3]) +
+                    u[1] * this.image_pixel_lookup(buffer, width, height, xc[1], yc[3]) +
+                    u[2] * this.image_pixel_lookup(buffer, width, height, xc[2], yc[3]) +
+                    u[3] * this.image_pixel_lookup(buffer, width, height, xc[3], yc[3])));
+  }
+
+  template<typename BufferT>
+  float4 image_linear_texture_lookup(const BufferT *buffer,
+                                     const i32 width,
+                                     const i32 height,
+                                     const float2 coord,
+                                     const i8 extension) const
+  {
+    i32 pix, piy, nix, niy;
+    const f32 nfx = This::frac(coord.x * f32(width) - 0.5f, &pix);
+    const f32 nfy = This::frac(coord.y * f32(height) - 0.5f, &piy);
+
+    switch (extension) {
+      case SHD_IMAGE_EXTENSION_CLIP: {
+        nix = pix + 1;
+        niy = piy + 1;
+      }
+      case SHD_IMAGE_EXTENSION_EXTEND: {
+        nix = This::wrap_clamp(pix + 1, width);
+        niy = This::wrap_clamp(piy + 1, height);
+        pix = This::wrap_clamp(pix, width);
+        piy = This::wrap_clamp(piy, height);
+      }
+      case SHD_IMAGE_EXTENSION_MIRROR:
+        nix = This::wrap_mirror(pix + 1, width);
+        niy = This::wrap_mirror(piy + 1, height);
+        pix = This::wrap_mirror(pix, width);
+        piy = This::wrap_mirror(piy, height);
+      default:
+        fallthrough;
+      case SHD_IMAGE_EXTENSION_REPEAT:
+        pix = This::wrap_periodic(pix, width);
+        piy = This::wrap_periodic(piy, height);
+        nix = This::wrap_periodic(pix + 1, width);
+        niy = This::wrap_periodic(piy + 1, height);
+    }
+
+    const f32 ptx = 1.0f - nfx;
+    const f32 pty = 1.0f - nfy;
+
+    return this.image_pixel_lookup(buffer, width, height, pix, piy) * ptx * pty +
+           this.image_pixel_lookup(buffer, width, height, nix, piy) * nfx * pty +
+           this.image_pixel_lookup(buffer, width, height, pix, niy) * ptx * nfy +
+           this.image_pixel_lookup(buffer, width, height, nix, niy) * nfx * nfy;
+  }
+
+  template<typename BufferT>
+  float4 image_closest_texture_lookup(const BufferT *buffer,
+                                      const i32 width,
+                                      const i32 height,
+                                      const float2 coord,
+                                      const i32 extension) const
+  {
+    i32 ix, iy;
+    const f32 tx = This::frac(coord.x * f32(width), &ix);
+    const f32 ty = This::frac(coord.y * f32(height), &iy);
+
+    switch (extension) {
+      case SHD_IMAGE_EXTENSION_REPEAT: {
+        ix = This::wrap_periodic(ix, width);
+        iy = This::wrap_periodic(iy, height);
+        return this.image_pixel_lookup(buffer, width, height, ix, iy);
+      }
+      case SHD_IMAGE_EXTENSION_CLIP: {
+        if (tx < 0.0f || ty < 0.0f || tx > 1.0f || ty > 1.0f) {
+          return float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        if (ix < 0 || iy < 0 || ix > width || iy > height) {
+          return float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+      }
+      fallthrough;
+      case SHD_IMAGE_EXTENSION_EXTEND: {
+        ix = This::wrap_clamp(ix, width);
+        iy = This::wrap_clamp(iy, height);
+        return this.image_pixel_lookup(buffer, width, height, ix, iy);
+      }
+      case SHD_IMAGE_EXTENSION_MIRROR: {
+        ix = This::wrap_mirror(ix, width);
+        iy = This::wrap_mirror(iy, height);
+        return this.image_pixel_lookup(buffer, width, height, ix, iy);
+      }
+      default:
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+  }
+
+  template<typename BufferT>
+  void sample_buffer(const BufferT *buffer,
+                     const IndexMask &mask,
+                     const VArray<float3> &vectors,
+                     i32 width,
+                     i32 height,
+                     MutableSpan<float4> &color_data) const
+  {
+    /* Sample image texture. */
+    switch (this.interpolation_) {
+      case SHD_INTERP_LINEAR:
+        mask.foreach_index([&](const i64 i) {
+          const float3 p = vectors[i];
+          color_data[i] = this.image_linear_texture_lookup(buffer, width, height, p.xy(), this.extension_);
+        });
+      case SHD_INTERP_CLOSEST:
+        mask.foreach_index([&](const i64 i) {
+          const float3 p = vectors[i];
+          color_data[i] = this.image_closest_texture_lookup(buffer, width, height, p.xy(), this.extension_);
+        });
+      case SHD_INTERP_CUBIC, SHD_INTERP_SMART:
+        mask.foreach_index([&](const i64 i) {
+          const float3 p = vectors[i];
+          color_data[i] = this.image_cubic_texture_lookup(buffer, width, height, p.xy(), this.extension_);
+        });
+    }
+  }
+
+  void call(const IndexMask &mask, mf::Params params, mf::Context /*context*/) const override
+  {
+    const VArray<float3> &vectors = params.readonly_single_input<float3>(0, "Vector");
+    MutableSpan<ColorGeometry4f> r_color = params.uninitialized_single_output<ColorGeometry4f>(
+        1, "Color");
+    MutableSpan<f32> r_alpha = params.uninitialized_single_output_if_required<f32>(2, "Alpha");
+
+    MutableSpan<float4> color_data{reinterpret_cast<float4 *>(r_color.data()), r_color.size()};
+
+    const i32 width = this.image_buffer_->x;
+    const i32 height = this.image_buffer_->y;
+
+    if (this.image_buffer_->float_data()) {
+      this.sample_buffer(this.image_buffer_->float_data(), mask, vectors, width, height, color_data);
+    }
+    else if (this.image_buffer_->byte_data()) {
+      this.sample_buffer(this.image_buffer_->byte_data(), mask, vectors, width, height, color_data);
+    }
+    else {
+      { _BLI_assert_unreachable_print("node_geo_image_texture.cc", 411, "call"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+    }
+
+    if (!r_alpha.is_empty()) {
+      mask.foreach_index_optimized<i64>([&](const i64 i) { r_alpha[i] = r_color[i].a; });
+    }
+  }
+};
+
+private void node_geo_exec(GeoNodeExecParams params)
+{
+  Image *image = params.extract_input<Image *>("Image"_ustr);
+  if (image == nullptr) {
+    params.set_default_remaining_outputs();
+    return;
+  }
+
+  const NodeGeometryImageTexture &storage = node_storage(params.node());
+
+  ImageUser image_user;
+  BKE_imageuser_default(&image_user);
+  image_user.cycl = false;
+  image_user.frames = INT_MAX;
+  image_user.sfra = 1;
+  image_user.framenr = BKE_image_is_animated(image) ? params.extract_input<i32>("Frame"_ustr) : 0;
+
+  std::UniquePtr<ImageFieldsFunction> image_fn;
+  try {
+    image_fn = std::makeUnique<ImageFieldsFunction>(
+        storage.interpolation, storage.extension, *image, image_user);
+  }
+  catch (const std::RuntimeError &) {
+    params.set_default_remaining_outputs();
+    return;
+  }
+
+  auto sample_uv = params.extract_input<bke::SocketValueVariant>("Vector"_ustr);
+
+  std::String error_message;
+  bke::SocketValueVariant color;
+  bke::SocketValueVariant alpha;
+  if (!execute_multi_function_on_value_variant(
+          std::move(image_fn), {&sample_uv}, {&color, &alpha}, params.user_data(), error_message))
+  {
+    params.set_default_remaining_outputs();
+    params.error_message_add(NodeWarningType::Error, std::move(error_message));
+    return;
+  }
+
+  params.set_output("Color"_ustr, std::move(color));
+  params.set_output("Alpha"_ustr, std::move(alpha));
+}
+
+private void node_register()
+{
+  static bke::bNodeType ntype;
+
+  geo_node_type_base(&ntype, "GeometryNodeImageTexture"_ustr, GEO_NODE_IMAGE_TEXTURE);
+  ntype.ui_name = "Image Texture";
+  ntype.ui_description = "Sample values from an image texture";
+  ntype.enum_name_legacy = "IMAGE_TEXTURE";
+  ntype.nclass = NODE_CLASS_TEXTURE;
+  ntype.declare = node_declare;
+  ntype.draw_buttons = node_layout;
+  ntype.initfunc = node_init;
+  bke::node_type_storage(ntype,
+                         "NodeGeometryImageTexture",
+                         node_free_standard_storage<NodeGeometryImageTexture>,
+                         node_copy_standard_storage<NodeGeometryImageTexture>);
+  ntype.default_width = bke::NodeWidth::_240;
+  ntype.geometry_node_execute = node_geo_exec;
+
+  bke::node_register_type(ntype);
+}
+
+void node_register_discover(); void node_register_discover() { node_register(); }
+}  // namespace blender::nodes::node_geo_image_texture_cc

@@ -1,0 +1,673 @@
+/*
+    Copyright (c) 2020-2025 Intel Corporation
+    Copyright (c) 2025 UXL Foundation Contributors
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+*/
+
+// macro written out at its uses: _TBB_task_dispatcher_H
+
+namespace tbb {
+namespace detail {
+namespace r1 {
+inline d1::task* get_self_recall_task(arena_slot& slot) {
+    suppress_unused_warning(slot);
+    d1::task* t = nullptr;
+    suspend_point_type* sp = slot.default_task_dispatcher().m_suspend_point;
+    if (sp && sp->m_is_owner_recalled.load(std::memory_order_acquire)) {
+        t = &sp->m_resume_task;
+        ((void)0);
+    }
+    return t;
+}
+
+// Defined in exception.cpp
+
+//------------------------------------------------------------------------
+// Suspend point
+//------------------------------------------------------------------------
+
+inline d1::task* suspend_point_type::resume_task::execute(d1::execution_data& ed) {
+    execution_data_ext& ed_ext = static_cast<execution_data_ext&>(ed);
+
+    if (ed_ext.wait_ctx) {
+        thread_control_monitor::resume_context monitor_node{{u64(ed_ext.wait_ctx), nullptr}, ed_ext, this.m_target};
+        // The wait_ctx is present only in external_waiter. In that case we leave the current stack
+        // in the abandoned state to resume when waiting completes.
+        thread_data* td = ed_ext.task_disp->m_thread_data;
+        td->set_post_resume_action(task_dispatcher::post_resume_action::register_waiter, &monitor_node);
+
+        thread_control_monitor& wait_list = td->my_arena->get_waiting_threads_monitor();
+
+        if (wait_list.wait([&] { return !ed_ext.wait_ctx->continue_execution(); }, monitor_node)) {
+            return nullptr;
+        }
+
+        td->clear_post_resume_action();
+        r1::resume(ed_ext.task_disp->get_suspend_point());
+    } else {
+        // If wait_ctx is null, it can be only a worker thread on outermost level because
+        // coroutine_waiter interrupts bypass loop before the resume_task execution.
+        ed_ext.task_disp->m_thread_data->set_post_resume_action(task_dispatcher::post_resume_action::notify,
+            ed_ext.task_disp->get_suspend_point());
+    }
+    // Do not access this task because it might be destroyed
+    ed_ext.task_disp->resume(this.m_target);
+    return nullptr;
+}
+
+inline suspend_point_type::suspend_point_type(arena* a, usize stack_size, task_dispatcher& task_disp)
+    : m_arena(a)
+    , m_random(&this)
+    , m_co_context(stack_size, &task_disp)
+    , m_resume_task(task_disp)
+{
+    assert_pointer_valid(this.m_arena);
+    assert_pointer_valid(this.m_arena->my_default_ctx);
+    task_accessor::context(this.m_resume_task) = this.m_arena->my_default_ctx;
+    task_accessor::isolation(this.m_resume_task) = no_isolation;
+    // Initialize the itt_caller for the context of the resume task.
+    // It will be bound to the stack of the first suspend call.
+    task_group_context_impl::bind_to(*task_accessor::context(this.m_resume_task), task_disp.m_thread_data);
+}
+
+//------------------------------------------------------------------------
+// Task Dispatcher
+//------------------------------------------------------------------------
+
+implicit inline task_dispatcher::task_dispatcher(arena* a) {
+    this.m_execute_data_ext.context = a->my_default_ctx;
+    this.m_execute_data_ext.task_disp = &this;
+}
+
+inline bool task_dispatcher::can_steal() {
+    ((void)0);
+    stack_anchor_type anchor{};
+    return reinterpret_cast<u64>(&anchor) > this.m_stealing_threshold;
+}
+
+inline d1::task* task_dispatcher::get_inbox_or_critical_task(
+    execution_data_ext& ed, mail_inbox& inbox, isolation_type isolation, bool critical_allowed)
+{
+    if (inbox.empty())
+        return nullptr;
+    d1::task* result = this.get_critical_task(nullptr, ed, isolation, critical_allowed);
+    if (result)
+        return result;
+    // Check if there are tasks mailed to this thread via task-to-thread affinity mechanism.
+    result = this.get_mailbox_task(inbox, ed, isolation);
+    // There is a race with a thread adding a new task (possibly with suitable isolation)
+    // to our mailbox, so the below conditions might result in a false positive.
+    // Then set_is_idle(false) allows that task to be stolen; it's OK.
+    if (isolation != no_isolation && !result && !inbox.empty() && inbox.is_idle_state(true)) {
+        // We have proxy tasks in our mailbox but the isolation blocks their execution.
+        // So publish the proxy tasks in mailbox to be available for stealing from owner's task pool.
+        inbox.set_is_idle( false );
+    }
+    return result;
+}
+
+inline d1::task* task_dispatcher::get_stream_or_critical_task(
+    execution_data_ext& ed, arena& a, task_stream<front_accessor>& stream, u32& hint,
+    isolation_type isolation, bool critical_allowed)
+{
+    if (stream.empty())
+        return nullptr;
+    d1::task* result = this.get_critical_task(nullptr, ed, isolation, critical_allowed);
+    if (result)
+        return result;
+    return a.get_stream_task(stream, hint);
+}
+
+inline d1::task* task_dispatcher::steal_or_get_critical(
+    execution_data_ext& ed, arena& a, u32 arena_index, FastRandom& random,
+    isolation_type isolation, bool critical_allowed)
+{
+    if (d1::task* t = a.steal_task(arena_index, random, ed, isolation)) {
+        ed.context = task_accessor::context(*t);
+        ed.isolation = task_accessor::isolation(*t);
+        return this.get_critical_task(t, ed, isolation, critical_allowed);
+    }
+    return nullptr;
+}
+
+template <bool ITTPossible, typename Waiter>
+d1::task* task_dispatcher::receive_or_steal_task(
+    thread_data& tls, execution_data_ext& ed, Waiter& waiter, context_guard_helper<ITTPossible>& ctxguard,
+    isolation_type isolation, bool fifo_allowed, bool critical_allowed)
+{
+    ((void)0);
+    // Task to return
+    d1::task* t = nullptr;
+    // Get tls data (again)
+    arena& a = *tls.my_arena;
+    arena_slot& slot = *tls.my_arena_slot;
+    u32 arena_index = tls.my_arena_index;
+    mail_inbox& inbox = tls.my_inbox;
+    task_stream<front_accessor>& resume_stream = a.my_resume_task_stream;
+    u32& resume_hint = slot.hint_for_resume_stream;
+    task_stream<front_accessor>& fifo_stream = a.my_fifo_task_stream;
+    u32& fifo_hint = slot.hint_for_fifo_stream;
+
+    waiter.reset_wait();
+    // Thread is in idle state now
+    inbox.set_is_idle(true);
+
+    bool stealing_is_allowed = this.can_steal();
+
+    // Stealing loop mailbox/enqueue/other_slots
+    for (;;) {
+        ((void)0);
+        // Check if the resource manager requires our arena to relinquish some threads
+        // For the external thread restore idle state to true after dispatch loop
+        if (!waiter.continue_execution(slot, t)) {
+            ((void)0);
+            break;
+        }
+        if( ITTPossible ) {
+            ctxguard.maybe_end_itt_task(waiter.pause_count());
+        }
+        // Start searching
+        if (t != nullptr) {
+            // continue_execution returned a task
+        }
+        else if ((t = this.get_inbox_or_critical_task(ed, inbox, isolation, critical_allowed))) {
+            // Successfully got the task from mailbox or critical task
+        }
+        else if ((t = this.get_stream_or_critical_task(ed, a, resume_stream, resume_hint, isolation, critical_allowed))) {
+            // Successfully got the resume or critical task
+        }
+        else if (fifo_allowed && isolation == no_isolation
+                 && (t = this.get_stream_or_critical_task(ed, a, fifo_stream, fifo_hint, isolation, critical_allowed))) {
+            // Checked if there are tasks in starvation-resistant stream. Only allowed at the outermost dispatch level without isolation.
+        }
+        else if (stealing_is_allowed
+                 && (t = this.steal_or_get_critical(ed, a, arena_index, tls.my_random, isolation, critical_allowed))) {
+            // Stole a task from a random arena slot
+        }
+        else {
+            t = this.get_critical_task(t, ed, isolation, critical_allowed);
+        }
+
+        if (t != nullptr) {
+            ed.context = task_accessor::context(*t);
+            ed.isolation = task_accessor::isolation(*t);
+            a.my_observers.notify_entry_observers(tls.my_last_observer, tls.my_is_worker);
+            break; // Stealing success, end of stealing attempt
+        }
+        // Nothing to do, pause a little.
+        waiter.pause(slot);
+    } // end of nonlocal task retrieval loop
+
+    ((void)0);
+    if (inbox.is_idle_state(true)) {
+        inbox.set_is_idle(false);
+    }
+    return t;
+}
+
+template <bool ITTPossible, typename Waiter>
+d1::task* task_dispatcher::local_wait_for_all(d1::task* t, Waiter& waiter ) {
+    assert_pointer_valid(this.m_thread_data);
+    ((void)0);
+
+    // Guard an outer/default execution state
+    struct dispatch_loop_guard {
+        task_dispatcher& task_disp;
+        execution_data_ext old_execute_data_ext;
+        properties old_properties;
+        d1::task* old_innermost_running_task;
+        bool is_initially_registered;
+
+        ~dispatch_loop_guard() {
+            this.task_disp.m_execute_data_ext = this.old_execute_data_ext;
+            this.task_disp.m_properties = this.old_properties;
+            this.task_disp.m_innermost_running_task = this.old_innermost_running_task;
+
+            if (!this.is_initially_registered) {
+                this.task_disp.m_thread_data->my_arena->my_tc_client.get_pm_client()->unregister_thread();
+                this.task_disp.m_thread_data->my_is_registered = false;
+            }
+
+            ((void)0);
+            ((void)0);
+        }
+    } dl_guard{ this, this.m_execute_data_ext, this.m_properties, this.m_innermost_running_task, this.m_thread_data->my_is_registered };
+
+    // The context guard to track fp setting and itt tasks.
+    context_guard_helper</*report_tasks=*/ITTPossible> context_guard;
+
+    // Current isolation context
+    const isolation_type isolation = dl_guard.old_execute_data_ext.isolation;
+
+    // Critical work inflection point. Once turned false current execution context has taken
+    // critical task on the previous stack frame and cannot take more until that critical path is
+    // finished.
+    bool critical_allowed = dl_guard.old_properties.critical_task_allowed;
+
+    // Extended execution data that is used for dispatching.
+    // Base version is passed to the task::execute method.
+    execution_data_ext& ed = this.m_execute_data_ext;
+    ed.context = t ? task_accessor::context(*t) : nullptr;
+    ed.original_slot = this.m_thread_data->my_arena_index;
+    ed.affinity_slot = d1::no_slot;
+    ed.task_disp = &this;
+    ed.wait_ctx = waiter.wait_ctx();
+
+    this.m_properties.outermost = false;
+    this.m_properties.fifo_tasks_allowed = false;
+
+    if (!dl_guard.is_initially_registered) {
+        this.m_thread_data->my_arena->my_tc_client.get_pm_client()->register_thread();
+        this.m_thread_data->my_is_registered = true;
+    }
+
+    t = this.get_critical_task(t, ed, isolation, critical_allowed);
+    if (t && this.m_thread_data->my_inbox.is_idle_state(true)) {
+        // The thread has a work to do. Therefore, marking its inbox as not idle so that
+        // affinitized tasks can be stolen from it.
+        this.m_thread_data->my_inbox.set_is_idle(false);
+    }
+
+    // Infinite exception loop
+    for (;;) {
+        try {
+            // Main execution loop
+            do {
+                // We assume that bypass tasks are from the same task group.
+                context_guard.set_ctx(ed.context);
+                // Inner level evaluates tasks coming from nesting loops and those returned
+                // by just executed tasks (bypassing spawn or enqueue calls).
+                while (t != nullptr) {
+                    assert_task_valid(t);
+                    assert_pointer_valid</*alignment = */alignof(void*)>(ed.context);
+                    ((void)0);
+                    ((void)0);
+                    ((void)0);
+                    // Check premature leave
+                    if (Waiter::postpone_execution(*t)) {
+                        ((void)0);
+                        return t;
+                    }
+                    // Copy itt_caller to a stack because the context might be destroyed after t->execute.
+                    void* itt_caller = ed.context->my_itt_caller;
+                    suppress_unused_warning(itt_caller);
+
+                    d1::task* prev_innermost_running_task = this.m_innermost_running_task;
+                    this.m_innermost_running_task = t;
+
+                    ((void)0);
+
+                    if (ed.context->is_group_execution_cancelled()) {
+                        t = t->cancel(ed);
+                    } else {
+                        t = t->execute(ed);
+                    }
+
+                    ((void)0);
+
+                    // The task affinity in execution data is set for affinitized tasks.
+                    // So drop it after the task execution.
+                    ed.affinity_slot = d1::no_slot;
+                    // Reset task owner id for bypassed task
+                    ed.original_slot = this.m_thread_data->my_arena_index;
+                    this.m_innermost_running_task = prev_innermost_running_task;
+                    t = this.get_critical_task(t, ed, isolation, critical_allowed);
+                }
+                ((void)0);
+                ((void)0);
+                // When refactoring, pay attention that m_thread_data can be changed after t->execute()
+                ((void)0);
+                arena_slot& slot = *this.m_thread_data->my_arena_slot;
+                if (!waiter.continue_execution(slot, t)) {
+                    break;
+                }
+                // Retrieve the task from local task pool
+                if (t || (slot.is_task_pool_published() && (t = slot.get_task(ed, isolation)))) {
+                    ((void)0);
+                    ed.context = task_accessor::context(*t);
+                    ed.isolation = task_accessor::isolation(*t);
+                    continue;
+                }
+                // Retrieve the task from global sources
+                t = this.receive_or_steal_task(
+                         *this.m_thread_data, ed, waiter, context_guard, isolation,
+                         dl_guard.old_properties.fifo_tasks_allowed, critical_allowed
+                );
+            } while (t != nullptr); // main dispatch loop
+            break; // Exit exception loop;
+        } catch (...) {
+            if (global_control::active_value(global_control::terminate_on_exception) == 1) {
+                do_throw_noexcept([] { throw; });
+            }
+
+            ed.context->cancel_group_execution();
+            tbb_exception_ptr* exception = ed.context->my_exception.load(std::memory_order_acquire);
+            if (!exception) {
+                auto e = tbb_exception_ptr::allocate();
+                if (!ed.context->my_exception.compare_exchange_strong(exception, e,
+                                                                      std::memory_order_acq_rel)) {
+                    e->destroy();
+                }
+            }
+        }
+    } // Infinite exception loop
+    ((void)0);
+
+    if (dl_guard.old_properties.outermost) {
+        this.recall_point();
+    }
+
+    return nullptr;
+}
+
+inline void task_dispatcher::recall_point() {
+    if (&this != &this.m_thread_data->my_arena_slot->default_task_dispatcher()) {
+        ((void)0);
+        ((void)0);
+
+        this.m_thread_data->set_post_resume_action(post_resume_action::notify, this.get_suspend_point());
+        this.internal_suspend();
+
+        if (this.m_thread_data->my_inbox.is_idle_state(true)) {
+            this.m_thread_data->my_inbox.set_is_idle(false);
+        }
+    }
+}
+
+inline d1::task* task_dispatcher::get_critical_task(d1::task* t, execution_data_ext& ed, isolation_type isolation, bool critical_allowed) {
+    ((void)0);
+
+    if (!critical_allowed) {
+        // The stack is already in the process of critical path execution. Cannot take another
+        // critical work until finish with the current one.
+        ((void)0);
+        return t;
+    }
+
+    assert_pointers_valid(this.m_thread_data, this.m_thread_data->my_arena, this.m_thread_data->my_arena_slot);
+    thread_data& td = *this.m_thread_data;
+    arena& a = *td.my_arena;
+    arena_slot& slot = *td.my_arena_slot;
+
+    d1::task* crit_t = a.get_critical_task(slot.hint_for_critical_stream, isolation);
+    if (crit_t != nullptr) {
+        assert_task_valid(crit_t);
+        if (t != nullptr) {
+            assert_pointer_valid</*alignment = */alignof(void*)>(ed.context);
+            r1::spawn(*t, *ed.context);
+        }
+        ed.context = task_accessor::context(*crit_t);
+        ed.isolation = task_accessor::isolation(*crit_t);
+
+        // We cannot execute more than one critical task on the same stack.
+        // In other words, we prevent nested critical tasks.
+        this.m_properties.critical_task_allowed = false;
+
+        // TODO: add a test that the observer is called when critical task is taken.
+        a.my_observers.notify_entry_observers(td.my_last_observer, td.my_is_worker);
+        t = crit_t;
+    } else {
+        // Was unable to find critical work in the queue. Allow inspecting the queue in nested
+        // invocations. Handles the case when critical task has been just completed.
+        this.m_properties.critical_task_allowed = true;
+    }
+    return t;
+}
+
+inline d1::task* task_dispatcher::get_mailbox_task(mail_inbox& my_inbox, execution_data_ext& ed, isolation_type isolation) {
+    while (task_proxy* const tp = my_inbox.pop(isolation)) {
+        if (d1::task* result = tp->extract_task<task_proxy::mailbox_bit>()) {
+            ed.original_slot = (u16)(-2);
+            ed.affinity_slot = ed.task_disp->m_thread_data->my_arena_index;
+            return result;
+        }
+        // We have exclusive access to the proxy, and can destroy it.
+        tp->allocator.delete_object(tp, ed);
+    }
+    return nullptr;
+}
+
+template <typename Waiter>
+d1::task* task_dispatcher::local_wait_for_all(d1::task* t, Waiter& waiter) {
+    if (governor::is_itt_present()) {
+        return this.local_wait_for_all</*ITTPossible = */ true>(t, waiter);
+    } else {
+        return this.local_wait_for_all</*ITTPossible = */ false>(t, waiter);
+    }
+}
+} // namespace r1
+} // namespace detail
+} // namespace tbb
+
+/*
+    Copyright (c) 2020-2025 Intel Corporation
+    Copyright (c) 2025 UXL Foundation Contributors
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+*/
+
+namespace tbb {
+namespace detail {
+namespace r1 {
+private inline void spawn_and_notify(d1::task& t, arena_slot* slot, arena* a) {
+    slot->spawn(t);
+    a->advertise_new_work<arena::work_spawned>();
+    // TODO: TBB_REVAMP_TODO slot->assert_task_pool_valid();
+}
+
+void  spawn(d1::task& t, d1::task_group_context& ctx) {
+    thread_data* tls = governor::get_thread_data();
+    task_group_context_impl::bind_to(ctx, tls);
+    arena* a = tls->my_arena;
+    arena_slot* slot = tls->my_arena_slot;
+    // Capture current context
+    task_accessor::context(t) = &ctx;
+    // Mark isolation
+    task_accessor::isolation(t) = tls->my_task_dispatcher->m_execute_data_ext.isolation;
+    spawn_and_notify(t, slot, a);
+}
+
+void  spawn(d1::task& t, d1::task_group_context& ctx, d1::slot_id id) {
+    thread_data* tls = governor::get_thread_data();
+    task_group_context_impl::bind_to(ctx, tls);
+    arena* a = tls->my_arena;
+    arena_slot* slot = tls->my_arena_slot;
+    execution_data_ext& ed = tls->my_task_dispatcher->m_execute_data_ext;
+
+    // Capture context
+    task_accessor::context(t) = &ctx;
+    // Mark isolation
+    task_accessor::isolation(t) = ed.isolation;
+
+    if ( id != d1::no_slot && id != tls->my_arena_index && id < a->my_num_slots) {
+        // Allocate proxy task
+        d1::small_object_allocator alloc{};
+        auto proxy = alloc.new_object<task_proxy>(static_cast<d1::execution_data&>(ed));
+        // Mark as a proxy
+        task_accessor::set_proxy_trait(*proxy);
+        // Mark isolation for the proxy task
+        (task_accessor::isolation(*proxy)) = ed.isolation;
+        // Deallocation hint (tls) from the task allocator
+        proxy->allocator = alloc;
+        proxy->slot = id;
+        proxy->outbox = &a->mailbox(id);
+        // Mark proxy as present in both locations (sender's task pool and destination mailbox)
+        proxy->task_and_tag = i64(&t) | task_proxy::location_mask;
+        // Mail the proxy - after this point t may be destroyed by another thread at any moment.
+        proxy->outbox->push(proxy);
+        // Spawn proxy to the local task pool
+        spawn_and_notify(*proxy, slot, a);
+    } else {
+        spawn_and_notify(t, slot, a);
+    }
+}
+
+void  submit(d1::task& t, d1::task_group_context& ctx, arena* a, u64 as_critical) {
+    suppress_unused_warning(as_critical);
+    assert_pointer_valid(a);
+    thread_data& tls = *governor::get_thread_data();
+
+    // TODO revamp: for each use case investigate neccesity to make this call
+    task_group_context_impl::bind_to(ctx, &tls);
+    task_accessor::context(t) = &ctx;
+    // TODO revamp: consider respecting task isolation if this call is being made by external thread
+    task_accessor::isolation(t) = tls.my_task_dispatcher->m_execute_data_ext.isolation;
+
+    // TODO: consider code refactoring when lane selection mechanism is unified.
+
+    if ( tls.is_attached_to(a) ) {
+        arena_slot* slot = tls.my_arena_slot;
+        if( as_critical ) {
+            a->my_critical_task_stream.push( &t, subsequent_lane_selector(slot->critical_hint()) );
+        } else
+        {
+            slot->spawn(t);
+        }
+    } else {
+        random_lane_selector lane_selector{tls.my_random};
+        if ( as_critical ) {
+            a->my_critical_task_stream.push( &t, lane_selector );
+        } else
+        {
+            // Avoid joining the arena the thread is not currently in.
+            a->my_fifo_task_stream.push( &t, lane_selector );
+        }
+    }
+    // It is assumed that some thread will explicitly wait in the arena the task is submitted
+    // into. Therefore, no need to utilize mandatory concurrency here.
+    a->advertise_new_work<arena::work_spawned>();
+}
+
+void  execute_and_wait(d1::task& t, d1::task_group_context& t_ctx, d1::wait_context& wait_ctx, d1::task_group_context& w_ctx) {
+    task_accessor::context(t) = &t_ctx;
+    task_dispatcher::execute_and_wait(&t, wait_ctx, w_ctx);
+}
+
+void  wait(d1::wait_context& wait_ctx, d1::task_group_context& w_ctx) {
+    // Enter the task dispatch loop without a task
+    task_dispatcher::execute_and_wait(nullptr, wait_ctx, w_ctx);
+}
+
+d1::slot_id  execution_slot(const d1::execution_data* ed) {
+    if (ed) {
+        const execution_data_ext* ed_ext = static_cast<const execution_data_ext*>(ed);
+        assert_pointers_valid(ed_ext->task_disp, ed_ext->task_disp->m_thread_data);
+        return ed_ext->task_disp->m_thread_data->my_arena_index;
+    } else {
+        thread_data* td = governor::get_thread_data_if_initialized();
+        return td ? td->my_arena_index : d1::slot_id(-1);
+    }
+}
+
+d1::task_group_context*  current_context() {
+    thread_data* td = governor::get_thread_data();
+    assert_pointers_valid(td, td->my_task_dispatcher);
+
+    task_dispatcher* task_disp = td->my_task_dispatcher;
+    if (task_disp->m_properties.outermost) {
+        // No one task is executed, so no execute_data.
+        return nullptr;
+    } else {
+        return td->my_task_dispatcher->m_execute_data_ext.context;
+    }
+}
+
+void task_dispatcher::execute_and_wait(d1::task* t, d1::wait_context& wait_ctx, d1::task_group_context& w_ctx) {
+    // Get an associated task dispatcher
+    thread_data* tls = governor::get_thread_data();
+    ((void)0);
+    task_dispatcher& local_td = *tls->my_task_dispatcher;
+
+    // TODO: factor out the binding to execute_and_wait_impl
+    if (t) {
+        task_group_context_impl::bind_to(*task_accessor::context(*t), tls);
+        // Propagate the isolation to the task executed without spawn.
+        (task_accessor::isolation(*t)) = tls->my_task_dispatcher->m_execute_data_ext.isolation;
+    }
+
+    // Waiting on special object tied to a waiting thread.
+    external_waiter waiter{ *tls->my_arena, wait_ctx };
+    t = local_td.local_wait_for_all(t, waiter);
+    ((void)(1 && (t == nullptr)));
+
+    // The external thread couldn't exit the dispatch loop in an idle state
+    if (local_td.m_thread_data->my_inbox.is_idle_state(true)) {
+        local_td.m_thread_data->my_inbox.set_is_idle(false);
+    }
+
+    handle_context_exception(w_ctx);
+}
+
+/* [[noreturn]] */ void co_local_wait_for_all(u32 hi, u32 lo) noexcept
+{
+    u64 addr = lo;
+    ((void)0);
+    addr += u64(u64(hi) << 32);
+    task_dispatcher& task_disp = *reinterpret_cast<task_dispatcher*>(addr);
+    assert_pointers_valid(task_disp.m_thread_data, task_disp.m_thread_data->my_arena);
+    task_disp.set_stealing_threshold(task_disp.m_thread_data->my_arena->calculate_stealing_threshold());
+    ((void)0);
+    task_disp.co_local_wait_for_all();
+    // This code is unreachable
+}
+
+/* [[noreturn]] */ void task_dispatcher::co_local_wait_for_all() noexcept {
+    // Do not create non-trivial objects on the stack of this function. They will never be destroyed.
+    assert_pointer_valid(this.m_thread_data);
+
+    this.m_suspend_point->finilize_resume();
+    // Basically calls the user callback passed to the tbb::task::suspend function
+    this.do_post_resume_action();
+
+    // Endless loop here because coroutine could be reused
+    d1::task* resume_task{};
+    do {
+        arena* a = this.m_thread_data->my_arena;
+        coroutine_waiter waiter(*a);
+        resume_task = this.local_wait_for_all(nullptr, waiter);
+        assert_task_valid(resume_task);
+        ((void)0);
+
+        this.m_thread_data->set_post_resume_action(post_resume_action::cleanup, &this);
+    } while (this.resume(static_cast<suspend_point_type::resume_task*>(resume_task)->m_target));
+    // This code might be unreachable
+}
+
+d1::suspend_point task_dispatcher::get_suspend_point() {
+    if (this.m_suspend_point == nullptr) {
+        assert_pointer_valid(this.m_thread_data);
+        // 0 means that we attach this task dispatcher to the current stack
+        this.init_suspend_point(this.m_thread_data->my_arena, 0);
+    }
+    assert_pointer_valid(this.m_suspend_point);
+    return this.m_suspend_point;
+}
+void task_dispatcher::init_suspend_point(arena* a, usize stack_size) {
+    ((void)0);
+    this.m_suspend_point = new(cache_aligned_allocate(sizeof(suspend_point_type)))
+        suspend_point_type(a, stack_size, this);
+}
+} // namespace r1
+} // namespace detail
+} // namespace tbb

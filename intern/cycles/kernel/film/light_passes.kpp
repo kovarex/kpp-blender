@@ -1,0 +1,655 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* --------------------------------------------------------------------
+ * BSDF Evaluation
+ *
+ * BSDF evaluation result, split between diffuse and glossy. This is used to
+ * accumulate render passes separately. Note that reflection, transmission
+ * and volume scattering are written to different render passes, but we assume
+ * that only one of those can happen at a bounce, and so do not need to accumulate
+ * them separately. */
+
+inline __attribute__((always_inline)) void bsdf_eval_init( BsdfEval *eval,
+                                                                 const  ShaderClosure *sc,
+                                                                 const float3 wo,
+                                                                 Spectrum value)
+{
+  eval->diffuse = zero_float3();
+  eval->glossy = zero_float3();
+
+  if ((sc->type >= CLOSURE_BSDF_DIFFUSE_ID && sc->type <= CLOSURE_BSDF_TRANSLUCENT_ID)) {
+    eval->diffuse = value;
+  }
+  else if (((sc->type >= CLOSURE_BSDF_MICROFACET_GGX_ID && sc->type <= CLOSURE_BSDF_HAIR_REFLECTION_ID) || (sc->type == CLOSURE_BSDF_HAIR_CHIANG_ID) || (sc->type == CLOSURE_BSDF_HAIR_HUANG_ID))) {
+    eval->glossy = value;
+  }
+  else if ((sc->type >= CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID && sc->type <= CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID)) {
+    /* Glass can count as glossy or transmission, depending on which side we end up on. */
+    if (dot(sc->N, wo) > 0.0f) {
+      eval->glossy = value;
+    }
+  }
+
+  eval->sum = value;
+}
+
+inline __attribute__((always_inline)) void bsdf_eval_init( BsdfEval *eval, Spectrum value)
+{
+  eval->diffuse = zero_float3();
+  eval->glossy = zero_float3();
+  eval->sum = value;
+}
+
+inline __attribute__((always_inline)) void bsdf_eval_accum( BsdfEval *eval,
+                                                                  const  ShaderClosure *sc,
+                                                                  const float3 wo,
+                                                                  Spectrum value)
+{
+  if ((sc->type >= CLOSURE_BSDF_DIFFUSE_ID && sc->type <= CLOSURE_BSDF_TRANSLUCENT_ID)) {
+    eval->diffuse += value;
+  }
+  else if (((sc->type >= CLOSURE_BSDF_MICROFACET_GGX_ID && sc->type <= CLOSURE_BSDF_HAIR_REFLECTION_ID) || (sc->type == CLOSURE_BSDF_HAIR_CHIANG_ID) || (sc->type == CLOSURE_BSDF_HAIR_HUANG_ID))) {
+    eval->glossy += value;
+  }
+  else if ((sc->type >= CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID && sc->type <= CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID)) {
+    if (dot(sc->N, wo) > 0.0f) {
+      eval->glossy += value;
+    }
+  }
+
+  eval->sum += value;
+}
+
+inline __attribute__((always_inline)) void bsdf_eval_accum( BsdfEval *eval, Spectrum value) { eval->sum += value; }
+inline __attribute__((always_inline)) bool bsdf_eval_is_zero( BsdfEval *eval) { return is_zero(eval->sum); }
+
+inline __attribute__((always_inline)) void bsdf_eval_mul( BsdfEval *eval, const f32 value)
+{
+  eval->diffuse *= value;
+  eval->glossy *= value;
+  eval->sum *= value;
+}
+
+inline __attribute__((always_inline)) void bsdf_eval_mul( BsdfEval *eval, Spectrum value)
+{
+  eval->diffuse *= value;
+  eval->glossy *= value;
+  eval->sum *= value;
+}
+
+inline __attribute__((always_inline)) Spectrum bsdf_eval_sum(const  BsdfEval *eval) { return eval->sum; }
+
+inline __attribute__((always_inline)) Spectrum bsdf_eval_pass_diffuse_weight(const  BsdfEval *eval)
+{
+  /* Ratio of diffuse weight to recover proportions for writing to render pass.
+   * We assume reflection, transmission and volume scatter to be exclusive. */
+  return safe_divide(eval->diffuse, eval->sum);
+}
+
+inline __attribute__((always_inline)) Spectrum bsdf_eval_pass_glossy_weight(const  BsdfEval *eval)
+{
+  /* Ratio of glossy weight to recover proportions for writing to render pass.
+   * We assume reflection, transmission and volume scatter to be exclusive. */
+  return safe_divide(eval->glossy, eval->sum);
+}
+
+/* --------------------------------------------------------------------
+ * Clamping
+ *
+ * Clamping is done on a per-contribution basis so that we can write directly
+ * to render buffers instead of using per-thread memory, and to avoid the
+ * impact of clamping on other contributions. */
+
+inline __attribute__((always_inline)) void film_clamp_light(KernelGlobals kg,
+                                              Spectrum *L,
+                                             const i32 bounce)
+{
+  /* Make sure all components are finite, allowing the contribution to be usable by adaptive
+   * sampling convergence check, but also to make it so render result never causes issues with
+   * post-processing. */
+  *L = ensure_finite(*L);
+
+  const f32 limit = (bounce > 0) ? (kg->data).integrator.sample_clamp_indirect :
+                                     (kg->data).integrator.sample_clamp_direct;
+  const f32 sum = reduce_add(fabs(*L));
+  if (sum > limit) {
+    *L *= limit / sum;
+  }
+}
+
+/* --------------------------------------------------------------------
+ * Pass accumulation utilities.
+ */
+
+/* --------------------------------------------------------------------
+ * Adaptive sampling.
+ */
+
+inline __attribute__((always_inline)) i32 film_write_sample(KernelGlobals kg,
+                                                                   ConstIntegratorState state,
+                                         f32 *__restrict render_buffer,
+                                        const i32 sample,
+                                        const i32 sample_offset)
+{
+  if ((kg->data).film.pass_sample_count == PASS_UNUSED) {
+    return sample;
+  }
+
+   f32 *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+
+  return atomic_fetch_and_add_uint32(
+             ( uint *)(buffer) + (kg->data).film.pass_sample_count, 1) +
+         sample_offset;
+}
+
+inline void film_write_adaptive_buffer(KernelGlobals kg,
+                                              const i32 sample,
+                                              const Spectrum contribution,
+                                            f32 *__restrict buffer)
+{
+  /* Adaptive Sampling. Fill the additional buffer with only one half of the samples and
+   * calculate our stopping criteria. This is the heuristic from "A hierarchical automatic
+   * stopping condition for Monte Carlo global illumination" except that here it is applied
+   * per pixel and not in hierarchical tiles. */
+
+  if ((kg->data).film.pass_adaptive_aux_buffer == PASS_UNUSED) {
+    return;
+  }
+
+  if (sample_is_class_A((kg->data).integrator.sampling_pattern, sample)) {
+    const float3 contribution_rgb = spectrum_to_rgb(contribution);
+
+    film_write_pass_float4(buffer + (kg->data).film.pass_adaptive_aux_buffer,
+                           make_float4(contribution_rgb.x * 2.0f,
+                                       contribution_rgb.y * 2.0f,
+                                       contribution_rgb.z * 2.0f,
+                                       0.0f));
+  }
+}
+
+/* Write the volume and surface contribution for volume scattering probability guiding. */
+inline __attribute__((always_inline)) void film_write_volume_scattering_guiding_pass(
+    KernelGlobals kg,
+     f32 *__restrict buffer,
+    const PathRayVisibility path_visibility,
+    const u32 path_flag,
+    const Spectrum contribution)
+{
+  i32 pass_offset = PASS_UNUSED;
+  if (path_flag & PATH_RAY_VOLUME_PRIMARY_TRANSMIT) {
+    pass_offset = (kg->data).film.pass_volume_transmit;
+  }
+  else if (path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER) {
+    pass_offset = (kg->data).film.pass_volume_scatter;
+  }
+
+  if (pass_offset != PASS_UNUSED) {
+    film_write_pass_spectrum(buffer + pass_offset, contribution);
+  }
+}
+
+/* --------------------------------------------------------------------
+ * Shadow catcher.
+ */
+
+/* Accumulate contribution to the Shadow Catcher pass.
+ *
+ * Returns truth if the contribution is fully handled here and is not to be added to the other
+ * passes (like combined, adaptive sampling). */
+
+inline bool film_write_shadow_catcher(KernelGlobals kg,
+                                             const u32 path_flag,
+                                             const Spectrum contribution,
+                                           f32 *__restrict buffer)
+{
+  if (!(kg->data).integrator.has_shadow_catcher) {
+    return false;
+  }
+
+  assert((kg->data).film.pass_shadow_catcher != PASS_UNUSED);
+  assert((kg->data).film.pass_shadow_catcher_matte != PASS_UNUSED);
+
+  /* Matte pass. */
+  if (kernel_shadow_catcher_is_matte_path(path_flag)) {
+    film_write_pass_spectrum(buffer + (kg->data).film.pass_shadow_catcher_matte, contribution);
+    /* NOTE: Accumulate the combined pass and to the samples count pass, so that the adaptive
+     * sampling is based on how noisy the combined pass is as if there were no catchers in the
+     * scene. */
+  }
+
+  /* Shadow catcher pass. */
+  if (kernel_shadow_catcher_is_object_pass(path_flag)) {
+    film_write_pass_spectrum(buffer + (kg->data).film.pass_shadow_catcher, contribution);
+    return true;
+  }
+
+  return false;
+}
+
+inline bool film_write_shadow_catcher_transparent(KernelGlobals kg,
+                                                         const u32 path_flag,
+                                                         const Spectrum contribution,
+                                                         const f32 transparent,
+                                                       f32 *__restrict buffer)
+{
+  if (!(kg->data).integrator.has_shadow_catcher) {
+    return false;
+  }
+
+  assert((kg->data).film.pass_shadow_catcher != PASS_UNUSED);
+  assert((kg->data).film.pass_shadow_catcher_matte != PASS_UNUSED);
+
+  if (path_flag & PATH_RAY_SHADOW_CATCHER_BACKGROUND) {
+    return true;
+  }
+
+  /* Matte pass. */
+  if (kernel_shadow_catcher_is_matte_path(path_flag)) {
+    const float3 contribution_rgb = spectrum_to_rgb(contribution);
+
+    film_write_pass_float4(buffer + (kg->data).film.pass_shadow_catcher_matte,
+                           make_float4(contribution_rgb, transparent));
+    /* NOTE: Accumulate the combined pass and to the samples count pass, so that the adaptive
+     * sampling is based on how noisy the combined pass is as if there were no catchers in the
+     * scene. */
+  }
+
+  /* Shadow catcher pass. */
+  if (kernel_shadow_catcher_is_object_pass(path_flag)) {
+    /* NOTE: The transparency of the shadow catcher pass is ignored. It is not needed for the
+     * calculation and the alpha channel of the pass contains numbers of samples contributed to a
+     * pixel of the pass. */
+    film_write_pass_spectrum(buffer + (kg->data).film.pass_shadow_catcher, contribution);
+    return true;
+  }
+
+  return false;
+}
+
+inline void film_write_shadow_catcher_transparent_only(KernelGlobals kg,
+                                                              const u32 path_flag,
+                                                              const f32 transparent,
+                                                            f32 *__restrict buffer)
+{
+  if (!(kg->data).integrator.has_shadow_catcher) {
+    return;
+  }
+
+  assert((kg->data).film.pass_shadow_catcher_matte != PASS_UNUSED);
+
+  /* Matte pass. */
+  if (kernel_shadow_catcher_is_matte_path(path_flag)) {
+    film_write_pass_float(buffer + (kg->data).film.pass_shadow_catcher_matte + 3, transparent);
+  }
+}
+
+/* Write shadow catcher passes on a bounce from the shadow catcher object. */
+inline __attribute__((always_inline)) void film_write_shadow_catcher_bounce_data(
+    KernelGlobals kg, IntegratorState state,  f32 *__restrict render_buffer)
+{
+  assert((kg->data).film.pass_shadow_catcher_sample_count != PASS_UNUSED);
+  assert((kg->data).film.pass_shadow_catcher_matte != PASS_UNUSED);
+
+   f32 *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+
+  /* Count sample for the shadow catcher object. */
+  film_write_pass_float(buffer + (kg->data).film.pass_shadow_catcher_sample_count, 1.0f);
+
+  /* Since the split is done, the sample does not contribute to the matte, so accumulate it as
+   * transparency to the matte. */
+  const Spectrum throughput = ((state)->path.throughput);
+  film_write_pass_float(buffer + (kg->data).film.pass_shadow_catcher_matte + 3,
+                        average(throughput));
+}
+
+/* --------------------------------------------------------------------
+ * Render passes.
+ */
+
+/* Write combined pass. */
+inline __attribute__((always_inline)) void film_write_combined_pass(KernelGlobals kg,
+                                                                           const PathRayVisibility path_visibility,
+                                                                           const u32 path_flag,
+                                                                           const i32 sample,
+                                                                           const Spectrum contribution,
+                                                 f32 *__restrict buffer)
+{
+  if (film_write_shadow_catcher(kg, path_flag, contribution, buffer)) {
+    return;
+  }
+
+  if ((kg->data).film.light_pass_flag & (1 << ((PASS_COMBINED) % 32))) {
+    film_write_pass_spectrum(buffer + (kg->data).film.pass_combined, contribution);
+  }
+
+  film_write_adaptive_buffer(kg, sample, contribution, buffer);
+  film_write_volume_scattering_guiding_pass(kg, buffer, path_visibility, path_flag, contribution);
+}
+
+/* Write combined pass with transparency. */
+inline __attribute__((always_inline)) void film_write_combined_transparent_pass(
+    KernelGlobals kg,
+    const PathRayVisibility path_visibility,
+    const u32 path_flag,
+    const i32 sample,
+    const Spectrum contribution,
+    const f32 transparent,
+     f32 *__restrict buffer)
+{
+  if (film_write_shadow_catcher_transparent(kg, path_flag, contribution, transparent, buffer)) {
+    return;
+  }
+
+  if ((kg->data).film.light_pass_flag & (1 << ((PASS_COMBINED) % 32))) {
+    const float3 contribution_rgb = spectrum_to_rgb(contribution);
+
+    film_write_pass_float4(buffer + (kg->data).film.pass_combined,
+                           make_float4(contribution_rgb, transparent));
+  }
+
+  film_write_adaptive_buffer(kg, sample, contribution, buffer);
+  film_write_volume_scattering_guiding_pass(kg, buffer, path_visibility, path_flag, contribution);
+}
+
+/* Write background or emission to appropriate pass. */
+inline __attribute__((always_inline)) void film_write_emission_or_background_pass(
+    KernelGlobals kg,
+    ConstIntegratorState state,
+    Spectrum contribution,
+     f32 *__restrict buffer,
+    const i32 pass,
+    const i32 lightgroup = LIGHTGROUP_NONE)
+{
+  if (!((kg->data).film.light_pass_flag & PASS_ANY)) {
+    return;
+  }
+
+  const u32 path_flag = ((state)->path.flag);
+  i32 pass_offset = PASS_UNUSED;
+
+  /* Denoising albedo. */
+  if (path_flag & PATH_RAY_DENOISING_FEATURES) {
+    if ((kg->data).film.pass_denoising_albedo != PASS_UNUSED) {
+      const Spectrum denoising_feature_throughput = ((state)->path.denoising_feature_throughput);
+      const Spectrum denoising_albedo = denoising_feature_throughput * contribution;
+      film_write_pass_spectrum(buffer + (kg->data).film.pass_denoising_albedo, denoising_albedo);
+    }
+  }
+
+  const bool is_shadowcatcher = (path_flag & PATH_RAY_SHADOW_CATCHER_HIT) != 0;
+  if (!is_shadowcatcher && lightgroup != LIGHTGROUP_NONE &&
+      (kg->data).film.pass_lightgroup != PASS_UNUSED)
+  {
+    film_write_pass_spectrum(buffer + (kg->data).film.pass_lightgroup + 3 * lightgroup,
+                             contribution);
+  }
+
+  if (!(path_flag & PATH_RAY_ANY_PASS)) {
+    /* Directly visible, write to emission or background pass. */
+    pass_offset = pass;
+  }
+  else if (is_shadowcatcher) {
+    /* Don't write any light passes for shadow catcher, for easier
+     * compositing back together of the combined pass. */
+    return;
+  }
+  else if ((kg->data).kernel_features & KERNEL_FEATURE_LIGHT_PASSES) {
+    if (path_flag & PATH_RAY_SURFACE_PASS) {
+      /* Indirectly visible through reflection. */
+      const Spectrum diffuse_weight = ((state)->path.pass_diffuse_weight);
+      const Spectrum glossy_weight = ((state)->path.pass_glossy_weight);
+
+      /* Glossy */
+      const i32 glossy_pass_offset = ((((state)->path.bounce) == 1) ?
+                                          (kg->data).film.pass_glossy_direct :
+                                          (kg->data).film.pass_glossy_indirect);
+      if (glossy_pass_offset != PASS_UNUSED) {
+        film_write_pass_spectrum(buffer + glossy_pass_offset, glossy_weight * contribution);
+      }
+
+      /* Transmission */
+      const i32 transmission_pass_offset = ((((state)->path.bounce) == 1) ?
+                                                (kg->data).film.pass_transmission_direct :
+                                                (kg->data).film.pass_transmission_indirect);
+
+      if (transmission_pass_offset != PASS_UNUSED) {
+        /* Transmission is what remains if not diffuse and glossy, not stored explicitly to save
+         * GPU memory. */
+        const Spectrum transmission_weight = one_float3() - diffuse_weight - glossy_weight;
+        film_write_pass_spectrum(buffer + transmission_pass_offset,
+                                 transmission_weight * contribution);
+      }
+
+      /* Reconstruct diffuse subset of throughput. */
+      pass_offset = (((state)->path.bounce) == 1) ?
+                        (kg->data).film.pass_diffuse_direct :
+                        (kg->data).film.pass_diffuse_indirect;
+      if (pass_offset != PASS_UNUSED) {
+        contribution *= diffuse_weight;
+      }
+    }
+    else if (path_flag & PATH_RAY_VOLUME_PASS) {
+      /* Indirectly visible through volume. */
+      pass_offset = (((state)->path.bounce) == 1) ?
+                        (kg->data).film.pass_volume_direct :
+                        (kg->data).film.pass_volume_indirect;
+    }
+  }
+
+  /* Single write call for GPU coherence. */
+  if (pass_offset != PASS_UNUSED) {
+    film_write_pass_spectrum(buffer + pass_offset, contribution);
+  }
+}
+
+/* Write light contribution to render buffer. */
+inline __attribute__((always_inline)) void film_write_direct_light(KernelGlobals kg,
+                                                                          ConstIntegratorShadowState state,
+                                                f32 *__restrict render_buffer)
+{
+  /* The throughput for shadow paths already contains the light shader evaluation. */
+  Spectrum contribution = ((state)->shadow_path.throughput);
+  film_clamp_light(kg, &contribution, ((state)->shadow_path.bounce));
+
+   f32 *buffer = film_pass_pixel_render_buffer_shadow(kg, state, render_buffer);
+
+  const PathRayVisibility path_visibility = ((state)->shadow_path.visibility);
+  const u32 path_flag = ((state)->shadow_path.flag);
+  const i32 sample = ((state)->shadow_path.sample);
+
+  /* Ambient occlusion. */
+  if (path_flag & PATH_RAY_SHADOW_FOR_AO) {
+    if (((kg->data).kernel_features & KERNEL_FEATURE_AO_PASS) &&
+        (path_visibility & PATH_RAY_VISIBILITY_CAMERA))
+    {
+      film_write_pass_spectrum(buffer + (kg->data).film.pass_ao, contribution);
+    }
+    if ((kg->data).kernel_features & KERNEL_FEATURE_AO_ADDITIVE) {
+      const Spectrum ao_weight = ((state)->shadow_path.unshadowed_throughput);
+      film_write_combined_pass(
+          kg, path_visibility, path_flag, sample, contribution * ao_weight, buffer);
+    }
+    return;
+  }
+
+  /* Direct light shadow. */
+  film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
+
+  if ((kg->data).film.light_pass_flag & PASS_ANY) {
+    const u32 path_flag = ((state)->shadow_path.flag);
+
+    /* Don't write any light passes for shadow catcher, for easier
+     * compositing back together of the combined pass. */
+    if (path_flag & PATH_RAY_SHADOW_CATCHER_HIT) {
+      return;
+    }
+
+    /* Write lightgroup pass. LIGHTGROUP_NONE is ~0 so decode from unsigned to signed */
+    const i32 lightgroup = (i32)(((state)->shadow_path.lightgroup)) - 1;
+    if (lightgroup != LIGHTGROUP_NONE && (kg->data).film.pass_lightgroup != PASS_UNUSED) {
+      film_write_pass_spectrum(buffer + (kg->data).film.pass_lightgroup + 3 * lightgroup,
+                               contribution);
+    }
+
+    if ((kg->data).kernel_features & KERNEL_FEATURE_LIGHT_PASSES) {
+      i32 pass_offset = PASS_UNUSED;
+
+      if (path_flag & PATH_RAY_SURFACE_PASS) {
+        /* Indirectly visible through reflection. */
+        const Spectrum diffuse_weight = ((state)->shadow_path.pass_diffuse_weight);
+        const Spectrum glossy_weight = ((state)->shadow_path.pass_glossy_weight);
+
+        /* Glossy */
+        const i32 glossy_pass_offset = ((((state)->shadow_path.bounce) == 0) ?
+                                            (kg->data).film.pass_glossy_direct :
+                                            (kg->data).film.pass_glossy_indirect);
+        if (glossy_pass_offset != PASS_UNUSED) {
+          film_write_pass_spectrum(buffer + glossy_pass_offset, glossy_weight * contribution);
+        }
+
+        /* Transmission */
+        const i32 transmission_pass_offset = ((((state)->shadow_path.bounce) == 0) ?
+                                                  (kg->data).film.pass_transmission_direct :
+                                                  (kg->data).film.pass_transmission_indirect);
+
+        if (transmission_pass_offset != PASS_UNUSED) {
+          /* Transmission is what remains if not diffuse and glossy, not stored explicitly to save
+           * GPU memory. */
+          const Spectrum transmission_weight = one_float3() - diffuse_weight - glossy_weight;
+          film_write_pass_spectrum(buffer + transmission_pass_offset,
+                                   transmission_weight * contribution);
+        }
+
+        /* Reconstruct diffuse subset of throughput. */
+        pass_offset = (((state)->shadow_path.bounce) == 0) ?
+                          (kg->data).film.pass_diffuse_direct :
+                          (kg->data).film.pass_diffuse_indirect;
+        if (pass_offset != PASS_UNUSED) {
+          contribution *= diffuse_weight;
+        }
+      }
+      else if (path_flag & PATH_RAY_VOLUME_PASS) {
+        /* Indirectly visible through volume. */
+        pass_offset = (((state)->shadow_path.bounce) == 0) ?
+                          (kg->data).film.pass_volume_direct :
+                          (kg->data).film.pass_volume_indirect;
+      }
+
+      /* Single write call for GPU coherence. */
+      if (pass_offset != PASS_UNUSED) {
+        film_write_pass_spectrum(buffer + pass_offset, contribution);
+      }
+    }
+  }
+}
+
+/* Write transparency to render buffer.
+ *
+ * Note that we accumulate transparency = 1 - alpha in the render buffer.
+ * Otherwise we'd have to write alpha on path termination, which happens
+ * in many places. */
+inline __attribute__((always_inline)) void film_write_transparent(KernelGlobals kg,
+                                                                         const u32 path_flag,
+                                                                         const f32 transparent,
+                                               f32 *__restrict buffer)
+{
+  if ((kg->data).film.light_pass_flag & (1 << ((PASS_COMBINED) % 32))) {
+    film_write_pass_float(buffer + (kg->data).film.pass_combined + 3, transparent);
+  }
+
+  film_write_shadow_catcher_transparent_only(kg, path_flag, transparent, buffer);
+
+  if (path_flag & PATH_RAY_VOLUME_PRIMARY_TRANSMIT) {
+    assert((kg->data).film.pass_volume_transmit != PASS_UNUSED);
+    film_write_pass_spectrum(buffer + (kg->data).film.pass_volume_transmit,
+                             make_float3(transparent));
+  }
+}
+
+/* Write holdout to render buffer. */
+inline __attribute__((always_inline)) void film_write_holdout(KernelGlobals kg,
+                                                                     ConstIntegratorState state,
+                                                                     const u32 path_flag,
+                                                                     const f32 transparent,
+                                           f32 *__restrict render_buffer)
+{
+   f32 *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+  film_write_transparent(kg, path_flag, transparent, buffer);
+}
+
+/* Write background contribution to render buffer.
+ *
+ * Includes transparency, matching film_write_transparent. */
+inline __attribute__((always_inline)) void film_write_background(KernelGlobals kg,
+                                                                        ConstIntegratorState state,
+                                                                        const Spectrum L,
+                                                                        const f32 transparent,
+                                                                        const bool is_transparent_background_ray,
+                                              f32 *__restrict render_buffer)
+{
+  Spectrum contribution = ((state)->path.throughput) * L;
+  film_clamp_light(kg, &contribution, ((state)->path.bounce) - 1);
+
+   f32 *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+  const PathRayVisibility path_visibility = ((state)->path.visibility);
+  const u32 path_flag = ((state)->path.flag);
+
+  if (is_transparent_background_ray) {
+    film_write_transparent(kg, path_flag, transparent, buffer);
+  }
+  else {
+    const i32 sample = ((state)->path.sample);
+    film_write_combined_transparent_pass(
+        kg, path_visibility, path_flag, sample, contribution, transparent, buffer);
+  }
+  film_write_emission_or_background_pass(kg,
+                                         state,
+                                         contribution,
+                                         buffer,
+                                         (kg->data).film.pass_background,
+                                         (kg->data).background.lightgroup);
+}
+
+/* Write emission to render buffer. */
+inline __attribute__((always_inline)) void film_write_volume_emission(KernelGlobals kg,
+                                                                             ConstIntegratorState state,
+                                                                             const Spectrum L,
+                                                   f32 *__restrict render_buffer,
+                                                  const i32 lightgroup = LIGHTGROUP_NONE)
+{
+  Spectrum contribution = L;
+  film_clamp_light(kg, &contribution, ((state)->path.bounce) - 1);
+
+   f32 *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+  const PathRayVisibility path_visibility = ((state)->path.visibility);
+  const u32 path_flag = ((state)->path.flag);
+  const i32 sample = ((state)->path.sample);
+
+  film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
+  film_write_emission_or_background_pass(
+      kg, state, contribution, buffer, (kg->data).film.pass_emission, lightgroup);
+}
+
+inline __attribute__((always_inline)) void film_write_surface_emission(KernelGlobals kg,
+                                                                              ConstIntegratorState state,
+                                                                              const Spectrum L,
+                                                                              const f32 mis_weight,
+                                                    f32 *__restrict render_buffer,
+                                                   const i32 lightgroup = LIGHTGROUP_NONE)
+{
+  Spectrum contribution = ((state)->path.throughput) * L * mis_weight;
+  film_clamp_light(kg, &contribution, ((state)->path.bounce) - 1);
+
+   f32 *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+  const PathRayVisibility path_visibility = ((state)->path.visibility);
+  const u32 path_flag = ((state)->path.flag);
+  const i32 sample = ((state)->path.sample);
+
+  film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
+  film_write_emission_or_background_pass(
+      kg, state, contribution, buffer, (kg->data).film.pass_emission, lightgroup);
+}
+}

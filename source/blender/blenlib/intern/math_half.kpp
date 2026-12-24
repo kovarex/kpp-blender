@@ -1,0 +1,328 @@
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bli
+ */
+
+/* Sandy Bridge has AVX but no F16C. MSVC does not define __F16C__, but any CPU having AVX2 is sure
+ * to have it. */
+/* Use "manual" SSE2 4x-wide conversion. */
+// macro written out at its uses: USE_SSE2_FP16
+
+namespace blender {
+u16 math::float_to_half(f32 v)
+{
+  /* Based on float_to_half_fast3_rtne from public domain https://gist.github.com/rygorous/2156668
+   * see corresponding blog post https://fgiesen.wordpress.com/2012/03/28/half-to-float-done-quic/
+   */
+  union FP32 {
+    u32 u;
+    f32 f;
+  };
+  FP32 f;
+  f.f = v;
+  FP32 f32infty = {255 << 23};
+  FP32 f16max = {(127 + 16) << 23};
+  FP32 denorm_magic = {((127 - 15) + (23 - 10) + 1) << 23};
+  u32 sign_mask = 0x80000000u;
+  u16 o = {0};
+
+  u32 sign = f.u & sign_mask;
+  f.u ^= sign;
+
+  /*
+   * NOTE all the integer compares in this function can be safely
+   * compiled into signed compares since all operands are below
+   * 0x80000000. Important if you want fast straight SSE2 code
+   * (since there's no unsigned PCMPGTD).
+   */
+  if (f.u >= f16max.u) {
+    /* result is Inf or NaN (all exponent bits set) */
+    o = (f.u > f32infty.u) ? 0x7e00 : 0x7c00; /* NaN->qNaN and Inf->Inf */
+  }
+  else {
+    /* (De)normalized number or zero */
+    if (f.u < (113 << 23)) {
+      /* Resulting FP16 is subnormal or zero.
+       * Use a magic value to align our 10 mantissa bits at the bottom of
+       * the float. as long as FP addition is round-to-nearest-even this
+       * just works. */
+      f.f += denorm_magic.f;
+
+      /* and one integer subtract of the bias later, we have our final float! */
+      o = f.u - denorm_magic.u;
+    }
+    else {
+      u32 mant_odd = (f.u >> 13) & 1; /* resulting mantissa is odd */
+
+      /* update exponent, rounding bias part 1 */
+      f.u += (u32(15 - 127) << 23) + 0xfff;
+      /* rounding bias part 2 */
+      f.u += mant_odd;
+      /* take the bits! */
+      o = f.u >> 13;
+    }
+  }
+
+  o |= sign >> 16;
+  return o;
+}
+
+u16 math::float_to_half_make_finite(f32 v)
+{
+  u16 h = float_to_half(v);
+  /* Infinity or NaN? */
+  if ((h & 0x7c00) == 0x7c00) {
+    if ((h & 0x03ff) == 0) {
+      /* +/- infinity: +/- max value. */
+      h ^= 0x07ff;
+    }
+    else {
+      /* +/- Nan: +/- zero. */
+      h &= 0x8000;
+    }
+  }
+  return h;
+}
+
+f32 math::half_to_float(u16 v)
+{
+  /* Based on half_to_float_fast4 from public domain https://gist.github.com/rygorous/2144712
+   * see corresponding blog post https://fgiesen.wordpress.com/2012/03/28/half-to-float-done-quic/
+   */
+  union FP32 {
+    u32 u;
+    f32 f;
+  };
+  constexpr FP32 magic = {113 << 23};
+  constexpr u32 shifted_exp = 0x7c00 << 13; /* exponent mask after shift */
+  FP32 o;
+
+  o.u = (v & 0x7fff) << 13;         /* exponent/mantissa bits */
+  u32 exp = shifted_exp & o.u; /* just the exponent */
+  o.u += (127 - 15) << 23;          /* exponent adjust */
+
+  /* handle exponent special cases */
+  if (exp == shifted_exp) {  /* Inf/NaN? */
+    o.u += (128 - 16) << 23; /* extra exp adjust */
+  }
+  else if (exp == 0) { /* Zero/Denormal? */
+    o.u += 1 << 23;    /* extra exp adjust */
+    o.f -= magic.f;    /* renormalize */
+  }
+
+  o.u |= (v & 0x8000) << 16; /* sign bit */
+  return o.f;
+}
+
+/* 4x wide float<->half conversion using SSE2 code, based on
+ * https://gist.github.com/rygorous/4d9e9e88cab13c703773dc767a23575f */
+
+/* Float->half conversion with round-to-nearest-even, SSE2+.
+ * leaves half-floats in 32-bit lanes (sign extended). */
+private inline __m128i F32_to_F16_4x(const __m128 &f)
+{
+  const __m128 mask_sign = _mm_set1_ps(-0.0f);
+  /* all FP32 values >=this round to +inf */
+  const __m128i c_f16max = _mm_set1_epi32((127 + 16) << 23);
+  const __m128i c_nanbit = _mm_set1_epi32(0x200);
+  const __m128i c_nanlobits = _mm_set1_epi32(0x1ff);
+  const __m128i c_infty_as_fp16 = _mm_set1_epi32(0x7c00);
+  /* smallest FP32 that yields a normalized FP16 */
+  const __m128i c_min_normal = _mm_set1_epi32((127 - 14) << 23);
+  const __m128i c_subnorm_magic = _mm_set1_epi32(((127 - 15) + (23 - 10) + 1) << 23);
+  /* adjust exponent and add mantissa rounding */
+  const __m128i c_normal_bias = _mm_set1_epi32(0xfff - ((127 - 15) << 23));
+
+  __m128 justsign = _mm_and_ps(f, mask_sign);
+  __m128 absf = _mm_andnot_ps(mask_sign, f); /* f & ~mask_sign */
+  /* the cast is "free" (extra bypass latency, but no throughput hit) */
+  __m128i absf_int = _mm_castps_si128(absf);
+  __m128 b_isnan = _mm_cmpunord_ps(absf, absf);              /* is this a NaN? */
+  __m128i b_isregular = _mm_cmpgt_epi32(c_f16max, absf_int); /* (sub)normalized or special? */
+  __m128i nan_payload = _mm_and_si128(_mm_srli_epi32(absf_int, 13),
+                                      c_nanlobits);        /* payload bits for NaNs */
+  __m128i nan_quiet = _mm_or_si128(nan_payload, c_nanbit); /* and set quiet bit */
+  __m128i nanfinal = _mm_and_si128(_mm_castps_si128(b_isnan), nan_quiet);
+  __m128i inf_or_nan = _mm_or_si128(nanfinal, c_infty_as_fp16); /* output for specials */
+
+  /* subnormal? */
+  __m128i b_issub = _mm_cmpgt_epi32(c_min_normal, absf_int);
+
+  /* "result is subnormal" path */
+  __m128 subnorm1 = _mm_add_ps(
+      absf, _mm_castsi128_ps(c_subnorm_magic)); /* magic value to round output mantissa */
+  __m128i subnorm2 = _mm_sub_epi32(_mm_castps_si128(subnorm1),
+                                   c_subnorm_magic); /* subtract out bias */
+
+  /* "result is normal" path */
+  __m128i mantoddbit = _mm_slli_epi32(absf_int, 31 - 13); /* shift bit 13 (mantissa LSB) to sign */
+  __m128i mantodd = _mm_srai_epi32(mantoddbit, 31);       /* -1 if FP16 mantissa odd, else 0 */
+
+  __m128i round1 = _mm_add_epi32(absf_int, c_normal_bias);
+  /* if mantissa LSB odd, bias towards rounding up (RTNE) */
+  __m128i round2 = _mm_sub_epi32(round1, mantodd);
+  __m128i normal = _mm_srli_epi32(round2, 13); /* rounded result */
+
+  /* combine the two non-specials */
+  __m128i nonspecial = _mm_or_si128(_mm_and_si128(subnorm2, b_issub),
+                                    _mm_andnot_si128(b_issub, normal));
+
+  /* merge in specials as well */
+  __m128i joined = _mm_or_si128(_mm_and_si128(nonspecial, b_isregular),
+                                _mm_andnot_si128(b_isregular, inf_or_nan));
+
+  __m128i sign_shift = _mm_srai_epi32(_mm_castps_si128(justsign), 16);
+  __m128i result = _mm_or_si128(joined, sign_shift);
+
+  return result;
+}
+
+/* Half->float conversion, SSE2+. Input in 32-bit lanes. */
+private inline __m128 F16_to_F32_4x(const __m128i &h)
+{
+  const __m128i mask_nosign = _mm_set1_epi32(0x7fff);
+  /* Scaling the shifted exponent and mantissa by 2^112 is done by adding to the exponent
+   * field instead of multiplying, so that subnormal halves do not go through a subnormal
+   * float as intermediate value. Such a value would be flushed to zero when the CPU runs
+   * with flush-to-zero / denormals-are-zero enabled. Subnormal halves have a zero exponent
+   * and need a bias that makes them normal floats, with the implicit leading one that
+   * introduces subtracted again afterwards. */
+  const __m128i min_normal = _mm_set1_epi32(1 << 23);
+  const __m128i normal_bias = _mm_set1_epi32((254 - 15 - 127) << 23);
+  const __m128i subnorm_bias = _mm_set1_epi32((254 - 15 - 126) << 23);
+  const __m128i was_infnan = _mm_set1_epi32(0x7bff);
+  const __m128 exp_infnan = _mm_castsi128_ps(_mm_set1_epi32(255 << 23));
+  const __m128i was_nan = _mm_set1_epi32(0x7c00);
+  const __m128i nan_quiet = _mm_set1_epi32(1 << 22);
+
+  __m128i expmant = _mm_and_si128(mask_nosign, h);
+  __m128i justsign = _mm_xor_si128(h, expmant);
+  __m128i shifted = _mm_slli_epi32(expmant, 13);
+  __m128i b_wassubnorm = _mm_cmpgt_epi32(min_normal, shifted);
+  __m128 scaled_normal = _mm_castsi128_ps(_mm_add_epi32(shifted, normal_bias));
+  __m128 scaled_subnorm = _mm_sub_ps(_mm_castsi128_ps(_mm_add_epi32(shifted, subnorm_bias)),
+                                     _mm_castsi128_ps(subnorm_bias));
+  __m128 scaled = _mm_or_ps(_mm_and_ps(_mm_castsi128_ps(b_wassubnorm), scaled_subnorm),
+                            _mm_andnot_ps(_mm_castsi128_ps(b_wassubnorm), scaled_normal));
+  __m128i b_wasinfnan = _mm_cmpgt_epi32(expmant, was_infnan);
+  __m128i sign = _mm_slli_epi32(justsign, 16);
+  __m128 infnanexp = _mm_and_ps(_mm_castsi128_ps(b_wasinfnan), exp_infnan);
+  __m128i b_wasnan = _mm_cmpgt_epi32(expmant, was_nan);
+  __m128i nanquiet = _mm_and_si128(b_wasnan, nan_quiet);
+  __m128 infnandone = _mm_or_ps(infnanexp, _mm_castsi128_ps(nanquiet));
+
+  __m128 sign_inf = _mm_or_ps(_mm_castsi128_ps(sign), infnandone);
+  __m128 result = _mm_or_ps(scaled, sign_inf);
+
+  return result;
+}
+
+void math::float_to_half_array(const f32 *src, u16 *dst, usize length)
+{
+  usize i = 0;
+  for (; i + 3 < length; i += 4) {
+    __m128 src4 = _mm_loadu_ps(src);
+    __m128i h4 = F32_to_F16_4x(src4);
+    __m128i h4_packed = _mm_packs_epi32(h4, h4);
+    _mm_storeu_si64(dst, h4_packed);
+    src += 4;
+    dst += 4;
+  }
+  /* Use scalar path to convert the tail of array (or whole array if none of
+   * wider paths above were used). */
+  for (; i < length; i++) {
+    *dst++ = float_to_half(*src++);
+  }
+}
+
+void math::float_to_half_clamp_array(
+    const f32 *src, u16 *dst, usize length, f32 min_value, f32 max_value)
+{
+  usize i = 0;
+  __m128 min4 = _mm_set1_ps(min_value);
+  __m128 max4 = _mm_set1_ps(max_value);
+  for (; i + 3 < length; i += 4) {
+    __m128 src4 = _mm_loadu_ps(src);
+    /* Turn NaNs into zeroes. */
+    __m128 not_nans_mask = _mm_cmpeq_ps(src4, src4);
+    src4 = _mm_and_ps(src4, not_nans_mask);
+    /* Clamp between min & max. */
+    src4 = _mm_min_ps(_mm_max_ps(src4, min4), max4);
+
+    __m128i h4 = F32_to_F16_4x(src4);
+    __m128i h4_packed = _mm_packs_epi32(h4, h4);
+    _mm_storeu_si64(dst, h4_packed);
+    src += 4;
+    dst += 4;
+  }
+  /* Use scalar path to convert the tail of array (or whole array if none of
+   * wider paths above were used). */
+  for (; i < length; i++) {
+    f32 v = clamp(*src++, min_value, max_value);
+    if (std::isnan(v)) { /* clamp does not handle NaNs */
+      v = 0.0f;
+    }
+    *dst++ = float_to_half(v);
+  }
+}
+
+void math::float_to_half_make_finite_array(const f32 *src, u16 *dst, usize length)
+{
+  usize i = 0;
+  for (; i + 3 < length; i += 4) {
+    __m128 src4 = _mm_loadu_ps(src);
+    __m128i h4 = F32_to_F16_4x(src4);
+    /* Handle inf/nan. */
+    {
+      __m128i hi_part = _mm_and_si128(h4, _mm_set1_epi32(0xffff0000u));
+      const __m128i exp_mask = _mm_set1_epi16(0x7c00u);
+      __m128i exp_all_ones = _mm_cmpeq_epi16(_mm_and_si128(h4, exp_mask), exp_mask);
+      const __m128i mant_mask = _mm_set1_epi16(0x03ffu);
+      const __m128i zero = _mm_setzero_si128();
+      __m128i mant_is_zero = _mm_cmpeq_epi16(_mm_and_si128(h4, mant_mask), zero);
+      __m128i is_inf = _mm_and_si128(exp_all_ones, mant_is_zero);
+      const __m128i all_ones = _mm_cmpeq_epi16(zero, zero);
+      __m128i is_nan = _mm_and_si128(exp_all_ones, _mm_andnot_si128(mant_is_zero, all_ones));
+      const __m128i sign_mask = _mm_set1_epi16(0x8000u);
+      __m128i signbits = _mm_and_si128(h4, sign_mask);
+      __m128i inf_res = _mm_or_si128(signbits, _mm_set1_epi16(0x7bffu)); /* +/- 65504 */
+      __m128i nan_res = signbits;                                        /* +/- 0 */
+      /* Select final result. */
+      h4 = _mm_blendv_epi8(h4, inf_res, is_inf);
+      h4 = _mm_blendv_epi8(h4, nan_res, is_nan);
+      h4 = _mm_and_si128(h4, _mm_set1_epi32(0xffff));
+      h4 = _mm_or_si128(h4, hi_part);
+    }
+    __m128i h4_packed = _mm_packs_epi32(h4, h4);
+    _mm_storeu_si64(dst, h4_packed);
+    src += 4;
+    dst += 4;
+  }
+  /* Use scalar path to convert the tail of array (or whole array if none of
+   * wider paths above were used). */
+  for (; i < length; i++) {
+    *dst++ = float_to_half_make_finite(*src++);
+  }
+}
+
+void math::half_to_float_array(const u16 *src, f32 *dst, usize length)
+{
+  usize i = 0;
+  for (; i + 3 < length; i += 4) {
+    __m128i src4 = _mm_loadu_si64(src);
+    src4 = _mm_unpacklo_epi16(src4, src4);
+    __m128 f4 = F16_to_F32_4x(src4);
+    _mm_storeu_ps(dst, f4);
+    src += 4;
+    dst += 4;
+  }
+  /* Use scalar path to convert the tail of array (or whole array if none of
+   * wider paths above were used). */
+  for (; i < length; i++) {
+    *dst++ = half_to_float(*src++);
+  }
+}
+}  // namespace blender

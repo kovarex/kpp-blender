@@ -1,0 +1,2481 @@
+/* SPDX-FileCopyrightText: 2013 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup depsgraph
+ */
+
+namespace blender {
+namespace deg {
+class DepsgraphNodeBuilder : public DepsgraphBuilder {
+ public:
+  DepsgraphNodeBuilder() = delete;
+
+  DepsgraphNodeBuilder(Main *bmain, Depsgraph *graph, DepsgraphBuilderCache *cache)
+      : DepsgraphBuilder(bmain, graph, cache),
+        scene_(nullptr),
+        view_layer_(nullptr),
+        view_layer_index_(-1),
+        is_parent_collection_visible_(true)
+  {
+  }
+
+  ~DepsgraphNodeBuilder() override
+  {
+    /* Cannot be in an IDInfo destructor, as these COW IDs do not belong to the IDInfo data. */
+    for (IDInfo &id_info : this.id_info_hash_.values()) {
+      if (id_info.id_cow != nullptr) {
+        deg_free_eval_copy_datablock(id_info.id_cow);
+        MEM_delete(id_info.id_cow);
+      }
+    }
+  }
+
+  /* For given original ID get ID which is created by copy-on-evaluation system. */
+  ID *get_cow_id(const ID *id_orig) const { return this.graph_->get_cow_id(id_orig); }
+
+  /* Similar to above, but for the cases when there is no ID node we create
+   * one. */
+  ID *ensure_cow_id(ID *id_orig)
+  {
+    if (id_orig->tag & ID_TAG_COPIED_ON_EVAL) {
+      /* ID is already remapped to copy-on-evaluation. */
+      return id_orig;
+    }
+    IDNode *id_node = this.add_id_node(id_orig);
+    return id_node->id_cow;
+  }
+
+  /* Helper wrapper function which wraps get_cow_id with a needed type cast. */
+  template<typename T> T *get_cow_datablock(const T *orig) const { return (T *)this.get_cow_id(&orig->id); }
+
+  /* For a given evaluated datablock get corresponding original one. */
+  template<typename T> T *get_orig_datablock(const T *cow) const { return (T *)cow->id.orig_id; }
+
+  virtual void begin_build()
+  {
+    /* Store existing evaluated versions of datablock, so we can re-use
+     * them for new ID nodes. */
+    for (IDNode *id_node : this.graph_->id_nodes) {
+      /* It is possible that the ID does not need to have evaluated version in which case id_cow is
+       * the same as id_orig. Additionally, such ID might have been removed, which makes the check
+       * for whether id_cow is expanded to access freed memory. In order to deal with this we
+       * check whether an evaluated copy is needed based on a scalar value which does not lead to
+       * access of possibly deleted memory. */
+      IDInfo id_info{};
+      if (deg_eval_copy_is_needed(id_node->id_type) && id_node->id_orig != id_node->id_cow) {
+        if (deg_eval_copy_is_expanded(id_node->id_cow)) {
+          id_info.id_cow = id_node->id_cow;
+        }
+        else {
+          /* This ID has not been expanded yet. Don't reuse it like already expanded IDs. */
+          if (id_node->id_cow) { MEM_delete(id_node->id_cow); (id_node->id_cow) = nullptr; }
+        }
+      }
+      id_info.previously_visible_components_mask = id_node->visible_components_mask;
+      id_info.previous_eval_flags = id_node->eval_flags;
+      id_info.previous_customdata_masks = id_node->customdata_masks;
+      assert(!this.id_info_hash_.contains(id_node->id_orig_session_uid));
+      this.id_info_hash_.add_new(id_node->id_orig_session_uid, std::move(id_info));
+      id_node->id_cow = nullptr;
+    }
+
+    for (const OperationNode *op_node : this.graph_->entry_tags) {
+      this.saved_entry_tags_.append_as(op_node);
+    }
+
+    for (const OperationNode *op_node : this.graph_->operations) {
+      if (op_node->flag & DEPSOP_FLAG_NEEDS_UPDATE) {
+        this.needs_update_operations_.append_as(op_node);
+      }
+    }
+
+    /* Make sure graph has no nodes left from previous state. */
+    this.graph_->clear_all_nodes();
+    this.graph_->operations.clear();
+    this.graph_->entry_tags.clear();
+  }
+
+  virtual void end_build()
+  {
+    this.graph_->light_linking_cache.end_build(*this.graph_->scene);
+    this.tag_previously_tagged_nodes();
+    this.update_invalid_cow_pointers();
+  }
+
+  /**
+   * `id_cow_self` is the user of `id_pointer`,
+   * see also `LibraryIDLinkCallbackData` struct definition.
+   */
+  i32 foreach_id_cow_detect_need_for_update_callback(ID *id_cow_self, ID *id_pointer)
+  {
+    if (id_pointer->orig_id == nullptr) {
+      /* `id_cow_self` uses a non-cow ID, if that ID has an evaluated copy in current depsgraph its
+       * owner needs to be remapped, i.e. copy-on-eval-flushed. */
+      IDNode *id_node = this.find_id_node(id_pointer);
+      if (id_node != nullptr && id_node->id_cow != nullptr) {
+        graph_id_tag_update(this.bmain_,
+                            this.graph_,
+                            id_cow_self->orig_id,
+                            ID_RECALC_SYNC_TO_EVAL,
+                            DEG_UPDATE_SOURCE_RELATIONS);
+        return IDWALK_RET_STOP_ITER;
+      }
+    }
+    else {
+      /* `id_cow_self` uses an evaluated ID, if that evaluated copy is removed from current depsgraph
+       * its owner needs to be remapped, i.e. copy-on-eval-flushed. */
+      /* NOTE: at that stage, old existing evaluated copies that are to be removed from current state
+       * of evaluated depsgraph are still valid pointers, they are freed later (typically during
+       * destruction of the builder itself). */
+      IDNode *id_node = this.find_id_node(id_pointer->orig_id);
+      if (id_node == nullptr) {
+        graph_id_tag_update(this.bmain_,
+                            this.graph_,
+                            id_cow_self->orig_id,
+                            ID_RECALC_SYNC_TO_EVAL,
+                            DEG_UPDATE_SOURCE_RELATIONS);
+        return IDWALK_RET_STOP_ITER;
+      }
+    }
+    return IDWALK_RET_NOP;
+  }
+
+  IDNode *add_id_node(ID *id)
+  {
+    assert(id->session_uid != MAIN_ID_SESSION_UID_UNSET);
+
+    const ID_Type id_type = id->id_type();
+    IDNode *id_node = nullptr;
+    ID *id_cow = nullptr;
+    IDComponentsMask previously_visible_components_mask = 0;
+    u32 previous_eval_flags = 0;
+    DEGCustomDataMeshMasks previous_customdata_masks;
+    IDInfo *id_info = this.id_info_hash_.lookup_ptr(id->session_uid);
+    if (id_info != nullptr) {
+      id_cow = id_info->id_cow;
+      previously_visible_components_mask = id_info->previously_visible_components_mask;
+      previous_eval_flags = id_info->previous_eval_flags;
+      previous_customdata_masks = id_info->previous_customdata_masks;
+      /* Tag ID info to not free the evaluated ID pointer. */
+      id_info->id_cow = nullptr;
+    }
+    id_node = this.graph_->add_id_node(id, id_cow);
+    id_node->previously_visible_components_mask = previously_visible_components_mask;
+    id_node->previous_eval_flags = previous_eval_flags;
+    id_node->previous_customdata_masks = previous_customdata_masks;
+
+    /* NOTE: Zero number of components indicates that ID node was just created. */
+    const bool is_newly_created = id_node->components.is_empty();
+
+    if (is_newly_created) {
+      if (deg_eval_copy_is_needed(id_type)) {
+        ComponentNode *comp_cow = id_node->add_component(NodeType::COPY_ON_EVAL);
+        OperationNode *op_cow = comp_cow->add_operation(
+            [id_node](blender::Depsgraph *depsgraph) { deg_create_eval_copy(depsgraph, id_node); },
+            OperationCode::COPY_ON_EVAL);
+        this.graph_->operations.append(op_cow);
+      }
+
+      ComponentNode *visibility_component = id_node->add_component(NodeType::VISIBILITY);
+      OperationNode *visibility_operation;
+
+      /* Optimization: currently only objects need a special visibility evaluation. For the rest ID
+       * types keep the node as a NO-OP so that relations can still be routed, but without penalty
+       * during the graph evaluation. */
+      if (id_type == ID_OB) {
+        visibility_operation = visibility_component->add_operation(
+            [id_node](blender::Depsgraph *depsgraph) {
+              deg_evaluate_object_node_visibility(depsgraph, id_node);
+            },
+            OperationCode::VISIBILITY);
+      }
+      else {
+        visibility_operation = visibility_component->add_operation(nullptr,
+                                                                   OperationCode::VISIBILITY);
+      }
+
+      /* Pin the node so that it and its relations are preserved by the unused nodes/relations
+       * deletion. This is mainly to make it easier to debug visibility. */
+      visibility_operation->flag |= (OperationFlag::DEPSOP_FLAG_PINNED |
+                                     OperationFlag::DEPSOP_FLAG_AFFECTS_VISIBILITY);
+      this.graph_->operations.append(visibility_operation);
+    }
+    return id_node;
+  }
+
+  IDNode *find_id_node(const ID *id) { return this.graph_->find_id_node(id); }
+  TimeSourceNode *add_time_source() { return this.graph_->add_time_source(); }
+
+  ComponentNode *add_component_node(ID *id, NodeType comp_type, const char *comp_name = "")
+  {
+    IDNode *id_node = this.add_id_node(id);
+    ComponentNode *comp_node = id_node->add_component(comp_type, comp_name);
+    comp_node->owner = id_node;
+    return comp_node;
+  }
+
+  ComponentNode *find_component_node(const ID *id, NodeType comp_type, const char *comp_name = "")
+  {
+    IDNode *id_node = this.find_id_node(id);
+    if (id_node == nullptr) {
+      return nullptr;
+    }
+    return id_node->find_component(comp_type, comp_name);
+  }
+
+  OperationNode *add_operation_node(ComponentNode *comp_node,
+                                    OperationCode opcode,
+                                    const DepsEvalOperationCb &op = nullptr,
+                                    const char *name = "",
+                                    i32 name_tag = -1)
+  {
+    OperationNode *op_node = comp_node->find_operation(opcode, name, name_tag);
+    if (op_node == nullptr) {
+      op_node = comp_node->add_operation(op, opcode, name, name_tag);
+      this.graph_->operations.append(op_node);
+    }
+    else {
+      std::print(stderr,
+              "add_operation: Operation already exists - ", comp_node->identifier(), " has ", op_node->identifier(), " at ", std::address(op_node), "\n");
+      assert(0, "Should not happen!");
+    }
+    return op_node;
+  }
+
+  OperationNode *add_operation_node(ID *id,
+                                    NodeType comp_type,
+                                    const char *comp_name,
+                                    OperationCode opcode,
+                                    const DepsEvalOperationCb &op = nullptr,
+                                    const char *name = "",
+                                    i32 name_tag = -1)
+  {
+    ComponentNode *comp_node = this.add_component_node(id, comp_type, comp_name);
+    return this.add_operation_node(comp_node, opcode, op, name, name_tag);
+  }
+
+  OperationNode *add_operation_node(ID *id,
+                                    NodeType comp_type,
+                                    OperationCode opcode,
+                                    const DepsEvalOperationCb &op = nullptr,
+                                    const char *name = "",
+                                    i32 name_tag = -1)
+  {
+    return this.add_operation_node(id, comp_type, "", opcode, op, name, name_tag);
+  }
+
+  OperationNode *ensure_operation_node(ID *id,
+                                       NodeType comp_type,
+                                       const char *comp_name,
+                                       OperationCode opcode,
+                                       const DepsEvalOperationCb &op = nullptr,
+                                       const char *name = "",
+                                       i32 name_tag = -1)
+  {
+    OperationNode *operation = this.find_operation_node(id, comp_type, comp_name, opcode, name, name_tag);
+    if (operation != nullptr) {
+      return operation;
+    }
+    return this.add_operation_node(id, comp_type, comp_name, opcode, op, name, name_tag);
+  }
+
+  OperationNode *ensure_operation_node(ID *id,
+                                       NodeType comp_type,
+                                       OperationCode opcode,
+                                       const DepsEvalOperationCb &op = nullptr,
+                                       const char *name = "",
+                                       i32 name_tag = -1)
+  {
+    OperationNode *operation = this.find_operation_node(id, comp_type, opcode, name, name_tag);
+    if (operation != nullptr) {
+      return operation;
+    }
+    return this.add_operation_node(id, comp_type, opcode, op, name, name_tag);
+  }
+
+  bool has_operation_node(ID *id,
+                          NodeType comp_type,
+                          const char *comp_name,
+                          OperationCode opcode,
+                          const char *name = "",
+                          i32 name_tag = -1)
+  {
+    return this.find_operation_node(id, comp_type, comp_name, opcode, name, name_tag) != nullptr;
+  }
+
+  bool has_operation_node(ID *id, NodeType comp_type, OperationCode opcode)
+  {
+    return this.find_operation_node(id, comp_type, opcode) != nullptr;
+  }
+
+  OperationNode *find_operation_node(const ID *id,
+                                     NodeType comp_type,
+                                     const char *comp_name,
+                                     OperationCode opcode,
+                                     const char *name = "",
+                                     i32 name_tag = -1)
+  {
+    ComponentNode *comp_node = this.find_component_node(id, comp_type, comp_name);
+    if (comp_node == nullptr) {
+      return nullptr;
+    }
+    return comp_node->find_operation(opcode, name, name_tag);
+  }
+
+  OperationNode *find_operation_node(const ID *id,
+                                     NodeType comp_type,
+                                     OperationCode opcode,
+                                     const char *name = "",
+                                     i32 name_tag = -1)
+  {
+    return this.find_operation_node(id, comp_type, "", opcode, name, name_tag);
+  }
+
+  OperationNode *find_operation_node(const OperationKey &key)
+  {
+    return this.find_operation_node(
+        key.id, key.component_type, key.component_name, key.opcode, key.name, key.name_tag);
+  }
+
+  virtual void build_id(ID *id, bool force_be_visible = false)
+  {
+    if (id == nullptr) {
+      return;
+    }
+
+    const ID_Type id_type = id->id_type();
+    switch (id_type) {
+      case ID_AC:
+        this.build_action(id_cast<bAction *>(id));
+      case ID_AR:
+        this.build_armature(id_cast<bArmature *>(id));
+      case ID_CA:
+        this.build_camera(id_cast<Camera *>(id));
+      case ID_GR:
+        this.build_collection(nullptr, id_cast<Collection *>(id));
+      case ID_OB:
+        /* TODO(sergey): Get visibility from a "parent" somehow.
+         *
+         * NOTE: Using `false` visibility here should be fine, since if this
+         * driver affects on something invisible we don't really care if the
+         * driver gets evaluated (and even don't want this to force object
+         * to become visible).
+         *
+         * If this happened to be affecting visible object, then it is up to
+         * deg_graph_build_flush_visibility() to ensure visibility of the
+         * object is true. */
+        this.build_object(-1, id_cast<Object *>(id), DEG_ID_LINKED_INDIRECTLY, force_be_visible);
+      case ID_KE:
+        this.build_shapekeys(id_cast<Key *>(id));
+      case ID_LA:
+        this.build_light(id_cast<Light *>(id));
+      case ID_LP:
+        this.build_lightprobe(id_cast<LightProbe *>(id));
+      case ID_NT:
+        this.build_nodetree(id_cast<bNodeTree *>(id));
+      case ID_MA:
+        this.build_material(id_cast<Material *>(id));
+      case ID_TE:
+        this.build_texture(id_cast<Tex *>(id));
+      case ID_IM:
+        this.build_image(id_cast<Image *>(id));
+      case ID_WO:
+        this.build_world(id_cast<World *>(id));
+      case ID_MSK:
+        this.build_mask(id_cast<Mask *>(id));
+      case ID_LS:
+        this.build_freestyle_linestyle(id_cast<FreestyleLineStyle *>(id));
+      case ID_MC:
+        this.build_movieclip(id_cast<MovieClip *>(id));
+      case ID_ME, ID_MB, ID_CU_LEGACY, ID_LT, ID_GD_LEGACY, ID_CV, ID_PT, ID_VO, ID_GP:
+        this.build_object_data_geometry_datablock(id);
+      case ID_SPK:
+        this.build_speaker(id_cast<Speaker *>(id));
+      case ID_SO:
+        this.build_sound(id_cast<bSound *>(id));
+      case ID_TXT:
+        /* Not a part of dependency graph. */
+      case ID_CF:
+        this.build_cachefile(id_cast<CacheFile *>(id));
+      case ID_SCE:
+        this.build_scene_parameters(id_cast<Scene *>(id));
+      case ID_PA:
+        this.build_particle_settings(id_cast<ParticleSettings *>(id));
+      case ID_VF:
+        this.build_vfont((VFont *)id);
+
+      case ID_LI, ID_SCR, ID_BR, ID_WM, ID_PAL, ID_PC, ID_WS:
+        assert(!deg_eval_copy_is_needed(id_type));
+        this.build_generic_id(id);
+    }
+  }
+
+  /* Build function for ID types that do not need their own build_xxx() function. */
+  virtual void build_generic_id(ID *id)
+  {
+    if (this.built_map_.check_is_built_and_tag(id)) {
+      return;
+    }
+
+    this.build_idproperties(id->properties);
+    this.build_idproperties(id->system_properties);
+    this.build_animdata(id);
+    this.build_parameters(id);
+  }
+
+  virtual void build_idproperties(IDProperty *id_property)
+  {
+    IDP_foreach_property(id_property, IDP_TYPE_FILTER_ID, [&](IDProperty *id_property) {
+      this.build_id(static_cast<ID *>(id_property->data.pointer));
+    });
+  }
+
+  virtual void build_scene_render(Scene *scene, ViewLayer *view_layer);
+  virtual void build_scene_camera(Scene *scene);
+  virtual void build_scene_parameters(Scene *scene);
+  virtual void build_scene_compositor(Scene *scene);
+
+  virtual void build_empty_object(Object *object)
+  {
+    OperationNode *op_node;
+    Scene *scene_cow = this.get_cow_datablock(this.scene_);
+    Object *object_cow = this.get_cow_datablock(object);
+
+    const bool has_modifiers = !BLI_listbase_is_empty(&object->modifiers);
+    if (!has_modifiers) {
+      if (deg_eval_copy_is_expanded(&object_cow->id)) {
+        /* The empty might have had modifiers previously, so it might still have cached evaluated
+         * geometry. Usually this would be freed by #BKE_object_eval_uber_data during the next
+         * evaluation. However, since the geometry evaluation is fully skipped, we need to free the
+         * data here already. */
+        BKE_object_free_derived_caches(object_cow);
+      }
+      return;
+    }
+    /* Entry operation, takes care of initialization, and some other
+     * relations which needs to be run prior actual geometry evaluation. */
+    op_node = this.add_operation_node(&object->id, NodeType::GEOMETRY, OperationCode::GEOMETRY_EVAL_INIT);
+    op_node->set_as_entry();
+    /* Geometry evaluation. */
+    /* The empty object type doesn't contain any original geometry, but it can have a geometry nodes
+     * modifier that creates geometry dynamically. */
+    op_node = this.add_operation_node(&object->id,
+                                      NodeType::GEOMETRY,
+                                      OperationCode::GEOMETRY_EVAL,
+                                      [scene_cow, object_cow](blender::Depsgraph *depsgraph) {
+                                   BKE_object_eval_uber_data(depsgraph, scene_cow, object_cow);
+                                 });
+    op_node->set_as_exit();
+  }
+
+  virtual void build_layer_collections(ListBaseT<LayerCollection> *lb);
+  virtual void build_view_layer(Scene *scene,
+                                ViewLayer *view_layer,
+                                eDepsNode_LinkedState_Type linked_state);
+
+  virtual void build_collection(LayerCollection *from_layer_collection, Collection *collection)
+  {
+    const i32 visibility_flag = (this.graph_->mode == DAG_EVAL_VIEWPORT) ? COLLECTION_HIDE_VIEWPORT :
+                                                                      COLLECTION_HIDE_RENDER;
+    const bool is_collection_restricted = (collection->flag & visibility_flag);
+    const bool is_collection_visible = !is_collection_restricted && this.is_parent_collection_visible_;
+    IDNode *id_node;
+    if (this.built_map_.check_is_built_and_tag(collection)) {
+      id_node = this.find_id_node(&collection->id);
+      if (is_collection_visible && id_node->is_visible_on_build == false &&
+          id_node->is_collection_fully_expanded == true)
+      {
+        /* Collection became visible, make sure nested collections and
+         * objects are poked with the new visibility flag, since they
+         * might become visible too. */
+      }
+      else if (from_layer_collection == nullptr && !id_node->is_collection_fully_expanded) {
+        /* Initially collection was built from layer now, and was requested
+         * to not recurse into object. But now it's asked to recurse into all objects. */
+      }
+      else {
+        return;
+      }
+    }
+    else {
+      /* Collection itself. */
+      id_node = this.add_id_node(&collection->id);
+      id_node->is_visible_on_build = is_collection_visible;
+
+      this.add_operation_node(&collection->id, NodeType::HIERARCHY, OperationCode::HIERARCHY);
+
+      this.build_idproperties(collection->id.properties);
+      this.build_idproperties(collection->id.system_properties);
+      this.build_parameters(&collection->id);
+      this.add_operation_node(&collection->id, NodeType::GEOMETRY, OperationCode::GEOMETRY_EVAL_DONE);
+    }
+    if (from_layer_collection != nullptr) {
+      /* If we came from layer collection we don't go deeper, view layer
+       * builder takes care of going deeper. */
+      return;
+    }
+    /* Backup state. */
+    const bool is_current_parent_collection_visible = this.is_parent_collection_visible_;
+    /* Modify state as we've entered new collection/ */
+    this.is_parent_collection_visible_ = is_collection_visible;
+    /* Build collection objects. */
+    for (CollectionObject &cob : collection->gobject) {
+      this.build_object(-1, cob.ob, DEG_ID_LINKED_INDIRECTLY, is_collection_visible);
+    }
+    /* Build child collections. */
+    for (CollectionChild &child : collection->children) {
+      this.build_collection(nullptr, child.collection);
+    }
+    /* Restore state. */
+    this.is_parent_collection_visible_ = is_current_parent_collection_visible;
+    id_node->is_collection_fully_expanded = true;
+  }
+
+  virtual void build_object(i32 base_index,
+                            Object *object,
+                            eDepsNode_LinkedState_Type linked_state,
+                            bool is_visible)
+  {
+    const bool has_object = this.built_map_.check_is_built_and_tag(object);
+
+    /* When there is already object in the dependency graph accumulate visibility an linked state
+     * flags. Only do it on the object itself (apart from very special cases) and leave dealing with
+     * visibility of dependencies to the visibility flush step which happens at the end of the build
+     * process. */
+    if (has_object) {
+      IDNode *id_node = this.find_id_node(&object->id);
+      if (id_node->linked_state == DEG_ID_LINKED_INDIRECTLY) {
+        this.build_object_flags(base_index, object, linked_state);
+      }
+      id_node->linked_state = std::max(id_node->linked_state, linked_state);
+      id_node->is_visible_on_build |= is_visible;
+      id_node->has_base |= (base_index != -1);
+
+      /* There is no relation path which will connect current object with all the ones which come
+       * via the instanced collection, so build the collection again. Note that it will do check
+       * whether visibility update is needed on its own. */
+      this.build_object_instance_collection(object, is_visible);
+
+      return;
+    }
+
+    /* Create ID node for object and begin init. */
+    IDNode *id_node = this.add_id_node(&object->id);
+    Object *object_cow = this.get_cow_datablock(object);
+    id_node->linked_state = linked_state;
+    /* NOTE: Scene is nullptr when building dependency graph for render pipeline.
+     * Probably need to assign that to something non-nullptr, but then the logic here will still be
+     * somewhat weird. */
+    if (this.scene_ != nullptr && object == this.scene_->camera) {
+      id_node->is_visible_on_build = true;
+    }
+    else {
+      id_node->is_visible_on_build = is_visible;
+    }
+    id_node->has_base |= (base_index != -1);
+
+    this.add_operation_node(&object->id, NodeType::HIERARCHY, OperationCode::HIERARCHY);
+
+    /* Various flags, flushing from bases/collections. */
+    this.build_object_from_layer(base_index, object, linked_state);
+    /* Transform. */
+    this.build_object_transform(object);
+    /* Parent. */
+    if (object->parent != nullptr) {
+      this.build_object(-1, object->parent, DEG_ID_LINKED_INDIRECTLY, is_visible);
+    }
+    /* Modifiers. */
+    this.build_object_modifiers(object);
+    /* Grease Pencil Modifiers. */
+    if (object->greasepencil_modifiers.first() != nullptr) {
+      BuilderWalkUserData data;
+      data.builder = &this;
+      BKE_grease_pencil_modifiers_foreach_ID_link(object, This::modifier_walk, &data);
+    }
+    /* Shader FX. */
+    if (object->shader_fx.first() != nullptr) {
+      BuilderWalkUserData data;
+      data.builder = &this;
+      BKE_shaderfx_foreach_ID_link(object, This::modifier_walk, &data);
+    }
+    /* Constraints. */
+    if (object->constraints.first() != nullptr) {
+      BuilderWalkUserData data;
+      data.builder = &this;
+      BKE_constraints_id_loop(&object->constraints, This::constraint_walk, IDWALK_NOP, &data);
+    }
+    /* Object data. */
+    this.build_object_data(object);
+    /* Parameters, used by both drivers/animation and also to inform dependency
+     * from object's data. */
+    this.build_parameters(&object->id);
+    this.build_idproperties(object->id.properties);
+    this.build_idproperties(object->id.system_properties);
+    /* Build animation data,
+     *
+     * Do it now because it's possible object data will affect
+     * on object's level animation, for example in case of rebuilding
+     * pose for proxy. */
+    this.build_animdata(&object->id);
+    /* Particle systems. */
+    if (object->particlesystem.first() != nullptr) {
+      this.build_particle_systems(object, is_visible);
+    }
+    /* Force field Texture. */
+    if ((object->pd != nullptr) && (object->pd->forcefield == PFIELD_TEXTURE) &&
+        (object->pd->tex != nullptr)) { this.build_texture(object->pd->tex); }
+
+    /* Object instancing. */
+    if (object->instance_collection != nullptr) {
+      this.build_object_instance_collection(object, is_visible);
+
+      OperationNode *instancer_node = this.add_operation_node(
+          &object->id, NodeType::INSTANCING, OperationCode::INSTANCER);
+      instancer_node->flag |= OperationFlag::DEPSOP_FLAG_PINNED;
+    }
+    OperationNode *instance_node = this.add_operation_node(
+        &object->id, NodeType::INSTANCING, OperationCode::INSTANCE);
+    instance_node->flag |= OperationFlag::DEPSOP_FLAG_PINNED;
+
+    OperationNode *instance_geometry_node = this.add_operation_node(
+        &object->id, NodeType::INSTANCING, OperationCode::INSTANCE_GEOMETRY);
+    instance_geometry_node->flag |= OperationFlag::DEPSOP_FLAG_PINNED;
+
+    this.build_object_light_linking(object);
+
+    this.build_object_shading(object);
+
+    /* Synchronization back to original object. */
+    this.add_operation_node(&object->id,
+                            NodeType::SYNCHRONIZATION,
+                            OperationCode::SYNCHRONIZE_TO_ORIGINAL,
+                            [object_cow](blender::Depsgraph *depsgraph) {
+                         BKE_object_sync_to_original(depsgraph, object_cow);
+                       });
+  }
+
+  virtual void build_object_instance_collection(Object *object, bool is_object_visible)
+  {
+    if (object->instance_collection == nullptr) {
+      return;
+    }
+    const bool is_current_parent_collection_visible = this.is_parent_collection_visible_;
+    this.is_parent_collection_visible_ = is_object_visible;
+    this.build_collection(nullptr, object->instance_collection);
+    this.is_parent_collection_visible_ = is_current_parent_collection_visible;
+  }
+
+  virtual void build_object_from_layer(i32 base_index,
+                                       Object *object,
+                                       eDepsNode_LinkedState_Type linked_state)
+  {
+    OperationNode *entry_node = this.add_operation_node(
+        &object->id, NodeType::OBJECT_FROM_LAYER, OperationCode::OBJECT_FROM_LAYER_ENTRY);
+    entry_node->set_as_entry();
+    OperationNode *exit_node = this.add_operation_node(
+        &object->id, NodeType::OBJECT_FROM_LAYER, OperationCode::OBJECT_FROM_LAYER_EXIT);
+    exit_node->set_as_exit();
+
+    this.build_object_flags(base_index, object, linked_state);
+  }
+
+  virtual void build_object_flags(i32 base_index,
+                                  Object *object,
+                                  eDepsNode_LinkedState_Type linked_state)
+  {
+    if (base_index == -1) {
+      return;
+    }
+    Scene *scene_cow = this.get_cow_datablock(this.scene_);
+    Object *object_cow = this.get_cow_datablock(object);
+    const bool is_from_set = (linked_state == DEG_ID_LINKED_VIA_SET);
+    /* TODO(sergey): Is this really best component to be used? */
+    this.add_operation_node(
+        &object->id,
+        NodeType::OBJECT_FROM_LAYER,
+        OperationCode::OBJECT_BASE_FLAGS,
+        [view_layer_index = this.view_layer_index_, scene_cow, object_cow, base_index, is_from_set](
+            blender::Depsgraph *depsgraph) {
+          BKE_object_eval_eval_base_flags(
+              depsgraph, scene_cow, view_layer_index, object_cow, base_index, is_from_set);
+        });
+  }
+
+  virtual void build_object_modifiers(Object *object)
+  {
+    if (object->modifiers.is_empty()) {
+      return;
+    }
+
+    const ModifierMode modifier_mode = (this.graph_->mode == DAG_EVAL_VIEWPORT) ? eModifierMode_Realtime :
+                                                                             eModifierMode_Render;
+
+    IDNode *id_node = this.find_id_node(&object->id);
+
+    this.add_operation_node(&object->id,
+                            NodeType::GEOMETRY,
+                            OperationCode::VISIBILITY,
+                            [id_node](blender::Depsgraph *depsgraph) {
+                         deg_evaluate_object_modifiers_mode_node_visibility(depsgraph, id_node);
+                       });
+
+    for (const auto [modifier_index, modifier] : object->modifiers.enumerate()) {
+      OperationNode *modifier_node = this.add_operation_node(
+          &object->id, NodeType::GEOMETRY, OperationCode::MODIFIER, nullptr, modifier.name);
+      if (modifier.type == eModifierType_Nodes) {
+        modifier_node->evaluate = [id_node, modifier_index = modifier_index, modifier_node](
+                                      blender::Depsgraph * /*depsgraph*/) {
+          Object *ob_eval = reinterpret_cast<Object *>(id_node->id_cow);
+          ModifierData *md_eval = reinterpret_cast<ModifierData *>(
+              BLI_findlink(&ob_eval->modifiers, modifier_index));
+          if (!md_eval) {
+            /* The modifiers may not be available on the evaluated object if the object has an
+             * error that turned it into an Empty. Modifiers are not copied on this object type.
+             * Also see #142290. */
+            return;
+          }
+          /* Set flag that the modifier can check when it is evaluated. */
+          const bool is_user_modified = modifier_node->flag & DEPSOP_FLAG_USER_MODIFIED;
+          { if (is_user_modified) { (md_eval->flag) |= (eModifierFlag_UserModified); } else { (md_eval->flag) &= ~(eModifierFlag_UserModified); } } ((void)0);
+        };
+      }
+
+      /* Mute modifier mode if the modifier is not enabled for the dependency graph mode.
+       * This handles static (non-animated) mode of the modifier. */
+      if ((modifier.mode & modifier_mode) == 0) {
+        modifier_node->flag |= DEPSOP_FLAG_MUTE;
+      }
+
+      if (this.is_modifier_visibility_animated(object, &modifier)) {
+        this.graph_->has_animated_visibility = true;
+      }
+    }
+
+    BuilderWalkUserData data;
+    data.builder = &this;
+
+    /* Temporarily set the collection visibility to false, relying on the visibility flushing code
+     * to flush the visibility from a modifier into collections it depends on. */
+    const bool is_current_parent_collection_visible = this.is_parent_collection_visible_;
+    this.is_parent_collection_visible_ = false;
+    BKE_modifiers_foreach_ID_link(object, This::modifier_walk, &data);
+    this.is_parent_collection_visible_ = is_current_parent_collection_visible;
+  }
+
+  virtual void build_object_data(Object *object)
+  {
+    if (object->type != OB_EMPTY && object->data == nullptr) {
+      return;
+    }
+    /* type-specific data. */
+    switch (object->type) {
+      case OB_EMPTY:
+        this.build_empty_object(object);
+      case OB_MESH, OB_CURVES_LEGACY, OB_FONT, OB_SURF, OB_MBALL, OB_LATTICE, OB_CURVES, OB_POINTCLOUD, OB_VOLUME:
+        this.build_object_data_geometry(object);
+      case OB_GREASE_PENCIL:
+        this.build_object_data_grease_pencil(object);
+      case OB_ARMATURE:
+        this.build_rig(object);
+      case OB_LAMP:
+        this.build_object_data_light(object);
+      case OB_CAMERA:
+        this.build_object_data_camera(object);
+      case OB_LIGHTPROBE:
+        this.build_object_data_lightprobe(object);
+      case OB_SPEAKER:
+        this.build_object_data_speaker(object);
+      default: {
+        ID *obdata = object->data;
+        if (!this.built_map_.check_is_built(obdata)) {
+          this.build_animdata(obdata);
+        }
+      }
+    }
+    /* Materials. */
+    Material ***materials_ptr = BKE_object_material_array_p(object);
+    if (materials_ptr != nullptr) {
+      i16 *num_materials_ptr = BKE_object_material_len_p(object);
+      this.build_materials(*materials_ptr, *num_materials_ptr);
+    }
+  }
+
+  virtual void build_object_data_camera(Object *object)
+  {
+    Camera *camera = id_cast<Camera *>(object->data);
+    this.build_camera(camera);
+  }
+
+  virtual void build_object_data_geometry(Object *object)
+  {
+    OperationNode *op_node;
+    Scene *scene_cow = this.get_cow_datablock(this.scene_);
+    Object *object_cow = this.get_cow_datablock(object);
+    /* Entry operation, takes care of initialization, and some other
+     * relations which needs to be run prior actual geometry evaluation. */
+    op_node = this.add_operation_node(&object->id, NodeType::GEOMETRY, OperationCode::GEOMETRY_EVAL_INIT);
+    op_node->set_as_entry();
+    /* Geometry evaluation. */
+    op_node = this.add_operation_node(&object->id,
+                                      NodeType::GEOMETRY,
+                                      OperationCode::GEOMETRY_EVAL,
+                                      [scene_cow, object_cow](blender::Depsgraph *depsgraph) {
+                                   BKE_object_eval_uber_data(depsgraph, scene_cow, object_cow);
+                                 });
+    op_node->set_as_exit();
+    /* Materials. */
+    this.build_materials(object->mat, object->totcol);
+    /* Point caches. */
+    this.build_object_pointcache(object);
+    /* Geometry. */
+    this.build_object_data_geometry_datablock(object->data);
+    this.build_dimensions(object);
+    /* Batch cache. */
+    this.add_operation_node(&object->id,
+                            NodeType::BATCH_CACHE,
+                            OperationCode::GEOMETRY_SELECT_UPDATE,
+                            [object_cow](blender::Depsgraph *depsgraph) {
+                         BKE_object_select_update(depsgraph, object_cow);
+                       });
+  }
+
+  virtual void build_object_data_geometry_datablock(ID *obdata)
+  {
+    if (this.built_map_.check_is_built_and_tag(obdata)) {
+      return;
+    }
+    OperationNode *op_node;
+    /* Make sure we've got an ID node before requesting evaluated pointer. */
+    (void)this.add_id_node(obdata);
+    ID *obdata_cow = this.get_cow_id(obdata);
+    this.build_idproperties(obdata->properties);
+    this.build_idproperties(obdata->system_properties);
+    /* Animation. */
+    this.build_animdata(obdata);
+    /* ShapeKeys */
+    Key *key = BKE_key_from_id(obdata);
+    if (key) {
+      this.build_shapekeys(key);
+    }
+    /* Nodes for result of obdata's evaluation, and geometry
+     * evaluation on object. */
+    const ID_Type id_type = obdata->id_type();
+    switch (id_type) {
+      case ID_ME: {
+        op_node = this.add_operation_node(obdata,
+                                          NodeType::GEOMETRY,
+                                          OperationCode::GEOMETRY_EVAL,
+                                          [obdata_cow](blender::Depsgraph *depsgraph) {
+                                       BKE_mesh_eval_geometry(depsgraph,
+                                                              id_cast<Mesh *>(obdata_cow));
+                                     });
+        op_node->set_as_entry();
+      }
+      case ID_MB: {
+        op_node = this.add_operation_node(obdata, NodeType::GEOMETRY, OperationCode::GEOMETRY_EVAL);
+        op_node->set_as_entry();
+      }
+      case ID_CU_LEGACY: {
+        op_node = this.add_operation_node(obdata,
+                                          NodeType::GEOMETRY,
+                                          OperationCode::GEOMETRY_EVAL,
+                                          [obdata_cow](blender::Depsgraph *depsgraph) {
+                                       BKE_curve_eval_geometry(depsgraph,
+                                                               id_cast<Curve *>(obdata_cow));
+                                     });
+        op_node->set_as_entry();
+        Curve *cu = id_cast<Curve *>(obdata);
+        if (cu->bevobj != nullptr) {
+          this.build_object(-1, cu->bevobj, DEG_ID_LINKED_INDIRECTLY, false);
+        }
+        if (cu->taperobj != nullptr) {
+          this.build_object(-1, cu->taperobj, DEG_ID_LINKED_INDIRECTLY, false);
+        }
+        if (cu->textoncurve != nullptr) {
+          this.build_object(-1, cu->textoncurve, DEG_ID_LINKED_INDIRECTLY, false);
+        }
+      }
+      case ID_LT: {
+        op_node = this.add_operation_node(obdata,
+                                          NodeType::GEOMETRY,
+                                          OperationCode::GEOMETRY_EVAL,
+                                          [obdata_cow](blender::Depsgraph *depsgraph) {
+                                       BKE_lattice_eval_geometry(
+                                           depsgraph, reinterpret_cast<Lattice *>(obdata_cow));
+                                     });
+        op_node->set_as_entry();
+      }
+
+      case ID_CV: {
+        Curves *curves_id = reinterpret_cast<Curves *>(obdata);
+
+        op_node = this.add_operation_node(obdata, NodeType::GEOMETRY, OperationCode::GEOMETRY_EVAL);
+        op_node->set_as_entry();
+
+        if (curves_id->surface != nullptr) {
+          this.build_object(-1, curves_id->surface, DEG_ID_LINKED_INDIRECTLY, false);
+        }
+      }
+      case ID_PT: {
+        op_node = this.add_operation_node(obdata, NodeType::GEOMETRY, OperationCode::GEOMETRY_EVAL);
+        op_node->set_as_entry();
+      }
+      case ID_VO: {
+        /* Volume frame update. */
+        op_node = this.add_operation_node(obdata,
+                                          NodeType::GEOMETRY,
+                                          OperationCode::GEOMETRY_EVAL,
+                                          [obdata_cow](blender::Depsgraph *depsgraph) {
+                                       BKE_volume_eval_geometry(depsgraph,
+                                                                id_cast<Volume *>(obdata_cow));
+                                     });
+        op_node->set_as_entry();
+      }
+      case ID_GP: {
+        op_node = this.add_operation_node(obdata,
+                                          NodeType::GEOMETRY,
+                                          OperationCode::GEOMETRY_EVAL,
+                                          [obdata_cow](blender::Depsgraph *depsgraph) {
+                                       BKE_grease_pencil_eval_geometry(
+                                           depsgraph, reinterpret_cast<GreasePencil *>(obdata_cow));
+                                     });
+        op_node->set_as_entry();
+      }
+      default:
+        assert(0, "Should not happen");
+    }
+    op_node = this.add_operation_node(obdata, NodeType::GEOMETRY, OperationCode::GEOMETRY_EVAL_DONE);
+    op_node->set_as_exit();
+    /* Parameters for driver sources. */
+    this.build_parameters(obdata);
+    /* Batch cache. */
+    this.add_operation_node(obdata,
+                            NodeType::BATCH_CACHE,
+                            OperationCode::GEOMETRY_SELECT_UPDATE,
+                            [obdata_cow](blender::Depsgraph *depsgraph) {
+                         BKE_object_data_select_update(depsgraph, obdata_cow);
+                       });
+    /* Shading (No-Op).
+     * Needed to allow the Material shading updates reach the Object. */
+    this.add_operation_node(obdata, NodeType::SHADING, OperationCode::SHADING);
+  }
+
+  virtual void build_object_data_light(Object *object)
+  {
+    Light *lamp = id_cast<Light *>(object->data);
+    this.build_light(lamp);
+  }
+
+  virtual void build_object_data_lightprobe(Object *object)
+  {
+    LightProbe *probe = id_cast<LightProbe *>(object->data);
+    this.build_lightprobe(probe);
+    this.add_operation_node(&object->id, NodeType::PARAMETERS, OperationCode::LIGHT_PROBE_EVAL);
+  }
+
+  virtual void build_object_data_speaker(Object *object)
+  {
+    Speaker *speaker = id_cast<Speaker *>(object->data);
+    this.build_speaker(speaker);
+    this.add_operation_node(&object->id, NodeType::AUDIO, OperationCode::SPEAKER_EVAL);
+  }
+
+  virtual void build_object_data_grease_pencil(Object *object)
+  {
+    GreasePencil &grease_pencil = *id_cast<GreasePencil *>(object->data);
+    /* Build the layer parents. */
+    for (const bke::greasepencil::Layer *layer : grease_pencil.layers()) {
+      Object *parent = layer->parent;
+      if (parent == nullptr) {
+        continue;
+      }
+      this.build_object(-1, parent, DEG_ID_LINKED_INDIRECTLY, false);
+    }
+    this.build_object_data_geometry(object);
+  }
+
+  virtual void build_object_transform(Object *object)
+  {
+    OperationNode *op_node;
+    Object *ob_cow = this.get_cow_datablock(object);
+    /* Transform entry operation. */
+    op_node = this.add_operation_node(&object->id, NodeType::TRANSFORM, OperationCode::TRANSFORM_INIT);
+    op_node->set_as_entry();
+    /* Local transforms (from transform channels - loc/rot/scale + deltas). */
+    this.add_operation_node(&object->id,
+                            NodeType::TRANSFORM,
+                            OperationCode::TRANSFORM_LOCAL,
+                            [ob_cow](blender::Depsgraph *depsgraph) {
+                         BKE_object_eval_local_transform(depsgraph, ob_cow);
+                       });
+    /* Object parent. */
+    if (object->parent != nullptr) {
+      this.add_operation_node(
+          &object->id,
+          NodeType::TRANSFORM,
+          OperationCode::TRANSFORM_PARENT,
+          [ob_cow](blender::Depsgraph *depsgraph) { BKE_object_eval_parent(depsgraph, ob_cow); });
+    }
+    /* Object constraints. */
+    if (object->constraints.first() != nullptr) {
+      this.build_object_constraints(object);
+    }
+    /* Rest of transformation update. */
+    this.add_operation_node(&object->id,
+                            NodeType::TRANSFORM,
+                            OperationCode::TRANSFORM_EVAL,
+                            [ob_cow](blender::Depsgraph *depsgraph) {
+                         BKE_object_eval_uber_transform(depsgraph, ob_cow);
+                       });
+    /* Operation to take of rigid body simulation. soft bodies and other friends
+     * in the context of point cache invalidation. */
+    this.add_operation_node(&object->id, NodeType::TRANSFORM, OperationCode::TRANSFORM_SIMULATION_INIT);
+    /* Object transform is done. */
+    op_node = this.add_operation_node(&object->id,
+                                      NodeType::TRANSFORM,
+                                      OperationCode::TRANSFORM_FINAL,
+                                      [ob_cow](blender::Depsgraph *depsgraph) {
+                                   BKE_object_eval_transform_final(depsgraph, ob_cow);
+                                 });
+    op_node->set_as_exit();
+  }
+
+  virtual void build_object_constraints(Object *object)
+  {
+    /* create node for constraint stack */
+    Scene *scene_cow = this.get_cow_datablock(this.scene_);
+    Object *object_cow = this.get_cow_datablock(object);
+    this.add_operation_node(&object->id,
+                            NodeType::TRANSFORM,
+                            OperationCode::TRANSFORM_CONSTRAINTS,
+                            [scene_cow, object_cow](blender::Depsgraph *depsgraph) {
+                         BKE_object_eval_constraints(depsgraph, scene_cow, object_cow);
+                       });
+  }
+
+  virtual void build_object_pointcache(Object *object)
+  {
+    if (!BKE_ptcache_object_has(this.scene_, object, 0)) {
+      return;
+    }
+    Scene *scene_cow = this.get_cow_datablock(this.scene_);
+    Object *object_cow = this.get_cow_datablock(object);
+    this.add_operation_node(&object->id,
+                            NodeType::POINT_CACHE,
+                            OperationCode::POINT_CACHE_RESET,
+                            [scene_cow, object_cow](blender::Depsgraph *depsgraph) {
+                         BKE_object_eval_ptcache_reset(depsgraph, scene_cow, object_cow);
+                       });
+  }
+
+  virtual void build_object_shading(Object *object)
+  {
+    Object *object_cow = this.get_cow_datablock(object);
+    this.add_operation_node(&object->id,
+                            NodeType::SHADING,
+                            OperationCode::SHADING,
+                            [object_cow](blender::Depsgraph *depsgraph) {
+                         BKE_object_eval_shading(depsgraph, object_cow);
+                       });
+
+    OperationNode *done_node = this.add_operation_node(
+        &object->id, NodeType::SHADING, OperationCode::SHADING_DONE);
+    done_node->set_as_exit();
+  }
+
+  virtual void build_object_light_linking(Object *object)
+  {
+    /* For objects put the light linking update callback to the same component as the base flags.
+     * This way the light linking is updated on the view layer hierarchy change (which does not seem
+     * to have a dedicated tag). */
+    Object *object_cow = this.get_cow_datablock(object);
+    this.add_operation_node(&object->id,
+                            NodeType::SHADING,
+                            OperationCode::LIGHT_LINKING_UPDATE,
+                            [object_cow](blender::Depsgraph *depsgraph) {
+                         BKE_object_eval_light_linking(depsgraph, object_cow);
+                       });
+
+    this.graph_->light_linking_cache.add_emitter(*this.graph_->scene, *object);
+
+    if (object->light_linking) {
+      this.build_light_linking_collection(object->light_linking->receiver_collection);
+      this.build_light_linking_collection(object->light_linking->blocker_collection);
+    }
+  }
+
+  virtual void build_light_linking_collection(Collection *collection)
+  {
+    if (collection == nullptr) {
+      return;
+    }
+
+    /* TODO(sergey): Support some sort of weak referencing, so that receiver objects which are
+     * specified by this collection but not in the scene do not use extra memory.
+     *
+     * Until the better solution is implemented pull the objects indirectly, and keep them
+     * invisible. This has penalty of higher memory usage, but not a performance penalty. */
+
+    const bool is_current_parent_collection_visible = this.is_parent_collection_visible_;
+    this.is_parent_collection_visible_ = false;
+
+    this.build_collection(nullptr, collection);
+
+    this.is_parent_collection_visible_ = is_current_parent_collection_visible;
+
+    /* Ensure the light linking component is created for the collection.
+     *
+     * Note that it is not possible to have early output check based on regular built flags because
+     * the collection might have been first built for the non-light-linking purposes. */
+    /* TODO(sergey): Can optimize this out by explicitly separating the different built tags. This
+     * needs to be done in all places where the collection is built (is not something that can be
+     * easily solved from just adding the light linking functionality). */
+    if (!this.has_operation_node(
+            &collection->id, NodeType::PARAMETERS, OperationCode::LIGHT_LINKING_UPDATE))
+    {
+      this.add_operation_node(&collection->id, NodeType::PARAMETERS, OperationCode::LIGHT_LINKING_UPDATE);
+    }
+  }
+
+  virtual void build_pose_constraints(Object *object, bPoseChannel *pchan, i32 pchan_index);
+
+  virtual void build_rigidbody(Scene *scene)
+  {
+    RigidBodyWorld *rbw = scene->rigidbody_world;
+    Scene *scene_cow = this.get_cow_datablock(scene);
+
+    /**
+     * Rigidbody Simulation Nodes
+     * ==========================
+     *
+     * There are 3 nodes related to Rigidbody Simulation:
+     * 1) "Initialize/Rebuild World" - this is called sparingly, only when the
+     *    simulation needs to be rebuilt (mainly after file reload, or moving
+     *    back to start frame)
+     * 2) "Do Simulation" - perform a simulation step - interleaved between the
+     *    evaluation steps for clusters of objects (i.e. between those affected
+     *    and/or not affected by the sim for instance).
+     *
+     * 3) "Pull Results" - grab the specific transforms applied for a specific
+     *    object - performed as part of object's transform-stack building.
+     */
+
+    /* Create nodes --------------------------------------------------------- */
+
+    /* XXX: is this the right component, or do we want to use another one
+     * instead? */
+
+    /* Init/rebuild operation. */
+    this.add_operation_node(&scene->id,
+                            NodeType::TRANSFORM,
+                            OperationCode::RIGIDBODY_REBUILD,
+                            [scene_cow](blender::Depsgraph *depsgraph) {
+                         BKE_rigidbody_rebuild_sim(depsgraph, scene_cow);
+                       });
+    /* Do-sim operation. */
+    OperationNode *sim_node = this.add_operation_node(&scene->id,
+                                                      NodeType::TRANSFORM,
+                                                      OperationCode::RIGIDBODY_SIM,
+                                                      [scene_cow](blender::Depsgraph *depsgraph) {
+                                                   BKE_rigidbody_eval_simulation(depsgraph,
+                                                                                 scene_cow);
+                                                 });
+    sim_node->set_as_entry();
+    sim_node->set_as_exit();
+    sim_node->owner->entry_operation = sim_node;
+    /* Objects - simulation participants. */
+    if (rbw->group != nullptr) {
+      this.build_collection(nullptr, rbw->group);
+      for (Base *_base = BKE_collection_object_cache_get(rbw->group).first(); _base; _base = _base->next) { Object *object = _base->object; assert(object != nullptr); {
+        if (object->type != OB_MESH) {
+          continue;
+        }
+        if (object->rigidbody_object == nullptr) {
+          continue;
+        }
+
+        if (object->rigidbody_object->type == RBO_TYPE_PASSIVE) {
+          continue;
+        }
+
+        /* Create operation for flushing results. */
+        /* Object's transform component - where the rigidbody operation
+         * lives. */
+        Object *object_cow = this.get_cow_datablock(object);
+        this.add_operation_node(&object->id,
+                                NodeType::TRANSFORM,
+                                OperationCode::RIGIDBODY_TRANSFORM_COPY,
+                                [scene_cow, object_cow](blender::Depsgraph *depsgraph) {
+                             BKE_rigidbody_object_sync_transforms(depsgraph, scene_cow, object_cow);
+                           });
+      }
+      }    ((void)0);
+    }
+    /* Constraints. */
+    if (rbw->constraints != nullptr) {
+      for (Base *_base = BKE_collection_object_cache_get(rbw->constraints).first(); _base; _base = _base->next) { Object *object = _base->object; assert(object != nullptr); {
+        RigidBodyCon *rbc = object->rigidbody_constraint;
+        if (rbc == nullptr || rbc->ob1 == nullptr || rbc->ob2 == nullptr) {
+          /* When either ob1 or ob2 is nullptr, the constraint doesn't work. */
+          continue;
+        }
+        /* Make sure indirectly linked objects are fully built. */
+        this.build_object(-1, object, DEG_ID_LINKED_INDIRECTLY, false);
+        this.build_object(-1, rbc->ob1, DEG_ID_LINKED_INDIRECTLY, false);
+        this.build_object(-1, rbc->ob2, DEG_ID_LINKED_INDIRECTLY, false);
+      }
+      }    ((void)0);
+    }
+  }
+
+  virtual void build_particle_systems(Object *object, bool is_object_visible)
+  {
+    /* Particle Systems Nodes
+     * ======================
+     *
+     * There are two types of nodes associated with representing
+     * particle systems:
+     *  1) Component (EVAL_PARTICLES) - This is the particle-system
+     *     evaluation context for an object. It acts as the container
+     *     for all the nodes associated with a particular set of particle
+     *     systems.
+     *  2) Particle System Evaluation Operation - This operation node acts as a
+     *     black-box evaluation step for one particle system referenced by
+     *     the particle systems stack. All dependencies link to this operation. */
+    /* Component for all particle systems. */
+    ComponentNode *psys_comp = this.add_component_node(&object->id, NodeType::PARTICLE_SYSTEM);
+
+    Object *ob_cow = this.get_cow_datablock(object);
+    OperationNode *op_node;
+    op_node = this.add_operation_node(
+        psys_comp, OperationCode::PARTICLE_SYSTEM_INIT, [ob_cow](blender::Depsgraph *depsgraph) {
+          BKE_particle_system_eval_init(depsgraph, ob_cow);
+        });
+    op_node->set_as_entry();
+    /* Build all particle systems. */
+    for (ParticleSystem &psys : object->particlesystem) {
+      ParticleSettings *part = psys.part;
+      /* Build particle settings operations.
+       *
+       * NOTE: The call itself ensures settings are only build once. */
+      this.build_particle_settings(part);
+      /* Particle system evaluation. */
+      this.add_operation_node(psys_comp, OperationCode::PARTICLE_SYSTEM_EVAL, nullptr, psys.name);
+      /* Keyed particle targets. */
+      if ((((part->phystype) == (PART_PHYS_KEYED)) || ((part->phystype) == (PART_PHYS_BOIDS)))) {
+        for (ParticleTarget &particle_target : psys.targets) {
+          if ((((particle_target.ob) == (nullptr)) || ((particle_target.ob) == (object)))) {
+            continue;
+          }
+          this.build_object(-1, particle_target.ob, DEG_ID_LINKED_INDIRECTLY, is_object_visible);
+        }
+      }
+      /* Visualization of particle system. */
+      switch (part->ren_as) {
+        case PART_DRAW_OB:
+          if (part->instance_object != nullptr) {
+            this.build_object(-1, part->instance_object, DEG_ID_LINKED_INDIRECTLY, is_object_visible);
+          }
+        case PART_DRAW_GR:
+          if (part->instance_collection != nullptr) {
+            this.build_collection(nullptr, part->instance_collection);
+          }
+        default:
+      }
+    }
+    op_node = this.add_operation_node(psys_comp, OperationCode::PARTICLE_SYSTEM_DONE);
+    op_node->set_as_exit();
+  }
+
+  virtual void build_particle_settings(ParticleSettings *particle_settings)
+  {
+    if (this.built_map_.check_is_built_and_tag(particle_settings)) {
+      return;
+    }
+    /* Make sure we've got proper copied ID pointer. */
+    this.add_id_node(&particle_settings->id);
+    ParticleSettings *particle_settings_cow = this.get_cow_datablock(particle_settings);
+    /* Animation data. */
+    this.build_animdata(&particle_settings->id);
+    this.build_parameters(&particle_settings->id);
+    /* Parameters change. */
+    OperationNode *op_node;
+    op_node = this.add_operation_node(
+        &particle_settings->id, NodeType::PARTICLE_SETTINGS, OperationCode::PARTICLE_SETTINGS_INIT);
+    op_node->set_as_entry();
+    this.add_operation_node(&particle_settings->id,
+                            NodeType::PARTICLE_SETTINGS,
+                            OperationCode::PARTICLE_SETTINGS_RESET,
+                            [particle_settings_cow](blender::Depsgraph *depsgraph) {
+                         BKE_particle_settings_eval_reset(depsgraph, particle_settings_cow);
+                       });
+    op_node = this.add_operation_node(
+        &particle_settings->id, NodeType::PARTICLE_SETTINGS, OperationCode::PARTICLE_SETTINGS_EVAL);
+    op_node->set_as_exit();
+    /* Texture slots. */
+    for (MTex *mtex : particle_settings->mtex) {
+      if (mtex == nullptr || mtex->tex == nullptr) {
+        continue;
+      }
+      this.build_texture(mtex->tex);
+    }
+  }
+
+  /**
+   * Build graph nodes for #AnimData block and any animated images used.
+   * \param id: ID-Block which hosts the #AnimData
+   */
+  virtual void build_animdata(ID *id)
+  {
+    /* A Scene's animation can be reached through multiple Scene strips or view layers. */
+    if (id->id_type() == ID_SCE && this.built_map_.check_is_built_and_tag(id, BuilderMap::TAG_ANIMATION))
+    {
+      return;
+    }
+
+    /* Special handling for animated images/sequences. */
+    this.build_animation_images(id);
+    /* Regular animation. */
+    AnimData *adt = BKE_animdata_from_id(id);
+    if (adt == nullptr) {
+      return;
+    }
+    if (adt->action != nullptr) {
+      this.build_action(adt->action);
+    }
+    /* Make sure ID node exists. */
+    (void)this.add_id_node(id);
+    ID *id_cow = this.get_cow_id(id);
+    if (adt->action != nullptr || !adt->nla_tracks.is_empty()) {
+      OperationNode *operation_node;
+      /* Explicit entry operation. */
+      operation_node = this.add_operation_node(id, NodeType::ANIMATION, OperationCode::ANIMATION_ENTRY);
+      operation_node->set_as_entry();
+      /* All the evaluation nodes. */
+      this.add_operation_node(
+          id,
+          NodeType::ANIMATION,
+          OperationCode::ANIMATION_EVAL,
+          [id_cow](blender::Depsgraph *depsgraph) { BKE_animsys_eval_animdata(depsgraph, id_cow); });
+      /* Explicit exit operation. */
+      operation_node = this.add_operation_node(id, NodeType::ANIMATION, OperationCode::ANIMATION_EXIT);
+      operation_node->set_as_exit();
+    }
+    /* NLA strips contain actions. */
+    for (NlaTrack &nlt : adt->nla_tracks) {
+      if (!BKE_nlatrack_is_enabled(*adt, nlt)) {
+        continue;
+      }
+      this.build_animdata_nlastrip_targets(&nlt.strips);
+    }
+    /* Drivers. */
+    this.build_animdata_drivers(id, adt);
+  }
+
+  virtual void build_animdata_nlastrip_targets(ListBaseT<NlaStrip> *strips)
+  {
+    for (NlaStrip &strip : *strips) {
+      if (strip.act != nullptr) {
+        this.build_action(strip.act);
+      }
+      else if (strip.strips.first() != nullptr) {
+        this.build_animdata_nlastrip_targets(&strip.strips);
+      }
+    }
+  }
+
+  /**
+   * Build graph nodes to update the current frame in image users.
+   */
+  virtual void build_animation_images(ID *id)
+  {
+    /* GPU materials might use an animated image. However, these materials have no been built yet so
+     * we have to check if they might be created during evaluation. */
+    bool has_image_animation = false;
+    if ((((id->id_type()) == (ID_MA)) || ((id->id_type()) == (ID_WO)))) {
+      bNodeTree *ntree = *bke::node_tree_ptr_from_id(id);
+      if (ntree != nullptr && ntree->runtime->runtime_flag & NTREE_RUNTIME_FLAG_HAS_IMAGE_ANIMATION)
+      {
+        has_image_animation = true;
+      }
+    }
+
+    if (has_image_animation || BKE_image_user_id_has_animation(id)) {
+      ID *id_cow = this.get_cow_id(id);
+      this.add_operation_node(id,
+                              NodeType::IMAGE_ANIMATION,
+                              OperationCode::IMAGE_ANIMATION,
+                              [id_cow](blender::Depsgraph *depsgraph) {
+                           BKE_image_user_id_eval_animation(depsgraph, id_cow);
+                         });
+    }
+  }
+
+  virtual void build_action(bAction *action)
+  {
+    if (this.built_map_.check_is_built_and_tag(action)) {
+      return;
+    }
+
+    /* To make it possible to use animation data as a variable for drivers: */
+    this.build_parameters(&action->id);
+
+    this.build_idproperties(action->id.properties);
+    this.build_idproperties(action->id.system_properties);
+
+    for (TimeMarker &marker : action->markers) {
+      this.build_idproperties(marker.prop);
+    }
+
+    this.add_operation_node(&action->id, NodeType::ANIMATION, OperationCode::ANIMATION_EVAL);
+  }
+
+  virtual void build_animdata_drivers(ID *id, AnimData *adt)
+  {
+    bool needs_unshare = false;
+
+    /* Drivers. */
+
+    for (const auto [driver_index, fcu] : adt->drivers.enumerate()) {
+      this.build_driver(id, &fcu, driver_index);
+      needs_unshare = needs_unshare || data_path_maybe_shared(*id, fcu.rna_path());
+    }
+
+    if (!needs_unshare) {
+      return;
+    }
+
+    ID *id_cow = this.get_cow_id(id);
+    this.ensure_operation_node(id,
+                               NodeType::PARAMETERS,
+                               OperationCode::DRIVER_UNSHARE,
+                               [id_cow](blender::Depsgraph *depsgraph) {
+                            BKE_animsys_eval_driver_unshare(depsgraph, id_cow);
+                          });
+  }
+
+  /**
+   * Build graph node(s) for Driver
+   * \param id: ID-Block that driver is attached to
+   * \param fcurve: Driver-FCurve
+   * \param driver_index: Index in animation data drivers list
+   */
+  virtual void build_driver(ID *id, FCurve *fcurve, i32 driver_index)
+  {
+    /* Create data node for this driver */
+    ID *id_cow = this.get_cow_id(id);
+
+    /* TODO(sergey): ideally we could pass the copy-on-eval of fcu, but since it
+     * has not yet been allocated at this point we can't. As a workaround
+     * the animation systems allocates an array so we can do a fast lookup
+     * with the driver index. */
+    this.ensure_operation_node(
+        id,
+        NodeType::PARAMETERS,
+        OperationCode::DRIVER,
+        [id_cow, driver_index, fcurve](blender::Depsgraph *depsgraph) {
+          BKE_animsys_eval_driver(depsgraph, id_cow, driver_index, fcurve);
+        },
+        fcurve->rna_path().c_str(),
+        fcurve->array_index);
+    this.build_driver_variables(id, fcurve);
+  }
+
+  virtual void build_driver_variables(ID *id, FCurve *fcurve)
+  {
+    PointerRNA id_ptr = RNA_id_pointer_create(id);
+
+    this.build_driver_id_property(id_ptr, fcurve->rna_path().c_str());
+
+    DriverTargetContext driver_target_context;
+    driver_target_context.scene = this.graph_->scene;
+    driver_target_context.view_layer = this.graph_->view_layer;
+
+    for (DriverVar &dvar : fcurve->driver->variables) {
+      { auto *dtar = &(&dvar)->targets[0]; i32 tarIndex = 0; for (; tarIndex < (&dvar)->num_targets; tarIndex++, dtar++) {
+        PointerRNA target_prop;
+        if (!driver_get_target_property(&driver_target_context, &dvar, dtar, &target_prop)) {
+          continue;
+        }
+
+        /* Property is always expected to be resolved to a non-null RNA property, which is always
+         * relative to some ID. */
+        assert(target_prop.owner_id);
+
+        ID *target_id = target_prop.owner_id;
+
+        this.build_id(target_id);
+        this.build_driver_id_property(target_prop, dtar->rna_path);
+
+        /* For rna_path based variables: */
+        if ((dtar->flag & DTAR_FLAG_STRUCT_REF) == 0) {
+          /* Handle all other cameras used by the scene timeline if applicable. */
+          if (const char *camera_path = This::get_rna_path_relative_to_scene_camera(
+                  this.scene_, target_prop, dtar->rna_path))
+          {
+            this.build_driver_scene_camera_variable(this.scene_, camera_path);
+          }
+        }
+      }
+      }    ((void)0);
+    }
+  }
+
+  virtual void build_driver_scene_camera_variable(Scene *scene, const char *camera_path)
+  {
+    /* This skips scene->camera, which was already handled by the caller. */
+    for (TimeMarker &marker : scene->markers) {
+      if (!(((marker.camera) == (nullptr)) || ((marker.camera) == (scene->camera)))) {
+        PointerRNA camera_ptr = RNA_id_pointer_create(&marker.camera->id);
+        this.build_driver_id_property(camera_ptr, camera_path);
+      }
+    }
+  }
+
+  /* Build operations of a property value from which is read by a driver target.
+   *
+   * The driver target points to a data-block (or a sub-data-block like View Layer).
+   * This data-block is presented in the interface as a "Prop" and its resolved RNA pointer is
+   * passed here as `target_prop`.
+   *
+   * The tricky part (and a bit confusing naming) is that the driver target accesses a property of
+   * the `target_prop` to get its value. The property which is read to give an actual target value
+   * is denoted by its RNA path relative to the `target_prop`. In the interface it is called "Path"
+   * and here it is called `rna_path_from_target_prop`. */
+  virtual void build_driver_id_property(const PointerRNA &target_prop,
+                                        const char *rna_path_from_target_prop)
+  {
+    if (rna_path_from_target_prop == nullptr || rna_path_from_target_prop[0] == '\0') {
+      return;
+    }
+
+    PointerRNA ptr;
+    PropertyRNA *prop;
+    i32 index;
+    if (!RNA_path_resolve_full(&target_prop, rna_path_from_target_prop, &ptr, &prop, &index)) {
+      return;
+    }
+    if (prop == nullptr) {
+      return;
+    }
+    if (!rna_prop_affects_parameters_node(&ptr, prop)) {
+      return;
+    }
+    if (ptr.owner_id) {
+      this.build_id(ptr.owner_id);
+    }
+    const char *prop_identifier = RNA_property_identifier(prop);
+    /* Custom properties of bones are placed in their components to improve granularity. */
+    if (RNA_struct_is_a(ptr.type, RNA_PoseBone)) {
+      const bPoseChannel *pchan = static_cast<const bPoseChannel *>(ptr.data);
+      this.ensure_operation_node(ptr.owner_id,
+                                 NodeType::BONE,
+                                 pchan->name,
+                                 OperationCode::ID_PROPERTY,
+                                 nullptr,
+                                 prop_identifier);
+    }
+    else {
+      this.ensure_operation_node(
+          ptr.owner_id, NodeType::PARAMETERS, OperationCode::ID_PROPERTY, nullptr, prop_identifier);
+    }
+  }
+
+  virtual void build_parameters(ID *id)
+  {
+    (void)this.add_id_node(id);
+    OperationNode *op_node;
+    /* Explicit entry. */
+    op_node = this.add_operation_node(id, NodeType::PARAMETERS, OperationCode::PARAMETERS_ENTRY);
+    op_node->set_as_entry();
+    /* Generic evaluation node. */
+
+    if (((id->id_type()) == (ID_ME))) {
+      ID *id_cow = this.get_cow_id(id);
+      this.add_operation_node(id,
+                              NodeType::PARAMETERS,
+                              OperationCode::PARAMETERS_EVAL,
+                              [id_cow, id](blender::Depsgraph * /*depsgraph*/) {
+                           BKE_id_eval_properties_copy(id_cow, id);
+                         });
+    }
+    else {
+      this.add_operation_node(id, NodeType::PARAMETERS, OperationCode::PARAMETERS_EVAL);
+    }
+
+    /* Explicit exit operation. */
+    op_node = this.add_operation_node(id, NodeType::PARAMETERS, OperationCode::PARAMETERS_EXIT);
+    op_node->set_as_exit();
+  }
+
+  virtual void build_dimensions(Object *object)
+  {
+    /* Object dimensions (bounding box) node. Will depend on both geometry and transform. */
+    this.add_operation_node(&object->id, NodeType::PARAMETERS, OperationCode::DIMENSIONS);
+  }
+
+  /** IK Solver Eval Steps. */
+  virtual void build_ik_pose(Object *object, bPoseChannel *pchan, bConstraint *con);
+  /** Spline IK Eval Steps. */
+  virtual void build_splineik_pose(Object *object, bPoseChannel *pchan, bConstraint *con);
+  /** Pose/Armature Bones Graph. */
+  virtual void build_rig(Object *object);
+
+  virtual void build_armature(bArmature *armature)
+  {
+    if (this.built_map_.check_is_built_and_tag(armature)) {
+      return;
+    }
+    this.build_idproperties(armature->id.properties);
+    this.build_idproperties(armature->id.system_properties);
+    this.build_animdata(&armature->id);
+    this.build_parameters(&armature->id);
+    /* This operation is no longer necessary, as it was updating things with the bone layers (which
+     * got replaced by bone collections). However, it's still used by other depsgraph components as a
+     * dependency, so for now the node itself is kept as a no-op.
+     * TODO: remove this node & the references to it, if eventually it turns out we really don't need
+     * this.
+     */
+    this.add_operation_node(&armature->id,
+                            NodeType::ARMATURE,
+                            OperationCode::ARMATURE_EVAL,
+                            [](blender::Depsgraph *) {});
+    this.build_armature_bones(&armature->bonebase);
+    this.build_armature_bone_collections(armature->collections_span());
+  }
+
+  virtual void build_armature_bones(ListBaseT<Bone> *bones)
+  {
+    for (Bone &bone : *bones) {
+      this.build_idproperties(bone.prop);
+      this.build_idproperties(bone.system_properties);
+      this.build_armature_bones(&bone.childbase);
+    }
+  }
+
+  virtual void build_armature_bone_collections(Span<BoneCollection *> collections)
+  {
+    for (BoneCollection *bcoll : collections) {
+      this.build_idproperties(bcoll->prop);
+      this.build_idproperties(bcoll->system_properties);
+    }
+  }
+
+  /** Shape-keys. */
+  virtual void build_shapekeys(Key *key)
+  {
+    if (this.built_map_.check_is_built_and_tag(key)) {
+      return;
+    }
+    this.build_idproperties(key->id.properties);
+    this.build_idproperties(key->id.system_properties);
+    this.build_animdata(&key->id);
+    this.build_parameters(&key->id);
+    /* This is an exit operation for the entire key datablock, is what is used
+     * as dependency for modifiers evaluation. */
+    this.add_operation_node(&key->id, NodeType::GEOMETRY, OperationCode::GEOMETRY_SHAPEKEY);
+    /* Create per-key block properties, allowing tricky inter-dependencies for
+     * drivers evaluation. */
+    for (KeyBlock &key_block : key->block) {
+      this.add_operation_node(
+          &key->id, NodeType::PARAMETERS, OperationCode::PARAMETERS_EVAL, nullptr, key_block.name);
+    }
+  }
+
+  virtual void build_camera(Camera *camera)
+  {
+    if (this.built_map_.check_is_built_and_tag(camera)) {
+      return;
+    }
+    this.build_idproperties(camera->id.properties);
+    this.build_idproperties(camera->id.system_properties);
+    this.build_animdata(&camera->id);
+    this.build_parameters(&camera->id);
+    if (camera->dof.focus_object != nullptr) {
+      this.build_object(-1, camera->dof.focus_object, DEG_ID_LINKED_INDIRECTLY, false);
+    }
+  }
+
+  virtual void build_light(Light *lamp)
+  {
+    if (this.built_map_.check_is_built_and_tag(lamp)) {
+      return;
+    }
+    this.build_idproperties(lamp->id.properties);
+    this.build_idproperties(lamp->id.system_properties);
+    this.build_animdata(&lamp->id);
+    this.build_parameters(&lamp->id);
+    /* light's nodetree */
+    this.build_nodetree(lamp->nodetree);
+
+    Light *lamp_cow = this.get_cow_datablock(lamp);
+    this.add_operation_node(
+        &lamp->id,
+        NodeType::SHADING,
+        OperationCode::LIGHT_UPDATE,
+        [lamp_cow](blender::Depsgraph *depsgraph) { BKE_light_eval(depsgraph, lamp_cow); });
+  }
+
+  virtual void build_nodetree(bNodeTree *ntree)
+  {
+    if (ntree == nullptr) {
+      return;
+    }
+    if (this.built_map_.check_is_built_and_tag(ntree)) {
+      return;
+    }
+    /* nodetree itself */
+    this.add_id_node(&ntree->id);
+    /* General parameters. */
+    this.build_parameters(&ntree->id);
+    this.build_idproperties(ntree->id.properties);
+    this.build_idproperties(ntree->id.system_properties);
+    /* Animation, */
+    this.build_animdata(&ntree->id);
+    /* Output update. */
+    this.add_operation_node(&ntree->id, NodeType::NTREE_OUTPUT, OperationCode::NTREE_OUTPUT);
+    if (ntree->type == NTREE_GEOMETRY) {
+      ID *id_cow = this.get_cow_id(&ntree->id);
+      this.add_operation_node(&ntree->id,
+                              NodeType::NTREE_GEOMETRY_PREPROCESS,
+                              OperationCode::NTREE_GEOMETRY_PREPROCESS,
+                              [id_cow](blender::Depsgraph * /*depsgraph*/) {
+                           bNodeTree *ntree_cow = reinterpret_cast<bNodeTree *>(id_cow);
+                           bke::node_tree_runtime::preprocess_geometry_node_tree_for_evaluation(
+                               *ntree_cow);
+                         });
+    }
+
+    /* nodetree's nodes... */
+    for (bNode *bnode : ntree->all_nodes()) {
+      this.build_idproperties(bnode->prop);
+      for (bNodeSocket &socket : bnode->inputs) {
+        this.build_nodetree_socket(&socket);
+      }
+      for (bNodeSocket &socket : bnode->outputs) {
+        this.build_nodetree_socket(&socket);
+      }
+
+      ID *id = bnode->id;
+      if (id == nullptr) {
+        continue;
+      }
+      ID_Type id_type = id->id_type();
+      if (id_type == ID_MA) {
+        this.build_material(id_cast<Material *>(id));
+      }
+      else if (id_type == ID_TE) {
+        this.build_texture(id_cast<Tex *>(id));
+      }
+      else if (id_type == ID_IM) {
+        this.build_image(id_cast<Image *>(id));
+      }
+      else if (id_type == ID_OB) {
+        /* TODO(sergey): Use visibility of owner of the node tree. */
+        this.build_object(-1, id_cast<Object *>(id), DEG_ID_LINKED_INDIRECTLY, true);
+      }
+      else if (id_type == ID_SCE) {
+        Scene *node_scene = id_cast<Scene *>(id);
+        this.build_scene_parameters(node_scene);
+        /* Camera is used by defocus node.
+         *
+         * On the one hand it's annoying to always pull it in, but on another hand it's also annoying
+         * to have hardcoded node-type exception here. */
+        if (node_scene->camera != nullptr) {
+          /* TODO(sergey): Use visibility of owner of the node tree. */
+          this.build_object(-1, node_scene->camera, DEG_ID_LINKED_INDIRECTLY, true);
+        }
+      }
+      else if (id_type == ID_TXT) {
+        /* Ignore script nodes. */
+      }
+      else if (id_type == ID_MSK) {
+        this.build_mask(id_cast<Mask *>(id));
+      }
+      else if (id_type == ID_MC) {
+        this.build_movieclip(id_cast<MovieClip *>(id));
+      }
+      else if (id_type == ID_VF) {
+        this.build_vfont(id_cast<VFont *>(id));
+      }
+      else if (id_type == ID_GR) {
+        this.build_collection(nullptr, reinterpret_cast<Collection *>(id));
+      }
+      else if (bnode->is_group()) {
+        bNodeTree *group_ntree = id_cast<bNodeTree *>(id);
+        this.build_nodetree(group_ntree);
+      }
+      else {
+        /* Ignore this case. It can happen when the node type is not known currently. Either because
+         * it belongs to an add-on or because it comes from a different Blender version that does
+         * support the ID type here already. */
+      }
+    }
+
+    /* Needed for interface cache. */
+    ntree->ensure_interface_cache();
+    for (bNodeTreeInterfaceSocket *socket : ntree->interface_inputs()) {
+      this.build_idproperties(socket->properties);
+    }
+    for (bNodeTreeInterfaceSocket *socket : ntree->interface_outputs()) {
+      this.build_idproperties(socket->properties);
+    }
+
+    /* TODO: link from nodetree to owner_component? */
+  }
+
+  virtual void build_nodetree_socket(bNodeSocket *socket)
+  {
+    this.build_idproperties(socket->prop);
+
+    if (socket->type == SOCK_OBJECT) {
+      this.build_id(id_cast<ID *>((static_cast<bNodeSocketValueObject *>(socket->default_value))->value));
+    }
+    else if (socket->type == SOCK_IMAGE) {
+      this.build_id(id_cast<ID *>((static_cast<bNodeSocketValueImage *>(socket->default_value))->value));
+    }
+    else if (socket->type == SOCK_COLLECTION) {
+      this.build_id(
+          id_cast<ID *>((static_cast<bNodeSocketValueCollection *>(socket->default_value))->value));
+    }
+    else if (socket->type == SOCK_TEXTURE) {
+      this.build_id(
+          id_cast<ID *>((static_cast<bNodeSocketValueTexture *>(socket->default_value))->value));
+    }
+    else if (socket->type == SOCK_MATERIAL) {
+      this.build_id(
+          id_cast<ID *>((static_cast<bNodeSocketValueMaterial *>(socket->default_value))->value));
+    }
+    else if (socket->type == SOCK_FONT) {
+      this.build_id(id_cast<ID *>((static_cast<bNodeSocketValueFont *>(socket->default_value))->value));
+    }
+    else if (socket->type == SOCK_SCENE) {
+      this.build_id(id_cast<ID *>((static_cast<bNodeSocketValueScene *>(socket->default_value))->value));
+    }
+    else if (socket->type == SOCK_TEXT_ID) {
+      /* Text data-blocks don't use the depsgraph. */
+    }
+    else if (socket->type == SOCK_MASK) {
+      this.build_id(id_cast<ID *>((static_cast<bNodeSocketValueMask *>(socket->default_value))->value));
+    }
+    else if (socket->type == SOCK_SOUND) {
+      this.build_id(id_cast<ID *>((static_cast<bNodeSocketValueSound *>(socket->default_value))->value));
+    }
+  }
+
+  /** Recursively build graph for material. */
+  virtual void build_material(Material *material)
+  {
+    if (this.built_map_.check_is_built_and_tag(material)) {
+      return;
+    }
+    /* Material itself. */
+    this.add_id_node(&material->id);
+    Material *material_cow = this.get_cow_datablock(material);
+    /* Shading update. */
+    this.add_operation_node(&material->id,
+                            NodeType::SHADING,
+                            OperationCode::MATERIAL_UPDATE,
+                            [material_cow](blender::Depsgraph *depsgraph) {
+                         BKE_material_eval(depsgraph, material_cow);
+                       });
+    this.build_idproperties(material->id.properties);
+    this.build_idproperties(material->id.system_properties);
+    /* Material animation. */
+    this.build_animdata(&material->id);
+    this.build_parameters(&material->id);
+    /* Material's nodetree. */
+    this.build_nodetree(material->nodetree);
+  }
+
+  virtual void build_materials(Material **materials, i32 num_materials)
+  {
+    for (i32 i = 0; i < num_materials; i++) {
+      if (materials[i] == nullptr) {
+        continue;
+      }
+      this.build_material(materials[i]);
+    }
+  }
+
+  virtual void build_freestyle_lineset(FreestyleLineSet *fls);
+
+  virtual void build_freestyle_linestyle(FreestyleLineStyle *linestyle)
+  {
+    if (this.built_map_.check_is_built_and_tag(linestyle)) {
+      return;
+    }
+
+    ID *linestyle_id = &linestyle->id;
+    this.build_parameters(linestyle_id);
+    this.build_idproperties(linestyle->id.properties);
+    this.build_idproperties(linestyle->id.system_properties);
+    this.build_animdata(linestyle_id);
+    this.build_nodetree(linestyle->nodetree);
+  }
+
+  /** Recursively build graph for texture. */
+  virtual void build_texture(Tex *texture)
+  {
+    if (this.built_map_.check_is_built_and_tag(texture)) {
+      return;
+    }
+    /* Texture itself. */
+    this.add_id_node(&texture->id);
+    Tex *texture_cow = this.get_cow_datablock(texture);
+    this.build_idproperties(texture->id.properties);
+    this.build_idproperties(texture->id.system_properties);
+    this.build_animdata(&texture->id);
+    this.build_parameters(&texture->id);
+    /* Texture's nodetree. */
+    this.build_nodetree(texture->nodetree);
+    /* Special cases for different IDs which texture uses. */
+    if (texture->type == TEX_IMAGE) {
+      if (texture->ima != nullptr) {
+        this.build_image(texture->ima);
+      }
+    }
+    this.add_operation_node(&texture->id,
+                            NodeType::GENERIC_DATABLOCK,
+                            OperationCode::GENERIC_DATABLOCK_UPDATE,
+                            [texture_cow](blender::Depsgraph *depsgraph) {
+                         texture_cow->runtime.last_update = DEG_get_update_count(depsgraph);
+                       });
+  }
+
+  virtual void build_image(Image *image)
+  {
+    if (this.built_map_.check_is_built_and_tag(image)) {
+      return;
+    }
+    this.build_parameters(&image->id);
+    this.build_idproperties(image->id.properties);
+    this.build_idproperties(image->id.system_properties);
+    this.add_operation_node(
+        &image->id, NodeType::GENERIC_DATABLOCK, OperationCode::GENERIC_DATABLOCK_UPDATE);
+  }
+
+  /** Recursively build graph for world. */
+  virtual void build_world(World *world)
+  {
+    if (this.built_map_.check_is_built_and_tag(world)) {
+      return;
+    }
+    /* World itself. */
+    this.add_id_node(&world->id);
+    World *world_cow = this.get_cow_datablock(world);
+    /* Shading update. */
+    this.add_operation_node(
+        &world->id,
+        NodeType::SHADING,
+        OperationCode::WORLD_UPDATE,
+        [world_cow](blender::Depsgraph *depsgraph) { BKE_world_eval(depsgraph, world_cow); });
+    this.build_idproperties(world->id.properties);
+    this.build_idproperties(world->id.system_properties);
+    /* Animation. */
+    this.build_animdata(&world->id);
+    this.build_parameters(&world->id);
+    /* World's nodetree. */
+    this.build_nodetree(world->nodetree);
+  }
+
+  virtual void build_cachefile(CacheFile *cache_file)
+  {
+    if (this.built_map_.check_is_built_and_tag(cache_file)) {
+      return;
+    }
+    ID *cache_file_id = &cache_file->id;
+    this.add_id_node(cache_file_id);
+    CacheFile *cache_file_cow = this.get_cow_datablock(cache_file);
+    this.build_idproperties(cache_file_id->properties);
+    this.build_idproperties(cache_file_id->system_properties);
+    /* Animation, */
+    this.build_animdata(cache_file_id);
+    this.build_parameters(cache_file_id);
+    /* Cache evaluation itself. */
+    this.add_operation_node(cache_file_id,
+                            NodeType::CACHE,
+                            OperationCode::FILE_CACHE_UPDATE,
+                            [bmain = this.bmain_, cache_file_cow](blender::Depsgraph *depsgraph) {
+                         BKE_cachefile_eval(bmain, depsgraph, cache_file_cow);
+                       });
+  }
+
+  virtual void build_mask(Mask *mask)
+  {
+    if (this.built_map_.check_is_built_and_tag(mask)) {
+      return;
+    }
+    ID *mask_id = &mask->id;
+    Mask *mask_cow = reinterpret_cast<Mask *>(this.ensure_cow_id(mask_id));
+    this.build_idproperties(mask->id.properties);
+    this.build_idproperties(mask->id.system_properties);
+    /* F-Curve based animation. */
+    this.build_animdata(mask_id);
+    this.build_parameters(mask_id);
+    /* Animation based on mask's shapes. */
+    this.add_operation_node(
+        mask_id,
+        NodeType::ANIMATION,
+        OperationCode::MASK_ANIMATION,
+        [mask_cow](blender::Depsgraph *depsgraph) { BKE_mask_eval_animation(depsgraph, mask_cow); });
+    /* Final mask evaluation. */
+    this.add_operation_node(
+        mask_id,
+        NodeType::PARAMETERS,
+        OperationCode::MASK_EVAL,
+        [mask_cow](blender::Depsgraph *depsgraph) { BKE_mask_eval_update(depsgraph, mask_cow); });
+    /* Build parents. */
+    for (MaskLayer &mask_layer : mask->masklayers) {
+      for (MaskSpline &spline : mask_layer.splines) {
+        for (i32 i = 0; i < spline.tot_point; i++) {
+          MaskSplinePoint *point = &spline.points[i];
+          MaskParent *parent = &point->parent;
+          if (parent == nullptr || parent->id == nullptr) {
+            continue;
+          }
+          this.build_id(parent->id);
+        }
+      }
+    }
+  }
+
+  virtual void build_movieclip(MovieClip *clip)
+  {
+    if (this.built_map_.check_is_built_and_tag(clip)) {
+      return;
+    }
+    ID *clip_id = &clip->id;
+    MovieClip *clip_cow = reinterpret_cast<MovieClip *>(this.ensure_cow_id(clip_id));
+    this.build_idproperties(clip_id->properties);
+    this.build_idproperties(clip_id->system_properties);
+    /* Animation. */
+    this.build_animdata(clip_id);
+    this.build_parameters(clip_id);
+    /* Movie clip evaluation. */
+    this.add_operation_node(clip_id,
+                            NodeType::PARAMETERS,
+                            OperationCode::MOVIECLIP_EVAL,
+                            [bmain = this.bmain_, clip_cow](blender::Depsgraph *depsgraph) {
+                         BKE_movieclip_eval_update(depsgraph, bmain, clip_cow);
+                       });
+  }
+
+  virtual void build_lightprobe(LightProbe *probe)
+  {
+    if (this.built_map_.check_is_built_and_tag(probe)) {
+      return;
+    }
+    /* Placeholder so we can add relations and tag ID node for update. */
+    this.add_operation_node(&probe->id, NodeType::PARAMETERS, OperationCode::LIGHT_PROBE_EVAL);
+    this.build_idproperties(probe->id.properties);
+    this.build_idproperties(probe->id.system_properties);
+    this.build_animdata(&probe->id);
+    this.build_parameters(&probe->id);
+  }
+
+  virtual void build_speaker(Speaker *speaker)
+  {
+    if (this.built_map_.check_is_built_and_tag(speaker)) {
+      return;
+    }
+    /* Placeholder so we can add relations and tag ID node for update. */
+    this.add_operation_node(&speaker->id, NodeType::AUDIO, OperationCode::SPEAKER_EVAL);
+    this.build_idproperties(speaker->id.properties);
+    this.build_idproperties(speaker->id.system_properties);
+    this.build_animdata(&speaker->id);
+    this.build_parameters(&speaker->id);
+    if (speaker->sound != nullptr) {
+      this.build_sound(speaker->sound);
+    }
+  }
+
+  virtual void build_sound(bSound *sound)
+  {
+    if (this.built_map_.check_is_built_and_tag(sound)) {
+      return;
+    }
+    this.add_id_node(&sound->id);
+    bSound *sound_cow = this.get_cow_datablock(sound);
+    this.add_operation_node(&sound->id,
+                            NodeType::AUDIO,
+                            OperationCode::SOUND_EVAL,
+                            [bmain = this.bmain_, sound_cow](blender::Depsgraph *depsgraph) {
+                         BKE_sound_evaluate(depsgraph, bmain, sound_cow);
+                       });
+    this.build_idproperties(sound->id.properties);
+    this.build_idproperties(sound->id.system_properties);
+    this.build_animdata(&sound->id);
+    this.build_parameters(&sound->id);
+  }
+
+  virtual void build_scene_sequencer(Scene *scene)
+  {
+    if (scene->ed == nullptr) {
+      return;
+    }
+    if (this.built_map_.check_is_built_and_tag(scene, BuilderMap::TAG_SCENE_SEQUENCER)) {
+      return;
+    }
+    this.build_scene_audio(scene);
+    Scene *scene_cow = this.get_cow_datablock(scene);
+    this.add_operation_node(&scene->id,
+                            NodeType::SEQUENCER,
+                            OperationCode::SEQUENCES_EVAL,
+                            [scene_cow](blender::Depsgraph *depsgraph) {
+                         seq::eval_strips(depsgraph, scene_cow, &scene_cow->ed->seqbase);
+                       });
+    /* Make sure data for sequences is in the graph. */
+    seq::foreach_strip(&scene->ed->seqbase, strip_node_build_cb, &this);
+  }
+
+  virtual void build_scene_audio(Scene *scene)
+  {
+    this.build_scene_audio_cache(scene);
+    if (this.built_map_.check_is_built_and_tag(scene, BuilderMap::TAG_SCENE_AUDIO)) {
+      return;
+    }
+
+    OperationNode *audio_entry_node = this.add_operation_node(
+        &scene->id, NodeType::AUDIO, OperationCode::AUDIO_ENTRY);
+    audio_entry_node->set_as_entry();
+
+    OperationNode *sound_eval_node = this.add_operation_node(
+        &scene->id, NodeType::AUDIO, OperationCode::SOUND_EVAL);
+    sound_eval_node->set_as_exit();
+
+    Scene *scene_cow = this.get_cow_datablock(scene);
+    this.add_operation_node(&scene->id,
+                            NodeType::AUDIO,
+                            OperationCode::AUDIO_VOLUME,
+                            [scene_cow](blender::Depsgraph *depsgraph) {
+                         BKE_scene_update_tag_audio_volume(depsgraph, scene_cow);
+                       });
+  }
+
+  virtual void build_scene_audio_cache(Scene *scene)
+  {
+    if (this.built_map_.check_is_built_and_tag(scene, BuilderMap::TAG_SCENE_AUDIO_CACHE)) {
+      return;
+    }
+
+    Scene *scene_cow = this.get_cow_datablock(scene);
+    OperationNode *operation = this.add_operation_node(&scene->id,
+                                                       NodeType::CACHE,
+                                                       OperationCode::AUDIO_CACHE_INVALIDATE,
+                                                       [scene_cow](blender::Depsgraph * /*depsgraph*/) {
+                                                    BKE_sound_invalidate_scene_audio_animation_cache(
+                                                        scene_cow);
+                                                  });
+    /* A relation rebuild can change the cache dependency closure. */
+    operation->tag_update(this.graph_, DEG_UPDATE_SOURCE_RELATIONS);
+  }
+
+  virtual void build_scene_speakers(Scene *scene, ViewLayer *view_layer)
+  {
+    BKE_view_layer_synced_ensure(*this.bmain_, scene, view_layer);
+    for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+      Object *object = base.object;
+      if (object->type != OB_SPEAKER || !this.need_pull_base_into_graph(&base)) {
+        continue;
+      }
+      /* NOTE: Can not use base because it does not belong to a current view layer. */
+      this.build_object(-1, base.object, DEG_ID_LINKED_INDIRECTLY, true);
+    }
+  }
+
+  virtual void build_vfont(VFont *vfont)
+  {
+    if (this.built_map_.check_is_built_and_tag(vfont)) {
+      return;
+    }
+    this.build_parameters(&vfont->id);
+    this.build_idproperties(vfont->id.properties);
+    this.build_idproperties(vfont->id.system_properties);
+  }
+
+  virtual Set<const ID *> get_built_ids() const { return this.built_map_.get_ids(); }
+
+  /* Per-ID information about what was already in the dependency graph.
+   * Allows to re-use certain values, to speed up following evaluation. */
+  struct IDInfo {
+    /* Copy-on-written pointer of the corresponding ID. */
+    ID *id_cow = nullptr;
+    /* Mask of visible components from previous state of the
+     * dependency graph. */
+    IDComponentsMask previously_visible_components_mask = 0;
+    /* Special evaluation flag mask from the previous depsgraph. */
+    u32 previous_eval_flags = 0;
+    /* Mesh CustomData mask from the previous depsgraph. */
+    DEGCustomDataMeshMasks previous_customdata_masks = {};
+  };
+
+ protected:
+  /* Entry tags and non-updated operations from the previous state of the dependency graph.
+   * The entry tags are operations which were directly tagged, the matching operations from the
+   * new dependency graph will be tagged. The needs-update operations are possibly indirectly
+   * modified operations, whose complementary part from the new dependency graph will only be
+   * marked as needs-update.
+   * Stored before the graph is re-created so that they can be transferred over. */
+  Vector<PersistentOperationKey> saved_entry_tags_;
+  Vector<PersistentOperationKey> needs_update_operations_;
+
+  struct BuilderWalkUserData {
+    DepsgraphNodeBuilder *builder;
+  };
+
+  static void modifier_walk(void *user_data,
+                            struct Object *,
+                            struct ID **idpoin,
+                            LibraryForeachIDCallbackFlag)
+  {
+    BuilderWalkUserData *data = static_cast<BuilderWalkUserData *>(user_data);
+    ID *id = *idpoin;
+    if (id == nullptr) {
+      return;
+    }
+    switch (id->id_type()) {
+      case ID_OB:
+        data->builder->build_object(-1, id_cast<Object *>(id), DEG_ID_LINKED_INDIRECTLY, false);
+      default:
+        data->builder->build_id(id);
+    }
+  }
+
+  static void constraint_walk(bConstraint *,
+                              ID **idpoin,
+                              bool,
+                              void *user_data)
+  {
+    BuilderWalkUserData *data = static_cast<BuilderWalkUserData *>(user_data);
+    ID *id = *idpoin;
+    if (id == nullptr) {
+      return;
+    }
+    switch (id->id_type()) {
+      case ID_OB:
+        data->builder->build_object(-1, id_cast<Object *>(id), DEG_ID_LINKED_INDIRECTLY, false);
+      default:
+        data->builder->build_id(id);
+    }
+  }
+
+  void tag_previously_tagged_nodes()
+  {
+    for (const OperationKey &operation_key : this.saved_entry_tags_) {
+      OperationNode *operation_node = this.find_operation_node(operation_key);
+      if (operation_node == nullptr) {
+        continue;
+      }
+
+      /* Since the tag is coming from a saved copy of entry tags, this means
+       * that originally node was explicitly tagged for user update. */
+      operation_node->tag_update(this.graph_, DEG_UPDATE_SOURCE_USER_EDIT);
+    }
+
+    /* Restore needs-update flags since the previous state of the dependency graph, ensuring the
+     * previously-skipped operations are properly re-evaluated when needed. */
+    for (const OperationKey &operation_key : this.needs_update_operations_) {
+      OperationNode *operation_node = this.find_operation_node(operation_key);
+      if (operation_node == nullptr) {
+        continue;
+      }
+      operation_node->flag |= DEPSOP_FLAG_NEEDS_UPDATE;
+    }
+  }
+
+  /**
+   * Check for IDs that need to be flushed (copy-on-eval-updated)
+   * because the depsgraph itself created or removed some of their evaluated dependencies.
+   */
+  void update_invalid_cow_pointers()
+  {
+    /* NOTE: Currently the only ID types that depsgraph may decide to not evaluate/generate evaluated
+     * copies for, even though they are referenced by other data-blocks, are Collections and Objects
+     * (through their various visibility flags, and the ones from #LayerCollections too). However,
+     * this code is kept generic as it makes it more future-proof, and optimization here would give
+     * negligible performance improvements in typical cases.
+     *
+     * NOTE: This mechanism may also 'fix' some missing update tagging from non-depsgraph code in
+     * some cases. This is slightly unfortunate (as it may hide issues in other parts of Blender
+     * code), but cannot really be avoided currently. */
+
+    for (const IDNode *id_node : this.graph_->id_nodes) {
+      if ((((id_node->id_cow) == (id_node->id_orig)) || ((id_node->id_cow) == (nullptr)))) {
+        /* Node/ID with no copy-on-eval data, no need to check it. */
+        continue;
+      }
+      if (!deg_eval_copy_is_expanded(id_node->id_cow)) {
+        /* Copy-on-eval data is not expanded yet, so this is a newly added node/ID that has not been
+         * evaluated yet. */
+        continue;
+      }
+      if ((id_node->id_cow->recalc & ID_RECALC_SYNC_TO_EVAL) != 0) {
+        /* Node/ID already tagged for copy-on-eval flush, no need to check it. */
+        continue;
+      }
+      if ((id_node->id_cow->flag & ID_FLAG_EMBEDDED_DATA) != 0) {
+        /* For now, we assume embedded data are managed by their owner IDs and do not need to be
+         * checked here.
+         *
+         * NOTE: This exception somewhat weak, and ideally should not be needed. Currently however,
+         * embedded data are handled as full local (private) data of their owner IDs in part of
+         * Blender (like read/write code, including undo/redo), while depsgraph generally treat them
+         * as regular independent IDs. This leads to inconsistencies that can lead to bad level
+         * memory accesses.
+         *
+         * E.g. when undoing creation/deletion of a collection directly child of a scene's master
+         * collection, the scene itself is re-read in place, but its master collection becomes a
+         * completely new different pointer, and the existing copy-on-eval of the old master
+         * collection in the matching deg node is therefore pointing to fully invalid (freed) memory.
+         */
+        continue;
+      }
+      BKE_library_foreach_ID_link(nullptr,
+                                  id_node->id_cow,
+                                  deg::foreach_id_cow_detect_need_for_update_callback,
+                                  &this,
+                                  IDWALK_IGNORE_EMBEDDED_ID | IDWALK_READONLY);
+    }
+  }
+
+  /* State which demotes currently built entities. */
+  Scene *scene_;
+  ViewLayer *view_layer_;
+  i32 view_layer_index_;
+  /* NOTE: Collection are possibly built recursively, so be careful when
+   * setting the current state. */
+  /* Accumulated flag over the hierarchy of currently building collections.
+   * Denotes whether all the hierarchy from parent of `collection_` to the
+   * very root is visible (aka not restricted.). */
+  bool is_parent_collection_visible_;
+
+  /* Indexed by original ID.session_uid, values are IDInfo. */
+  Map<uint, IDInfo> id_info_hash_;
+
+  /* Set of IDs which were already build. Makes it easier to keep track of
+   * what was already built and what was not. */
+  BuilderMap built_map_;
+};
+}  // namespace deg
+}  // namespace blender
+
+/* SPDX-FileCopyrightText: 2013 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup depsgraph
+ *
+ * Methods for constructing depsgraph's nodes
+ */
+
+namespace blender::deg {
+/* ************ */
+/* Node Builder */
+
+/* **** General purpose functions **** */
+
+/* **** Build functions for entity nodes **** */
+
+/* Utility callbacks for `BKE_library_foreach_ID_link`, used to detect when an evaluated ID is
+ * using ID pointers that are either:
+ *  - evaluated ID pointers that do not exist anymore in current depsgraph.
+ *  - Orig ID pointers that do have now an evaluated version in current depsgraph.
+ * In both cases, it means the evaluated ID user needs to be flushed, to ensure its pointers are
+ * properly remapped.
+ *
+ * NOTE: This is split in two, a static function and a public method of the node builder, to allow
+ * the code to access the builder's data more easily. */
+
+private i32 foreach_id_cow_detect_need_for_update_callback(LibraryIDLinkCallbackData *cb_data)
+{
+  ID *id = *cb_data->id_pointer;
+  if (id == nullptr) {
+    return IDWALK_RET_NOP;
+  }
+  if (!(!((((((((((id->id_type()) == (ID_LI)) || ((id->id_type()) == (ID_SCR))) || ((id->id_type()) == (ID_VF))) || ((id->id_type()) == (ID_BR))) || ((id->id_type()) == (ID_WM))) || ((id->id_type()) == (ID_PAL))) || ((id->id_type()) == (ID_PC))) || ((id->id_type()) == (ID_WS))) || ((id->id_type()) == (ID_IM))))) {
+    /* No need to go further if the id never had an evaluated copy in the depsgraph. This function
+     * is only concerned with keeping the mapping between original and evaluated IDs intact. */
+    return IDWALK_RET_NOP;
+  }
+
+  DepsgraphNodeBuilder *builder = static_cast<DepsgraphNodeBuilder *>(cb_data->user_data);
+  ID *id_cow_self = cb_data->self_id;
+
+  return builder->foreach_id_cow_detect_need_for_update_callback(id_cow_self, id);
+}
+
+/**
+ * Constraints Graph Notes
+ *
+ * For constraints, we currently only add a operation node to the Transform
+ * or Bone components (depending on whichever type of owner we have).
+ * This represents the entire constraints stack, which is for now just
+ * executed as a single monolithic block. At least initially, this should
+ * be sufficient for ensuring that the porting/refactoring process remains
+ * manageable.
+ *
+ * However, when the time comes for developing "node-based" constraints,
+ * we'll need to split this up into pre/post nodes for "constraint stack
+ * evaluation" + operation nodes for each constraint (i.e. the contents
+ * of the loop body used in the current "solve_constraints()" operation).
+ *
+ * -- Aligorith, August 2013
+ */
+
+/* Rigidbody Simulation - Scene Level */
+
+/* ObData Geometry Evaluation */
+/* XXX: what happens if the datablock is shared! */
+
+private bool strip_node_build_cb(Strip *strip, void *user_data)
+{
+  DepsgraphNodeBuilder *nb = static_cast<DepsgraphNodeBuilder *>(user_data);
+  nb->build_idproperties(strip->prop);
+  nb->build_idproperties(strip->system_properties);
+  if (strip->sound != nullptr) {
+    nb->build_sound(strip->sound);
+  }
+  if (strip->scene != nullptr) {
+    nb->build_scene_parameters(strip->scene);
+  }
+  if (strip->type == STRIP_TYPE_SCENE && strip->scene != nullptr) {
+    assert(strip->scene_view_layer_name != nullptr);
+    if ((strip->flag & SEQ_SCENE_STRIPS) && strip->scene->ed != nullptr) {
+      nb->build_animdata(&strip->scene->id);
+      nb->build_scene_sequencer(strip->scene);
+    }
+    ViewLayer *strip_view_layer = BKE_view_layer_find(strip->scene, strip->scene_view_layer_name);
+    if (strip_view_layer == nullptr) {
+      strip_view_layer = BKE_view_layer_default_render(strip->scene);
+    }
+    nb->build_scene_speakers(strip->scene, strip_view_layer);
+  }
+
+  if (strip->type == STRIP_TYPE_COMPOSITOR && strip->effectdata) {
+    CompositorEffectVars *comp_data = static_cast<CompositorEffectVars *>(strip->effectdata);
+    if (comp_data->node_group) {
+      nb->build_nodetree(comp_data->node_group);
+    }
+  }
+  for (StripModifierData &modifier : strip->modifiers) {
+    if (modifier.type != eSeqModifierType_Compositor) {
+      continue;
+    }
+
+    const SequencerCompositorModifierData *modifier_data =
+        reinterpret_cast<SequencerCompositorModifierData *>(&modifier);
+    if (!modifier_data->node_group) {
+      continue;
+    }
+    nb->build_nodetree(modifier_data->node_group);
+  }
+  /* TODO(sergey): Movie clip, scene, camera, mask. */
+  return true;
+}
+
+/* **** ID traversal callbacks functions **** */
+}  // namespace blender::deg

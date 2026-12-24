@@ -1,0 +1,314 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup spz
+ */
+
+namespace blender::io::spz {
+private CLG_LogRef LOG = {"io.spz"};
+
+private struct StreamInfo {
+  /* Offset of the stream from the beginning of the file. */
+  u64 compressed_offset;
+
+  u64 compressed_size;
+  u64 uncompressed_size;
+};
+
+/* Helper class that takes care of reading data from SPZ stream from file in chunks. */
+private class BufferedStreamReader {
+  static constexpr i32 BUFFER_SIZE = 65536;
+
+  FILE *file_ = nullptr;
+  StreamInfo stream_info_;
+  Array<u8> buffer_;
+
+  u64 num_read_bytes_ = 0;
+
+ public:
+  BufferedStreamReader() = delete;
+
+  BufferedStreamReader(FILE *file, const StreamInfo &stream_info)
+      : file_(file), stream_info_(stream_info), buffer_(This::BUFFER_SIZE)
+  {
+  }
+
+  bool initialize() { return BLI_fseek(this.file_, i64(this.stream_info_.compressed_offset), SEEK_SET) != -1; }
+
+  std::Optional<Span<u8>> read()
+  {
+    const u64 num_bytes_to_read = math::min(this.stream_info_.compressed_size - this.num_read_bytes_,
+                                                       u64(this.buffer_.size()));
+    const usize num_read_bytes = fread(this.buffer_.data(), 1, num_bytes_to_read, this.file_);
+    if (ferror(this.file_) || num_bytes_to_read != num_read_bytes) {
+      return std::nullopt;
+    }
+    this.num_read_bytes_ += num_bytes_to_read;
+    return this.buffer_.as_span().slice(0, num_read_bytes);
+  }
+};
+
+/* Helper class that allows reading a Gzip-compressed file from disk with the minimum amount of
+ * extra memory usage, but allowing to easily access data of specific size. */
+private class StreamedZstdReader {
+  BufferedStreamReader buffered_reader_;
+  ZSTD_DCtx *dctx_ = nullptr;
+  ZSTD_inBuffer input_buffer_;
+
+ public:
+  StreamedZstdReader() = delete;
+
+  StreamedZstdReader(FILE *file, const StreamInfo &stream_info)
+      : buffered_reader_(file, stream_info)
+  {
+  }
+
+  ~StreamedZstdReader()
+  {
+    if (this.dctx_) {
+      ZSTD_freeDCtx(this.dctx_);
+    }
+  }
+
+  bool initialize()
+  {
+    if (!this.buffered_reader_.initialize()) {
+      return false;
+    }
+
+    this.dctx_ = ZSTD_createDCtx();
+
+    this.input_buffer_.src = nullptr;
+    this.input_buffer_.size = 0;
+    this.input_buffer_.pos = 0;
+
+    return true;
+  }
+
+  bool read_buffer(const MutableSpan<u8> buffer)
+  {
+    ZSTD_outBuffer output_buffer = {.dst = buffer.data(), .size = usize(buffer.size()), .pos = 0};
+
+    do {
+      /* There might be left-over data in the input since previous read.
+       * If there is, process that data first. Otherwise, load the next chunk from the input file.
+       */
+      if (this.input_buffer_.pos == this.input_buffer_.size) {
+        std::Optional<Span<u8>> read_result = this.buffered_reader_.read();
+        if (!read_result.has_value() || read_result->size() == 0) {
+          return false;
+        }
+        this.input_buffer_.src = read_result->data();
+        this.input_buffer_.size = read_result->size();
+        this.input_buffer_.pos = 0;
+      }
+
+      const usize ret = ZSTD_decompressStream(this.dctx_, &output_buffer, &this.input_buffer_);
+      if (ZSTD_isError(ret)) {
+        // TODO(sergey): Report error using ZSTD_getErrorName(lastResult) ?
+        return false;
+      }
+    } while (output_buffer.pos < output_buffer.size);
+
+    return true;
+  }
+
+  template<class T> bool read(T &data) { return this.read_buffer(MutableSpan<u8>(reinterpret_cast<u8 *>(&data), sizeof(T))); }
+};
+
+  // namespace
+
+private template<class T> bool read_spz_struct(FILE *file, T &data)
+{
+  if (fread(&data, sizeof(T), 1, file) != 1) {
+    return false;
+  }
+  return true;
+}
+
+private bool read_toc(FILE *file, const NgspFileHeader &header, Array<StreamInfo> &stream_infos)
+{
+  struct PackedStreamInfo {
+    u64 compressed_size;
+    u64 uncompressed_size;
+  };
+  static_assert(sizeof(PackedStreamInfo) == 16);
+
+  if (header.num_streams == 0) {
+    return true;
+  }
+
+  if (BLI_fseek(file, header.toc_byte_offset, SEEK_SET) == -1) {
+    return false;
+  }
+
+  Vector<PackedStreamInfo> packed_stream_infos(header.num_streams);
+  if (fread(packed_stream_infos.data(), sizeof(PackedStreamInfo), header.num_streams, file) !=
+      header.num_streams) { return false; }
+
+  stream_infos.reinitialize(header.num_streams);
+  stream_infos[0].compressed_offset = header.toc_byte_offset +
+                                      packed_stream_infos.size() * sizeof(PackedStreamInfo);
+  stream_infos[0].compressed_size = packed_stream_infos[0].compressed_size;
+  stream_infos[0].uncompressed_size = packed_stream_infos[0].uncompressed_size;
+
+  for (i32 i = 1; i < header.num_streams; ++i) {
+    stream_infos[i].compressed_offset = stream_infos[i - 1].compressed_offset +
+                                        stream_infos[i - 1].compressed_size;
+    stream_infos[i].compressed_size = packed_stream_infos[i].compressed_size;
+    stream_infos[i].uncompressed_size = packed_stream_infos[i].uncompressed_size;
+  }
+
+  return true;
+}
+
+private bool read_spz(FILE *file,
+                      const NgspFileHeader &header,
+                      const Span<StreamInfo> stream_infos,
+                      ReportList *reports,
+                      gsplat::GsplatMutableAttributeAccessor &accessor)
+{
+  if (stream_infos.size() < 6) {
+    return false;
+  }
+
+  const MutableSpan<float3> positions = accessor.positions_for_write();
+  const MutableSpan<math::Quaternion> rotations = accessor.rotations_for_write();
+  const Span<MutableSpan<float3>> sh_attrs = accessor.sh_for_write();
+
+  /* Positions. */
+  {
+    StreamedZstdReader reader(file, stream_infos[0]);
+    if (!reader.initialize()) {
+      BKE_report(reports, RPT_ERROR, "SPZ Read: Error initializing positions reader");
+      return false;
+    }
+    if (!read_positions(reader, header.fractional_bits, positions)) {
+      BKE_report(reports, RPT_ERROR, "SPZ Read: Error reading positions");
+      return false;
+    }
+  }
+
+  /* Alphas and colors. */
+  {
+    StreamedZstdReader reader(file, stream_infos[1]);
+    if (!reader.initialize()) {
+      BKE_report(reports, RPT_ERROR, "SPZ Read: Error initializing alphas reader");
+      return false;
+    }
+    if (!read_alphas(reader, accessor.radiance_base_for_write())) {
+      BKE_report(reports, RPT_ERROR, "SPZ Read: Error reading alphas");
+      return false;
+    }
+  }
+  {
+    StreamedZstdReader reader(file, stream_infos[2]);
+    if (!reader.initialize()) {
+      BKE_report(reports, RPT_ERROR, "SPZ Read: Error initializing colors reader");
+      return false;
+    }
+    if (!read_colors(reader, accessor.radiance_base_for_write())) {
+      BKE_report(reports, RPT_ERROR, "SPZ Read: Error reading colors");
+      return false;
+    }
+  }
+
+  /* Scales. */
+  {
+    StreamedZstdReader reader(file, stream_infos[3]);
+    if (!reader.initialize()) {
+      BKE_report(reports, RPT_ERROR, "SPZ Read: Error initializing scales reader");
+      return false;
+    }
+    if (!read_scales(reader, accessor.scales_for_write())) {
+      BKE_report(reports, RPT_ERROR, "SPZ Read: Error reading scales");
+      return false;
+    }
+  }
+
+  /* Rotations. */
+  {
+    StreamedZstdReader reader(file, stream_infos[4]);
+    if (!reader.initialize()) {
+      BKE_report(reports, RPT_ERROR, "SPZ Read: Error initializing rotations reader");
+      return false;
+    }
+    if (!read_rotations(reader, header.version, rotations)) {
+      BKE_report(reports, RPT_ERROR, "SPZ Read: Error reading rotations");
+      return false;
+    }
+  }
+
+  /* SH. */
+  {
+    StreamedZstdReader reader(file, stream_infos[5]);
+    if (!reader.initialize()) {
+      BKE_report(reports, RPT_ERROR, "SPZ Read: Error initializing SH reader");
+      return false;
+    }
+    if (!read_sh(reader, sh_attrs)) {
+      BKE_report(reports, RPT_ERROR, "SPZ Read: Error reading spherical harmonics");
+      return false;
+    }
+  }
+
+  /* TODO(sergey): Handle extensions. */
+
+  convert_axis_to_blender(positions, rotations, sh_attrs);
+
+  return true;
+}
+
+PointCloud *read_spz_ngsp_file(FILE *file, ReportList *reports)
+{
+  NgspFileHeader header;
+  if (!read_spz_struct(file, header)) {
+    BKE_report(reports, RPT_ERROR, "SPZ Read: Error reading NGSP header");
+    return nullptr;
+  }
+
+  { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "spz_read_ngsp.cc" ":" "" "" "302", "read_spz_ngsp_file", "SPZ header magic: 0x%X", header.magic); } } ((void)0);
+  { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "spz_read_ngsp.cc" ":" "" "" "303", "read_spz_ngsp_file", "SPZ header version: %u", header.version); } } ((void)0);
+
+  if (const std::Optional<std::String> error = check_header_for_errors(header)) {
+    BKE_reportf(reports, RPT_ERROR, "SPZ Read: %s", error->c_str());
+    return nullptr;
+  }
+
+  { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "spz_read_ngsp.cc" ":" "" "" "310", "read_spz_ngsp_file", "SPZ header num_points: %u", header.num_points); } } ((void)0);
+  { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "spz_read_ngsp.cc" ":" "" "" "311", "read_spz_ngsp_file", "SPZ header sh_degree: %d", i32(header.sh_degree)); } } ((void)0);
+  { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "spz_read_ngsp.cc" ":" "" "" "312", "read_spz_ngsp_file", "SPZ header fractional_bits: %d", i32(header.fractional_bits)); } } ((void)0);
+  { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "spz_read_ngsp.cc" ":" "" "" "313", "read_spz_ngsp_file", "SPZ header flags: %d", i32(header.flags)); } } ((void)0);
+  { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "spz_read_ngsp.cc" ":" "" "" "314", "read_spz_ngsp_file", "SPZ header num_streams: %d", i32(header.num_streams)); } } ((void)0);
+  { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "spz_read_ngsp.cc" ":" "" "" "315", "read_spz_ngsp_file", "SPZ header toc_byte_offset: %u", header.toc_byte_offset); } } ((void)0);
+
+  if (header.flags & SPZ_HEADER_ANTIALIASED) {
+    /* TODO(sergey): Support anti-aliased data. */
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "spz_read_ngsp.cc" ":" "" "" "319", "read_spz_ngsp_file", "SPZ data was trained with anti-aliasing which is not fully supported"); } } ((void)0);
+  }
+  if (header.flags & SPZ_HEADER_HAS_EXTENSIONS) {
+    /* TODO(sergey): Support extensions. */
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "spz_read_ngsp.cc" ":" "" "" "323", "read_spz_ngsp_file", "SPZ file contains extensions that are not yet supported"); } } ((void)0);
+  }
+
+  Array<StreamInfo> stream_infos;
+  if (!read_toc(file, header, stream_infos)) {
+    return nullptr;
+  }
+
+  PointCloud *pointcloud = BKE_pointcloud_new_nomain(PointCloudType::GSplat, header.num_points);
+  gsplat::GsplatMutableAttributeAccessor accessor(*pointcloud, header.sh_degree);
+
+  if (!read_spz(file, header, stream_infos, reports, accessor)) {
+    accessor.finish();
+    BKE_id_free(nullptr, &pointcloud->id);
+    return nullptr;
+  }
+
+  accessor.finish();
+
+  return pointcloud;
+}
+}  // namespace blender::io::spz

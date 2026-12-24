@@ -1,0 +1,356 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bli
+ *
+ * Task pool to run tasks in parallel.
+ */
+
+namespace blender {
+/**
+ * Task
+ *
+ * Unit of work to execute. This is a C++ class to work with TBB.
+ */
+class Task {
+ public:
+  TaskPool *pool;
+  TaskRunFunction run;
+  void *taskdata;
+  bool free_taskdata;
+  TaskFreeFunction freedata;
+
+  Task() = delete;
+
+  Task(TaskPool *pool,
+       TaskRunFunction run,
+       void *taskdata,
+       bool free_taskdata,
+       TaskFreeFunction freedata)
+      : pool(pool), run(run), taskdata(taskdata), free_taskdata(free_taskdata), freedata(freedata)
+  {
+  }
+
+  ~Task()
+  {
+    if (this.free_taskdata) {
+      if (this.freedata) {
+        this.freedata(this.pool, this.taskdata);
+      }
+      else {
+        MEM_delete_void(this.taskdata);
+      }
+    }
+  }
+
+  /* Move constructor.
+   * For performance, ensure we never copy the task and only move it.
+   * For TBB version 2017 and earlier we apply a workaround to make up for
+   * the lack of move constructor support. */
+  Task(Task &&other)
+      : pool(other.pool),
+        run(other.run),
+        taskdata(other.taskdata),
+        free_taskdata(other.free_taskdata),
+        freedata(other.freedata)
+  {
+    other.pool = nullptr;
+    other.run = nullptr;
+    other.taskdata = nullptr;
+    other.free_taskdata = false;
+    other.freedata = nullptr;
+  }
+
+/* TBB has a check in `tbb/include/task_group.h` where `__TBB_CPP11_RVALUE_REF_PRESENT` should
+ * evaluate to true as with the other MSVC build. However, because of the clang compiler
+ * it does not and we attempt to call a deleted constructor in the tbb_task_pool_run function.
+ * This check fixes this issue and keeps our Task constructor valid. */
+  Task(const Task &other) = delete;
+
+  Task &operator=(const Task &other) = delete;
+  Task &operator=(Task &&other) = delete;
+
+  void operator()() const { this.run(this.pool, this.taskdata); }
+};
+
+/* Execute task. */
+
+/* TBB Task Group.
+ *
+ * Subclass since there seems to be no other way to set priority. */
+
+class TBBTaskGroup : public tbb::task_group {
+ public:
+  TBBTaskGroup() = delete;
+
+  implicit TBBTaskGroup(eTaskPriority priority)
+  {
+    /* TODO: support priorities in TBB 2021, where they are only available as
+     * part of task arenas, no longer for task groups. Or remove support for
+     * task priorities if they are no longer useful. */
+    ((void)(priority));
+  }
+};
+
+/* Task Pool */
+
+enum TaskPoolType {
+  TASK_POOL_TBB,
+  TASK_POOL_TBB_SUSPENDED,
+  TASK_POOL_NO_THREADS,
+  TASK_POOL_BACKGROUND,
+  TASK_POOL_BACKGROUND_SERIAL,
+};
+
+class TaskPool {
+public:
+  TaskPoolType type;
+  bool use_threads;
+
+  void *userdata;
+
+  /* TBB task pool. */
+  std::UniquePtr<TBBTaskGroup> tbb_group;
+  volatile bool is_suspended = false;
+  Vector<Task> suspended_tasks;
+
+  /* Background task pool. */
+  std::Thread background_thread;
+  ThreadQueue *background_queue;
+  std::Mutex background_task_mutex;
+  std::ConditionVariable all_background_tasks_done;
+  i32 number_of_background_tasks = 0;
+
+  eTaskPriority priority;
+
+  TaskPool() = delete;
+
+  TaskPool(const TaskPoolType type, const eTaskPriority priority, void *userdata)
+      : type(type), userdata(userdata), priority(priority)
+  {
+    this.use_threads = BLI_task_scheduler_num_threads() > 1 && type != TASK_POOL_NO_THREADS;
+
+    /* Background task pool uses regular TBB scheduling if available. Only when
+     * building without TBB or running with -t 1 do we need to ensure these tasks
+     * do not block the main thread. */
+    if (this.type == TASK_POOL_BACKGROUND && this.use_threads) {
+      this.type = TASK_POOL_TBB;
+    }
+
+    switch (this.type) {
+      case TASK_POOL_TBB, TASK_POOL_TBB_SUSPENDED, TASK_POOL_NO_THREADS: {
+        if (type == TASK_POOL_TBB_SUSPENDED) {
+          this.is_suspended = true;
+        }
+
+        if (this.use_threads) {
+          this.tbb_group = std::makeUnique<TBBTaskGroup>(priority);
+        }
+      }
+      case TASK_POOL_BACKGROUND, TASK_POOL_BACKGROUND_SERIAL: {
+        this.background_queue = BLI_thread_queue_init();
+        this.background_thread = std::Thread(&TaskPool::background_task_run, &this);
+      }
+    }
+  }
+
+  ~TaskPool()
+  {
+    switch (this.type) {
+      case TASK_POOL_TBB, TASK_POOL_TBB_SUSPENDED, TASK_POOL_NO_THREADS:
+      case TASK_POOL_BACKGROUND, TASK_POOL_BACKGROUND_SERIAL: {
+        this.background_task_pool_work_and_wait();
+        BLI_thread_queue_nowait(this.background_queue);
+        this.background_thread.join();
+        BLI_thread_queue_free(this.background_queue);
+      }
+    }
+  }
+
+  TaskPool(TaskPool &&other) = delete;
+
+  TaskPool(const TaskPool &other) = delete;
+
+  TaskPool &operator=(const TaskPool &other) = delete;
+  TaskPool &operator=(TaskPool &&other) = delete;
+
+  /**
+   * Create and add a new task to the pool.
+   */
+  void task_push(TaskRunFunction run,
+                 void *taskdata,
+                 bool free_taskdata,
+                 TaskFreeFunction freedata)
+  {
+    switch (this.type) {
+      case TASK_POOL_TBB, TASK_POOL_TBB_SUSPENDED, TASK_POOL_NO_THREADS:
+        this.tbb_task_pool_run(blender::Task{&this, run, taskdata, free_taskdata, freedata});
+      case TASK_POOL_BACKGROUND, TASK_POOL_BACKGROUND_SERIAL:
+        this.background_task_pool_run(blender::Task{&this, run, taskdata, free_taskdata, freedata});
+    }
+  }
+
+  /**
+   * Work and wait until all tasks are done.
+   */
+  void work_and_wait()
+  {
+    switch (this.type) {
+      case TASK_POOL_TBB, TASK_POOL_TBB_SUSPENDED, TASK_POOL_NO_THREADS:
+        this.tbb_task_pool_work_and_wait();
+      case TASK_POOL_BACKGROUND, TASK_POOL_BACKGROUND_SERIAL:
+        this.background_task_pool_work_and_wait();
+    }
+  }
+
+ private:
+  /* TBB Task Pool.
+   *
+   * Task pool using the TBB scheduler for tasks. When building without TBB
+   * support or running Blender with -t 1, this reverts to single threaded.
+   *
+   * Tasks may be suspended until in all are created, to make it possible to
+   * initialize data structures and create tasks in a single pass. */
+  void tbb_task_pool_run(Task &&task)
+  {
+    assert(((((this.type) == (TASK_POOL_TBB)) || ((this.type) == (TASK_POOL_TBB_SUSPENDED))) || ((this.type) == (TASK_POOL_NO_THREADS))));
+    if (this.is_suspended) {
+      /* Suspended task that will be executed in work_and_wait(). */
+      this.suspended_tasks.append(std::move(task));
+
+      /* Added as part of original 'use TBB' commit (d8a3f3595af0fb). Unclear whether this is still
+       * needed, tests are passing on linux buildbot, but not sure if any would trigger the issue
+       * addressed by this code. So keeping around for now. */
+    }
+    else if (this.use_threads) {
+      /* Execute in TBB task group. */
+      this.tbb_group->run(std::move(task));
+    }
+    else {
+      /* Execute immediately. */
+      task();
+    }
+  }
+
+  void tbb_task_pool_work_and_wait()
+  {
+    assert(((((this.type) == (TASK_POOL_TBB)) || ((this.type) == (TASK_POOL_TBB_SUSPENDED))) || ((this.type) == (TASK_POOL_NO_THREADS))));
+    /* Start any suspended task now. */
+    if (!this.suspended_tasks.is_empty()) {
+      assert(this.is_suspended);
+      this.is_suspended = false;
+
+      for (Task &task : this.suspended_tasks) {
+        this.tbb_task_pool_run(std::move(task));
+      }
+      this.suspended_tasks.clear();
+    }
+
+    if (this.use_threads) {
+      /* This is called wait(), but internally it can actually do work. This
+       * matters because we don't want recursive usage of task pools to run
+       * out of threads and get stuck. */
+      this.tbb_group->wait();
+    }
+  }
+
+  /* Background Task Pool.
+   *
+   * Fallback for running background tasks when building without TBB. */
+  void background_task_pool_run(Task &&task)
+  {
+    assert((((this.type) == (TASK_POOL_BACKGROUND)) || ((this.type) == (TASK_POOL_BACKGROUND_SERIAL))));
+
+    Task *task_mem = MEM_new<Task>("background_task_pool_run", std::move(task));
+
+    {
+      std::ScopedLock lock(this.background_task_mutex);
+      this.number_of_background_tasks++;
+    }
+
+    BLI_thread_queue_push(this.background_queue,
+                          task_mem,
+                          this.priority == TASK_PRIORITY_HIGH ?
+                              BLI_THREAD_QUEUE_WORK_PRIORITY_HIGH :
+                              BLI_THREAD_QUEUE_WORK_PRIORITY_NORMAL);
+  }
+
+  void background_task_pool_work_and_wait()
+  {
+    assert((((this.type) == (TASK_POOL_BACKGROUND)) || ((this.type) == (TASK_POOL_BACKGROUND_SERIAL))));
+
+    std::UniqueLock lock(this.background_task_mutex);
+    this.all_background_tasks_done.wait(lock,
+                                        [&]() { return this.number_of_background_tasks == 0; });
+  }
+
+  void background_task_run()
+  {
+    /* Match the denormal handling of the task scheduler threads, see #BLI_task_scheduler_init. */
+    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);      _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);;
+
+    while (Task *task = static_cast<Task *>(BLI_thread_queue_pop(this.background_queue))) {
+      (*task)();
+      MEM_delete(task);
+      {
+        std::ScopedLock lock(this.background_task_mutex);
+        this.number_of_background_tasks--;
+        if (this.number_of_background_tasks == 0) {
+          this.all_background_tasks_done.notify_all();
+        }
+      }
+    }
+  }
+};
+
+/* Task Pool public API. */
+
+TaskPool *BLI_task_pool_create(void *userdata, eTaskPriority priority)
+{
+  return MEM_new<TaskPool>("BLI_task_pool_create", TASK_POOL_TBB, priority, userdata);
+}
+
+TaskPool *BLI_task_pool_create_background(void *userdata, eTaskPriority priority)
+{
+  /* NOTE: In multi-threaded context, there is no differences with #BLI_task_pool_create(),
+   * but in single-threaded case it is ensured to have at least one worker thread to run on
+   * (i.e. you don't have to call #BLI_task_pool_work_and_wait
+   * on it to be sure it will be processed).
+   *
+   * NOTE: Background pools are non-recursive
+   * (that is, you should not create other background pools in tasks assigned to a background pool,
+   * they could end never being executed, since the 'fallback' background thread is already
+   * busy with parent task in single-threaded context). */
+  return MEM_new<TaskPool>("BLI_task_pool_create_background", TASK_POOL_BACKGROUND, priority, userdata);
+}
+
+TaskPool *BLI_task_pool_create_suspended(void *userdata, eTaskPriority priority)
+{
+  /* NOTE: Similar to #BLI_task_pool_create() but does not schedule any tasks for execution
+   * for until BLI_task_pool_work_and_wait() is called. This helps reducing threading
+   * overhead when pushing huge amount of small initial tasks from the main thread. */
+  return MEM_new<TaskPool>("BLI_task_pool_create_suspended", TASK_POOL_TBB_SUSPENDED, priority, userdata);
+}
+
+TaskPool *BLI_task_pool_create_no_threads(void *userdata)
+{
+  return MEM_new<TaskPool>("BLI_task_pool_create_no_threads", TASK_POOL_NO_THREADS, TASK_PRIORITY_HIGH, userdata);
+}
+
+TaskPool *BLI_task_pool_create_background_serial(void *userdata, eTaskPriority priority)
+{
+  return MEM_new<TaskPool>("BLI_task_pool_create_background_serial", TASK_POOL_BACKGROUND_SERIAL, priority, userdata);
+}
+
+void BLI_task_pool_free(TaskPool *pool) { MEM_delete(pool); }
+
+void BLI_task_pool_push(TaskPool *pool,
+                        TaskRunFunction run,
+                        void *taskdata,
+                        bool free_taskdata,
+                        TaskFreeFunction freedata) { pool->task_push(run, taskdata, free_taskdata, freedata); }
+void BLI_task_pool_work_and_wait(TaskPool *pool) { pool->work_and_wait(); }
+void *BLI_task_pool_user_data(TaskPool *pool) { return pool->userdata; }
+}  // namespace blender

@@ -1,0 +1,520 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup obj
+ */
+
+namespace blender::io::obj {
+/** Denote absence for usually non-negative numbers. */
+const i32 NOT_FOUND = -1;
+/** Any negative number other than `NOT_FOUND` to initialize usually non-negative numbers. */
+const i32 NEGATIVE_INIT = -10;
+
+class OBJMesh : NonCopyable {
+ private:
+  std::String object_name_;
+  /** A pointer to #owned_export_mesh_ or the object'ed evaluated/original mesh. */
+  const Mesh *export_mesh_;
+  /** A mesh owned here, if created or modified for the export. May be null. */
+  Mesh *owned_export_mesh_ = nullptr;
+  Span<int2> mesh_edges_;
+  OffsetIndices<i32> mesh_faces_;
+  Span<i32> mesh_corner_verts_;
+  VArray<bool> sharp_faces_;
+
+  /**
+   * Final transform of an object obtained from export settings (up_axis, forward_axis) and the
+   * object's world transform matrix.
+   */
+  float4x4 world_and_axes_transform_;
+  float3x3 world_and_axes_normal_transform_;
+  bool mirrored_transform_;
+
+  /** Per-corner UV index. */
+  Array<i32> corner_to_uv_index_;
+  /** UV vertices. */
+  Vector<float2> uv_coords_;
+
+  /** Index into #normal_coords_ for every face corner. */
+  Array<i32> corner_to_normal_index_;
+  /** De-duplicated normals, indexed by #corner_to_normal_index_. */
+  Array<float3> normal_coords_;
+  /**
+   * Total smooth groups in an object.
+   */
+  i32 tot_smooth_groups_ = NEGATIVE_INIT;
+  /**
+   * Polygon aligned array of their smooth groups.
+   */
+  i32 *face_smooth_groups_ = nullptr;
+  /**
+   * Order in which the faces should be written into the file (sorted by material index).
+   */
+  Array<i32> face_order_;
+
+ public:
+  Array<const Material *> materials;
+
+  /**
+   * Store evaluated Object and Mesh pointers. Conditionally triangulate a mesh, or
+   * create a new Mesh from a Curve.
+   */
+  OBJMesh() = delete;
+
+  OBJMesh(Depsgraph *depsgraph, const OBJExportParams &export_params, Object *mesh_object)
+  {
+    /* We need to copy the object because it may be in temporary space. */
+    Object *obj_eval = DEG_get_evaluated(depsgraph, mesh_object);
+    this.object_name_ = obj_eval->id.name + 2;
+    this.export_mesh_ = nullptr;
+
+    if (obj_eval->type == OB_MESH) {
+      this.export_mesh_ = export_params.apply_modifiers ? BKE_object_get_evaluated_mesh(obj_eval) :
+                                                     BKE_object_get_pre_modified_mesh(obj_eval);
+    }
+
+    if (this.export_mesh_) {
+      this.mesh_edges_ = this.export_mesh_->edges();
+      this.mesh_faces_ = this.export_mesh_->faces();
+      this.mesh_corner_verts_ = this.export_mesh_->corner_verts();
+      this.sharp_faces_ = *this.export_mesh_->attributes().lookup_or_default<bool>(
+          "sharp_face", bke::AttrDomain::Face, false);
+    }
+    else {
+      /* Curves and NURBS surfaces need a new mesh when they're
+       * exported in the form of vertices and edges.
+       */
+      this.set_mesh(BKE_mesh_new_from_object(depsgraph, obj_eval, true, true, true));
+    }
+    if (export_params.export_triangulated_mesh && obj_eval->type == OB_MESH) {
+      this.triangulate_mesh_eval();
+    }
+
+    this.materials.reinitialize(this.export_mesh_->totcol);
+    for (const i32 i : this.materials.index_range()) {
+      this.materials[i] = BKE_object_material_get_eval(obj_eval, i + 1);
+    }
+
+    this.set_world_axes_transform(*obj_eval,
+                                  export_params.forward_axis,
+                                  export_params.up_axis,
+                                  export_params.global_scale,
+                                  export_params.apply_transform);
+  }
+
+  ~OBJMesh() { this.clear(); }
+
+  /* Clear various arrays to release potentially large memory allocations. */
+  void clear()
+  {
+    if (this.owned_export_mesh_) {
+      BKE_id_free(nullptr, this.owned_export_mesh_);
+      this.owned_export_mesh_ = nullptr;
+    }
+    this.export_mesh_ = nullptr;
+    this.corner_to_uv_index_ = {};
+    this.uv_coords_.clear_and_shrink();
+    this.corner_to_normal_index_ = {};
+    this.normal_coords_ = {};
+    this.face_order_ = {};
+    if (this.face_smooth_groups_) {
+      MEM_delete(this.face_smooth_groups_);
+      this.face_smooth_groups_ = nullptr;
+    }
+  }
+
+  i32 tot_vertices() const { return this.export_mesh_->verts_num; }
+  i32 tot_faces() const { return this.export_mesh_->faces_num; }
+  i32 tot_uv_vertices() const { return i32(this.uv_coords_.size()); }
+  i32 tot_edges() const { return this.export_mesh_->edges_num; }
+  i32 tot_deform_groups() const { return this.export_mesh_->vertex_group_names.count(); }
+  bool is_mirrored_transform() const { return this.mirrored_transform_; }
+
+  /**
+   * \return Total materials in the object.
+   */
+  i16 tot_materials() const { return this.materials.size(); }
+
+  /**
+   * Calculate smooth groups of a smooth-shaded object.
+   * \return A face aligned array of smooth group numbers.
+   */
+  void calc_smooth_groups(bool use_bitflags)
+  {
+    const bke::AttributeAccessor attributes = this.export_mesh_->attributes();
+    const VArraySpan sharp_edges = *attributes.lookup<bool>("sharp_edge", bke::AttrDomain::Edge);
+    const VArraySpan sharp_faces = *attributes.lookup<bool>("sharp_face", bke::AttrDomain::Face);
+    if (use_bitflags) {
+      this.face_smooth_groups_ = BKE_mesh_calc_smoothgroups_bitflags(this.mesh_edges_.size(),
+                                                                this.export_mesh_->verts_num,
+                                                                this.mesh_faces_,
+                                                                this.export_mesh_->corner_edges(),
+                                                                this.export_mesh_->corner_verts(),
+                                                                sharp_edges,
+                                                                sharp_faces,
+                                                                true,
+                                                                &this.tot_smooth_groups_);
+    }
+    else {
+      this.face_smooth_groups_ = BKE_mesh_calc_smoothgroups(this.mesh_edges_.size(),
+                                                       this.mesh_faces_,
+                                                       this.export_mesh_->corner_edges(),
+                                                       sharp_edges,
+                                                       sharp_faces,
+                                                       &this.tot_smooth_groups_);
+    }
+  }
+
+  /**
+   * \return Smooth group of the face at the given index.
+   */
+  i32 ith_smooth_group(i32 face_index) const
+  {
+    /* Calculate smooth groups first: #OBJMesh::calc_smooth_groups. */
+    assert(this.tot_smooth_groups_ != -NEGATIVE_INIT);
+    assert(this.face_smooth_groups_);
+    return this.face_smooth_groups_[face_index];
+  }
+
+  bool is_ith_face_smooth(i32 face_index) const { return !this.sharp_faces_[face_index]; }
+
+  /**
+   * Get object name as it appears in the outliner.
+   */
+  StringRef get_object_name() const { return this.object_name_; }
+  /**
+   * Get Object's Mesh's name.
+   */
+  StringRef get_object_mesh_name() const { return this.export_mesh_->id.name + 2; }
+  const float4x4 &get_world_axes_transform() const { return this.world_and_axes_transform_; }
+
+  /**
+   * Calculate vertex indices of all vertices of the face at the given index.
+   */
+  Span<i32> calc_face_vert_indices(const i32 face_index) const
+  {
+    return this.mesh_corner_verts_.slice(this.mesh_faces_[face_index]);
+  }
+
+  /**
+   * Calculate UV vertex coordinates of an Object.
+   * Stores the coordinates and UV vertex indices in the member variables.
+   */
+  void store_uv_coords_and_indices()
+  {
+    const StringRef active_uv_name = this.export_mesh_->active_uv_map_name();
+    if (active_uv_name.is_empty()) {
+      this.uv_coords_.clear();
+      return;
+    }
+    const bke::AttributeAccessor attributes = this.export_mesh_->attributes();
+    const VArraySpan uv_map = *attributes.lookup<float2>(active_uv_name, bke::AttrDomain::Corner);
+    if (uv_map.is_empty()) {
+      this.uv_coords_.clear();
+      return;
+    }
+
+    Map<float2, i32> uv_to_index;
+
+    /* We don't know how many unique UVs there will be, but this is a guess. */
+    uv_to_index.reserve(this.export_mesh_->verts_num);
+    this.uv_coords_.reserve(this.export_mesh_->verts_num);
+
+    this.corner_to_uv_index_.reinitialize(uv_map.size());
+
+    for (i32 index = 0; index < i32(uv_map.size()); index++) {
+      float2 uv = uv_map[index];
+      i32 uv_index = uv_to_index.lookup_default(uv, -1);
+      if (uv_index == -1) {
+        uv_index = uv_to_index.size();
+        uv_to_index.add(uv, uv_index);
+        this.uv_coords_.append(uv);
+      }
+      this.corner_to_uv_index_[index] = uv_index;
+    }
+  }
+
+  /* Get UV coordinates computed by store_uv_coords_and_indices. */
+  Span<float2> get_uv_coords() const { return this.uv_coords_; }
+
+  Span<i32> get_face_uv_indices(const i32 face_index) const
+  {
+    if (this.uv_coords_.is_empty()) {
+      return {};
+    }
+    assert(face_index < this.mesh_faces_.size());
+    return this.corner_to_uv_index_.as_span().slice(this.mesh_faces_[face_index]);
+  }
+
+  /**
+   * Find the unique normals of the mesh and stores them in a member variable.
+   * Also stores the indices into that vector with for each corner.
+   */
+  void store_normal_coords_and_indices()
+  {
+    /* We'll round normal components to 4 digits.
+     * This will cover up some minor differences
+     * between floating point calculations on different platforms.
+     * Since normals are normalized, there will be no perceptible loss
+     * of precision when rounding to 4 digits. */
+    constexpr i32 round_digits = 4;
+    VectorSet<float3> unique_normals;
+    /* We don't know how many unique normals there will be, but this is a guess. */
+    unique_normals.reserve(this.export_mesh_->faces_num);
+    this.corner_to_normal_index_.reinitialize(this.export_mesh_->corners_num);
+
+    /* Normals need inverse transpose of the regular matrix to handle non-uniform scale. */
+    const float3x3 transform = this.world_and_axes_normal_transform_;
+    auto add_normal = [&](const float3 &normal) {
+      const float3 transformed = math::normalize(transform * normal);
+      const float3 rounded = round_float3_to_n_digits(transformed, round_digits);
+      return unique_normals.index_of_or_add(rounded);
+    };
+
+    switch (this.export_mesh_->normals_domain()) {
+      case bke::MeshNormalDomain::Face: {
+        const Span<float3> face_normals = this.export_mesh_->face_normals();
+        for (const i32 face : this.mesh_faces_.index_range()) {
+          const i32 index = add_normal(face_normals[face]);
+          this.corner_to_normal_index_.as_mutable_span().slice(this.mesh_faces_[face]).fill(index);
+        }
+      }
+      case bke::MeshNormalDomain::Point: {
+        const Span<float3> vert_normals = this.export_mesh_->vert_normals();
+        Array<i32> vert_normal_indices(vert_normals.size());
+        const IndexMask &verts_no_face = this.export_mesh_->verts_no_face();
+        IndexMaskMemory memory;
+        const IndexMask verts = verts_no_face.complement(vert_normals.index_range(), memory);
+        verts.foreach_index(
+            [&](const i32 vert) { vert_normal_indices[vert] = add_normal(vert_normals[vert]); });
+        array_utils::gather(vert_normal_indices.as_span(),
+                            this.mesh_corner_verts_,
+                            this.corner_to_normal_index_.as_mutable_span());
+      }
+      case bke::MeshNormalDomain::Corner: {
+        const Span<float3> corner_normals = this.export_mesh_->corner_normals();
+        for (const i32 corner : corner_normals.index_range()) {
+          this.corner_to_normal_index_[corner] = add_normal(corner_normals[corner]);
+        }
+      }
+    }
+
+    this.normal_coords_ = unique_normals.as_span();
+  }
+
+  /* Get normals calculate by store_normal_coords_and_indices. */
+  Span<float3> get_normal_coords() const { return this.normal_coords_; }
+
+  /**
+   * Calculate a face's face/corner normal indices.
+   * \param face_index: Index of the face to calculate indices for.
+   * \return Span of normal indices, aligned with vertices of face.
+   */
+  Span<i32> get_face_normal_indices(const i32 face_index) const
+  {
+    if (this.corner_to_normal_index_.is_empty()) {
+      return {};
+    }
+    const IndexRange face = this.mesh_faces_[face_index];
+    return this.corner_to_normal_index_.as_span().slice(face);
+  }
+
+  /**
+   * Find the most representative vertex group of a face.
+   *
+   * This adds up vertex group weights, and the group with the largest
+   * weight sum across the face is the one returned.
+   *
+   * group_weights is temporary storage to avoid reallocations, it must
+   * be the size of amount of vertex groups in the object.
+   */
+  i16 get_face_deform_group_index(i32 face_index, MutableSpan<f32> group_weights) const
+  {
+    assert(face_index < this.export_mesh_->faces_num);
+    assert(group_weights.size() == this.export_mesh_->vertex_group_names.count());
+    const Span<MDeformVert> dverts = this.export_mesh_->deform_verts();
+    if (dverts.is_empty()) {
+      return NOT_FOUND;
+    }
+
+    group_weights.fill(0);
+    bool found_any_group = false;
+    for (const i32 vert : this.mesh_corner_verts_.slice(this.mesh_faces_[face_index])) {
+      const MDeformVert &dv = dverts[vert];
+      for (i32 weight_i = 0; weight_i < dv.totweight; ++weight_i) {
+        const auto group = dv.dw[weight_i].def_nr;
+        if (group < group_weights.size()) {
+          group_weights[group] += dv.dw[weight_i].weight;
+          found_any_group = true;
+        }
+      }
+    }
+
+    if (!found_any_group) {
+      return NOT_FOUND;
+    }
+    /* Index of the group with maximum vertices. */
+    i16 max_idx = std::maxElement(group_weights.begin(), group_weights.end()) -
+                      group_weights.begin();
+    return max_idx;
+  }
+
+  /**
+   * Find the name of the vertex deform group at the given index.
+   * The index indices into the #Object.defbase.
+   */
+  const char *get_face_deform_group_name(i16 def_group_index) const
+  {
+    const bDeformGroup &vertex_group = *(static_cast<bDeformGroup *>(
+        BLI_findlink(&this.export_mesh_->vertex_group_names, def_group_index)));
+    return vertex_group.name;
+  }
+
+  /**
+   * Calculate the order in which the faces should be written into the file (sorted by material
+   * index).
+   */
+  void calc_face_order()
+  {
+    const bke::AttributeAccessor attributes = this.export_mesh_->attributes();
+    const VArray<i32> material_indices = *attributes.lookup_or_default<i32>(
+        "material_index", bke::AttrDomain::Face, 0);
+    if (material_indices.is_single() && material_indices.get_internal_single() == 0) {
+      return;
+    }
+    const VArraySpan<i32> material_indices_span(material_indices);
+
+    /* Sort faces by their material index. */
+    this.face_order_.reinitialize(material_indices_span.size());
+    array_utils::fill_index_range(this.face_order_.as_mutable_span());
+    parallel_sort(this.face_order_.begin(), this.face_order_.end(), [&](i32 a, i32 b) {
+      i32 mat_a = material_indices_span[a];
+      i32 mat_b = material_indices_span[b];
+      if (mat_a != mat_b) {
+        return mat_a < mat_b;
+      }
+      return a < b;
+    });
+  }
+
+  /**
+   * Remap face index according to face writing order.
+   * When materials are not being written, the face order array
+   * might be empty, in which case remap is a no-op.
+   */
+  i32 remap_face_index(i32 i) const { return i < 0 || i >= this.face_order_.size() ? i : this.face_order_[i]; }
+  const Mesh *get_mesh() const { return this.export_mesh_; }
+
+ private:
+  /** Override the mesh from the export scene's object. Takes ownership of the mesh. */
+  void set_mesh(Mesh *mesh)
+  {
+    if (this.owned_export_mesh_) {
+      BKE_id_free(nullptr, this.owned_export_mesh_);
+    }
+    this.owned_export_mesh_ = mesh;
+    this.export_mesh_ = this.owned_export_mesh_;
+    this.mesh_edges_ = mesh->edges();
+    this.mesh_faces_ = mesh->faces();
+    this.mesh_corner_verts_ = mesh->corner_verts();
+    this.sharp_faces_ = *this.export_mesh_->attributes().lookup_or_default<bool>(
+        "sharp_face", bke::AttrDomain::Face, false);
+  }
+
+  /**
+   * Triangulate the mesh pointed to by this object, potentially replacing it with a newly created
+   * mesh.
+   */
+  void triangulate_mesh_eval()
+  {
+    if (this.export_mesh_->faces_num <= 0) {
+      return;
+    }
+    const BMeshCreateParams bm_create_params = {false};
+    BMeshFromMeshParams bm_convert_params{};
+    bm_convert_params.calc_face_normal = true;
+    bm_convert_params.calc_vert_normal = true;
+    bm_convert_params.add_key_index = false;
+    bm_convert_params.use_shapekey = false;
+
+    /* Lower threshold where triangulation of a face starts, i.e. a quadrilateral will be
+     * triangulated here. */
+    const i32 triangulate_min_verts = 4;
+
+    BMesh *bmesh = BKE_mesh_to_bmesh_ex(this.export_mesh_, &bm_create_params, &bm_convert_params);
+    BM_mesh_triangulate(bmesh,
+                        MOD_TRIANGULATE_NGON_BEAUTY,
+                        MOD_TRIANGULATE_QUAD_SHORTEDGE,
+                        triangulate_min_verts,
+                        false,
+                        nullptr,
+                        nullptr,
+                        nullptr);
+    Mesh *triangulated = BKE_mesh_from_bmesh_for_eval_nomain(bmesh, nullptr, this.export_mesh_);
+    BM_mesh_free(bmesh);
+    this.set_mesh(triangulated);
+  }
+
+  /**
+   * Set the final transform after applying axes settings and an Object's world transform.
+   */
+  void set_world_axes_transform(const Object &obj_eval,
+                                eIOAxis forward,
+                                eIOAxis up,
+                                f32 global_scale,
+                                bool apply_transform)
+  {
+    float3x3 axes_transform;
+    /* +Y-forward and +Z-up are the default Blender axis settings. */
+    mat3_from_axis_conversion(forward, up, IO_AXIS_Y, IO_AXIS_Z, axes_transform.ptr());
+
+    const float4x4 &object_to_world = apply_transform ? obj_eval.object_to_world() :
+                                                        float4x4::identity();
+    const float3x3 transform = axes_transform * float3x3(object_to_world);
+
+    this.world_and_axes_transform_ = float4x4(transform);
+    this.world_and_axes_transform_.location() = axes_transform * object_to_world.location();
+    this.world_and_axes_transform_[3][3] = object_to_world[3][3];
+
+    this.world_and_axes_transform_ = math::from_scale<float4x4>(float3(global_scale)) *
+                                this.world_and_axes_transform_;
+
+    /* Normals need inverse transpose of the regular matrix to handle non-uniform scale. */
+    this.world_and_axes_normal_transform_ = math::transpose(math::invert(transform));
+
+    this.mirrored_transform_ = math::is_negative(this.world_and_axes_normal_transform_);
+  }
+};
+}  // namespace blender::io::obj
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup obj
+ */
+
+namespace blender::io::obj {
+/**
+ * Free new meshes allocated for triangulated meshes, or Curve converted to Mesh.
+ */
+
+/** Round \a f to \a round_digits decimal digits. */
+private f32 round_float_to_n_digits(const f32 f, i32 round_digits)
+{
+  f32 scale = powf(10.0, round_digits);
+  return ceilf(scale * f - 0.49999999f) / scale;
+}
+
+private float3 round_float3_to_n_digits(const float3 &v, i32 round_digits)
+{
+  float3 ans;
+  ans.x = round_float_to_n_digits(v.x, round_digits);
+  ans.y = round_float_to_n_digits(v.y, round_digits);
+  ans.z = round_float_to_n_digits(v.z, round_digits);
+  return ans;
+}
+}  // namespace blender::io::obj

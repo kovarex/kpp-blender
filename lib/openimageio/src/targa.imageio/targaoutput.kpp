@@ -1,0 +1,660 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: BSD-3-Clause and Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+namespace OpenImageIO { inline namespace v3_1 {
+class TGAOutput final : public ImageOutput {
+public:
+    TGAOutput() { this.init(); }
+
+    ~TGAOutput() override
+    {
+        // Close, if not already done.
+        this.close();
+    }
+
+    const char* format_name(void) const override { return "targa"; }
+
+    i32 supports(string_view feature) const override
+    {
+        return (feature == "alpha" || feature == "thumbnail"
+                || feature == "thumbnail_after_write" || feature == "ioproxy");
+    }
+
+    bool open(const std::String& name, const ImageSpec& userspec,
+              OpenMode mode = Create) override
+    {
+        if (!this.check_open(mode, userspec, OpenImageIO::v3_1::ROI{ 0, 65535, 0, 65535, 0, 1, 0, 4 }))
+            return false;
+
+        // Offsets within the file are 32 bits. Guard against creating a TGA
+        // file that (even counting the file footer or header) might exceed
+        // this.
+        if (this.m_spec.image_bytes() + sizeof(OpenImageIO::v3_1::TGA_pvt::tga_header) + sizeof(OpenImageIO::v3_1::TGA_pvt::tga_footer)
+                 >= (i64(1) << 32)) {
+            this.errorfmt("Too large a TGA file");
+            return false;
+        }
+
+        this.ioproxy_retrieve_from_config(this.m_spec);
+        if (!this.ioproxy_use_or_open(name))
+            return false;
+
+        // Force 8 bit integers
+        this.m_spec.set_format(TypeDesc::UINT8);
+        this.m_dither = this.m_spec.get_int_attribute("oiio:dither", 0);
+
+        // check if the client wants the image to be run length encoded
+        // currently only RGB RLE is supported
+        this.m_want_rle = (this.m_spec.get_string_attribute("compression", "none")
+                                != std::String("none"))
+                     && this.m_spec.nchannels >= 3;
+
+        // TGA does not dictate unassociated (un-"premultiplied") alpha but many
+        // implementations assume it even if we set TGA_ALPHA_PREMULTIPLIED, so
+        // always write unassociated alpha
+        this.m_convert_alpha = this.m_spec.alpha_channel != -1
+                          && !this.m_spec.get_int_attribute("oiio:UnassociatedAlpha", 0);
+
+        this.m_gamma = this.m_spec.get_float_attribute("oiio:Gamma", 1.0);
+
+        // prepare and write Targa header
+        OpenImageIO::v3_1::TGA_pvt::tga_header tga;
+        memset(&tga, 0, sizeof(tga));
+        tga.type   = this.m_spec.nchannels <= 2 ? OpenImageIO::v3_1::TGA_pvt::TYPE_GRAY
+                                           : (this.m_want_rle ? OpenImageIO::v3_1::TGA_pvt::TYPE_RGB_RLE : OpenImageIO::v3_1::TGA_pvt::TYPE_RGB);
+        tga.bpp    = this.m_spec.nchannels * 8;
+        tga.width  = this.m_spec.width;
+        tga.height = this.m_spec.height;
+
+        // handle image ID; save it to disk later on
+        std::String id = this.m_spec.get_string_attribute("targa:ImageID", "");
+        // the format only allows for 255 bytes
+        tga.idlen = std::min(id.length(), (usize)255);
+        this.m_idlen   = tga.idlen;
+
+        if (this.m_spec.nchannels % 2 == 0)  // if we have alpha
+            tga.attr = 8;               // 8 bits of alpha
+        // force Y flip when using RLE
+        // for raw (non-RLE) images we can use random access, so we can dump the
+        // image in the default top-bottom scanline order for maximum
+        // compatibility (not all software supports the Y flip flag); however,
+        // once RLE kicks in, we lose the ability to predict the byte offsets of
+        // scanlines, so we just dump the data in the order it comes in and use
+        // this flag instead
+        if (this.m_want_rle)
+            tga.attr |= OpenImageIO::v3_1::TGA_pvt::FLAG_Y_FLIP;
+        // due to struct packing, we may get a corrupt header if we just dump the
+        // struct to the file; to address that, write every member individually
+        // save some typing. Note that these overloaded write calls will byte-swap
+        // as needed.
+        // Strutil::print("writing {} cmap_type {}\n", m_filename, int(tga.cmap_type));
+        if (!this.write(tga.idlen) || !this.write(tga.cmap_type) || !this.write(tga.type)
+            || !this.write(tga.cmap_first) || !this.write(tga.cmap_length)
+            || !this.write(tga.cmap_size) || !this.write(tga.x_origin) || !this.write(tga.y_origin)
+            || !this.write(tga.width) || !this.write(tga.height) || !this.write(tga.bpp)
+            || !this.write(tga.attr)) {
+            this.ioproxy_clear();
+            return false;
+        }
+
+        // dump comment to file, don't bother about null termination
+        if (tga.idlen) {
+            if (!this.write(id.c_str(), tga.idlen)) {
+                this.ioproxy_clear();
+                return false;
+            }
+        }
+
+        // If user asked for tiles -- which this format doesn't support, emulate
+        // it by buffering the whole image.
+        if (this.m_spec.tile_width && this.m_spec.tile_height)
+            this.m_tilebuffer.resize(this.m_spec.image_bytes());
+
+        return true;
+    }
+
+    bool close() override
+    {
+        if (!this.ioproxy_opened()) {  // already closed
+            this.init();
+            return true;
+        }
+
+        bool ok = true;
+        if (this.m_spec.tile_width) {
+            // Handle tile emulation -- output the buffered pixels
+            ((__builtin_expect(bool(this.m_tilebuffer.size()), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "targaoutput.cpp", 443, "close", "m_tilebuffer.size()"), (void)0));
+            ok &= this.write_scanlines(this.m_spec.y, this.m_spec.y + this.m_spec.height, 0,
+                                  this.m_spec.format, &this.m_tilebuffer[0]);
+            this.m_tilebuffer.shrink_to_fit();
+        }
+
+        ok &= this.write_tga20_data_fields();
+
+        this.init();  // re-initialize
+        return ok;
+    }
+
+    bool write_scanline(i32 y, i32 z, TypeDesc format, const void* data,
+                        stride_t xstride) override;
+
+    bool write_tile(i32 x, i32 y, i32 z, TypeDesc format, const void* data,
+                    stride_t xstride, stride_t ystride,
+                    stride_t zstride) override
+    {
+        // Emulate tiles by buffering the whole image
+        return this.copy_tile_to_image_buffer(x, y, z, format, data, xstride, ystride,
+                                              zstride, &this.m_tilebuffer[0]);
+    }
+
+    bool set_thumbnail(const ImageBuf& thumb) override
+    {
+        if (!thumb.initialized() || thumb.spec().image_pixels() < 1
+            || thumb.nchannels() != this.m_spec.nchannels) {
+            // Zero size thumbnail or channels don't match
+            return false;
+        }
+        // TARGA thumbnails must be UINT8, and each dimension is stored in a single
+        // byte, so the maximum size is 255 (256 would truncate to 0 and the reader
+        // would treat the thumbnail as absent).
+        if (thumb.spec().width >= 256 || thumb.spec().height >= 256) {
+            // Resize to fit within 255 while preserving aspect ratio.
+            ROI roi(0, 255, 0, 255, 0, 1, 0, thumb.nchannels());
+            f32 ratio = f32(thumb.spec().width) / f32(thumb.spec().height);
+            if (ratio >= 1.0f) {
+                roi.yend = (i32)roundf(255.0f / ratio);
+            } else {
+                roi.xend = (i32)roundf(255.0f * ratio);
+            }
+            this.m_thumb = ImageBufAlgo::resize(thumb, ImageBufAlgo::KWArgs(), roi,
+                                                this.threads());
+            if (thumb.pixeltype() != TypeUInt8)
+                this.m_thumb = ImageBufAlgo::copy(this.m_thumb, TypeUInt8);
+        } else {
+            if (thumb.pixeltype() == TypeUInt8)
+                this.m_thumb = thumb;
+            else
+                this.m_thumb = ImageBufAlgo::copy(thumb, TypeUInt8);
+        }
+        return true;
+    }
+
+private:
+    std::String m_filename;  ///< Stash the filename
+    bool m_want_rle;         ///< Whether the client asked for RLE
+    bool m_convert_alpha;    ///< Do we deassociate alpha?
+    f32 m_gamma;           ///< Gamma to use for alpha conversion
+    std::Vector<u8> m_scratch;
+    i32 m_idlen;  ///< Length of the TGA ID block
+    u32 m_dither;
+    std::Vector<u8> m_tilebuffer;
+    ImageBuf m_thumb;
+
+    // Initialize private members to pre-opened state
+    void init(void)
+    {
+        this.m_convert_alpha = true;
+        this.m_gamma         = 1.0;
+        this.m_thumb.reset();
+        this.ioproxy_clear();
+    }
+
+    // Helper function to write the TGA 2.0 data fields, called by close()
+    bool write_tga20_data_fields()
+    {
+        if (this.ioproxy_opened()) {
+            // write out the TGA 2.0 data fields
+
+            // FIXME: write out the developer area; according to Larry,
+            // it's probably safe to ignore it altogether until someone complains
+            // that it's missing :)
+
+            this.ioseek(0, SEEK_END);
+
+            // write out the thumbnail, if there is one
+            u32 ofs_thumb = 0;
+            if (this.m_thumb.initialized()) {
+                u8 tw = this.m_thumb.spec().width;
+                u8 th = this.m_thumb.spec().height;
+                i32 tc           = this.m_thumb.spec().nchannels;
+                ((void)sizeof(tw && th && tc == this.m_spec.nchannels));
+                ofs_thumb = (u32)this.iotell();
+                // dump thumbnail size
+                if (!this.write(tw) || !this.write(th))
+                    return false;
+                // Encode the thumbnail in TGA pixel order: write scanlines
+                // bottom-up, deassociate alpha, and convert RGB(A) to BGR(A).
+                // Similar to `TGAOutput::write_scanline`.
+                std::Vector<u8> buf(this.m_thumb.spec().scanline_bytes());
+                for (i32 y = th - 1; y >= 0; --y) {
+                    if (!this.m_thumb.get_pixels(ROI(0, tw, y, y + 1, 0, 1, 0, tc),
+                                                 make_span(buf)))
+                        return false;
+                    if (this.m_convert_alpha)
+                        This::deassociateAlpha(buf.data(), tw, tc, this.m_spec.alpha_channel,
+                                               this.m_gamma);
+                    if (tc >= 3)
+                        for (i32 x = 0; x < tw; ++x)
+                            std::swap(buf[x * tc], buf[x * tc + 2]);
+                    if (!this.write(buf.data(), tc, tw))
+                        return false;
+                }
+            }
+
+            // prepare the footer
+            OpenImageIO::v3_1::TGA_pvt::tga_footer foot = { (u32)this.iotell(), 0, "TRUEVISION-XFILE." };
+
+            // write out the extension area
+
+            // ext area size -- 2 bytes, always short(495)
+            this.write(u16(495));
+
+            // author - 41 bytes
+            this.write_padded(this.m_spec.get_string_attribute("Artist"), 41);
+
+            // image comment - 324 bytes
+            this.write_padded(this.m_spec.get_string_attribute("ImageDescription"), 324);
+
+            // timestamp - 6 shorts (month, day, year, hour, minute, second)
+            {
+                string_view dt = this.m_spec.get_string_attribute("DateTime", "");
+                u16 y = 0, m = 0, d = 0, h = 0, i = 0, s = 0;
+                i32 ymd[3], hms[3];
+                if (dt.length() > 0 && Strutil::parse_values(dt, "", ymd, ":")
+                    && Strutil::parse_values(dt, "", hms, ":")) {
+                    y = ymd[0];
+                    m = ymd[1];
+                    d = ymd[2];
+                    h = hms[0];
+                    i = hms[1];
+                    s = hms[2];
+                }
+                if (!this.write(m) || !this.write(d) || !this.write(y) || !this.write(h) || !this.write(i)
+                    || !this.write(s)) {
+                    return false;
+                }
+            }
+
+            // job ID - 41 bytes
+            this.write_padded(this.m_spec.get_string_attribute("DocumentName"), 41);
+
+            // job time - 3 shorts (hours, minutes, seconds)
+            {
+                string_view jt = this.m_spec.get_string_attribute("targa:JobTime", "");
+                u16 h = 0, m = 0, s = 0;
+                i32 hms[3];
+                if (jt.length() > 0 && Strutil::parse_values(jt, "", hms, ":")) {
+                    h = hms[0], m = hms[1], s = hms[2];
+                }
+                if (!this.write(h) || !this.write(m) || !this.write(s))
+                    return false;
+            }
+
+            // software ID -- 41 bytes
+            this.write_padded(this.m_spec.get_string_attribute("Software"), 41);
+
+            // software version - 3 bytes (first 2 bytes: version*100)
+            if (!this.write(u16(OIIO_VERSION)))
+                return false;
+            this.pad(1);
+
+            // key colour (ARGB) -- punt and write 0
+            this.pad(4);
+
+            // pixel aspect ratio -- two shorts, giving a ratio
+            {
+                f32 ratio = this.m_spec.get_float_attribute("PixelAspectRatio", 1.f);
+                f32 EPS   = 1E-5f;
+                if (ratio >= (0.f + EPS)
+                    && ((ratio <= (1.f - EPS)) || (ratio >= (1.f + EPS)))) {
+                    // FIXME: invent a smarter way to convert to a vulgar fraction?
+                    // numerator
+                    this.write(u16(ratio * 10000.f));  // numerator
+                    this.write(u16(10000));            // denominator
+                } else {
+                    // just dump two zeros in there
+                    this.write(u16(0));
+                    this.write(u16(0));
+                }
+            }
+
+            // gamma -- two shorts, giving a ratio
+            const ColorConfig& colorconfig = ColorConfig::default_colorconfig();
+            string_view colorspace = this.m_spec.get_string_attribute("oiio:ColorSpace");
+            if (colorconfig.equivalent(colorspace, "g22_rec709")) {
+                this.m_gamma = 2.2f;
+                this.write(u16(this.m_gamma * 10.0f));
+                this.write(u16(10));
+            } else if (colorconfig.equivalent(colorspace, "g18_rec709")) {
+                this.m_gamma = 1.8f;
+                this.write(u16(this.m_gamma * 10.0f));
+                this.write(u16(10));
+            } else if (Strutil::istarts_with(colorspace, "Gamma")) {
+                // Extract gamma value from color space, if it's there
+                Strutil::parse_word(colorspace);
+                f32 g = Strutil::from_string<f32>(colorspace);
+                if (g >= 0.01f && g <= 10.0f /* sanity check */)
+                    this.m_gamma = g;
+                // FIXME: invent a smarter way to convert to a vulgar fraction?
+                // NOTE: the spec states that only 1 decimal place of precision
+                // is needed, thus the expansion by 10
+                // numerator
+                this.write(u16(std::round(this.m_gamma * 10.0f)));
+                this.write(u16(10));
+            } else {
+                // just dump two zeros in there
+                this.write(u16(0));
+                this.write(u16(0));
+            }
+
+            // offset to colour correction table - 4 bytes
+            // FIXME: support this once it becomes clear how it's actually supposed
+            // to be used... the spec is very unclear about this
+            // for the time being just dump four NULL bytes
+            this.pad(4);
+
+            // offset to thumbnail - 4 bytes
+            if (!this.write(ofs_thumb))
+                return false;
+
+            // offset to scanline table - 4 bytes
+            // not used very widely, don't bother unless someone complains
+            this.pad(4);
+
+            // alpha type - one byte
+            u8 at = (this.m_spec.nchannels % 2 == 0) ? OpenImageIO::v3_1::TGA_pvt::TGA_ALPHA_USEFUL
+                                                     : OpenImageIO::v3_1::TGA_pvt::TGA_ALPHA_NONE;
+            if (!this.write(at))
+                return false;
+
+            // write out the TGA footer
+            if (!this.write(foot.ofs_ext) || !this.write(foot.ofs_dev)
+                || !this.write(&foot.signature, 1, sizeof(foot.signature))) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// Helper function to flush a non-run-length packet
+    ///
+    inline void flush_rawp(u8*& src, i32 size, i32 start)
+    {
+        // early out
+        if (size < 1)
+            return;
+        // write packet header
+        u8 h = (size - 1) & ~0x80;
+        if (!this.write(h))
+            return;
+        // rewind the scanline and flush packet pixels
+        u8 buf[4];
+        i32 n = this.m_spec.nchannels;
+        for (i32 i = 0; i < size; i++) {
+            if (n <= 2) {
+                // 1- and 2-channels can write directly
+                if (!this.write(src + start, n)) {
+                    return;
+                }
+            } else {
+                // 3- and 4-channel must swap red and blue
+                buf[0] = src[(start + i) * n + 2];
+                buf[1] = src[(start + i) * n + 1];
+                buf[2] = src[(start + i) * n + 0];
+                if (n > 3)
+                    buf[3] = src[(start + i) * n + 3];
+                if (!this.write(buf, n)) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Helper function to flush a run-length packet
+    ///
+    inline void flush_rlp(u8* buf, i32 size)
+    {
+        // early out
+        if (size < 1)
+            return;
+        // write packet header
+        u8 h = (size - 1) | 0x80;
+        // write packet pixel
+        if (!this.write(h) || !this.write(buf, this.m_spec.nchannels)) {
+            // do something intelligent?
+            return;
+        }
+    }
+
+    bool write(const void* buf, usize itemsize, usize nitems = 1) { return this.iowrite(buf, itemsize, nitems); }
+
+    /// Helper -- write a 'short' with byte swapping if necessary
+    bool write(u16 s)
+    {
+        if (bigendian())
+            swap_endian(&s);
+        return this.iowrite(&s, sizeof(s));
+    }
+
+    bool write(u32 i)
+    {
+        if (bigendian())
+            swap_endian(&i);
+        return this.iowrite(&i, sizeof(i));
+    }
+
+    bool write(u8 i) { return this.iowrite(&i, sizeof(i)); }
+
+    // Helper -- pad with zeroes
+    bool pad(usize n = 1)
+    {
+        // up to 64 bytes at a time
+        i32 zero[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        while (n > 0) {
+            usize bytes = std::min(n, usize(64));
+            if (!this.iowrite(zero, bytes))
+                return false;
+            n -= bytes;
+        }
+        return true;
+    }
+
+    // Helper -- write string, with padding and/or truncation
+    bool write_padded(string_view s, usize paddedlen)
+    {
+        usize slen = std::min(s.length(), paddedlen - 1);
+        return this.iowrite(s.data(), slen) && this.pad(paddedlen - slen);
+    }
+
+    template<class T>
+    static void deassociateAlpha(T* data, i32 size, i32 channels,
+                                 i32 alpha_channel, f32 gamma);
+};
+
+// Obligatory material to make this a recognizable imageio plugin:
+
+__attribute__((visibility("default"))) ImageOutput*
+targa_output_imageio_create() { return new TGAOutput; }
+
+// OIIO_EXPORT int tga_imageio_version = OIIO_PLUGIN_VERSION;   // it's in tgainput.cpp
+
+__attribute__((visibility("default"))) const char* targa_output_extensions[] = { "tga", "tpic", nullptr };
+
+template<class T>
+void
+TGAOutput::deassociateAlpha(T* data, i32 size, i32 channels, i32 alpha_channel,
+                            f32 gamma)
+{
+    u32 max = std::Limits<T>::max();
+    if (gamma == 1) {
+        for (i32 x = 0; x < size; ++x, data += channels)
+            if (data[alpha_channel])
+                for (i32 c = 0; c < channels; c++)
+                    if (c != alpha_channel) {
+                        u32 f = data[c];
+                        f              = (f * max) / data[alpha_channel];
+                        data[c]        = (T)std::min(max, f);
+                    }
+    } else {
+        for (i32 x = 0; x < size; ++x, data += channels)
+            if (data[alpha_channel]) {
+                // See associateAlpha() for an explanation.
+                f32 alpha_deassociate
+                    = OIIO::fast_pow_pos((f32)max / data[alpha_channel],
+                                         gamma);
+                for (i32 c = 0; c < channels; c++)
+                    if (c != alpha_channel)
+                        data[c] = static_cast<T>(std::min(
+                            max, (u32)(data[c] * alpha_deassociate)));
+            }
+    }
+}
+
+bool
+TGAOutput::write_scanline(i32 y, i32 z, TypeDesc format, const void* data,
+                          stride_t xstride)
+{
+    y -= this.m_spec.y;
+    this.m_spec.auto_stride(xstride, format, this.spec().nchannels);
+    data = this.to_native_scanline(format, data, xstride, this.m_scratch, this.m_dither, y, z);
+    if (this.m_scratch.empty() || data != &this.m_scratch[0]) {
+        this.m_scratch.assign((u8*)data,
+                              (u8*)data + this.m_spec.scanline_bytes());
+        data = &this.m_scratch[0];
+    }
+
+    if (this.m_convert_alpha) {
+        This::deassociateAlpha((u8*)data, this.m_spec.width, this.m_spec.nchannels,
+                               this.m_spec.alpha_channel, this.m_gamma);
+    }
+
+    u8* bdata = (u8*)data;
+
+    if (this.m_want_rle) {
+        // Run Length Encoding
+        // it's only profitable if n * b > 1 + b, where:
+        // n is the number of pixels in a run
+        // b is the pixel size in bytes
+        // FIXME: optimize runs spanning across multiple scanlines?
+        u8 buf[4]  = { 0, 0, 0, 0 };
+        u8 buf2[4] = { 0, 0, 0, 0 };
+        bool rlp              = false;
+        i32 rlcount = 0, rawcount = 0;
+
+        for (i32 x = 0; x < this.m_spec.width; x++) {
+            // save off previous pixel
+            memcpy(buf2, buf, sizeof(buf2));
+            // read the new one
+            switch (this.m_spec.nchannels) {
+            case 3:
+                buf[0] = bdata[(x * 3 + 2)];
+                buf[1] = bdata[(x * 3 + 1)];
+                buf[2] = bdata[(x * 3 + 0)];
+            case 4:
+                buf[0] = bdata[(x * 4 + 2)];
+                buf[1] = bdata[(x * 4 + 1)];
+                buf[2] = bdata[(x * 4 + 0)];
+                buf[3] = bdata[(x * 4 + 3)];
+            }
+
+            //std::cerr << "[tga] x = " << x << "\n";
+
+            if (x == 0) {  // initial encoder state
+                rlp      = false;
+                rlcount  = 0;
+                rawcount = 1;
+                continue;  // nothing to work with yet (need 2 pixels)
+            }
+
+            if (rlp) {  // in the middle of a run-length packet
+                // flush the packet if the run ends or max packet size is hit
+                if (rlcount < 0x80 && buf[0] == buf2[0] && buf[1] == buf2[1]
+                    && buf[2] == buf2[2] && buf[3] == buf2[3])
+                    rlcount++;
+                else {
+                    // run broken or max size hit, flush RL packet and start
+                    // a new raw one
+                    this.flush_rlp(&buf2[0], rlcount);
+                    // count raw pixel
+                    rawcount++;
+                    // reset state
+                    rlcount -= 0x80;
+                    if (rlcount < 0)
+                        rlcount = 0;
+                    rlp = false;
+                }
+            } else {              // in the middle of a raw data packet
+                if (rawcount > 0  // make sure we have material to check
+                    && buf[0] == buf2[0] && buf[1] == buf2[1]
+                    && buf[2] == buf2[2] && buf[3] == buf2[3]) {
+                    // run continues, possibly material for RLE
+                    if (rlcount == 0) {
+                        // join the previous pixel into the run
+                        rawcount--;
+                        rlcount++;
+                    }
+                    rlcount++;
+                } else {
+                    // run broken
+                    // apart from the pixel we've just read, add any remaining
+                    // ones we may have considered for RLE
+                    rawcount += 1 + rlcount;
+                    rlcount = 0;
+                    // flush the packet if max packet size is hit
+                    if (rawcount >= 0x80) {
+                        // subtract 128 instead of setting to 0 because there
+                        // is a chance that rawcount is now > 128; if so, we'll
+                        // catch the remainder in the next iteration
+                        rawcount -= 0x80;
+                        this.flush_rawp(bdata, 0x80, x - 0x80 + 1);
+                    }
+                }
+                // check the encoding profitability condition
+                //if (rlcount * m_spec.nchannels > 1 + m_spec.nchannels) {
+                // NOTE: the condition below is valid, nchannels can be 1
+                if (rlcount > 1 + 1 / this.m_spec.nchannels) {
+                    // flush a packet of what we had so far
+                    this.flush_rawp(bdata, rawcount, x - rawcount - rlcount + 1);
+                    // reset state
+                    rawcount = 0;
+                    // mark this as a run-length packet
+                    rlp = true;
+                }
+            }
+        }
+        // flush anything that may be left
+        if (rlp)
+            this.flush_rlp(&buf2[0], rlcount);
+        else {
+            rawcount += rlcount;
+            this.flush_rawp(bdata, rawcount, this.m_spec.width - rawcount);
+        }
+    } else {
+        // raw, non-compressed data
+        // seek to the correct scanline
+        i32 n     = this.m_spec.nchannels;
+        i64 w = this.m_spec.width;
+        this.ioseek(18 + this.m_idlen + i64(this.m_spec.height - y - 1) * w * n);
+        if (n <= 2) {
+            // 1- and 2-channels can write directly
+            if (!this.write(bdata, n, w)) {
+                return false;
+            }
+        } else {
+            // 3- and 4-channels must swap R and B
+            std::Vector<u8> buf;
+            buf.assign(bdata, bdata + n * w);
+            for (i32 x = 0; x < this.m_spec.width; x++)
+                std::swap(buf[x * n], buf[x * n + 2]);
+
+            if (!this.write(&buf[0], n, w)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+} }

@@ -1,0 +1,180 @@
+/*******************************************************************************
+* Copyright 2015-2016 Juan Francisco Crespo Galán
+*
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+*
+*   http://www.apache.org/licenses/LICENSE-2.0
+*
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+******************************************************************************/
+
+namespace aud {
+ConvolverReader::ConvolverReader(std::SharedPtr<IReader> reader, std::SharedPtr<ImpulseResponse> ir, std::SharedPtr<ThreadPool> threadPool, std::SharedPtr<FFTPlan> plan) :
+	m_position(0), m_reader(reader), m_ir(ir), m_N(plan->getSize()), m_eosReader(false), m_eosTail(false), m_inChannels(reader->getSpecs().channels), m_irChannels(ir->getSpecs().channels), m_threadPool(threadPool)
+{
+	this.m_nChannelThreads = std::min((i32)threadPool->getNumOfThreads(), this.m_inChannels);
+	this.m_futures.resize(this.m_nChannelThreads);
+
+	i32 irLength = this.m_ir->getLength();
+	if(this.m_irChannels != 1 && this.m_irChannels != this.m_inChannels)
+		{ throw StateException("The impulse response and the sound must either have the same amount of channels or the impulse response must be mono", "ConvolverReader.cpp", 34); };
+	if(this.m_reader->getSpecs().rate != this.m_ir->getSpecs().rate)
+		{ throw StateException("The sound and the impulse response. must have the same rate", "ConvolverReader.cpp", 36); };
+
+	this.m_M = this.m_L = this.m_N / 2;
+
+	if(this.m_irChannels > 1)
+		for(i32 i = 0; i < this.m_inChannels; i++)
+			this.m_convolvers.push_back(std::UniquePtr<Convolver>(new Convolver(ir->getChannel(i), irLength, this.m_threadPool, plan)));
+	else
+		for(i32 i = 0; i < this.m_inChannels; i++)
+			this.m_convolvers.push_back(std::UniquePtr<Convolver>(new Convolver(ir->getChannel(0), irLength, this.m_threadPool, plan)));
+
+	for(i32 i = 0; i < this.m_inChannels; i++)
+		this.m_vecInOut.push_back((sample_t*)std::malloc(this.m_L*sizeof(sample_t)));
+	this.m_outBuffer = (sample_t*)std::malloc(this.m_L*this.m_inChannels*sizeof(sample_t));
+	this.m_outBufLen = this.m_eOutBufLen = this.m_outBufferPos = this.m_L*this.m_inChannels;
+}
+
+ConvolverReader::~ConvolverReader()
+{
+	std::free(this.m_outBuffer);
+	for(i32 i = 0; i < this.m_inChannels; i++)
+		std::free(this.m_vecInOut[i]);
+}
+
+bool ConvolverReader::isSeekable() const { return this.m_reader->isSeekable(); }
+
+void ConvolverReader::seek(i32 position)
+{
+	this.m_position = position;
+	this.m_reader->seek(position);
+	for(i32 i = 0; i < this.m_inChannels; i++)
+		this.m_convolvers[i]->reset();
+	this.m_eosTail = false;
+	this.m_eosReader = false;
+	this.m_outBufferPos = this.m_eOutBufLen = this.m_outBufLen;
+}
+
+i32 ConvolverReader::getLength() const { return this.m_reader->getLength(); }
+i32 ConvolverReader::getPosition() const { return this.m_position; }
+Specs ConvolverReader::getSpecs() const { return this.m_reader->getSpecs(); }
+
+void ConvolverReader::read(i32& length, bool& eos, sample_t* buffer)
+{
+	if(length <= 0)
+	{
+		length = 0;
+		eos = (this.m_eosTail && this.m_outBufferPos >= this.m_eOutBufLen);
+		return;
+	}
+	eos = false;
+	i32 writePos = 0;
+	do
+	{
+		i32 bufRest = this.m_eOutBufLen - this.m_outBufferPos;
+		i32 writeLength = std::min((length*this.m_inChannels) - writePos, this.m_eOutBufLen + bufRest);
+		if(bufRest < writeLength || (this.m_eOutBufLen == 0 && this.m_eosTail))
+		{
+			if(bufRest > 0)
+				std::memcpy(buffer + writePos, this.m_outBuffer + this.m_outBufferPos, bufRest*sizeof(sample_t));
+			if(!this.m_eosTail)
+			{
+				this.loadBuffer();
+				i32 len = std::min(std::abs(writeLength - bufRest), this.m_eOutBufLen);
+				std::memcpy(buffer + writePos + bufRest, this.m_outBuffer, len*sizeof(sample_t));
+				this.m_outBufferPos = len;
+				writeLength = std::min((length*this.m_inChannels) - writePos, this.m_eOutBufLen + bufRest);					
+			}
+			else
+			{
+				this.m_outBufferPos += bufRest;
+				length = (writePos + bufRest) / this.m_inChannels;
+				eos = true;
+				return;
+			}
+		}
+		else
+		{
+			std::memcpy(buffer + writePos, this.m_outBuffer + this.m_outBufferPos, writeLength*sizeof(sample_t));
+			this.m_outBufferPos += writeLength;
+		}
+		writePos += writeLength;
+	} while(writePos < length*this.m_inChannels);
+	this.m_position += length;
+}
+
+void ConvolverReader::loadBuffer()
+{
+	this.m_lastLengthIn = this.m_L;
+	this.m_reader->read(this.m_lastLengthIn, this.m_eosReader, this.m_outBuffer);
+	if(!this.m_eosReader || this.m_lastLengthIn>0)
+	{
+		this.divideByChannel(this.m_outBuffer, this.m_lastLengthIn*this.m_inChannels);
+		i32 len = this.m_lastLengthIn;
+
+		for(i32 i = 0; i < this.m_futures.size(); i++)
+			this.m_futures[i] = this.m_threadPool->enqueue(&ConvolverReader::threadFunction, &this, i, true);
+		for(auto &fut : this.m_futures)
+			len = fut.get();
+
+		this.joinByChannel(0, len);
+		this.m_eOutBufLen = len*this.m_inChannels;
+	}
+	else if(!this.m_eosTail)
+	{
+		i32 len = this.m_lastLengthIn = this.m_L;
+		for(i32 i = 0; i < this.m_futures.size(); i++)
+			this.m_futures[i] = this.m_threadPool->enqueue(&ConvolverReader::threadFunction, &this, i, false);
+		for(auto &fut : this.m_futures)
+			len = fut.get();
+
+		this.joinByChannel(0, len);
+		this.m_eOutBufLen = len*this.m_inChannels;
+	}
+}
+
+void ConvolverReader::divideByChannel(const sample_t* buffer, i32 len)
+{
+	i32 k = 0;
+	for(i32 i = 0; i < len; i += this.m_inChannels)
+	{	
+		for(i32 j = 0; j < this.m_inChannels; j++)
+			this.m_vecInOut[j][k] = buffer[i + j];
+		k++;
+	}
+}
+
+void ConvolverReader::joinByChannel(i32 start, i32 len)
+{
+	i32 k = 0;
+	for(i32 i = 0; i < len*this.m_inChannels; i += this.m_inChannels)
+	{
+		for(i32 j = 0; j < this.m_vecInOut.size(); j++)
+			this.m_outBuffer[i + j + start] = this.m_vecInOut[j][k];
+		k++;
+	}
+}
+
+i32 ConvolverReader::threadFunction(i32 id, bool input)
+{
+	i32 share = std::ceil((f32)this.m_inChannels / (f32)this.m_nChannelThreads);
+	i32 start = id*share;
+	i32 end = std::min(start + share, this.m_inChannels);
+
+	i32 l=this.m_lastLengthIn;
+	for(i32 i = start; i < end; i++)
+		if(input)
+			this.m_convolvers[i]->getNext(this.m_vecInOut[i], this.m_vecInOut[i], l, this.m_eosTail);
+		else
+			this.m_convolvers[i]->getNext(nullptr, this.m_vecInOut[i], l, this.m_eosTail);
+
+	return l;
+}
+}

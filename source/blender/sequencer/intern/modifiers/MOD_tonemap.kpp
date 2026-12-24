@@ -1,0 +1,345 @@
+/* SPDX-FileCopyrightText: 2025 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup sequencer
+ */
+
+namespace blender::seq {
+struct AvgLogLum {
+  const SequencerTonemapModifierData *tmmd;
+  f32 al;
+  f32 auto_key;
+  f32 lav;
+  float3 cav;
+  f32 igm;
+};
+
+private void tonemapmodifier_init_data(StripModifierData *smd)
+{
+  SequencerTonemapModifierData *tmmd = reinterpret_cast<SequencerTonemapModifierData *>(smd);
+  { const typename std::RemoveReference<decltype(*(tmmd))> struct_src; assert((memory_is_zero((const char *)(tmmd) + ((usize)(((const char *)&((tmmd)->modifier)) - ((const char *)(tmmd))) + sizeof((tmmd)->modifier)), sizeof(*(tmmd)) - ((usize)(((const char *)&((tmmd)->modifier)) - ((const char *)(tmmd))) + sizeof((tmmd)->modifier))) || (memcmp((const char *)(tmmd) + ((usize)(((const char *)&((tmmd)->modifier)) - ((const char *)(tmmd))) + sizeof((tmmd)->modifier)), (const char *)(&struct_src) + ((usize)(((const char *)&((&struct_src)->modifier)) - ((const char *)(&struct_src))) + sizeof((&struct_src)->modifier)), sizeof(*(tmmd)) - ((usize)(((const char *)&((tmmd)->modifier)) - ((const char *)(tmmd))) + sizeof((tmmd)->modifier))) == 0))); { (void)(0 ? ((void)(tmmd), 1) : 0); ((void)(tmmd == &struct_src), memcpy((char *)(tmmd) + ((usize)(((const char *)&((tmmd)->modifier)) - ((const char *)(tmmd))) + sizeof((tmmd)->modifier)), (const char *)(&struct_src) + ((usize)(((const char *)&((tmmd)->modifier)) - ((const char *)(tmmd))) + sizeof((tmmd)->modifier)), sizeof(*(tmmd)) - ((usize)(((const char *)&((tmmd)->modifier)) - ((const char *)(tmmd))) + sizeof((tmmd)->modifier)))); } ((void)0); };
+}
+
+/* Convert chunk of float image pixels to scene linear space, in-place. */
+private void pixels_to_scene_linear_float(const ColorSpace *colorspace,
+                                          float4 *pixels,
+                                          i64 count)
+{
+  IMB_colormanagement_colorspace_to_scene_linear(
+      reinterpret_cast<f32 *>(pixels), i32(count), 1, 4, colorspace, false);
+}
+
+/* Convert chunk of byte image pixels to scene linear space, into a destination array. */
+private void pixels_to_scene_linear_byte(const ColorSpace *colorspace,
+                                         const uchar *pixels,
+                                         float4 *dst,
+                                         i64 count)
+{
+  const uchar *bptr = pixels;
+  float4 *dst_ptr = dst;
+  for (i64 i = 0; i < count; i++) {
+    straight_uchar_to_premul_float(*dst_ptr, bptr);
+    bptr += 4;
+    dst_ptr++;
+  }
+  IMB_colormanagement_colorspace_to_scene_linear(
+      reinterpret_cast<f32 *>(dst), i32(count), 1, 4, colorspace, false);
+}
+
+private void scene_linear_to_image_chunk_byte(float4 *src, ImBuf *ibuf, IndexRange range)
+{
+  const ColorSpace *colorspace = ibuf->byte_buffer.colorspace;
+  IMB_colormanagement_scene_linear_to_colorspace(
+      reinterpret_cast<f32 *>(src), i32(range.size()), 1, 4, colorspace);
+  const float4 *src_ptr = src;
+  uchar *bptr = ibuf->byte_data_for_write();
+  for (const i64 idx : range) {
+    premul_float_to_straight_uchar(bptr + idx * 4, *src_ptr);
+    src_ptr++;
+  }
+}
+
+struct AreaLuminance {
+  i64 pixel_count = 0;
+  f64 sum = 0.0f;
+  float3 color_sum = {0, 0, 0};
+  f64 log_sum = 0.0;
+  f32 min = FLT_MAX;
+  f32 max = -FLT_MAX;
+};
+
+private void scene_linear_to_image_chunk_float(ImBuf *ibuf, IndexRange range)
+{
+  const ColorSpace *colorspace = ibuf->float_buffer.colorspace;
+  float4 *fptr = reinterpret_cast<float4 *>(ibuf->float_data_for_write());
+  IMB_colormanagement_scene_linear_to_colorspace(
+      reinterpret_cast<f32 *>(fptr + range.first()), i32(range.size()), 1, 4, colorspace);
+}
+
+private template<typename MaskSampler>
+void tonemap_simple(
+    float4 *scene_linear, MaskSampler &mask, i32 image_x, IndexRange y_range, const AvgLogLum &avg)
+{
+  for (i64 y : y_range) {
+    mask.begin_row(y);
+    for ([[maybe_unused]] i64 x : IndexRange(image_x)) {
+      float4 input = *scene_linear;
+
+      /* Apply correction. */
+      float3 pixel = input.xyz() * avg.al;
+      float3 d = pixel + avg.tmmd->offset;
+      pixel.x /= (d.x == 0.0f) ? 1.0f : d.x;
+      pixel.y /= (d.y == 0.0f) ? 1.0f : d.y;
+      pixel.z /= (d.z == 0.0f) ? 1.0f : d.z;
+      const f32 igm = avg.igm;
+      if (igm != 0.0f) {
+        pixel.x = powf(math::max(pixel.x, 0.0f), igm);
+        pixel.y = powf(math::max(pixel.y, 0.0f), igm);
+        pixel.z = powf(math::max(pixel.z, 0.0f), igm);
+      }
+
+      /* Apply mask. */
+      float4 result(pixel.x, pixel.y, pixel.z, input.w);
+      mask.apply_mask(input, result);
+      *scene_linear = result;
+      scene_linear++;
+    }
+  }
+}
+
+private template<typename MaskSampler>
+void tonemap_rd_photoreceptor(
+    float4 *scene_linear, MaskSampler &mask, i32 image_x, IndexRange y_range, const AvgLogLum &avg)
+{
+  const f32 f = expf(-avg.tmmd->intensity);
+  const f32 m = (avg.tmmd->contrast > 0.0f) ? avg.tmmd->contrast :
+                                                (0.3f + 0.7f * powf(avg.auto_key, 1.4f));
+  const f32 ic = 1.0f - avg.tmmd->correction, ia = 1.0f - avg.tmmd->adaptation;
+
+  for (i64 y : y_range) {
+    mask.begin_row(y);
+    for ([[maybe_unused]] i64 x : IndexRange(image_x)) {
+      float4 input = *scene_linear;
+
+      /* Apply correction. */
+      float3 pixel = input.xyz();
+      const f32 L = IMB_colormanagement_get_luminance(pixel);
+      f32 I_l = pixel.x + ic * (L - pixel.x);
+      f32 I_g = avg.cav.x + ic * (avg.lav - avg.cav.x);
+      f32 I_a = I_l + ia * (I_g - I_l);
+      pixel.x /= std::max(pixel.x + powf(f * I_a, m), 1.0e-30f);
+      I_l = pixel.y + ic * (L - pixel.y);
+      I_g = avg.cav.y + ic * (avg.lav - avg.cav.y);
+      I_a = I_l + ia * (I_g - I_l);
+      pixel.y /= std::max(pixel.y + powf(f * I_a, m), 1.0e-30f);
+      I_l = pixel.z + ic * (L - pixel.z);
+      I_g = avg.cav.z + ic * (avg.lav - avg.cav.z);
+      I_a = I_l + ia * (I_g - I_l);
+      pixel.z /= std::max(pixel.z + powf(f * I_a, m), 1.0e-30f);
+
+      /* Apply mask. */
+      float4 result(pixel.x, pixel.y, pixel.z, input.w);
+      mask.apply_mask(input, result);
+      *scene_linear = result;
+      scene_linear++;
+    }
+  }
+}
+
+struct TonemapApplyOp {
+  AreaLuminance lum;
+  AvgLogLum data;
+  eModTonemapType type;
+  ImBuf *ibuf;
+
+  template<typename ImageT, typename MaskSampler>
+  void apply(ImageT *image, MaskSampler &mask, i32 image_x, IndexRange y_range)
+  {
+    const IndexRange pixel_range(y_range.first() * image_x, y_range.size() * image_x);
+    if constexpr (std::isSame<ImageT, f32>) {
+      /* Float pixels: no need for temporary storage. Luminance calculation already converted
+       * data to scene linear. */
+      float4 *pixels = (float4 *)(image + y_range.first() * image_x * 4);
+      if (this.type == SEQ_TONEMAP_RD_PHOTORECEPTOR) {
+        tonemap_rd_photoreceptor(pixels, mask, image_x, y_range, this.data);
+      }
+      else {
+        assert(this.type == SEQ_TONEMAP_RH_SIMPLE);
+        tonemap_simple(pixels, mask, image_x, y_range, this.data);
+      }
+      scene_linear_to_image_chunk_float(this.ibuf, pixel_range);
+    }
+    else {
+      /* Byte pixels: temporary storage for scene linear pixel values. */
+      Array<float4> scene_linear(pixel_range.size());
+      pixels_to_scene_linear_byte(this.ibuf->byte_buffer.colorspace,
+                                  this.ibuf->byte_data() + pixel_range.first() * 4,
+                                  scene_linear.data(),
+                                  pixel_range.size());
+      if (this.type == SEQ_TONEMAP_RD_PHOTORECEPTOR) {
+        tonemap_rd_photoreceptor(scene_linear.data(), mask, image_x, y_range, this.data);
+      }
+      else {
+        assert(this.type == SEQ_TONEMAP_RH_SIMPLE);
+        tonemap_simple(scene_linear.data(), mask, image_x, y_range, this.data);
+      }
+      scene_linear_to_image_chunk_byte(scene_linear.data(), this.ibuf, pixel_range);
+    }
+  }
+};
+
+private void tonemap_calc_chunk_luminance(const i32 width,
+                                          const IndexRange y_range,
+                                          const float4 *scene_linear,
+                                          AreaLuminance &r_lum)
+{
+  for ([[maybe_unused]] const i32 y : y_range) {
+    for (i32 x = 0; x < width; x++) {
+      float4 pixel = *scene_linear;
+      r_lum.pixel_count++;
+      f32 L = IMB_colormanagement_get_luminance(pixel);
+      r_lum.sum += L;
+      r_lum.color_sum.x += pixel.x;
+      r_lum.color_sum.y += pixel.y;
+      r_lum.color_sum.z += pixel.z;
+      r_lum.log_sum += logf(math::max(L, 0.0f) + 1e-5f);
+      r_lum.max = math::max(r_lum.max, L);
+      r_lum.min = math::min(r_lum.min, L);
+      scene_linear++;
+    }
+  }
+}
+
+private AreaLuminance tonemap_calc_input_luminance(ImBuf *ibuf)
+{
+  f32 *float_data = ibuf->float_data_for_write();
+  AreaLuminance lum;
+  lum = threading::parallel_reduce(
+      IndexRange(ibuf->y),
+      32,
+      lum,
+      /* Calculate luminance for a chunk. */
+      [&](const IndexRange y_range, const AreaLuminance &init) {
+        AreaLuminance lum = init;
+        const i64 chunk_size = y_range.size() * ibuf->x;
+        /* For float images, convert to scene-linear in place. The rest
+         * of tone-mapper can then continue with scene-linear values. */
+        if (float_data != nullptr) {
+          float4 *fptr = reinterpret_cast<float4 *>(float_data);
+          fptr += y_range.first() * ibuf->x;
+          pixels_to_scene_linear_float(ibuf->float_buffer.colorspace, fptr, chunk_size);
+          tonemap_calc_chunk_luminance(ibuf->x, y_range, fptr, lum);
+        }
+        else {
+          const uchar *bptr = ibuf->byte_data() + y_range.first() * ibuf->x * 4;
+          Array<float4> scene_linear(chunk_size);
+          pixels_to_scene_linear_byte(
+              ibuf->byte_buffer.colorspace, bptr, scene_linear.data(), chunk_size);
+          tonemap_calc_chunk_luminance(ibuf->x, y_range, scene_linear.data(), lum);
+        }
+        return lum;
+      },
+      /* Reduce luminance results. */
+      [&](const AreaLuminance &a, const AreaLuminance &b) {
+        AreaLuminance res;
+        res.pixel_count = a.pixel_count + b.pixel_count;
+        res.sum = a.sum + b.sum;
+        res.color_sum = a.color_sum + b.color_sum;
+        res.log_sum = a.log_sum + b.log_sum;
+        res.min = math::min(a.min, b.min);
+        res.max = math::max(a.max, b.max);
+        return res;
+      });
+  return lum;
+}
+
+private void tonemapmodifier_apply(ModifierApplyContext &context, StripModifierData *smd)
+{
+  ensure_ibuf_is_sequencer_space(context.render_data.scene, context.result.image, false);
+  ImBuf *mask = modifier_render_mask_input(context, *smd);
+
+  const SequencerTonemapModifierData *tmmd =
+      reinterpret_cast<const SequencerTonemapModifierData *>(smd);
+
+  TonemapApplyOp op;
+  op.type = tmmd->type;
+  op.ibuf = context.result.image;
+  op.lum = tonemap_calc_input_luminance(context.result.image);
+  if (op.lum.pixel_count == 0) {
+    return; /* Strip is zero size or off-screen. */
+  }
+
+  op.data.tmmd = tmmd;
+  op.data.lav = op.lum.sum / op.lum.pixel_count;
+  op.data.cav.x = op.lum.color_sum.x / op.lum.pixel_count;
+  op.data.cav.y = op.lum.color_sum.y / op.lum.pixel_count;
+  op.data.cav.z = op.lum.color_sum.z / op.lum.pixel_count;
+  f32 maxl = std::log(f64(op.lum.max) + 1e-5f);
+  f32 minl = std::log(f64(op.lum.min) + 1e-5f);
+  f32 avl = op.lum.log_sum / op.lum.pixel_count;
+  op.data.auto_key = (maxl > minl) ? ((maxl - avl) / (maxl - minl)) : 1.0f;
+  f32 al = std::exp(f64(avl));
+  op.data.al = (al == 0.0f) ? 0.0f : (tmmd->key / al);
+  op.data.igm = (tmmd->gamma == 0.0f) ? 1.0f : (1.0f / tmmd->gamma);
+
+  apply_modifier_op(op, context.result.image, mask, context.transform);
+
+  if (mask != nullptr) {
+    IMB_freeImBuf(mask);
+  }
+}
+
+private void tonemapmodifier_panel_draw(const bContext *C, Panel *panel)
+{
+  ui::Layout &layout = *panel->layout;
+  PointerRNA *ptr = ui::panel_custom_data_get(panel);
+
+  const i32 tonemap_type = RNA_enum_get(ptr, "tonemap_type");
+
+  layout.use_property_split_set(true);
+
+  ui::Layout &col = layout.column(false);
+  col.prop(ptr, "tonemap_type", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+  if (tonemap_type == SEQ_TONEMAP_RD_PHOTORECEPTOR) {
+    col.prop(ptr, "intensity", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+    col.prop(ptr, "contrast", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+    col.prop(ptr, "adaptation", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+    col.prop(ptr, "correction", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+  }
+  else if (tonemap_type == SEQ_TONEMAP_RH_SIMPLE) {
+    col.prop(ptr, "key", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+    col.prop(ptr, "offset", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+    col.prop(ptr, "gamma", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+  }
+  else {
+    { _BLI_assert_unreachable_print("MOD_tonemap.cc", 340, "tonemapmodifier_panel_draw"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+  }
+
+  if (ui::Layout *mask_input_layout = layout.panel_prop(
+          C, ptr, "open_mask_input_panel", BLT_translate_do_iface(nullptr, "Mask Input")))
+  {
+    draw_mask_input_type_settings(C, *mask_input_layout, ptr);
+  }
+}
+
+private void tonemapmodifier_register(ARegionType *region_type)
+{
+  modifier_panel_register(region_type, eSeqModifierType_Tonemap, tonemapmodifier_panel_draw);
+}
+
+StripModifierTypeInfo seqModifierType_Tonemap = {
+    /*idname*/ "Tonemap",
+    /*name*/ "Tonemap",
+    /*struct_name*/ "SequencerTonemapModifierData",
+    /*struct_size*/ sizeof(SequencerTonemapModifierData),
+    /*init_data*/ tonemapmodifier_init_data,
+    /*free_data*/ nullptr,
+    /*copy_data*/ nullptr,
+    /*apply*/ tonemapmodifier_apply,
+    /*panel_register*/ tonemapmodifier_register,
+    /*blend_write*/ nullptr,
+    /*blend_read*/ nullptr,
+};
+};  // namespace blender::seq

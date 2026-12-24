@@ -1,0 +1,854 @@
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * The light module manages light data buffers and light culling system.
+ *
+ * The culling follows the principles of Tiled Culling + Z binning from:
+ * "Improved Culling for Tiled and Clustered Rendering"
+ * by Michal Drobot
+ * http://advances.realtimerendering.com/s2017/2017_Sig_Improved_Culling_final.pdf
+ *
+ * The culling is separated in 4 compute phases:
+ * - View Culling (select pass): Create a z distance and a index buffer of visible lights.
+ * - Light sorting: Outputs visible lights sorted by Z distance.
+ * - Z binning: Compute the Z bins min/max light indices.
+ * - Tile intersection: Fine grained 2D culling of each lights outputting a bitmap per tile.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::eevee {
+/* -------------------------------------------------------------------- */
+/** \name Light Object
+ * \{ */
+
+using LightCullingDataBuf = draw::StorageBuffer<LightCullingData>;
+using LightCullingKeyBuf = draw::StorageArrayBuffer<uint, LIGHT_CHUNK, true>;
+using LightCullingTileBuf = draw::StorageArrayBuffer<uint, LIGHT_CHUNK, true>;
+using LightCullingZbinBuf = draw::StorageArrayBuffer<uint, CULLING_ZBIN_COUNT, true>;
+using LightCullingZdistBuf = draw::StorageArrayBuffer<f32, LIGHT_CHUNK, true>;
+using LightDataBuf = draw::StorageArrayBuffer<LightData, LIGHT_CHUNK>;
+
+class Light : public LightData, public NonCopyable {
+ public:
+  bool initialized = false;
+  bool used = false;
+
+  /** Pointers to source Shadow. Type depends on `LightData::type`. */
+  ShadowDirectional *directional = nullptr;
+  ShadowPunctual *punctual = nullptr;
+
+  /** Used by shadow sync. */
+  uint2 shadow_set_membership = uint2(0);
+
+  Light()
+  {
+    /* Avoid valgrind warning. */
+    this.type = LIGHT_SUN;
+  }
+
+  /* Only used for debugging. */
+  if constexpr (config::debug)
+  {
+    Light(Light &&other)
+    {
+      *static_cast<LightData *>(&this) = other;
+      this.initialized = other.initialized;
+      this.used = other.used;
+      this.directional = other.directional;
+      this.punctual = other.punctual;
+      this.shadow_set_membership = other.shadow_set_membership;
+      other.directional = nullptr;
+      other.punctual = nullptr;
+    }
+
+    ~Light()
+    {
+      assert(this.directional == nullptr);
+      assert(this.punctual == nullptr);
+    }
+  }
+
+  void sync(ShadowModule &shadows,
+            float4x4 object_to_world,
+            char visibility_flag,
+            const blender::Light *la,
+            u64 light_set_membership,
+            u64 shadow_set_membership,
+            f32 threshold)
+  {
+    using namespace blender::math;
+
+    eLightType new_type = to_light_type(la->type, la->area_shape, la->mode & LA_USE_SOFT_FALLOFF);
+    if (assign_if_different(this.type, new_type)) {
+      this.shadow_discard_safe(shadows);
+    }
+
+    this.color = BKE_light_color(*la);
+    f32 base_power = BKE_light_power(*la);
+    if (la->mode & LA_UNNORMALIZED) {
+      base_power *= BKE_light_area(*la, object_to_world);
+    }
+
+    float3 scale;
+    object_to_world.view<3, 3>() = normalize_and_get_size(object_to_world.view<3, 3>(), scale);
+
+    /* Make sure we have consistent handedness (in case of negatively scaled Z axis). */
+    float3 back = cross(float3(object_to_world.x_axis()), float3(object_to_world.y_axis()));
+    if (dot(back, float3(object_to_world.z_axis())) < 0.0f) {
+      negate_v3(object_to_world.y_axis());
+    }
+
+    this.object_to_world = object_to_world;
+
+    this.shape_parameters_set(
+        la, scale, object_to_world.z_axis(), threshold, shadows.get_data().use_jitter);
+
+    const bool diffuse_visibility = (visibility_flag & OB_HIDE_DIFFUSE) == 0;
+    const bool glossy_visibility = (visibility_flag & OB_HIDE_GLOSSY) == 0;
+    const bool transmission_visibility = (visibility_flag & OB_HIDE_TRANSMISSION) == 0;
+    const bool volume_visibility = (visibility_flag & OB_HIDE_VOLUME_SCATTER) == 0;
+
+    this.shape_power = base_power * this.shape_radiance_get();
+    this.point_power = base_power * this.point_radiance_get();
+    this.power_factor[LIGHT_DIFFUSE] = la->diff_fac * diffuse_visibility;
+    this.power_factor[LIGHT_SPECULAR] = la->spec_fac * glossy_visibility;
+    this.power_factor[LIGHT_TRANSMISSION] = la->transmission_fac * transmission_visibility;
+    this.power_factor[LIGHT_VOLUME] = la->volume_fac * volume_visibility;
+
+    this.lod_bias = shadows.global_lod_bias();
+    this.lod_min = this.shadow_lod_min_get(la);
+    this.filter_radius = la->shadow_filter_radius;
+    this.flags = LightFlag(0u);
+    if (la->mode & LA_SHADOW_JITTER) {
+      this.flags = LightFlag(this.flags | LIGHT_USE_SHADOW_JITTER);
+    }
+    if (visibility_flag & OB_HIDE_CAMERA) {
+      this.flags = LightFlag(this.flags | LIGHT_CAMERA_HIDDEN);
+    }
+
+    if (la->mode & LA_SHADOW) {
+      this.shadow_ensure(shadows);
+    }
+    else {
+      this.shadow_discard_safe(shadows);
+    }
+
+    this.light_set_membership = uint64_to_uint2(light_set_membership);
+    this.shadow_set_membership = uint64_to_uint2(shadow_set_membership);
+    this.initialized = true;
+  }
+
+  void shadow_ensure(ShadowModule &shadows)
+  {
+    if (is_sun_light(this.type) && this.directional == nullptr) {
+      this.directional = &shadows.directional_pool.construct(shadows);
+    }
+    else if (this.punctual == nullptr) {
+      this.punctual = &shadows.punctual_pool.construct(shadows);
+    }
+  }
+
+  void shadow_discard_safe(ShadowModule &shadows)
+  {
+    if (this.directional != nullptr) {
+      shadows.directional_pool.destruct(*this.directional);
+      this.directional = nullptr;
+    }
+    if (this.punctual != nullptr) {
+      shadows.punctual_pool.destruct(*this.punctual);
+      this.punctual = nullptr;
+    }
+  }
+
+  void debug_draw()
+  {
+    drw_debug_sphere(this.object_to_world.location(),
+                     this.local.local.influence_radius_max,
+                     float4(0.8f, 0.3f, 0.0f, 1.0f));
+  }
+
+ private:
+  f32 shadow_lod_min_get(const blender::Light *la)
+  {
+    /* Property is in mm. Convert to unit. */
+    f32 max_res_unit = la->shadow_maximum_resolution;
+    if (is_sun_light(this.type)) {
+      return log2f(max_res_unit * SHADOW_MAP_MAX_RES) - 1.0f;
+    }
+    /* Store absolute mode as negative. */
+    return (la->mode & LA_SHAD_RES_ABSOLUTE) ? -max_res_unit : max_res_unit;
+  }
+
+  f32 shadow_shape_size_get(const blender::Light *la);
+
+  f32 attenuation_radius_get(const blender::Light *la, f32 light_threshold, f32 light_power)
+  {
+    if (la->mode & LA_CUSTOM_ATTENUATION) {
+      return la->att_dist;
+    }
+    /* Compute the distance (using the inverse square law)
+     * at which the light power reaches the light_threshold. */
+    /* TODO take area light scale into account. */
+    return sqrtf(light_power / light_threshold);
+  }
+
+  void shape_parameters_set(const blender::Light *la,
+                            const float3 &scale,
+                            const float3 &z_axis,
+                            f32 threshold,
+                            bool use_jitter)
+  {
+    using namespace blender::math;
+
+    /* Compute influence radius first. Can be amended by shape later. */
+    if (is_local_light(this.type)) {
+      LightLocalData &l_local = this.local;
+      const f32 max_power = reduce_max(BKE_light_color(*la)) *
+                              fabsf(BKE_light_power(*la) / 100.0f);
+      const f32 surface_max_power = max(max(la->diff_fac, la->spec_fac), la->transmission_fac) *
+                                      max_power;
+      const f32 volume_max_power = la->volume_fac * max_power;
+
+      f32 influence_radius_surface = this.attenuation_radius_get(la, threshold, surface_max_power);
+      f32 influence_radius_volume = this.attenuation_radius_get(la, threshold, volume_max_power);
+
+      l_local.local.influence_radius_max = max(influence_radius_surface, influence_radius_volume);
+      l_local.local.influence_radius_invsqr_surface = safe_rcp(square(influence_radius_surface));
+      l_local.local.influence_radius_invsqr_volume = safe_rcp(square(influence_radius_volume));
+      /* TODO(fclem): This is just duplicating a member for local lights. */
+      this.clip_far = float_as_int(l_local.local.influence_radius_max);
+      this.clip_near = float_as_int(l_local.local.influence_radius_max / 4000.0f);
+    }
+
+    f32 trace_scaling_fac = (use_jitter && (la->mode & LA_SHADOW_JITTER)) ?
+                                  la->shadow_jitter_overblur / 100.0f :
+                                  1.0f;
+
+    if (is_sun_light(this.type)) {
+      LightSunData &l_sun = this.sun;
+      f32 sun_half_angle = min_ff(la->sun_angle, ((179.9f) * (f32)(3.14159265358979323846 / 180.0))) / 2.0f;
+      /* Use non-clamped radius for soft shadows. Avoid having a minimum blur. */
+      l_sun.shadow_angle = sun_half_angle * trace_scaling_fac;
+      /* Clamp to a minimum to distinguish between point lights and area light shadow. */
+      l_sun.shadow_angle = (sun_half_angle > 0.0f) ? max_ff(1e-8f, l_sun.shadow_angle) : 0.0f;
+      /* Precompute this cosine on CPU to avoid differences in shadow tracing between platforms. */
+      l_sun.shadow_angle_cos = cosf(l_sun.shadow_angle);
+      /* Clamp to minimum value before float imprecision artifacts appear. */
+      l_sun.shape_radius = clamp(tanf(sun_half_angle), 0.001f, 20.0f);
+      /* Stable shading direction. */
+      l_sun.direction = z_axis;
+    }
+    else if (is_area_light(this.type)) {
+      LightAreaData &l_area = this.area;
+      const bool is_irregular = (((la->area_shape) == (LA_AREA_RECT)) || ((la->area_shape) == (LA_AREA_ELLIPSE)));
+      l_area.size = float2(la->area_size, is_irregular ? la->area_sizey : la->area_size);
+      /* Scale and clamp to minimum value before float imprecision artifacts appear. */
+      l_area.size *= scale.xy() / 2.0f;
+      l_area.shadow_scale = trace_scaling_fac;
+      l_area.local.shadow_radius = length(l_area.size) * trace_scaling_fac;
+      /* Set to default position. */
+      l_area.local.shadow_position = float3(0.0f);
+      /* Do not render lights that have no area. */
+      if (l_area.size.x * l_area.size.y < 0.00001f) {
+        /* Forces light to be culled. */
+        l_area.local.influence_radius_max = 0.0f;
+      }
+      /* Clamp to minimum value before float imprecision artifacts appear. */
+      l_area.size = max(float2(0.003f), l_area.size);
+      /* For volume point lighting. */
+      l_area.local.shape_radius = max(0.001f, length(l_area.size) / 2.0f);
+    }
+    else if (is_point_light(this.type)) {
+      LightSpotData &l_spot = this.spot;
+      LightLocalData &l_local = this.local;
+      /* Spot size & blend */
+      if (is_spot_light(this.type)) {
+        const f32 spot_size = cosf(la->spotsize * 0.5f);
+        const f32 spot_blend = (1.0f - spot_size) * la->spotblend;
+        l_spot.spot_size_inv = scale.z / max(scale.xy(), float2(1e-8f));
+        l_spot.spot_mul = 1.0f / max(1e-8f, spot_blend);
+        l_spot.spot_bias = -spot_size * l_spot.spot_mul;
+        l_spot.spot_tan = tanf(min(la->spotsize * 0.5f, f32(1.57079632679489661923 - 0.0001f)));
+      }
+      else {
+        /* Point light could access it. Make sure to avoid Undefined Behavior.
+         * In practice it is only ever used. */
+        l_spot.spot_size_inv = float2(1.0f);
+        l_spot.spot_mul = 0.0f;
+        l_spot.spot_bias = 1.0f;
+        l_spot.spot_tan = 0.0f;
+      }
+      /* Use unclamped radius for soft shadows. Avoid having a minimum blur. */
+      l_local.local.shadow_radius = max(0.0f, la->radius) * trace_scaling_fac;
+      /* Clamp to a minimum to distinguish between point lights and area light shadow. */
+      l_local.local.shadow_radius = (la->radius > 0.0f) ? max_ff(1e-8f, this.local.local.shadow_radius) :
+                                                          0.0f;
+      /* Set to default position. */
+      l_local.local.shadow_position = float3(0.0f);
+      l_local.local.shape_radius = la->radius;
+      /* Clamp to minimum value before float imprecision artifacts appear. */
+      l_local.local.shape_radius = max(0.001f, l_local.local.shape_radius);
+    }
+  }
+
+  f32 shape_radiance_get()
+  {
+    using namespace blender::math;
+
+    /* Make illumination power constant. */
+    switch (this.type) {
+      case LIGHT_RECT, LIGHT_ELLIPSE: {
+        /* Rectangle area. */
+        f32 area = this.area.size.x * this.area.size.y * 4.0f;
+        /* Scale for the lower area of the ellipse compared to the surrounding rectangle. */
+        if (this.type == LIGHT_ELLIPSE) {
+          area *= 3.14159265358979323846 / 4.0f;
+        }
+        /* Convert radiant flux to radiance. */
+        return f32(0.31830988618379067154) / area;
+      }
+      case LIGHT_OMNI_SPHERE, LIGHT_OMNI_DISK, LIGHT_SPOT_SPHERE, LIGHT_SPOT_DISK: {
+        /* Sphere area. */
+        f32 area = f32(4.0f * 3.14159265358979323846) * square(this.local.local.shape_radius);
+        /* Convert radiant flux to radiance. */
+        return 1.0f / (area * f32(3.14159265358979323846));
+      }
+      case LIGHT_SUN_ORTHO, LIGHT_SUN: {
+        f32 inv_sin_sq = 1.0f + 1.0f / square(this.sun.shape_radius);
+        /* Convert irradiance to radiance. */
+        return f32(0.31830988618379067154) * inv_sin_sq;
+      }
+    }
+    { _BLI_assert_unreachable_print("eevee_light.cc", 305, "shape_radiance_get"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+    return 0.0f;
+  }
+
+  f32 point_radiance_get()
+  {
+    /* Volume light is evaluated as point lights. */
+    switch (this.type) {
+      case LIGHT_RECT, LIGHT_ELLIPSE: {
+        /* This corrects for area light most representative point trick.
+         * The fit was found by reducing the average error compared to cycles. */
+        f32 area = this.area.size.x * this.area.size.y * 4.0f;
+        f32 tmp = 1.57079632679489661923 / (1.57079632679489661923 + sqrtf(area));
+        /* Lerp between 1.0 and the limit (1 / pi). */
+        f32 mrp_scaling = tmp + (1.0f - tmp) * 0.31830988618379067154;
+        return f32(0.31830988618379067154) * mrp_scaling;
+      }
+      case LIGHT_OMNI_SPHERE, LIGHT_OMNI_DISK, LIGHT_SPOT_SPHERE, LIGHT_SPOT_DISK: {
+        /* Convert radiant flux to intensity. */
+        /* Inverse of sphere solid angle. */
+        return f32(1.0 / (4.0 * 3.14159265358979323846));
+      }
+      case LIGHT_SUN_ORTHO, LIGHT_SUN: {
+        return 1.0f;
+      }
+    }
+    { _BLI_assert_unreachable_print("eevee_light.cc", 336, "point_radiance_get"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+    return 0.0f;
+  }
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name LightModule
+ * \{ */
+
+/**
+ * The light module manages light data buffers and light culling system.
+ */
+class LightModule {
+  friend ShadowModule;
+
+ private:
+  /* Keep tile count reasonable for memory usage and 2D culling performance. */
+  static constexpr uint max_memory_threshold = 32 * 1024 * 1024; /* 32 MiB */
+  static constexpr uint max_word_count_threshold = This::max_memory_threshold / sizeof(uint);
+  static constexpr uint max_tile_count_threshold = 8192;
+
+  Instance &inst_;
+
+  /** Map of light objects data. Converted to flat array each frame. */
+  Map<ObjectKey, Light> light_map_;
+  /**
+   * In order to treat the world sun lights the same way as regular lights,
+   * an #ObjectKey needs to be associated to each of them.
+   */
+  ObjectKey world_sunlight_key_[WORLD_SUN_MAX] = {ObjectKey(WORLD_SUN_DIFFUSE),
+                                                  ObjectKey(WORLD_SUN_GLOSSY)};
+  /** Flat array sent to GPU, populated from light_map_. Source buffer for light culling. */
+  LightDataBuf light_buf_ = {"Lights_no_cull"};
+  /** Luminous intensity to consider the light boundary at. Used for culling. */
+  f32 light_threshold_ = 0.01f;
+  /** If false, will prevent all scene lights from being synced. */
+  bool use_scene_lights_ = false;
+  /** If false, will prevent all sun lights from being synced. */
+  bool use_sun_lights_ = false;
+  /** Number of sun lights synced during the last sync. Used as offset. */
+  i32 sun_lights_len_ = 0;
+  i32 local_lights_len_ = 0;
+  /** Sun plus local lights count for convenience. */
+  i32 lights_len_ = 0;
+
+  /**
+   * Light Culling
+   */
+
+  /** LightData buffer used for rendering. Filled by the culling pass. */
+  LightDataBuf culling_light_buf_ = {"Lights_culled"};
+  /** Culling information. */
+  LightCullingDataBuf culling_data_buf_ = {"LightCull_data"};
+  /** Z-distance matching the key for each visible lights. Used for sorting. */
+  LightCullingZdistBuf culling_zdist_buf_ = {"LightCull_zdist"};
+  /** Key buffer containing only visible lights indices. Used for sorting. */
+  LightCullingKeyBuf culling_key_buf_ = {"LightCull_key"};
+  /** Zbins containing min and max light index for each Z bin. */
+  LightCullingZbinBuf culling_zbin_buf_ = {"LightCull_zbin"};
+  /** Bitmap of lights touching each tiles. */
+  LightCullingTileBuf culling_tile_buf_ = {"LightCull_tile"};
+  /** Culling compute passes. */
+  PassSimple culling_ps_ = {"LightCulling"};
+  /** Total number of words the tile buffer needs to contain for the render resolution. */
+  uint total_word_count_ = 0;
+  /** Flipped state of the view being processed. True for planar probe views. */
+  bool view_is_flipped_ = false;
+
+  /** Update light on the GPU after culling. Ran for each sample. */
+  PassSimple update_ps_ = {"LightUpdate"};
+  /** Draw camera-visible light shapes. */
+  PassSimple shape_display_ps_ = {"Light.ShapeDisplay"};
+
+  /** Debug Culling visualization. */
+  PassSimple debug_draw_ps_ = {"LightCulling.Debug"};
+
+ public:
+  implicit LightModule(Instance &inst) : inst_(inst) {};
+
+  ~LightModule()
+  {
+    /* WATCH: Destructor order. Expect shadow module to be destructed later. */
+    for (Light &light : this.light_map_.values()) {
+      light.shadow_discard_safe(this.inst_.shadows);
+    }
+  }
+
+  void begin_sync()
+  {
+    if (assign_if_different(this.use_scene_lights_, this.inst_.use_scene_lights())) {
+      if (this.inst_.is_viewport()) {
+        /* Catch lookdev viewport properties updates. */
+        this.inst_.sampling.reset();
+      }
+    }
+
+    /* Disable sunlight if world has a volume shader as we consider the light cannot go through an
+     * infinite opaque medium. */
+    this.use_sun_lights_ = (this.inst_.world.has_volume_absorption() == false);
+
+    /* In begin_sync so it can be animated. */
+    if (assign_if_different(this.light_threshold_, max_ff(1e-16f, this.inst_.scene->eevee.light_threshold))) {
+      /* All local lights need to be re-sync. */
+      for (Light &light : this.light_map_.values()) {
+        if (!(((light.type) == (LIGHT_SUN)) || ((light.type) == (LIGHT_SUN_ORTHO)))) {
+          light.initialized = false;
+        }
+      }
+    }
+
+    this.sun_lights_len_ = 0;
+    this.local_lights_len_ = 0;
+
+    if (this.use_sun_lights_ && this.inst_.world.sun_threshold() > 0.0f) {
+      if (this.inst_.pipelines.world.use_lightpath_node()) {
+        this.add_world_sun_light(this.world_sunlight_key_[WORLD_SUN_DIFFUSE], true, false);
+        this.add_world_sun_light(this.world_sunlight_key_[WORLD_SUN_GLOSSY], false, true);
+      }
+      else {
+        this.add_world_sun_light(this.world_sunlight_key_[WORLD_SUN_COMBINED], true, true);
+      }
+    }
+  }
+
+  void sync_light(const ObjectRef &ob_ref)
+  {
+    const blender::Light &la = DRW_object_get_data_for_drawing<const blender::Light>(*ob_ref.object);
+    if (this.use_scene_lights_ == false) {
+      return;
+    }
+
+    if (this.use_sun_lights_ == false) {
+      if (la.type == LA_SUN) {
+        return;
+      }
+    }
+
+    Light &light = this.light_map_.lookup_or_add_default(ObjectKey(ob_ref));
+    light.used = true;
+    ResourceHandleRange handle = this.inst_.manager->unique_handle(ob_ref);
+    this.inst_.manager->extract_all_object_attributes(handle, ob_ref);
+    light.resource_id = handle.index();
+    if (this.inst_.get_recalc_flags(ob_ref) != 0 || !light.initialized) {
+      light.initialized = true;
+      light.sync(this.inst_.shadows,
+                      ob_ref.object_to_world(),
+                      ob_ref.object->visibility_flag,
+                      &la,
+                      ob_ref.get_light_set_membership(),
+                      ob_ref.get_shadow_set_membership(),
+                 this.light_threshold_);
+    }
+    this.sun_lights_len_ += i32(is_sun_light(light.type));
+    this.local_lights_len_ += i32(!is_sun_light(light.type));
+  }
+
+  void end_sync()
+  {
+    /* IMPORTANT: We cannot add new lights here since the shadow module already executed its
+     * `end_sync`. Doing so ends up in very bad data access since the shadow data of the new light
+     * will not exists on the GPU. */
+
+    /* NOTE: We resize this buffer before removing deleted lights. */
+    i32 lights_allocated = ceil_to_multiple_u(max_ii(this.light_map_.size(), 1), LIGHT_CHUNK);
+    this.light_buf_.resize(lights_allocated);
+
+    /* Track light deletion. */
+    /* Indices inside GPU data array. */
+    i32 sun_lights_idx = 0;
+    i32 local_lights_idx = this.sun_lights_len_;
+
+    /* Fill GPU data with scene data. */
+    auto it_end = this.light_map_.items().end();
+    for (auto it = this.light_map_.items().begin(); it != it_end; ++it) {
+      Light &light = (*it).value;
+      /* Do not discard casters in baking mode. See WORKAROUND in `surfels_create`. */
+      if (!light.used && !this.inst_.is_baking()) {
+        this.light_map_.remove(it);
+        continue;
+      }
+
+      i32 dst_idx = is_sun_light(light.type) ? sun_lights_idx++ : local_lights_idx++;
+      /* Put all light data into global data SSBO. */
+      this.light_buf_[dst_idx] = light;
+
+      /* Untag for next sync. */
+      light.used = false;
+    }
+    /* This scene data buffer is then immutable after this point. */
+    this.light_buf_.push_update();
+
+    /* If exceeding the limit, just trim off the excess to avoid glitchy rendering. */
+    if (this.sun_lights_len_ + this.local_lights_len_ > CULLING_MAX_ITEM) {
+      this.sun_lights_len_ = min_ii(this.sun_lights_len_, CULLING_MAX_ITEM);
+      this.local_lights_len_ = min_ii(this.local_lights_len_, CULLING_MAX_ITEM - this.sun_lights_len_);
+      this.inst_.info_append_i18n("Error: Too many lights in the scene.");
+    }
+    this.lights_len_ = this.sun_lights_len_ + this.local_lights_len_;
+
+    /* Resize to the actual number of lights after pruning. */
+    lights_allocated = ceil_to_multiple_u(max_ii(this.lights_len_, 1), LIGHT_CHUNK);
+    this.culling_key_buf_.resize(lights_allocated);
+    this.culling_zdist_buf_.resize(lights_allocated);
+    this.culling_light_buf_.resize(lights_allocated);
+
+    {
+      int2 render_extent = this.inst_.film.render_extent_get();
+      int2 probe_extent = int2(this.inst_.sphere_probes.probe_render_extent());
+      int2 max_extent = math::max(render_extent, probe_extent);
+      /* Compute tile size and total word count. */
+      uint word_per_tile = divide_ceil_u(max_ii(this.lights_len_, 1), 32);
+      int2 tiles_extent;
+      /* Default to 32 as this is likely to be the maximum
+       * tile size used by hardware or compute shading. */
+      uint tile_size = 16;
+      bool tile_size_valid = false;
+      do {
+        tile_size *= 2;
+        tiles_extent = math::divide_ceil(max_extent, int2(tile_size));
+        uint tile_count = tiles_extent.x * tiles_extent.y;
+        if (tile_count > This::max_tile_count_threshold) {
+          continue;
+        }
+        this.total_word_count_ = tile_count * word_per_tile;
+        tile_size_valid = true;
+      } while (this.total_word_count_ > This::max_word_count_threshold || !tile_size_valid);
+      /* Keep aligned with storage buffer requirements. */
+      this.total_word_count_ = ceil_to_multiple_u(this.total_word_count_, 32);
+
+      this.culling_data_buf_.tile_word_len = word_per_tile;
+      this.culling_data_buf_.tile_size = tile_size;
+      this.culling_data_buf_.tile_x_len = tiles_extent.x;
+      this.culling_data_buf_.tile_y_len = tiles_extent.y;
+      this.culling_data_buf_.items_count = this.lights_len_;
+      this.culling_data_buf_.local_lights_len = this.local_lights_len_;
+      this.culling_data_buf_.sun_lights_len = this.sun_lights_len_;
+    }
+    this.culling_tile_buf_.resize(this.total_word_count_);
+
+    this.culling_pass_sync();
+    this.update_pass_sync();
+    this.shape_display_pass_sync();
+    this.debug_pass_sync();
+  }
+
+  /**
+   * Update acceleration structure for the given view.
+   */
+  void set_view(View &view, const int2 extent)
+  {
+    f32 far_z = view.far_clip();
+    f32 near_z = view.near_clip();
+
+    this.culling_data_buf_.zbin_scale = f32(-CULLING_ZBIN_COUNT / fabsf(far_z - near_z));
+    this.culling_data_buf_.zbin_bias = -near_z * this.culling_data_buf_.zbin_scale;
+    this.culling_data_buf_.tile_to_uv_fac = (this.culling_data_buf_.tile_size / float2(extent));
+    this.culling_data_buf_.visible_count = 0;
+    this.culling_data_buf_.view_is_flipped = view.is_inverted();
+    this.culling_data_buf_.push_update();
+
+    this.inst_.manager->submit(this.culling_ps_, view);
+    this.inst_.manager->submit(this.update_ps_, view);
+  }
+
+  void shape_display_draw(View &view, gpu::FrameBuffer *view_fb)
+  {
+    GPU_framebuffer_bind(view_fb);
+    this.inst_.manager->submit(this.shape_display_ps_, view);
+  }
+
+  void debug_draw(View &view, gpu::FrameBuffer *view_fb)
+  {
+    if (this.inst_.debug_mode == eDebugMode::DEBUG_LIGHT_CULLING) {
+      this.inst_.info_append("Debug Mode: Light Culling Validation");
+      this.inst_.hiz_buffer.update();
+      GPU_framebuffer_bind(view_fb);
+      this.inst_.manager->submit(this.debug_draw_ps_, view);
+    }
+  }
+
+  template<typename PassType> void bind_resources(PassType &pass)
+  {
+    pass.bind_ssbo(LIGHT_CULL_BUF_SLOT, &this.culling_data_buf_);
+    pass.bind_ssbo(LIGHT_BUF_SLOT, &this.culling_light_buf_);
+    pass.bind_ssbo(LIGHT_ZBIN_BUF_SLOT, &this.culling_zbin_buf_);
+    pass.bind_ssbo(LIGHT_TILE_BUF_SLOT, &this.culling_tile_buf_);
+  }
+
+ private:
+  void culling_pass_sync()
+  {
+    uint safe_lights_len = max_ii(this.lights_len_, 1);
+    uint culling_select_dispatch_size = divide_ceil_u(safe_lights_len, CULLING_SELECT_GROUP_SIZE);
+    uint culling_sort_dispatch_size = divide_ceil_u(safe_lights_len, CULLING_SORT_GROUP_SIZE);
+    uint culling_tile_dispatch_size = divide_ceil_u(this.total_word_count_, CULLING_TILE_GROUP_SIZE);
+
+    /* NOTE: We reference the buffers that may be resized or updated later. */
+
+    this.culling_ps_.init();
+    {
+      auto &sub = this.culling_ps_.sub("Select");
+      sub.shader_set(this.inst_.shaders.static_shader_get(LIGHT_CULLING_SELECT));
+      sub.bind_ubo("sunlight_buf", &this.inst_.world.sunlight);
+      sub.bind_ssbo("light_cull_buf", &this.culling_data_buf_);
+      sub.bind_ssbo("in_light_buf", this.light_buf_);
+      sub.bind_ssbo("out_light_buf", this.culling_light_buf_);
+      sub.bind_ssbo("out_zdist_buf", this.culling_zdist_buf_);
+      sub.bind_ssbo("out_key_buf", this.culling_key_buf_);
+      sub.dispatch(int3(culling_select_dispatch_size, 1, 1));
+      sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+    }
+    {
+      auto &sub = this.culling_ps_.sub("Sort");
+      sub.shader_set(this.inst_.shaders.static_shader_get(LIGHT_CULLING_SORT));
+      sub.bind_ssbo("light_cull_buf", &this.culling_data_buf_);
+      sub.bind_ssbo("in_light_buf", this.light_buf_);
+      sub.bind_ssbo("out_light_buf", this.culling_light_buf_);
+      sub.bind_ssbo("in_zdist_buf", this.culling_zdist_buf_);
+      sub.bind_ssbo("in_key_buf", this.culling_key_buf_);
+      sub.dispatch(int3(culling_sort_dispatch_size, 1, 1));
+      sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+    }
+    {
+      auto &sub = this.culling_ps_.sub("Zbin");
+      sub.shader_set(this.inst_.shaders.static_shader_get(LIGHT_CULLING_ZBIN));
+      sub.bind_ssbo("light_cull_buf", &this.culling_data_buf_);
+      sub.bind_ssbo("light_buf", this.culling_light_buf_);
+      sub.bind_ssbo("out_zbin_buf", this.culling_zbin_buf_);
+      sub.dispatch(int3(1, 1, 1));
+      sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+    }
+    {
+      auto &sub = this.culling_ps_.sub("Tiles");
+      sub.shader_set(this.inst_.shaders.static_shader_get(LIGHT_CULLING_TILE));
+      sub.bind_ssbo("light_cull_buf", &this.culling_data_buf_);
+      sub.bind_ssbo("light_buf", this.culling_light_buf_);
+      sub.bind_ssbo("out_light_tile_buf", this.culling_tile_buf_);
+      sub.dispatch(int3(culling_tile_dispatch_size, 1, 1));
+      sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+    }
+  }
+
+  void update_pass_sync()
+  {
+    /* TODO(fclem): This dispatch for all light before culling. This could be made better by
+     * only running on lights that survive culling using an indirect dispatch. */
+    uint safe_lights_len = max_ii(this.lights_len_, 1);
+    uint shadow_setup_dispatch_size = divide_ceil_u(safe_lights_len, CULLING_SELECT_GROUP_SIZE);
+
+    auto &pass = this.update_ps_;
+    pass.init();
+    pass.shader_set(this.inst_.shaders.static_shader_get(LIGHT_SHADOW_SETUP));
+    pass.bind_ssbo("light_buf", &this.culling_light_buf_);
+    pass.bind_ssbo("light_cull_buf", &this.culling_data_buf_);
+    pass.bind_ssbo("tilemaps_buf", &this.inst_.shadows.tilemap_pool.tilemaps_data);
+    pass.bind_ssbo("tilemaps_clip_buf", &this.inst_.shadows.tilemap_pool.tilemaps_clip);
+    pass.bind_resources(this.inst_.uniform_data);
+    pass.bind_resources(this.inst_.sampling);
+    pass.dispatch(int3(shadow_setup_dispatch_size, 1, 1));
+    pass.barrier(GPU_BARRIER_SHADER_STORAGE);
+  }
+
+  void shape_display_pass_sync()
+  {
+    this.shape_display_ps_.init();
+
+    if (this.lights_len_ == 0) {
+      return;
+    }
+
+    this.shape_display_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_BLEND_ADD |
+                                     DRW_STATE_CLIP_CONTROL_UNIT_RANGE | this.inst_.film.depth.test_state);
+    this.shape_display_ps_.shader_set(this.inst_.shaders.static_shader_get(LIGHT_SHAPE_DISPLAY));
+    this.shape_display_ps_.bind_resources(this.inst_.uniform_data);
+    this.shape_display_ps_.bind_resources(this.inst_.volume.result);
+    this.shape_display_ps_.bind_resources(this.inst_.lights);
+    this.shape_display_ps_.draw_procedural(GPU_PRIM_TRIS, 1, this.lights_len_ * 6);
+  }
+
+  void debug_pass_sync()
+  {
+    if (this.inst_.debug_mode == eDebugMode::DEBUG_LIGHT_CULLING) {
+      this.debug_draw_ps_.init();
+      this.debug_draw_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_BLEND_CUSTOM);
+      this.debug_draw_ps_.shader_set(this.inst_.shaders.static_shader_get(LIGHT_CULLING_DEBUG));
+      this.debug_draw_ps_.bind_resources(this.inst_.uniform_data);
+      this.debug_draw_ps_.bind_resources(this.inst_.hiz_buffer.front);
+      this.debug_draw_ps_.bind_ssbo("light_buf", &this.culling_light_buf_);
+      this.debug_draw_ps_.bind_ssbo("light_cull_buf", &this.culling_data_buf_);
+      this.debug_draw_ps_.bind_ssbo("light_zbin_buf", &this.culling_zbin_buf_);
+      this.debug_draw_ps_.bind_ssbo("light_tile_buf", &this.culling_tile_buf_);
+      this.debug_draw_ps_.bind_texture("depth_tx", &this.inst_.render_buffers.depth_tx);
+      this.debug_draw_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+    }
+  }
+
+  void add_world_sun_light(const ObjectKey &key, bool use_diffuse, bool use_glossy)
+  {
+    /* Create a placeholder light to be fed by the GPU after sunlight extraction.
+     * Sunlight is disabled if power is zero. */
+    blender::Light la = {};
+    la.type = LA_SUN;
+    /* Set on the GPU. */
+    la.r = la.g = la.b = -1.0f; /* Tag as world sun light. */
+    la.energy = 1.0f;
+    la.sun_angle = this.inst_.world.sun_angle();
+    la.shadow_filter_radius = this.inst_.world.sun_shadow_filter_radius();
+    la.shadow_jitter_overblur = this.inst_.world.sun_shadow_jitter_overblur();
+    la.shadow_maximum_resolution = this.inst_.world.sun_shadow_max_resolution();
+    { if (this.inst_.world.use_sun_shadow()) { (la.mode) |= (LA_SHADOW); } else { (la.mode) &= ~(LA_SHADOW); } } ((void)0);
+    { if (this.inst_.world.use_sun_shadow_jitter()) { (la.mode) |= (LA_SHADOW_JITTER); } else { (la.mode) &= ~(LA_SHADOW_JITTER); } } ((void)0);
+    i32 visibility_flag = 0;
+    { if (!use_diffuse) { (visibility_flag) |= (OB_HIDE_DIFFUSE); } else { (visibility_flag) &= ~(OB_HIDE_DIFFUSE); } } ((void)0);
+    { if (!use_glossy) { (visibility_flag) |= (OB_HIDE_GLOSSY); } else { (visibility_flag) &= ~(OB_HIDE_GLOSSY); } } ((void)0);
+    visibility_flag |= OB_HIDE_CAMERA;
+
+    Light &light = this.light_map_.lookup_or_add_default(key);
+    light.used = true;
+    light.resource_id = 0;
+    light.sync(this.inst_.shadows,
+                    float4x4::identity(),
+                    visibility_flag,
+                    &la,
+                    draw::LIGHT_LINK_MASK_ALL,
+                    draw::LIGHT_LINK_MASK_ALL,
+               this.light_threshold_);
+
+    this.sun_lights_len_ += 1;
+  }
+};
+
+/** \} */
+}  // namespace blender::eevee
+
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * The light module manages light data buffers and light culling system.
+ */
+
+namespace blender::eevee {
+/* Convert by putting the least significant bits in the first component. */
+private uint2 uint64_to_uint2(u64 data)
+{
+  return {uint(data), uint(data >> u64(32))};
+}
+
+/* -------------------------------------------------------------------- */
+/** \name LightData
+ * \{ */
+
+private eLightType to_light_type(i16 blender_light_type,
+                                 i16 blender_area_type,
+                                 bool use_soft_falloff)
+{
+  switch (blender_light_type) {
+    default:
+      fallthrough;
+    case LA_LOCAL:
+      return use_soft_falloff ? LIGHT_OMNI_DISK : LIGHT_OMNI_SPHERE;
+    case LA_SUN:
+      return LIGHT_SUN;
+    case LA_SPOT:
+      return use_soft_falloff ? LIGHT_SPOT_DISK : LIGHT_SPOT_SPHERE;
+    case LA_AREA:
+      return (((blender_area_type) == (LA_AREA_DISK)) || ((blender_area_type) == (LA_AREA_ELLIPSE))) ? LIGHT_ELLIPSE : LIGHT_RECT;
+  }
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Light Object
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name LightModule
+ * \{ */
+
+/** \} */
+}  // namespace blender::eevee

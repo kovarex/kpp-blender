@@ -1,0 +1,287 @@
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * Postprocess diffuse radiance output from the diffuse evaluation pass to mimic subsurface
+ * transmission.
+ *
+ * This implementation follows the technique described in the SIGGRAPH presentation:
+ * "Efficient screen space subsurface scattering SIGGRAPH 2018"
+ * by Evgenii Golubev
+ *
+ * But, instead of having all the precomputed weights for all three color primaries,
+ * we precompute a weight profile texture to be able to support per pixel AND per channel radius.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::eevee {
+using namespace draw;
+
+/* -------------------------------------------------------------------- */
+/** \name Subsurface
+ *
+ * \{ */
+
+using SubsurfaceDataBuf = draw::UniformBuffer<SubsurfaceData>;
+using SubsurfaceTileBuf = draw::StorageArrayBuffer<uint, 1024, true>;
+
+class SubsurfaceModule {
+public:
+ private:
+  Instance &inst_;
+  /** Contains samples locations. */
+  SubsurfaceDataBuf data_;
+  /** Scene diffuse irradiance. Pointer bound at sync time, set at render time. */
+  gpu::Texture *direct_light_tx_;
+  gpu::Texture *indirect_light_tx_;
+  /** Input radiance packed with surface ID. */
+  TextureFromPool radiance_tx_;
+  TextureFromPool object_id_tx_;
+  /** Setup pass fill the radiance_id_tx_ for faster convolution. */
+  PassSimple setup_ps_ = {"Subsurface.Prepare"};
+  int3 setup_dispatch_size_ = {1, 1, 1};
+
+  /** Screen space convolution pass. */
+  PassSimple convolve_ps_ = {"Subsurface.Convolve"};
+  SubsurfaceTileBuf convolve_tile_buf_;
+  DispatchIndirectBuf convolve_dispatch_buf_;
+
+  /* Process direct and indirect radiance separately. */
+  bool use_split_radiance_ = false;
+
+ public:
+  implicit SubsurfaceModule(Instance &inst) : inst_(inst)
+  {
+    /* Force first update. */
+    this.data_.sample_len = -1;
+  };
+
+  ~SubsurfaceModule() {};
+
+  void end_sync()
+  {
+    this.data_.sample_len = 16;
+
+    if (!(this.inst_.pipelines.deferred.closure_bits_get() & CLOSURE_SSS)) {
+      return;
+    }
+
+    /* Process direct / indirect radiance separately for correct light-path intensity. */
+    /* Note that we do not branch on clamp.surface_indirect since it is applied on the spherical
+     * harmonics or rays before SSS evaluation. */
+    this.use_split_radiance_ = this.inst_.uniform_data.data.clamp.direct_scale != 1.0f ||
+                          this.inst_.uniform_data.data.clamp.indirect_scale != 1.0f ||
+                          this.inst_.scene->eevee.clamp_surface_direct != 0.0f;
+
+    {
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(SUBSURFACE_SETUP);
+      PassSimple &pass = this.setup_ps_;
+      pass.init();
+      pass.state_set(DRW_STATE_NO_DRAW);
+      pass.specialize_constant(sh, "use_split_radiance", this.use_split_radiance_);
+      pass.shader_set(sh);
+      pass.bind_resources(this.inst_.gbuffer);
+      pass.bind_texture("depth_tx", &this.inst_.render_buffers.depth_tx);
+      pass.bind_image("direct_light_img", &this.direct_light_tx_);
+      pass.bind_image("indirect_light_img", &this.indirect_light_tx_);
+      pass.bind_image("object_id_img", &this.object_id_tx_);
+      pass.bind_image("radiance_img", &this.radiance_tx_);
+      pass.bind_ssbo("convolve_tile_buf", &this.convolve_tile_buf_);
+      pass.bind_ssbo("convolve_dispatch_buf", &this.convolve_dispatch_buf_);
+      pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+      pass.dispatch(&this.setup_dispatch_size_);
+    }
+    {
+      /* Clamping to border color allows to always load ID 0 for out of view samples and discard
+       * their influence. Also disable filtering to avoid light bleeding between different objects
+       * and loading invalid interpolated IDs. */
+      GPUSamplerState sampler = {GPU_SAMPLER_FILTERING_DEFAULT,
+                                 GPU_SAMPLER_EXTEND_MODE_CLAMP_TO_BORDER,
+                                 GPU_SAMPLER_EXTEND_MODE_CLAMP_TO_BORDER,
+                                 GPU_SAMPLER_CUSTOM_COMPARE,
+                                 GPU_SAMPLER_STATE_TYPE_PARAMETERS};
+
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(SUBSURFACE_CONVOLVE);
+
+      PassSimple &pass = this.convolve_ps_;
+      pass.init();
+      pass.state_set(DRW_STATE_NO_DRAW);
+      pass.specialize_constant(sh, "use_split_radiance", this.use_split_radiance_);
+      pass.shader_set(sh);
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.bind_ubo(SUBSURFACE_BUF_SLOT, this.data_);
+      pass.bind_resources(this.inst_.gbuffer);
+      pass.bind_texture("radiance_tx", &this.radiance_tx_, sampler);
+      pass.bind_texture("depth_tx", &this.inst_.render_buffers.depth_tx, sampler);
+      pass.bind_texture("object_id_tx", &this.object_id_tx_, sampler);
+      pass.bind_image("out_direct_light_img", &this.direct_light_tx_);
+      pass.bind_image("out_indirect_light_img", &this.indirect_light_tx_);
+      pass.bind_ssbo("tiles_coord_buf", &this.convolve_tile_buf_);
+      pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+      pass.dispatch(this.convolve_dispatch_buf_);
+    }
+  }
+
+  /* Process the direct & indirect diffuse light buffers using screen space subsurface scattering.
+   * Result is stored in the direct light texture. */
+  void render(gpu::Texture *direct_diffuse_light_tx,
+              gpu::Texture *indirect_diffuse_light_tx,
+              eClosureBits active_closures,
+              View &view)
+  {
+    if (!(active_closures & CLOSURE_SSS)) {
+      return;
+    }
+
+    /* TODO: This only needs to be update once per render sample. */
+    this.precompute_samples_location();
+    this.data_.push_update();
+
+    int2 render_extent = this.inst_.film.render_extent_get();
+    this.setup_dispatch_size_ = int3(math::divide_ceil(render_extent, int2(SUBSURFACE_GROUP_SIZE)), 1);
+
+    const i32 convolve_tile_count = this.setup_dispatch_size_.x * this.setup_dispatch_size_.y;
+    this.convolve_tile_buf_.resize(ceil_to_multiple_u(convolve_tile_count, 512));
+
+    this.direct_light_tx_ = direct_diffuse_light_tx;
+    this.indirect_light_tx_ = indirect_diffuse_light_tx;
+
+    eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
+    this.object_id_tx_.acquire_2d(render_extent, gpu::TextureFormat::UINT_16, usage);
+    this.radiance_tx_.acquire_2d_array(render_extent,
+                                  this.use_split_radiance_ ? 2 : 1,
+                                  gpu::TextureFormat::UFLOAT_11_11_10,
+                                  usage);
+
+    this.convolve_dispatch_buf_.clear_to_zero();
+
+    this.inst_.manager->submit(this.setup_ps_, view);
+    this.inst_.manager->submit(this.convolve_ps_, view);
+
+    this.object_id_tx_.release();
+    this.radiance_tx_.release();
+  }
+
+ private:
+  void precompute_samples_location()
+  {
+    /* Precompute sample position with white albedo. */
+    f32 d = burley_setup(float3(1.0f), float3(1.0f)).x;
+
+    f32 rand_u = this.inst_.sampling.rng_get(SAMPLING_SSS_U);
+    f32 rand_v = this.inst_.sampling.rng_get(SAMPLING_SSS_V);
+
+    /* Find minimum radius that we can represent because we are only sampling the largest radius. */
+    this.data_.min_radius = 1.0f;
+
+    f64 golden_angle = 3.14159265358979323846 * (3.0 - sqrt(5.0));
+    for (auto i : IndexRange(this.data_.sample_len)) {
+      f32 theta = golden_angle * i + 3.14159265358979323846 * 2.0f * rand_u;
+      f32 x = (rand_v + i) / this.data_.sample_len;
+      f32 r = SubsurfaceModule::burley_sample(d, x);
+      this.data_.min_radius = min_ff(this.data_.min_radius, r);
+      this.data_.samples[i].x = cosf(theta) * r;
+      this.data_.samples[i].y = sinf(theta) * r;
+      this.data_.samples[i].z = 1.0f / This::burley_pdf(d, r);
+    }
+    /* Avoid float imprecision. */
+    this.data_.min_radius = max_ff(this.data_.min_radius, 1e-4f);
+  }
+
+  /** Christensen-Burley implementation. */
+  static f32 burley_sample(f32 d, f32 x_rand)
+  {
+    x_rand *= SSS_BURLEY_TRUNCATE_CDF;
+
+    const f32 tolerance = 1e-6;
+    const i32 max_iteration_count = 10;
+    /* Do initial guess based on manual curve fitting, this allows us to reduce
+     * number of iterations to maximum 4 across the [0..1] range. We keep maximum
+     * number of iteration higher just to be sure we didn't miss root in some
+     * corner case.
+     */
+    f32 r;
+    if (x_rand <= 0.9) {
+      r = exp(x_rand * x_rand * 2.4) - 1.0;
+    }
+    else {
+      /* TODO(sergey): Some nicer curve fit is possible here. */
+      r = 15.0;
+    }
+    /* Solve against scaled radius. */
+    for (i32 i = 0; i < max_iteration_count; i++) {
+      f32 exp_r_3 = exp(-r / 3.0);
+      f32 exp_r = exp_r_3 * exp_r_3 * exp_r_3;
+      f32 f = 1.0 - 0.25 * exp_r - 0.75 * exp_r_3 - x_rand;
+      f32 f_ = 0.25 * exp_r + 0.25 * exp_r_3;
+
+      if (abs(f) < tolerance || f_ == 0.0) {
+        break;
+      }
+
+      r = r - f / f_;
+      r = std::max<f64>(r, 0.0);
+    }
+
+    return r * d;
+  }
+
+  static f32 burley_eval(f32 d, f32 r)
+  {
+    if (r >= SSS_BURLEY_TRUNCATE * d) {
+      return 0.0;
+    }
+    /* Slide 33. */
+    f32 exp_r_3_d = expf(-r / (3.0f * d));
+    f32 exp_r_d = exp_r_3_d * exp_r_3_d * exp_r_3_d;
+    return (exp_r_d + exp_r_3_d) / (8.0f * f32(3.14159265358979323846) * d);
+  }
+
+  static f32 burley_pdf(f32 d, f32 r) { return This::burley_eval(d, r) / SSS_BURLEY_TRUNCATE_CDF; }
+};
+
+/** \} */
+}  // namespace blender::eevee
+
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ */
+
+namespace blender::eevee {
+/* -------------------------------------------------------------------- */
+/** \name Subsurface
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Christensen-Burley SSS model
+ *
+ * Based on: "Approximate Reflectance Profiles for Efficient Subsurface Scattering"
+ * by Per Christensen
+ * https://graphics.pixar.com/library/ApproxBSSRDF/approxbssrdfslides.pdf
+ * \{ */
+
+/** \} */
+}  // namespace blender::eevee

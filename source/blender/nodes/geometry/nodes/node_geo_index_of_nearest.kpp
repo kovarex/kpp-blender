@@ -1,0 +1,258 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+namespace blender::nodes::node_geo_index_of_nearest_cc {
+private void node_declare(NodeDeclarationBuilder &b)
+{
+  b.add_input<decl::Vector>("Position"_ustr)
+      .default_input_type(NODE_DEFAULT_INPUT_POSITION_FIELD)
+      .structure_type(StructureType::Field);
+  b.add_input<decl::Int>("Group ID"_ustr).structure_type(StructureType::Field).hide_value();
+
+  b.add_output<decl::Int>("Index"_ustr)
+      .structure_type(StructureType::Field)
+      .propagate_references()
+      .description("Index of nearest element");
+  b.add_output<decl::Bool>("Has Neighbor"_ustr)
+      .structure_type(StructureType::Field)
+      .propagate_references();
+}
+
+private i32 find_nearest_non_self(const KDTree<float3> &tree,
+                                  const float3 &position,
+                                  const i32 index)
+{
+  return tree.find_nearest_filtered(position, [index](const i32 other) { return other != index; });
+}
+
+private void find_neighbors(const KDTree<float3> &tree,
+                            const Span<float3> positions,
+                            const IndexMask &mask,
+                            MutableSpan<i32> r_indices)
+{
+  mask.foreach_index(
+      [&](const i32 index) {
+        r_indices[index] = find_nearest_non_self(tree, positions[index], index);
+      },
+      exec_mode::grain_size(1024));
+}
+
+private void find_neighbors(const KDTree<float3> &tree,
+                            const Span<float3> positions,
+                            const Span<i32> indices,
+                            MutableSpan<i32> r_indices)
+{
+  threading::parallel_for(indices.index_range(), 1024, [&](const IndexRange range) {
+    for (const i32 index : indices.slice(range)) {
+      r_indices[index] = find_nearest_non_self(tree, positions[index], index);
+    }
+  });
+}
+
+class IndexOfNearestFieldInput final : public bke::GeometryFieldInput {
+ private:
+  const Field<float3> positions_field_;
+  const Field<i32> group_field_;
+
+ public:
+  IndexOfNearestFieldInput() = delete;
+
+  IndexOfNearestFieldInput(Field<float3> positions_field, Field<i32> group_field)
+      : bke::GeometryFieldInput(CPPType::get<i32>(), "Index of Nearest"),
+        positions_field_(std::move(positions_field)),
+        group_field_(std::move(group_field))
+  {
+  }
+
+  GVArray get_varray_for_context(const bke::GeometryFieldContext &context,
+                                 const IndexMask &mask) const final
+  {
+    if (!context.attributes()) {
+      return {};
+    }
+    const i32 domain_size = context.attributes()->domain_size(context.domain());
+    fn::FieldEvaluator evaluator{context, domain_size};
+    evaluator.add(this.positions_field_);
+    evaluator.add(this.group_field_);
+    evaluator.evaluate();
+    const VArraySpan<float3> positions = evaluator.get_evaluated<float3>(0);
+    const VArray<i32> group_ids = evaluator.get_evaluated<i32>(1);
+
+    Array<i32> result;
+
+    /* With a full mask, we can run query's in the tree's internal index order, which can be much
+     * faster because neighboring indices will be spatially contiguous and therefore make better
+     * use of caches during traversal. Even with scattered writes from multiple threads, lookup
+     * cost dominates and this is a significant performance improvement. */
+    const bool query_all = mask.size() == domain_size;
+
+    if (group_ids.is_single()) {
+      result.reinitialize(mask.min_array_size());
+      const KDTree<float3> tree(positions);
+      if (query_all) {
+        find_neighbors(tree, positions, tree.tree_indices(), result);
+      }
+      else {
+        find_neighbors(tree, positions, mask, result);
+      }
+      return VArray<i32>::from_container(std::move(result));
+    }
+    const VArraySpan<i32> group_ids_span(group_ids);
+
+    Array<i32> group_indices(domain_size);
+    const i32 groups_num = array_utils::group_ids_to_indices(
+        group_ids_span, IndexMask(domain_size), group_indices);
+
+    Array<i32> tree_offset_data;
+    Array<i32> tree_index_data;
+    const GroupedSpan<i32> tree_indices_by_group = offset_indices::build_groups_from_indices(
+        group_indices, groups_num, tree_offset_data, tree_index_data);
+
+    /* When only some elements are looked up, they are grouped separately. */
+    GroupedSpan<i32> lookup_indices_by_group;
+    Array<i32> lookup_offset_data;
+    Array<i32> lookup_index_data;
+    if (query_all) {
+      result.reinitialize(domain_size);
+    }
+    else {
+      Array<i32> lookup_group_indices(mask.size());
+      array_utils::gather(group_indices.as_span(), mask, lookup_group_indices.as_mutable_span());
+      lookup_indices_by_group = offset_indices::build_groups_from_indices(
+          lookup_group_indices, groups_num, lookup_offset_data, lookup_index_data, mask);
+      result.reinitialize(mask.min_array_size());
+    }
+
+    /* The grain size should be larger as each tree gets smaller. */
+    const i32 avg_tree_size = domain_size / groups_num;
+    const i32 grain_size = std::max(8192 / avg_tree_size, 1);
+    threading::parallel_for(IndexRange(groups_num), grain_size, [&](const IndexRange range) {
+      AlignedBuffer<4096, 8> tree_buffer;
+      for (const i32 group_index : range) {
+        LinearAllocator<> tree_memory;
+        tree_memory.provide_buffer(tree_buffer);
+        const KDTree<float3> tree(positions, tree_indices_by_group[group_index], tree_memory);
+        find_neighbors(tree,
+                       positions,
+                       query_all ? tree.tree_indices() : lookup_indices_by_group[group_index],
+                       result);
+      }
+    });
+
+    return VArray<i32>::from_container(std::move(result));
+  }
+
+  void foreach_recursive_field(FunctionRef<void(const GField &)> fn) const override
+  {
+    fn(this.positions_field_);
+    fn(this.group_field_);
+  }
+
+  void hash_unique(UniqueHashBytes &hash, fn::FieldHashDeep &deep_hash_cache) const override
+  {
+    static constexpr i8 id = 0;
+    hash.add(&id);
+    hash.add(deep_hash_cache.ensure(this.positions_field_));
+    hash.add(deep_hash_cache.ensure(this.group_field_));
+  }
+
+  std::Optional<AttrDomain> preferred_domain(const GeometryComponent &component) const final
+  {
+    return bke::try_detect_field_domain(component, this.positions_field_);
+  }
+};
+
+class HasNeighborFieldInput final : public bke::GeometryFieldInput {
+ private:
+  const Field<i32> group_field_;
+
+ public:
+  HasNeighborFieldInput() = delete;
+
+  implicit HasNeighborFieldInput(Field<i32> group_field)
+      : bke::GeometryFieldInput(CPPType::get<bool>(), "Has Neighbor"),
+        group_field_(std::move(group_field))
+  {
+  }
+
+  GVArray get_varray_for_context(const bke::GeometryFieldContext &context,
+                                 const IndexMask &mask) const final
+  {
+    if (!context.attributes()) {
+      return {};
+    }
+    const i32 domain_size = context.attributes()->domain_size(context.domain());
+    if (domain_size == 1) {
+      return VArray<bool>::from_single(false, mask.min_array_size());
+    }
+
+    fn::FieldEvaluator evaluator{context, domain_size};
+    evaluator.add(this.group_field_);
+    evaluator.evaluate();
+    const VArray<i32> group = evaluator.get_evaluated<i32>(0);
+
+    if (group.is_single()) {
+      return VArray<bool>::from_single(true, mask.min_array_size());
+    }
+
+    Map<i32, i32> counts;
+    const VArraySpan<i32> group_span(group);
+    mask.foreach_index([&](const i32 i) {
+      counts.add_or_modify(
+          group_span[i], [](i32 *count) { *count = 1; }, [](i32 *count) { (*count)++; });
+    });
+    Array<bool> result(mask.min_array_size());
+    mask.foreach_index([&](const i32 i) { result[i] = counts.lookup(group_span[i]) > 1; });
+    return VArray<bool>::from_container(std::move(result));
+  }
+
+  void foreach_recursive_field(FunctionRef<void(const GField &)> fn) const override { fn(this.group_field_); }
+
+  void hash_unique(UniqueHashBytes &hash, fn::FieldHashDeep &deep_hash_cache) const final
+  {
+    static constexpr i8 id = 0;
+    hash.add(&id);
+    hash.add(deep_hash_cache.ensure(this.group_field_));
+  }
+
+  std::Optional<AttrDomain> preferred_domain(const GeometryComponent &component) const final
+  {
+    return bke::try_detect_field_domain(component, this.group_field_);
+  }
+};
+
+private void node_geo_exec(GeoNodeExecParams params)
+{
+  Field<float3> position_field = params.extract_input<Field<float3>>("Position"_ustr);
+  Field<i32> group_field = params.extract_input<Field<i32>>("Group ID"_ustr);
+
+  if (params.output_is_required("Index"_ustr)) {
+    params.set_output(
+        "Index"_ustr,
+        Field<i32>::from_input<IndexOfNearestFieldInput>(std::move(position_field), group_field));
+  }
+
+  if (params.output_is_required("Has Neighbor"_ustr)) {
+    params.set_output("Has Neighbor"_ustr,
+                      Field<bool>::from_input<HasNeighborFieldInput>(std::move(group_field)));
+  }
+}
+
+private void node_register()
+{
+  static bke::bNodeType ntype;
+
+  geo_node_type_base(&ntype, "GeometryNodeIndexOfNearest"_ustr, GEO_NODE_INDEX_OF_NEAREST);
+  ntype.ui_name = "Index of Nearest";
+  ntype.ui_description =
+      "Find the nearest element in a group. Similar to the \"Sample Nearest\" node";
+  ntype.enum_name_legacy = "INDEX_OF_NEAREST";
+  ntype.nclass = NODE_CLASS_CONVERTER;
+  ntype.geometry_node_execute = node_geo_exec;
+  ntype.declare = node_declare;
+  bke::node_register_type(ntype);
+}
+
+void node_register_discover(); void node_register_discover() { node_register(); }
+}  // namespace blender::nodes::node_geo_index_of_nearest_cc

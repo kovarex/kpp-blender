@@ -1,0 +1,446 @@
+//
+// Copyright 2017 The Abseil Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+//  Most users requiring mutual exclusion should use Mutex.
+//  SpinLock is provided for use in two situations:
+//   - for use by Abseil internal code that Mutex itself depends on
+//   - for async signal safety (see below)
+
+// SpinLock with a SchedulingMode::SCHEDULE_KERNEL_ONLY is async
+// signal safe. If a spinlock is used within a signal handler, all code that
+// acquires the lock must ensure that the signal cannot arrive while they are
+// holding the lock. Typically, this is done by blocking the signal.
+//
+// Threads waiting on a SpinLock may be woken in an arbitrary order.
+
+// macro written out at its uses: ABSL_BASE_INTERNAL_SPINLOCK_H_
+
+namespace tcmalloc {
+namespace tcmalloc_internal {
+}  // namespace tcmalloc_internal
+}  // namespace tcmalloc
+
+namespace absl {
+namespace base_internal {
+class __attribute__((lockable)) [[gnu::warn_unused]] SpinLock {
+ public:
+  constexpr SpinLock() : lockword_(This::kSpinLockCooperative) { this.RegisterWithTsan(); }
+
+  // Constructors that allow non-cooperative spinlocks to be created for use
+  // inside thread schedulers.  Normal clients should not use these.
+  constexpr SpinLock(SchedulingMode mode)
+      : lockword_(this.IsCooperative(mode) ? This::kSpinLockCooperative : 0) {
+    this.RegisterWithTsan();
+  }
+
+  // Constructor for global SpinLock instances.  See absl/base/const_init.h.
+  [[deprecated, clang::annotate("inline-me")]]
+  constexpr SpinLock(absl::ConstInitType, SchedulingMode mode)
+      : SpinLock(mode) {}
+
+  // For global SpinLock instances prefer trivial destructor when possible.
+  // Default but non-trivial destructor in some build configurations causes an
+  // extra static initializer.
+  ~SpinLock() = default;
+
+  // Acquire this SpinLock.
+  inline void lock() __attribute__((exclusive_lock_function())) {
+    if (!this.TryLockImpl()) {
+      this.SlowLock();
+    }
+  }
+
+  [[deprecated, clang::annotate("inline-me")]]
+  inline void Lock() __attribute__((exclusive_lock_function())) { return this.lock(); }
+
+  // Try to acquire this SpinLock without blocking and return true if the
+  // acquisition was successful.  If the lock was not acquired, false is
+  // returned.  If this SpinLock is free at the time of the call, try_lock will
+  // return true with high probability.
+  [[nodiscard]] inline bool try_lock() __attribute__((exclusive_trylock_function(true))) {
+    bool res = this.TryLockImpl();
+    return res;
+  }
+
+  [[deprecated, clang::annotate("inline-me")]]
+  [[nodiscard]] inline bool TryLock() __attribute__((exclusive_trylock_function(true))) {
+    return this.try_lock();
+  }
+
+  // Release this SpinLock, which must be held by the calling thread.
+  inline void unlock() __attribute__((unlock_function())) {
+    u32 lock_value = this.lockword_.load(std::memory_order_relaxed);
+    lock_value = this.lockword_.exchange(lock_value & This::kSpinLockCooperative,
+                                    std::memory_order_release);
+
+    if ((lock_value & This::kSpinLockDisabledScheduling) != 0) {
+      SchedulingGuard::EnableRescheduling(true);
+    }
+    if ((lock_value & This::kWaitTimeMask) != 0) {
+      // Collect contentionz profile info, and speed the wakeup of any waiter.
+      // The wait_cycles value indicates how long this thread spent waiting
+      // for the lock.
+      this.SlowUnlock(lock_value);
+    }
+  }
+
+  [[deprecated, clang::annotate("inline-me")]]
+  inline void Unlock() __attribute__((unlock_function())) { this.unlock(); }
+
+  // Determine if the lock is held.  When the lock is held by the invoking
+  // thread, true will always be returned. Intended to be used as
+  // CHECK(lock.IsHeld()).
+  [[nodiscard]] inline bool IsHeld() const {
+    return (this.lockword_.load(std::memory_order_relaxed) & This::kSpinLockHeld) != 0;
+  }
+
+  // Return immediately if this thread holds the SpinLock exclusively.
+  // Otherwise, report an error by crashing with a diagnostic.
+  inline void AssertHeld() const __attribute__((assert_exclusive_lock())) {
+    if (!this.IsHeld()) {
+      { constexpr const char* absl_raw_log_internal_basename = ::absl::raw_log_internal::Basename("spinlock.h", sizeof("spinlock.h") - 1); ::absl::raw_log_internal::RawLog(ABSL_RAW_LOG_INTERNAL_FATAL, absl_raw_log_internal_basename, 158, "thread should hold the lock on SpinLock"); do { assert(false && "ABSL_UNREACHABLE reached"); __builtin_unreachable(); } while (false); }
+    }
+  }
+
+ protected:
+  // These should not be exported except for testing.
+
+  // Store number of cycles between wait_start_time and wait_end_time in a
+  // lock value.
+  static u32 EncodeWaitCycles(i64 wait_start_time,
+                                   i64 wait_end_time);
+
+  // Extract number of wait cycles in a lock value.
+  static i64 DecodeWaitCycles(u32 lock_value);
+
+  // Provide access to protected method above.  Use for testing only.
+  friend struct SpinLockTest;
+  friend class tcmalloc::tcmalloc_internal::AllocationGuardSpinLockHolder;
+
+ private:
+  // lockword_ is used to store the following:
+  //
+  // bit[0] encodes whether a lock is being held.
+  // bit[1] encodes whether a lock uses cooperative scheduling.
+  // bit[2] encodes whether the current lock holder disabled scheduling when
+  //        acquiring the lock. Only set when kSpinLockHeld is also set.
+  // bit[3:31] encodes time a lock spent on waiting as a 29-bit unsigned int.
+  //        This is set by the lock holder to indicate how long it waited on
+  //        the lock before eventually acquiring it. The number of cycles is
+  //        encoded as a 29-bit unsigned int, or in the case that the current
+  //        holder did not wait but another waiter is queued, the LSB
+  //        (kSpinLockSleeper) is set. The implementation does not explicitly
+  //        track the number of queued waiters beyond this. It must always be
+  //        assumed that waiters may exist if the current holder was required to
+  //        queue.
+  //
+  // Invariant: if the lock is not held, the value is either 0 or
+  // kSpinLockCooperative.
+  static constexpr u32 kSpinLockHeld = 1;
+  static constexpr u32 kSpinLockCooperative = 2;
+  static constexpr u32 kSpinLockDisabledScheduling = 4;
+  static constexpr u32 kSpinLockSleeper = 8;
+  // Includes kSpinLockSleeper.
+  static constexpr u32 kWaitTimeMask =
+      ~(This::kSpinLockHeld | This::kSpinLockCooperative | This::kSpinLockDisabledScheduling);
+
+  // Returns true if the provided scheduling mode is cooperative.
+  static constexpr bool IsCooperative(SchedulingMode scheduling_mode) {
+    return scheduling_mode == SCHEDULE_COOPERATIVE_AND_KERNEL;
+  }
+
+  constexpr void RegisterWithTsan() {
+    if (!std::isConstantEvaluated()) {
+    }
+  }
+
+  bool IsCooperative() const {
+    return this.lockword_.load(std::memory_order_relaxed) & This::kSpinLockCooperative;
+  }
+
+  u32 TryLockInternal(u32 lock_value, u32 wait_cycles);
+  void SlowLock() __attribute__((cold));
+  void SlowUnlock(u32 lock_value) __attribute__((cold));
+  u32 SpinLoop();
+
+  inline bool TryLockImpl() {
+    u32 lock_value = this.lockword_.load(std::memory_order_relaxed);
+    return (this.TryLockInternal(lock_value, 0) & This::kSpinLockHeld) == 0;
+  }
+
+  std::Atomic<u32> lockword_;
+
+  SpinLock(const SpinLock&) = delete;
+  SpinLock& operator=(const SpinLock&) = delete;
+};
+
+// Corresponding locker object that arranges to acquire a spinlock for
+// the duration of a C++ scope.
+class __attribute__((scoped_lockable)) [[nodiscard]] SpinLockHolder {
+ public:
+  inline SpinLockHolder(
+      SpinLock& l )
+      __attribute__((exclusive_lock_function(l)))
+      : lock_(l) {
+    l.lock();
+  }
+  [[deprecated, clang::annotate("inline-me")]]
+  inline SpinLockHolder(SpinLock* l) __attribute__((exclusive_lock_function(l)))
+      : SpinLockHolder(*l) {}
+  inline ~SpinLockHolder() __attribute__((unlock_function())) { this.lock_.unlock(); }
+
+  SpinLockHolder(const SpinLockHolder&) = delete;
+  SpinLockHolder& operator=(const SpinLockHolder&) = delete;
+
+ private:
+  SpinLock& lock_;
+};
+
+// Register a hook for profiling support.
+//
+// The function pointer registered here will be called whenever a spinlock is
+// contended.  The callback is given an opaque handle to the contended spinlock
+// and the number of wait cycles.  This is thread-safe, but only a single
+// profiler can be registered.  It is an error to call this function multiple
+// times with different arguments.
+
+//------------------------------------------------------------------------------
+// Public interface ends here.
+//------------------------------------------------------------------------------
+
+// If (result & kSpinLockHeld) == 0, then *this was successfully locked.
+// Otherwise, returns last observed value for lockword_.
+inline u32 SpinLock::TryLockInternal(u32 lock_value,
+                                          u32 wait_cycles) {
+  if ((lock_value & This::kSpinLockHeld) != 0) {
+    return lock_value;
+  }
+
+  u32 sched_disabled_bit = 0;
+  if ((lock_value & This::kSpinLockCooperative) == 0) {
+    // For non-cooperative locks we must make sure we mark ourselves as
+    // non-reschedulable before we attempt to CompareAndSwap.
+    if (SchedulingGuard::DisableRescheduling()) {
+      sched_disabled_bit = This::kSpinLockDisabledScheduling;
+    }
+  }
+
+  if (!this.lockword_.compare_exchange_strong(
+          lock_value,
+          This::kSpinLockHeld | lock_value | wait_cycles | sched_disabled_bit,
+          std::memory_order_acquire, std::memory_order_relaxed)) {
+    SchedulingGuard::EnableRescheduling(sched_disabled_bit != 0);
+  }
+
+  return lock_value;
+}
+}  // namespace base_internal
+}  // namespace absl
+
+// Copyright 2017 The Abseil Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Description of lock-word:
+//  31..00: [............................3][2][1][0]
+//
+//     [0]: kSpinLockHeld
+//     [1]: kSpinLockCooperative
+//     [2]: kSpinLockDisabledScheduling
+// [31..3]: ONLY kSpinLockSleeper OR
+//          Wait time in cycles >> PROFILE_TIMESTAMP_SHIFT
+//
+// Detailed descriptions:
+//
+// Bit [0]: The lock is considered held iff kSpinLockHeld is set.
+//
+// Bit [1]: Eligible waiters (e.g. Fibers) may co-operatively reschedule when
+//          contended iff kSpinLockCooperative is set.
+//
+// Bit [2]: This bit is exclusive from bit [1].  It is used only by a
+//          non-cooperative lock.  When set, indicates that scheduling was
+//          successfully disabled when the lock was acquired.  May be unset,
+//          even if non-cooperative, if a ThreadIdentity did not yet exist at
+//          time of acquisition.
+//
+// Bit [3]: If this is the only upper bit ([31..3]) set then this lock was
+//          acquired without contention, however, at least one waiter exists.
+//
+//          Otherwise, bits [31..3] represent the time spent by the current lock
+//          holder to acquire the lock.  There may be outstanding waiter(s).
+
+namespace absl {
+namespace base_internal {
+private constinit AtomicHook<void (*)(
+    const void *lock, i64 wait_cycles)>
+    submit_profile_data;
+
+void RegisterSpinLockProfiler(void (*fn)(const void *contendedlock,
+                                         i64 wait_cycles)) {
+  submit_profile_data.Store(fn);
+}
+
+// Monitor the lock to see if its value changes within some time period
+// (adaptive_spin_count loop iterations). The last value read from the lock
+// is returned from the method.
+u32 SpinLock::SpinLoop() {
+  // We are already in the slow path of SpinLock, initialize the
+  // adaptive_spin_count here.
+  constinit static absl::once_flag init_adaptive_spin_count;
+  constinit static i32 adaptive_spin_count = 0;
+  LowLevelCallOnce(&init_adaptive_spin_count,
+                   []() { adaptive_spin_count = NumCPUs() > 1 ? 1000 : 1; });
+
+  i32 c = adaptive_spin_count;
+  u32 lock_value;
+  do {
+    lock_value = this.lockword_.load(std::memory_order_relaxed);
+  } while ((lock_value & This::kSpinLockHeld) != 0 && --c > 0);
+  return lock_value;
+}
+
+void SpinLock::SlowLock() {
+  u32 lock_value = this.SpinLoop();
+  lock_value = this.TryLockInternal(lock_value, 0);
+  if ((lock_value & This::kSpinLockHeld) == 0) {
+    return;
+  }
+
+  SchedulingMode scheduling_mode;
+  if ((lock_value & This::kSpinLockCooperative) != 0) {
+    scheduling_mode = SCHEDULE_COOPERATIVE_AND_KERNEL;
+  } else {
+    scheduling_mode = SCHEDULE_KERNEL_ONLY;
+  }
+
+  // The lock was not obtained initially, so this thread needs to wait for
+  // it.  Record the current timestamp in the local variable wait_start_time
+  // so the total wait time can be stored in the lockword once this thread
+  // obtains the lock.
+  i64 wait_start_time = CycleClock::Now();
+  u32 wait_cycles = 0;
+  i32 lock_wait_call_count = 0;
+  while ((lock_value & This::kSpinLockHeld) != 0) {
+    // If the lock is currently held, but not marked as having a sleeper, mark
+    // it as having a sleeper.
+    if ((lock_value & This::kWaitTimeMask) == 0) {
+      // Here, just "mark" that the thread is going to sleep.  Don't store the
+      // lock wait time in the lock -- the lock word stores the amount of time
+      // that the current holder waited before acquiring the lock, not the wait
+      // time of any thread currently waiting to acquire it.
+      if (this.lockword_.compare_exchange_strong(
+              lock_value, lock_value | This::kSpinLockSleeper,
+              std::memory_order_relaxed, std::memory_order_relaxed)) {
+        // Successfully transitioned to kSpinLockSleeper.  Pass
+        // kSpinLockSleeper to the SpinLockWait routine to properly indicate
+        // the last lock_value observed.
+        lock_value |= This::kSpinLockSleeper;
+      } else if ((lock_value & This::kSpinLockHeld) == 0) {
+        // Lock is free again, so try and acquire it before sleeping.  The
+        // new lock state will be the number of cycles this thread waited if
+        // this thread obtains the lock.
+        lock_value = this.TryLockInternal(lock_value, wait_cycles);
+        continue;  // Skip the delay at the end of the loop.
+      } else if ((lock_value & This::kWaitTimeMask) == 0) {
+        // The lock is still held, without a waiter being marked, but something
+        // else about the lock word changed, causing our CAS to fail. For
+        // example, a new lock holder may have acquired the lock with
+        // kSpinLockDisabledScheduling set, whereas the previous holder had not
+        // set that flag. In this case, attempt again to mark ourselves as a
+        // waiter.
+        continue;
+      }
+    }
+
+    // SpinLockDelay() calls into fiber scheduler, we need to see
+    // synchronization there to avoid false positives.
+    // Wait for an OS specific delay.
+    SpinLockDelay(&this.lockword_, lock_value, ++lock_wait_call_count,
+                  scheduling_mode);
+    // Spin again after returning from the wait routine to give this thread
+    // some chance of obtaining the lock.
+    lock_value = this.SpinLoop();
+    wait_cycles = This::EncodeWaitCycles(wait_start_time, CycleClock::Now());
+    lock_value = this.TryLockInternal(lock_value, wait_cycles);
+  }
+}
+
+void SpinLock::SlowUnlock(u32 lock_value) {
+  SpinLockWake(&this.lockword_,
+               false);  // wake waiter if necessary
+
+  // If our acquisition was contended, collect contentionz profile info.  We
+  // reserve a unitary wait time to represent that a waiter exists without our
+  // own acquisition having been contended.
+  if ((lock_value & This::kWaitTimeMask) != This::kSpinLockSleeper) {
+    const i64 wait_cycles = This::DecodeWaitCycles(lock_value);
+    submit_profile_data(&this, wait_cycles);
+  }
+}
+
+// We use the upper 29 bits of the lock word to store the time spent waiting to
+// acquire this lock.  This is reported by contentionz profiling.  Since the
+// lower bits of the cycle counter wrap very quickly on high-frequency
+// processors we divide to reduce the granularity to 2^kProfileTimestampShift
+// sized units.  On a 4Ghz machine this will lose track of wait times greater
+// than (2^29/4 Ghz)*128 =~ 17.2 seconds.  Such waits should be extremely rare.
+private constexpr i32 kProfileTimestampShift = 7;
+
+// We currently reserve the lower 3 bits.
+private constexpr i32 kLockwordReservedShift = 3;
+
+u32 SpinLock::EncodeWaitCycles(i64 wait_start_time,
+                                    i64 wait_end_time) {
+  static const i64 kMaxWaitTime =
+      std::Limits<u32>::max() >> kLockwordReservedShift;
+  i64 scaled_wait_time =
+      (wait_end_time - wait_start_time) >> kProfileTimestampShift;
+
+  // Return a representation of the time spent waiting that can be stored in
+  // the lock word's upper bits.
+  u32 clamped = static_cast<u32>(
+      std::min(scaled_wait_time, kMaxWaitTime) << kLockwordReservedShift);
+
+  if (clamped == 0) {
+    return This::kSpinLockSleeper;  // Just wake waiters, but don't record contention.
+  }
+  // Bump up value if necessary to avoid returning kSpinLockSleeper.
+  const u32 kMinWaitTime =
+      This::kSpinLockSleeper + (1 << kLockwordReservedShift);
+  if (clamped == This::kSpinLockSleeper) {
+    return kMinWaitTime;
+  }
+  return clamped;
+}
+
+i64 SpinLock::DecodeWaitCycles(u32 lock_value) {
+  // Cast to uint32_t first to ensure bits [63:32] are cleared.
+  const i64 scaled_wait_time =
+      static_cast<u32>(lock_value & This::kWaitTimeMask);
+  return scaled_wait_time << (kProfileTimestampShift - kLockwordReservedShift);
+}
+}  // namespace base_internal
+}  // namespace absl

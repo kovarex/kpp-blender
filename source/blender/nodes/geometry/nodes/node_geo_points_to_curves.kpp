@@ -1,0 +1,187 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+namespace blender::nodes::node_geo_points_to_curves_cc {
+private void node_declare(NodeDeclarationBuilder &b)
+{
+  b.add_input<decl::Geometry>("Points"_ustr)
+      .supported_type(GeometryComponent::Type::PointCloud)
+      .description("Points to generate curves from");
+  b.add_input<decl::Int>("Curve Group ID"_ustr)
+      .evaluated_geometry_field()
+      .hide_value()
+      .description(
+          "A curve is created for every distinct group ID. All points with the same ID are put "
+          "into the same curve");
+  b.add_input<decl::Float>("Weight"_ustr)
+      .evaluated_geometry_field()
+      .hide_value()
+      .description("Determines the order of points in each curve");
+
+  b.add_output<decl::Geometry>("Curves"_ustr).propagate_all_geometry();
+}
+
+private void grouped_sort(const OffsetIndices<i32> offsets,
+                          const Span<f32> weights,
+                          MutableSpan<i32> indices)
+{
+  const auto comparator = [&](const i32 index_a, const i32 index_b) {
+    const f32 weight_a = weights[index_a];
+    const f32 weight_b = weights[index_b];
+    if (weight_a == weight_b) [[unlikely]] {
+      /* Approach to make it stable. */
+      return index_a < index_b;
+    }
+    return weight_a < weight_b;
+  };
+
+  threading::parallel_for(offsets.index_range(), 250, [&](const IndexRange range) {
+    for (const i32 group_index : range) {
+      MutableSpan<i32> group = indices.slice(offsets[group_index]);
+      parallel_sort(group.begin(), group.end(), comparator);
+    }
+  });
+}
+
+private void find_points_by_group_index(const Span<i32> indices_of_curves,
+                                        const bool sort,
+                                        MutableSpan<i32> r_offsets,
+                                        MutableSpan<i32> r_indices)
+{
+  const OffsetIndices offsets = offset_indices::build_reverse_offsets(indices_of_curves,
+                                                                      r_offsets);
+  offset_indices::reverse_indices_in_groups(indices_of_curves, offsets, r_indices, sort);
+}
+
+private i32 identifiers_to_indices(MutableSpan<i32> r_identifiers_to_indices)
+{
+  Array<i32> indices(r_identifiers_to_indices.size());
+  const i32 groups_num = array_utils::group_ids_to_indices(
+      r_identifiers_to_indices, indices.index_range(), indices);
+  r_identifiers_to_indices.copy_from(indices);
+  return groups_num;
+}
+
+private Curves *curve_from_points(const AttributeAccessor attributes,
+                                  const VArray<f32> &weights_varray,
+                                  const AttributeFilter &attribute_filter)
+{
+  const i32 domain_size = weights_varray.size();
+  Curves *curves_id = bke::curves_new_nomain_single(domain_size, CURVE_TYPE_POLY);
+  bke::CurvesGeometry &curves = curves_id->geometry.wrap();
+  if (weights_varray.is_single()) {
+    bke::copy_attributes(attributes,
+                         AttrDomain::Point,
+                         AttrDomain::Point,
+                         attribute_filter,
+                         curves.attributes_for_write());
+    return curves_id;
+  }
+  Array<i32> indices(domain_size);
+  array_utils::fill_index_range<i32>(indices);
+  const VArraySpan<f32> weights(weights_varray);
+  grouped_sort(OffsetIndices<i32>({0, domain_size}), weights, indices);
+  bke::gather_attributes(attributes,
+                         AttrDomain::Point,
+                         AttrDomain::Point,
+                         attribute_filter,
+                         indices,
+                         curves.attributes_for_write());
+  return curves_id;
+}
+
+private Curves *curves_from_points(const PointCloud &points,
+                                   const Field<i32> &group_id_field,
+                                   const Field<f32> &weight_field,
+                                   const AttributeFilter &attribute_filter)
+{
+  const i32 domain_size = points.totpoint;
+  if (domain_size == 0) {
+    return nullptr;
+  }
+
+  const bke::PointCloudFieldContext context(points);
+  fn::FieldEvaluator evaluator(context, domain_size);
+  evaluator.add(group_id_field);
+  evaluator.add(weight_field);
+  evaluator.evaluate();
+
+  const VArray<i32> group_ids_varray = evaluator.get_evaluated<i32>(0);
+  const VArray<f32> weights_varray = evaluator.get_evaluated<f32>(1);
+
+  if (group_ids_varray.is_single()) {
+    return curve_from_points(points.attributes(), weights_varray, attribute_filter);
+  }
+
+  Array<i32> group_ids(domain_size);
+  group_ids_varray.materialize(group_ids.as_mutable_span());
+  const i32 total_curves = identifiers_to_indices(group_ids);
+  if (total_curves == 1) {
+    return curve_from_points(points.attributes(), weights_varray, attribute_filter);
+  }
+
+  Curves *curves_id = bke::curves_new_nomain(domain_size, total_curves);
+  bke::CurvesGeometry &curves = curves_id->geometry.wrap();
+  curves.fill_curve_types(CURVE_TYPE_POLY);
+  MutableSpan<i32> offset = curves.offsets_for_write();
+  offset.fill(0);
+
+  Array<i32> indices(domain_size);
+
+  /* If the weights are specified, use them to sort the points, otherwise use the default sorting
+   * implemented by #offset_indices::reverse_indices_in_groups. */
+  const bool sort_by_weight = !weights_varray.is_single();
+  find_points_by_group_index(group_ids, !sort_by_weight, offset, indices.as_mutable_span());
+  if (sort_by_weight) {
+    const VArraySpan<f32> weights(weights_varray);
+    grouped_sort(OffsetIndices<i32>(offset), weights, indices);
+  }
+
+  bke::gather_attributes(points.attributes(),
+                         AttrDomain::Point,
+                         AttrDomain::Point,
+                         attribute_filter,
+                         indices,
+                         curves.attributes_for_write());
+
+  geometry::debug_randomize_curve_order(&curves);
+  return curves_id;
+}
+
+private void node_geo_exec(GeoNodeExecParams params)
+{
+  GeometrySet geometry_set = params.extract_input<GeometrySet>("Points"_ustr);
+  const Field<i32> group_id_field = params.extract_input<Field<i32>>("Curve Group ID"_ustr);
+  const Field<f32> weight_field = params.extract_input<Field<f32>>("Weight"_ustr);
+
+  const NodeAttributeFilter attribute_filter = params.get_attribute_filter("Curves"_ustr);
+  geometry::foreach_real_geometry(geometry_set, [&](GeometrySet &geometry_set) {
+    geometry_set.replace_curves(nullptr);
+    if (const PointCloud *points = geometry_set.get_pointcloud()) {
+      Curves *curves_id = curves_from_points(
+          *points, group_id_field, weight_field, attribute_filter);
+      geometry_set.replace_curves(curves_id);
+    }
+    geometry_set.keep_only({GeometryComponent::Type::Curve, GeometryComponent::Type::Edit});
+  });
+
+  params.set_output("Curves"_ustr, std::move(geometry_set));
+}
+
+private void node_register()
+{
+  static bke::bNodeType ntype;
+
+  geo_node_type_base(&ntype, "GeometryNodePointsToCurves"_ustr, GEO_NODE_POINTS_TO_CURVES);
+  ntype.ui_name = "Points to Curves";
+  ntype.ui_description = "Split all points to curve by its group ID and reorder by weight";
+  ntype.enum_name_legacy = "POINTS_TO_CURVES";
+  ntype.nclass = NODE_CLASS_GEOMETRY;
+  ntype.geometry_node_execute = node_geo_exec;
+  ntype.declare = node_declare;
+  bke::node_register_type(ntype);
+}
+
+void node_register_discover(); void node_register_discover() { node_register(); }
+}  // namespace blender::nodes::node_geo_points_to_curves_cc

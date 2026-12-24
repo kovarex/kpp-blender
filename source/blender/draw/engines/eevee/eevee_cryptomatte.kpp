@@ -1,0 +1,200 @@
+/* SPDX-FileCopyrightText: 2022 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * Cryptomatte.
+ *
+ * During rasterization, cryptomatte hashes are stored into a single array texture.
+ * The film pass then resamples this texture using pixel filter weighting.
+ * Each cryptomatte layer can hold N samples. These are stored in sequential layers
+ * of the array texture. The samples are sorted and merged only for final rendering.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender {
+extern "C" {
+}
+
+namespace eevee {
+using namespace draw;
+
+/* -------------------------------------------------------------------- */
+/** \name Cryptomatte
+ * \{ */
+
+class Cryptomatte {
+ private:
+  class Instance &inst_;
+
+  using CryptomatteObjectBuf = draw::StorageArrayBuffer<float2, 16>;
+
+  bke::cryptomatte::CryptomatteSessionPtr session_;
+
+  /* Cached pointer to the cryptomatte layer instances. */
+  bke::cryptomatte::CryptomatteLayer *object_layer_ = nullptr;
+  bke::cryptomatte::CryptomatteLayer *asset_layer_ = nullptr;
+  bke::cryptomatte::CryptomatteLayer *material_layer_ = nullptr;
+
+  /** Contains per object hashes (object and asset hash). Indexed by resource ID. */
+  CryptomatteObjectBuf cryptomatte_object_buf;
+
+ public:
+  implicit Cryptomatte(Instance &inst) : inst_(inst) {};
+
+  void begin_sync()
+  {
+    const eViewLayerEEVEEPassType enabled_passes = (this.inst_.film.enabled_passes_get() &
+                                                         (EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT |
+                                                          EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET |
+                                                          EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL));
+
+    this.session_.reset();
+    this.object_layer_ = nullptr;
+    this.asset_layer_ = nullptr;
+    this.material_layer_ = nullptr;
+
+    if (enabled_passes && !this.inst_.is_viewport()) {
+      this.session_.reset(BKE_cryptomatte_init_from_view_layer(this.inst_.view_layer));
+
+      for (const std::String &layer_name :
+           bke::cryptomatte::BKE_cryptomatte_layer_names_get(*this.session_))
+      {
+        StringRef layer_name_ref = layer_name;
+        bke::cryptomatte::CryptomatteLayer *layer = bke::cryptomatte::BKE_cryptomatte_layer_get(
+            *this.session_, layer_name);
+        if (layer_name_ref.endswith("CryptoObject")) {
+          this.object_layer_ = layer;
+        }
+        else if (layer_name_ref.endswith("CryptoAsset")) {
+          this.asset_layer_ = layer;
+        }
+        else if (layer_name_ref.endswith("CryptoMaterial")) {
+          this.material_layer_ = layer;
+        }
+      }
+    }
+
+    if (!(enabled_passes &
+          (EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT | EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET)))
+    {
+      /* Ensure dummy buffer for API validation. */
+      this.cryptomatte_object_buf.resize(16);
+    }
+  }
+
+  void sync_object(const ObjectHandle &ob_handle)
+  {
+    const eViewLayerEEVEEPassType enabled_passes = this.inst_.film.enabled_passes_get();
+    if (!(enabled_passes &
+          (EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT | EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET))) { return; }
+
+    float2 object_hashes(0.0f, 0.0f);
+
+    if (enabled_passes & EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT) {
+      object_hashes[0] = this.register_id(EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT, ob_handle.object->id);
+    }
+
+    if (enabled_passes & EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET) {
+      Object *asset = ob_handle.object;
+      while (asset->parent) {
+        asset = asset->parent;
+      }
+      object_hashes[1] = this.register_id(EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET, asset->id);
+    }
+
+    for (ResourceID resource_id : ob_handle.res_handle.id_range()) {
+      this.cryptomatte_object_buf.get_or_resize(resource_id.index()) = object_hashes;
+    }
+  }
+
+  void sync_material(const blender::Material *material)
+  {
+    /* Material crypto hashes are generated during shader codegen stage. We only need to register
+     * them to store inside the metadata. */
+    if (this.material_layer_ && material) {
+      this.material_layer_->add_ID(material->id);
+    }
+  }
+
+  void end_sync()
+  {
+    this.cryptomatte_object_buf.push_update();
+
+    this.object_layer_ = nullptr;
+    this.asset_layer_ = nullptr;
+    this.material_layer_ = nullptr;
+  }
+
+  template<typename PassType> void bind_resources(PassType &pass)
+  {
+    pass.bind_ssbo(CRYPTOMATTE_BUF_SLOT, &this.cryptomatte_object_buf);
+  }
+
+  /* Register ID to use inside cryptomatte layer and returns associated hash as float. */
+  f32 register_id(const eViewLayerEEVEEPassType layer, const ID &id) const
+  {
+    assert(((((layer) == (EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT)) || ((layer) == (EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET))) || ((layer) == (EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL))));
+
+    u32 cryptomatte_hash = 0;
+    if (this.session_) {
+      if (layer == EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT) {
+        assert(this.object_layer_);
+        cryptomatte_hash = this.object_layer_->add_ID(id);
+      }
+      else if (layer == EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET) {
+        assert(this.asset_layer_);
+        cryptomatte_hash = this.asset_layer_->add_ID(id);
+      }
+      else if (layer == EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL) {
+        assert(this.material_layer_);
+        cryptomatte_hash = this.material_layer_->add_ID(id);
+      }
+    }
+    else {
+      const char *name = &id.name[2];
+      const i32 name_len = BLI_strnlen(name, MAX_NAME - 2);
+      cryptomatte_hash = BKE_cryptomatte_hash(name, name_len);
+    }
+
+    return BKE_cryptomatte_hash_to_float(cryptomatte_hash);
+  }
+
+  void store_metadata(RenderResult *render_result)
+  {
+    if (this.session_) {
+      BKE_cryptomatte_store_metadata(&*this.session_, render_result);
+    }
+  }
+};
+
+/** \} */
+}  // namespace eevee
+}  // namespace blender
+
+/* SPDX-FileCopyrightText: 2022 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ */
+
+namespace blender::eevee {
+}  // namespace blender::eevee

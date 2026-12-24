@@ -1,0 +1,753 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* --------------------------------------------------------------------
+ * Tile.
+ */
+
+class Tile {
+ public:
+  i32 x = 0, y = 0;
+  i32 width = 0, height = 0;
+
+  i32 window_x = 0, window_y = 0;
+  i32 window_width = 0, window_height = 0;
+
+  Tile() = default;
+};
+
+/* --------------------------------------------------------------------
+ * Tile Manager.
+ */
+
+class TileManager {
+ public:
+  /* This callback is invoked by whenever on-dist tiles storage file is closed after writing. */
+  std::Function<void(string_view)> full_buffer_written_cb;
+
+  TileManager()
+  {
+    /* Use process ID to separate different processes.
+     * To ensure uniqueness from within a process use combination of object address and instance
+     * index. This solves problem of possible object re-allocation at the same time, and solves
+     * possible conflict when the counter overflows while there are still active instances of the
+     * class. */
+    const i32 tile_manager_id = g_instance_index.fetch_add(1, std::memory_order_relaxed);
+    this.tile_file_unique_part_ = to_string(system_self_process_id()) + "-" +
+                             to_string(reinterpret_cast<u64>(&this)) + "-" +
+                             to_string(tile_manager_id);
+  }
+
+  ~TileManager();
+
+  TileManager(const TileManager &other) = delete;
+  TileManager(TileManager &&other) noexcept = delete;
+  TileManager &operator=(const TileManager &other) = delete;
+  TileManager &operator=(TileManager &&other) = delete;
+
+  /* Reset current progress and start new rendering of the full-frame parameters in tiles of the
+   * given size.
+   * Only touches scheduling-related state of the tile manager. */
+  /* TODO(sergey): Consider using tile area instead of exact size to help dealing with extreme
+   * cases of stretched renders. */
+  void reset_scheduling(const BufferParams &params, const int2 tile_size)
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "tile.cpp" ":" "" "" "337", "reset_scheduling").stream() << "Using tile size of " << tile_size;
+
+    this.close_tile_output();
+
+    this.tile_size_ = tile_size;
+
+    this.tile_state_.num_tiles_x = this.tile_size_.x ? divide_up(params.width, this.tile_size_.x) : 0;
+    this.tile_state_.num_tiles_y = this.tile_size_.y ? divide_up(params.height, this.tile_size_.y) : 0;
+    this.tile_state_.num_tiles = this.tile_state_.num_tiles_x * this.tile_state_.num_tiles_y;
+
+    this.tile_state_.next_tile_index = 0;
+
+    this.tile_state_.current_tile = Tile();
+  }
+
+  /* Update for the known buffer passes and scene parameters.
+   * Will store all parameters needed for buffers access outside of the scene graph. */
+  void update(const BufferParams &params, const Scene *scene)
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((params.pass_stride)!=(-1)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "tile.cpp" ":" "" "" "354", "update").stream() << "Failed " << "" "" "params.pass_stride" << " (" << params.pass_stride << ") " << "" "" "!=" << " " << "" "" "-1" << " (" << -1 << ") ";
+
+    this.buffer_params_ = params;
+
+    if (this.has_multiple_tiles()) {
+      /* TODO(sergey): Proper Error handling, so that if configuration has failed we don't attempt to
+       * write to a partially configured file. */
+      configure_image_spec_from_buffer(&this.write_state_.image_spec, this.buffer_params_, this.tile_size_);
+
+      const DenoiseParams denoise_params = scene->integrator->get_denoise_params();
+      const AdaptiveSampling adaptive_sampling = scene->integrator->get_adaptive_sampling();
+
+      node_to_image_spec_atttributes(
+          &this.write_state_.image_spec, &denoise_params, ATTR_DENOISE_SOCKET_PREFIX);
+
+      /* Not adaptive sampling overscan yet for baking, would need overscan also
+       * for buffers read from the output driver. */
+      if (adaptive_sampling.use && !scene->bake_manager->get_baking()) {
+        this.overscan_ = 4;
+      }
+      else {
+        this.overscan_ = 0;
+      }
+    }
+    else {
+      this.write_state_.image_spec = ImageSpec();
+      this.overscan_ = 0;
+    }
+  }
+
+  void set_temp_dir(const std::String &temp_dir) { this.temp_dir_ = temp_dir; }
+  i32 get_num_tiles() const { return this.tile_state_.num_tiles; }
+  bool has_multiple_tiles() const { return this.tile_state_.num_tiles > 1; }
+  i32 get_tile_overscan() const { return this.overscan_; }
+
+  bool next()
+  {
+    if (this.done()) {
+      return false;
+    }
+
+    this.tile_state_.current_tile = this.get_tile_for_index(this.tile_state_.next_tile_index);
+
+    ++this.tile_state_.next_tile_index;
+
+    return true;
+  }
+
+  bool done() { return this.tile_state_.next_tile_index == this.tile_state_.num_tiles; }
+  const Tile &get_current_tile() const { return this.tile_state_.current_tile; }
+  int2 get_size() const { return make_int2(this.buffer_params_.width, this.buffer_params_.height); }
+
+  /* Write render buffer of a tile to a file on disk.
+   *
+   * Opens file for write when first tile is written.
+   *
+   * Returns true on success. */
+  bool write_tile(const RenderBuffers &tile_buffers)
+  {
+    if (!this.write_state_.tile_out) {
+      if (!this.open_tile_output()) {
+        return false;
+      }
+    }
+
+    const f64 time_start = time_dt();
+
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((tile_buffers.params.pass_stride)==(this.buffer_params_.pass_stride)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "tile.cpp" ":" "" "" "504", "write_tile").stream() << "Failed " << "" "" "tile_buffers.params.pass_stride" << " (" << tile_buffers.params.pass_stride << ") " << "" "" "==" << " " << "" "" "buffer_params_.pass_stride" << " (" << this.buffer_params_.pass_stride << ") ";
+
+    const BufferParams &tile_params = tile_buffers.params;
+
+    const i32 tile_x = tile_params.full_x - this.buffer_params_.full_x + tile_params.window_x;
+    const i32 tile_y = tile_params.full_y - this.buffer_params_.full_y + tile_params.window_y;
+
+    const i64 pass_stride = tile_params.pass_stride;
+    const i64 tile_row_stride = tile_params.width * pass_stride;
+
+    vector<f32> pixel_storage;
+    const f32 *pixels = tile_buffers.buffer.data() + tile_params.window_x * pass_stride +
+                          tile_params.window_y * tile_row_stride;
+
+    /* If there is an overscan used for the tile copy pixels into single continuous block of memory
+     * without any "gaps".
+     * This is a workaround for bug in OIIO (https://github.com/OpenImageIO/oiio/pull/3176).
+     * Our task reference: #93008. */
+    if (tile_params.window_x || tile_params.window_y ||
+        tile_params.window_width != tile_params.width ||
+        tile_params.window_height != tile_params.height)
+    {
+      pixel_storage.resize(pass_stride * tile_params.window_width * tile_params.window_height);
+      f32 *pixels_continuous = pixel_storage.data();
+
+      const i64 pixels_row_stride = pass_stride * tile_params.width;
+      const i64 pixels_continuous_row_stride = pass_stride * tile_params.window_width;
+
+      for (i32 i = 0; i < tile_params.window_height; ++i) {
+        memcpy(pixels_continuous, pixels, sizeof(f32) * pixels_continuous_row_stride);
+        pixels += pixels_row_stride;
+        pixels_continuous += pixels_continuous_row_stride;
+      }
+
+      pixels = pixel_storage.data();
+    }
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "tile.cpp" ":" "" "" "541", "write_tile").stream() << "Write tile at " << tile_x << ", " << tile_y;
+
+    /* The image tile sizes in the OpenEXR file are different from the size of our big tiles. The
+     * write_tiles() method expects a contiguous image region that will be split into tiles
+     * internally. OpenEXR expects the size of this region to be a multiple of the tile size,
+     * however OpenImageIO automatically adds the required padding.
+     *
+     * The only thing we have to ensure is that the tile_x and tile_y are a multiple of the
+     * image tile size, which happens in compute_render_tile_size. */
+
+    const i64 xstride = pass_stride * sizeof(f32);
+    const i64 ystride = xstride * tile_params.window_width;
+    const i64 zstride = ystride * tile_params.window_height;
+
+    if (!this.write_state_.tile_out->write_tiles(tile_x,
+                                                 tile_x + tile_params.window_width,
+                                                 tile_y,
+                                                 tile_y + tile_params.window_height,
+                                                 0,
+                                                 1,
+                                                 TypeDesc::FLOAT,
+                                                 pixels,
+                                                 xstride,
+                                                 ystride,
+                                                 zstride))
+    {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "tile.cpp" ":" "" "" "567", "write_tile").stream() << "Error writing tile " << this.write_state_.tile_out->geterror();
+      return false;
+    }
+
+    ++this.write_state_.num_tiles_written;
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "tile.cpp" ":" "" "" "573", "write_tile").stream() << "Tile written in " << time_dt() - time_start << " seconds.";
+
+    return true;
+  }
+
+  /* Inform the tile manager that no more tiles will be written to disk.
+   * The file will be considered final, all handles to it will be closed. */
+  void finish_write_tiles()
+  {
+    if (!this.write_state_.tile_out) {
+      /* None of the tiles were written hence the file was not created.
+       * Avoid creation of fully empty file since it is redundant. */
+      return;
+    }
+
+    /* EXR expects all tiles to present in file. So explicitly write missing tiles as all-zero. */
+    if (this.write_state_.num_tiles_written < this.tile_state_.num_tiles) {
+      vector<f32> pixel_storage(this.tile_size_.x * this.tile_size_.y * this.buffer_params_.pass_stride);
+
+      for (i32 tile_index = this.write_state_.num_tiles_written; tile_index < this.tile_state_.num_tiles;
+           ++tile_index)
+      {
+        const Tile tile = this.get_tile_for_index(tile_index);
+
+        const i32 tile_x = tile.x + tile.window_x;
+        const i32 tile_y = tile.y + tile.window_y;
+
+        if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "tile.cpp" ":" "" "" "598", "finish_write_tiles").stream() << "Write dummy tile at " << tile_x << ", " << tile_y;
+
+        this.write_state_.tile_out->write_tiles(tile_x,
+                                                tile_x + tile.window_width,
+                                                tile_y,
+                                                tile_y + tile.window_height,
+                                                0,
+                                                1,
+                                                TypeDesc::FLOAT,
+                                                pixel_storage.data());
+      }
+    }
+
+    this.close_tile_output();
+
+    if (this.full_buffer_written_cb) {
+      this.full_buffer_written_cb(this.write_state_.filename);
+    }
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "tile.cpp" ":" "" "" "617", "finish_write_tiles").stream() << "Tile file size is "
+              << string_human_readable_number(path_file_size(this.write_state_.filename)) << " bytes.";
+
+    /* Advance the counter upon explicit finish of the file.
+     * Makes it possible to re-use tile manager for another scene, and avoids unnecessary increments
+     * of the tile-file-within-session index. */
+    ++this.write_state_.tile_file_index;
+
+    this.write_state_.filename = "";
+  }
+
+  /* Check whether any tile has been written to disk. */
+  bool has_written_tiles() const { return this.write_state_.num_tiles_written != 0; }
+
+  /* Read full frame render buffer from tiles file on disk.
+   *
+   * Returns true on success. */
+  bool read_full_buffer_from_disk(string_view filename,
+                                  RenderBuffers *buffers,
+                                  DenoiseParams *denoise_params)
+  {
+    std::UniquePtr<ImageInput> in(ImageInput::open(filename));
+    if (!in) {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "tile.cpp" ":" "" "" "634", "read_full_buffer_from_disk").stream() << "Error opening tile file " << filename;
+      return false;
+    }
+
+    const ImageSpec &image_spec = in->spec();
+
+    BufferParams buffer_params;
+    if (!buffer_params_from_image_spec_atttributes(&buffer_params, image_spec)) {
+      return false;
+    }
+    buffers->reset(buffer_params);
+
+    if (!node_from_image_spec_atttributes(denoise_params, image_spec, ATTR_DENOISE_SOCKET_PREFIX)) {
+      return false;
+    }
+
+    const i32 num_channels = in->spec().nchannels;
+    if (!in->read_image(0, 0, 0, num_channels, TypeDesc::FLOAT, buffers->buffer.data())) {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "tile.cpp" ":" "" "" "652", "read_full_buffer_from_disk").stream() << "Error reading pixels from the tile file " << in->geterror();
+      return false;
+    }
+
+    if (!in->close()) {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "tile.cpp" ":" "" "" "657", "read_full_buffer_from_disk").stream() << "Error closing tile file " << in->geterror();
+      return false;
+    }
+
+    return true;
+  }
+
+  /* Compute valid tile size compatible with image saving. */
+  i32 compute_render_tile_size(const i32 suggested_tile_size) const
+  {
+    /* Must be a multiple of IMAGE_TILE_SIZE so that we can write render tiles into the image file
+     * aligned on image tile boundaries. We can't set IMAGE_TILE_SIZE equal to the render tile size
+     * because too big tile size leads to integer overflow inside OpenEXR. */
+    const i32 computed_tile_size = (suggested_tile_size <= This::IMAGE_TILE_SIZE) ?
+                                       suggested_tile_size :
+                                       align_up(suggested_tile_size, This::IMAGE_TILE_SIZE);
+    return min(computed_tile_size, This::MAX_TILE_SIZE);
+  }
+
+  /* Tile size in the image file. */
+  static const i32 IMAGE_TILE_SIZE = 128;
+
+  /* Maximum supported tile size.
+   * Needs to be safe from allocation on a GPU point of view: the display driver needs to be able
+   * to allocate texture with the side size of this value.
+   * Use conservative value which is safe for most of OpenGL drivers and GPUs. */
+  static const i32 MAX_TILE_SIZE = 8192;
+
+ protected:
+  /* Get tile configuration for its index.
+   * The tile index must be within [0, state_.tile_state_). */
+  Tile get_tile_for_index(const i32 index) const
+  {
+    /* TODO(sergey): Consider using hilbert spiral, or. maybe, even configurable. Not sure this
+     * brings a lot of value since this is only applicable to BIG tiles. */
+
+    const i32 tile_index_y = index / this.tile_state_.num_tiles_x;
+    const i32 tile_index_x = index - tile_index_y * this.tile_state_.num_tiles_x;
+
+    const i32 tile_window_x = tile_index_x * this.tile_size_.x;
+    const i32 tile_window_y = tile_index_y * this.tile_size_.y;
+
+    Tile tile;
+
+    tile.x = max(0, tile_window_x - this.overscan_);
+    tile.y = max(0, tile_window_y - this.overscan_);
+
+    tile.window_x = tile_window_x - tile.x;
+    tile.window_y = tile_window_y - tile.y;
+    tile.window_width = min(this.tile_size_.x, this.buffer_params_.width - tile_window_x);
+    tile.window_height = min(this.tile_size_.y, this.buffer_params_.height - tile_window_y);
+
+    tile.width = min(this.buffer_params_.width - tile.x, tile.window_x + tile.window_width + this.overscan_);
+    tile.height = min(this.buffer_params_.height - tile.y,
+                           tile.window_y + tile.window_height + this.overscan_);
+
+    return tile;
+  }
+
+  bool open_tile_output()
+  {
+    this.write_state_.filename = path_join(this.temp_dir_,
+                                                "cycles-tile-buffer-" + this.tile_file_unique_part_ + "-" +
+                                          to_string(this.write_state_.tile_file_index) + ".exr");
+
+    this.write_state_.tile_out = ImageOutput::create(this.write_state_.filename);
+    if (!this.write_state_.tile_out) {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "tile.cpp" ":" "" "" "453", "open_tile_output").stream() << "Error creating image output for " << this.write_state_.filename;
+      return false;
+    }
+
+    if (!this.write_state_.tile_out->supports("tiles")) {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "tile.cpp" ":" "" "" "458", "open_tile_output").stream() << "Progress tile file format does not support tiling.";
+      return false;
+    }
+
+    if (!this.write_state_.tile_out->open(this.write_state_.filename, this.write_state_.image_spec)) {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "tile.cpp" ":" "" "" "463", "open_tile_output").stream() << "Error opening tile file: " << this.write_state_.tile_out->geterror();
+      this.write_state_.tile_out = nullptr;
+      return false;
+    }
+
+    this.write_state_.num_tiles_written = 0;
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "tile.cpp" ":" "" "" "470", "open_tile_output").stream() << "Opened tile file " << this.write_state_.filename;
+
+    return true;
+  }
+
+  bool close_tile_output()
+  {
+    if (!this.write_state_.tile_out) {
+      return true;
+    }
+
+    const bool success = this.write_state_.tile_out->close();
+    this.write_state_.tile_out = nullptr;
+
+    if (!success) {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "tile.cpp" ":" "" "" "485", "close_tile_output").stream() << "Error closing tile file.";
+      return false;
+    }
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "tile.cpp" ":" "" "" "489", "close_tile_output").stream() << "Tile output is closed.";
+
+    return true;
+  }
+
+  std::String temp_dir_;
+
+  /* Part of an on-disk tile file name which avoids conflicts between several Cycles instances or
+   * several sessions. */
+  std::String tile_file_unique_part_;
+
+  int2 tile_size_ = make_int2(0, 0);
+
+  /* Number of extra pixels around the actual tile to render. */
+  i32 overscan_ = 0;
+
+  BufferParams buffer_params_;
+
+  /* Tile scheduling state. */
+  struct {
+    i32 num_tiles_x = 0;
+    i32 num_tiles_y = 0;
+    i32 num_tiles = 0;
+
+    i32 next_tile_index;
+
+    Tile current_tile;
+  } tile_state_;
+
+  /* State of tiles writing to a file on disk. */
+  struct {
+    /* Index of a tile file used during the current session.
+     * This number is used for the file name construction, making it possible to render several
+     * scenes throughout duration of the session and keep all results available for later read
+     * access. */
+    i32 tile_file_index = 0;
+
+    std::String filename;
+
+    /* Specification of the tile image which corresponds to the buffer parameters.
+     * Contains channels configured according to the passes configuration in the path traces.
+     *
+     * Output images are saved using this specification, input images are expected to have matched
+     * specification. */
+    ImageSpec image_spec;
+
+    /* Output handle for the tile file.
+     *
+     * This file can not be closed until all tiles has been provided, so the handle is stored in
+     * the state and is created whenever writing is requested. */
+    std::UniquePtr<ImageOutput> tile_out;
+
+    i32 num_tiles_written = 0;
+  } write_state_;
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* --------------------------------------------------------------------
+ * Internal functions.
+ */
+
+private const char *ATTR_PASSES_COUNT = "cycles.passes.count";
+private const char *ATTR_PASS_SOCKET_PREFIX_FORMAT = "cycles.passes.%d.";
+private const char *ATTR_BUFFER_SOCKET_PREFIX = "cycles.buffer.";
+private const char *ATTR_DENOISE_SOCKET_PREFIX = "cycles.denoise.";
+
+/* Global counter of ToleManager object instances. */
+private std::Atomic<u64> g_instance_index = 0;
+
+/* Construct names of EXR channels which will ensure order of all channels to match exact offsets
+ * in render buffers corresponding to the given passes.
+ *
+ * Returns `std` data-types so that it can be assigned directly to the OIIO's `ImageSpec`. */
+private std::Vector<std::String> exr_channel_names_for_passes(const BufferParams &buffer_params)
+{
+  static const char *component_suffixes[] = {"R", "G", "B", "A"};
+
+  i32 pass_index = 0;
+  std::Vector<std::String> channel_names;
+  for (const BufferPass &pass : buffer_params.passes) {
+    if (pass.offset == PASS_UNUSED) {
+      continue;
+    }
+
+    const PassInfo pass_info = pass.get_info();
+
+    /* EXR canonically expects first part of channel names to be sorted alphabetically, which is
+     * not guaranteed to be the case with passes names. Assign a prefix based on the pass index
+     * with a fixed width to ensure ordering. This makes it possible to dump existing render
+     * buffers memory to disk and read it back without doing extra mapping. */
+    const std::String prefix = string_printf("%08d", pass_index);
+
+    const std::String channel_name_prefix = prefix + std::String(pass.name) + ".";
+
+    for (i32 i = 0; i < pass_info.num_components; ++i) {
+      channel_names.push_back(channel_name_prefix + component_suffixes[i]);
+    }
+
+    ++pass_index;
+  }
+
+  return channel_names;
+}
+
+inline std::String node_socket_attribute_name(const SocketType &socket, const std::String &attr_name_prefix)
+{
+  return attr_name_prefix + std::String(socket.name);
+}
+
+private template<typename ValidateValueFunc, typename GetValueFunc>
+bool node_socket_generic_to_image_spec_atttributes(
+    ImageSpec *image_spec,
+    const Node *node,
+    const SocketType &socket,
+    const std::String &attr_name_prefix,
+    const ValidateValueFunc &validate_value_func,
+    const GetValueFunc &get_value_func)
+{
+  if (!validate_value_func(node, socket)) {
+    return false;
+  }
+
+  image_spec->attribute(node_socket_attribute_name(socket, attr_name_prefix),
+                        get_value_func(node, socket));
+
+  return true;
+}
+
+private bool node_socket_to_image_spec_atttributes(ImageSpec *image_spec,
+                                                   const Node *node,
+                                                   const SocketType &socket,
+                                                   const std::String &attr_name_prefix)
+{
+  const std::String attr_name = node_socket_attribute_name(socket, attr_name_prefix);
+
+  switch (socket.type) {
+    case SocketType::ENUM: {
+      const ustring value = node->get_string(socket);
+
+      /* Validate that the node is consistent with the node type definition. */
+      const NodeEnum &enum_values = *socket.enum_values;
+      if (!enum_values.exists(value)) {
+        if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug)), 0)) LogMessage(LOG_LEVEL_DFATAL, "tile.cpp" ":" "" "" "111", "node_socket_to_image_spec_atttributes").stream() << "Node enum contains invalid value " << value;
+        return false;
+      }
+
+      image_spec->attribute(attr_name, value);
+
+      return true;
+    }
+
+    case SocketType::STRING:
+      image_spec->attribute(attr_name, node->get_string(socket));
+      return true;
+
+    case SocketType::INT:
+      image_spec->attribute(attr_name, node->get_int(socket));
+      return true;
+
+    case SocketType::FLOAT:
+      image_spec->attribute(attr_name, node->get_float(socket));
+      return true;
+
+    case SocketType::BOOLEAN:
+      image_spec->attribute(attr_name, node->get_bool(socket));
+      return true;
+
+    default:
+      if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug)), 0)) LogMessage(LOG_LEVEL_DFATAL, "tile.cpp" ":" "" "" "137", "node_socket_to_image_spec_atttributes").stream() << "Unhandled socket type " << socket.type << ", should never happen.";
+      return false;
+  }
+}
+
+private bool node_socket_from_image_spec_atttributes(Node *node,
+                                                     const SocketType &socket,
+                                                     const ImageSpec &image_spec,
+                                                     const std::String &attr_name_prefix)
+{
+  const std::String attr_name = node_socket_attribute_name(socket, attr_name_prefix);
+
+  switch (socket.type) {
+    case SocketType::ENUM: {
+      /* TODO(sergey): Avoid construction of `ustring` by using `string_view` in the Node API. */
+      const ustring value(image_spec.get_string_attribute(attr_name, ""));
+
+      /* Validate that the node is consistent with the node type definition. */
+      const NodeEnum &enum_values = *socket.enum_values;
+      if (!enum_values.exists(value)) {
+        if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "tile.cpp" ":" "" "" "157", "node_socket_from_image_spec_atttributes").stream() << "Invalid enumerator value " << value;
+        return false;
+      }
+
+      node->set(socket, enum_values[value]);
+
+      return true;
+    }
+
+    case SocketType::STRING:
+      /* TODO(sergey): Avoid construction of `ustring` by using `string_view` in the Node API. */
+      node->set(socket, ustring(image_spec.get_string_attribute(attr_name, "")));
+      return true;
+
+    case SocketType::INT:
+      node->set(socket, image_spec.get_int_attribute(attr_name, 0));
+      return true;
+
+    case SocketType::FLOAT:
+      node->set(socket, image_spec.get_float_attribute(attr_name, 0));
+      return true;
+
+    case SocketType::BOOLEAN:
+      node->set(socket, static_cast<bool>(image_spec.get_int_attribute(attr_name, 0)));
+      return true;
+
+    default:
+      if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug)), 0)) LogMessage(LOG_LEVEL_DFATAL, "tile.cpp" ":" "" "" "184", "node_socket_from_image_spec_atttributes").stream() << "Unhandled socket type " << socket.type << ", should never happen.";
+      return false;
+  }
+}
+
+private bool node_to_image_spec_atttributes(ImageSpec *image_spec,
+                                            const Node *node,
+                                            const std::String &attr_name_prefix)
+{
+  for (const SocketType &socket : node->type->inputs) {
+    if (!node_socket_to_image_spec_atttributes(image_spec, node, socket, attr_name_prefix)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+private bool node_from_image_spec_atttributes(Node *node,
+                                              const ImageSpec &image_spec,
+                                              const std::String &attr_name_prefix)
+{
+  for (const SocketType &socket : node->type->inputs) {
+    if (!node_socket_from_image_spec_atttributes(node, socket, image_spec, attr_name_prefix)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+private bool buffer_params_to_image_spec_atttributes(ImageSpec *image_spec,
+                                                     const BufferParams &buffer_params)
+{
+  if (!node_to_image_spec_atttributes(image_spec, &buffer_params, ATTR_BUFFER_SOCKET_PREFIX)) {
+    return false;
+  }
+
+  /* Passes storage is not covered by the node socket. so "expand" the loop manually. */
+
+  const i32 num_passes = buffer_params.passes.size();
+  image_spec->attribute(ATTR_PASSES_COUNT, num_passes);
+
+  for (i32 pass_index = 0; pass_index < num_passes; ++pass_index) {
+    const std::String attr_name_prefix = string_printf(ATTR_PASS_SOCKET_PREFIX_FORMAT, pass_index);
+
+    const BufferPass *pass = &buffer_params.passes[pass_index];
+    if (!node_to_image_spec_atttributes(image_spec, pass, attr_name_prefix)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+private bool buffer_params_from_image_spec_atttributes(BufferParams *buffer_params,
+                                                       const ImageSpec &image_spec)
+{
+  if (!node_from_image_spec_atttributes(buffer_params, image_spec, ATTR_BUFFER_SOCKET_PREFIX)) {
+    return false;
+  }
+
+  /* Passes storage is not covered by the node socket. so "expand" the loop manually. */
+
+  const i32 num_passes = image_spec.get_int_attribute(ATTR_PASSES_COUNT, 0);
+  if (num_passes == 0) {
+    if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "tile.cpp" ":" "" "" "250", "buffer_params_from_image_spec_atttributes").stream() << "Missing passes count attribute.";
+    return false;
+  }
+
+  for (i32 pass_index = 0; pass_index < num_passes; ++pass_index) {
+    const std::String attr_name_prefix = string_printf(ATTR_PASS_SOCKET_PREFIX_FORMAT, pass_index);
+
+    BufferPass pass;
+
+    if (!node_from_image_spec_atttributes(&pass, image_spec, attr_name_prefix)) {
+      return false;
+    }
+
+    buffer_params->passes.emplace_back(std::move(pass));
+  }
+
+  buffer_params->update_passes();
+
+  return true;
+}
+
+/* Configure image specification for the given buffer parameters and passes.
+ *
+ * Image channels will be strictly ordered to match content of corresponding buffer, and the
+ * metadata will be set so that the render buffers and passes can be reconstructed from it.
+ *
+ * If the tile size different from (0, 0) the image specification will be configured to use the
+ * given tile size for tiled IO. */
+private bool configure_image_spec_from_buffer(ImageSpec *image_spec,
+                                              const BufferParams &buffer_params,
+                                              const int2 tile_size = make_int2(0, 0))
+{
+  const std::Vector<std::String> channel_names = exr_channel_names_for_passes(buffer_params);
+  const i32 num_channels = channel_names.size();
+
+  *image_spec = ImageSpec(
+      buffer_params.width, buffer_params.height, num_channels, TypeDesc::FLOAT);
+
+  image_spec->channelnames = std::move(channel_names);
+
+  if (!buffer_params_to_image_spec_atttributes(image_spec, buffer_params)) {
+    return false;
+  }
+
+  if (tile_size.x != 0 || tile_size.y != 0) {
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((tile_size.x)>(0)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "tile.cpp" ":" "" "" "295", "configure_image_spec_from_buffer").stream() << "Failed " << "" "" "tile_size.x" << " (" << tile_size.x << ") " << "" "" ">" << " " << "" "" "0" << " (" << 0 << ") ";
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((tile_size.y)>(0)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "tile.cpp" ":" "" "" "296", "configure_image_spec_from_buffer").stream() << "Failed " << "" "" "tile_size.y" << " (" << tile_size.y << ") " << "" "" ">" << " " << "" "" "0" << " (" << 0 << ") ";
+
+    image_spec->tile_width = min(TileManager::IMAGE_TILE_SIZE, tile_size.x);
+    image_spec->tile_height = min(TileManager::IMAGE_TILE_SIZE, tile_size.y);
+  }
+
+  return true;
+}
+
+/* --------------------------------------------------------------------
+ * Tile Manager.
+ */
+
+TileManager::~TileManager() = default;
+}

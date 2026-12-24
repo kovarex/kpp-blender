@@ -1,0 +1,332 @@
+/* SPDX-FileCopyrightText: 2018 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bke
+ */
+
+namespace blender::bke::subdiv {
+/* Enable work-around for non-working CPU evaluator when using bilinear scheme.
+ * This forces Catmark scheme with all edges marked as infinitely sharp. */
+private const auto BUGGY_SIMPLE_SCHEME_WORKAROUND = 1;
+
+struct ConverterStorage : NonMovable {
+  Settings settings;
+  const Mesh *mesh;
+  /* Edge vertices, either referencing Mesh::edges() or #edges_manifold. */
+  Span<int2> edges;
+  Array<int2> edges_manifold;
+
+  OffsetIndices<i32> faces;
+  /* Vertex indices of face corners, using manifold vertex indices (see #manifold_vertex_index
+   * below). Either referencing of Mesh::corner_verts()  #corner_verts_manifold. */
+  Span<i32> corner_verts;
+  Array<i32> corner_verts_manifold;
+
+  /* Sharpness of every manifold edge and vertex, or empty when nothing is sharp. See
+   * #OpenSubdiv_Converter::edge_sharpness. */
+  Array<f32> edge_sharpness;
+  Array<f32> vert_sharpness;
+
+  /* Face-varying topology for each UV map, see #OpenSubdiv_Converter::uv_layers. */
+  Array<Array<i32>> corner_uv_indices;
+  Array<OpenSubdiv_Converter::UVLayer> uv_layers;
+
+  /* CustomData layer for vertex sharpnesses. */
+  VArraySpan<f32> cd_vertex_crease;
+  /* CustomData layer for edge sharpness. */
+  VArraySpan<f32> cd_edge_crease;
+  /* Indexed by manifold elements, gives the index of the corresponding coarse mesh element.
+   *
+   * NOTE: This isn't strictly speaking manifold, this is more like non-loose
+   * geometry index. As in, index of element as if there were no loose edges
+   * or vertices in the mesh.
+   *
+   * Left empty when the mapping is the identity, see #initialize_manifold_index_map.
+   */
+  Array<i32> manifold_vert_to_orig;
+  Array<i32> manifold_edge_to_orig;
+  /* Number of non-loose elements. */
+  i32 num_manifold_vertices;
+  i32 num_manifold_edges;
+};
+
+private OpenSubdiv_SchemeType get_scheme_type(const Settings &settings)
+{
+  (void)settings;
+  return OSD_SCHEME_CATMARK;
+}
+
+/* Both `original_to_manifold()` and `manifold_to_original()` treat an empty map as the identity
+ * mapping. This is the case whenever the elements not passed to OpenSubdiv (loose vertices or
+ * edges) are already a contiguous run at the end of the array, see
+ * #initialize_manifold_index_map. */
+
+private i32 original_to_manifold(const std::Optional<RankedBitSpan> &forward_map,
+                                 const i32 original_index)
+{
+  return forward_map ? forward_map->index_of(original_index) : original_index;
+}
+
+private i32 manifold_to_original(const Array<i32> &reverse_map, const i32 manifold_index)
+{
+  return reverse_map.is_empty() ? manifold_index : reverse_map[manifold_index];
+}
+
+private void free_user_data(const OpenSubdiv_Converter *converter)
+{
+  ConverterStorage *user_data = static_cast<ConverterStorage *>(converter->user_data);
+  MEM_delete(user_data);
+}
+
+private void init_functions(OpenSubdiv_Converter *converter) { converter->freeUserData = free_user_data; }
+
+/* Whether `unused_mask` (e.g. loose vertices/edges) is empty, or is exactly a contiguous section
+ * of indices at the end. In that case every kept element already has the same index whether or not
+ * the unused elements are removed, so no remapping is necessary. */
+private bool unused_is_trailing_range(const IndexMask &unused_mask, const i32 num_elements)
+{
+  if (unused_mask.is_empty()) {
+    return true;
+  }
+  const std::Optional<IndexRange> range = unused_mask.to_range();
+  return range.has_value() && range->one_after_last() == num_elements;
+}
+
+/* Builds the mapping between original and manifold (i.e. skipping `unused_mask`) indices for a
+ * set of coarse mesh elements (vertices or edges). Returns the number of manifold elements.
+ * The forward map is left unset and the reverse map empty when the mapping is the identity for
+ * all elements that are kept, which is the case whenever the removed (loose) elements are
+ * already a contiguous run at the end of the array. */
+private i32 initialize_manifold_index_map(const IndexMask &unused_mask,
+                                          const i32 num_elements,
+                                          LinearAllocator<> &allocator,
+                                         std::Optional<RankedBitSpan> *r_index_forward,
+                                         Array<i32> *r_index_reverse)
+{
+  const i32 num_manifold_elements = num_elements - unused_mask.size();
+  if (unused_is_trailing_range(unused_mask, num_elements)) {
+    return num_manifold_elements;
+  }
+  IndexMaskMemory memory;
+  const IndexMask used_mask = unused_mask.complement(IndexRange(num_elements), memory);
+  if (r_index_forward != nullptr) {
+    *r_index_forward = RankedBitSpan::from_mask(used_mask, num_elements, allocator);
+  }
+  if (r_index_reverse != nullptr) {
+    r_index_reverse->reinitialize(num_manifold_elements);
+    used_mask.to_indices<i32>(*r_index_reverse);
+  }
+  return num_manifold_elements;
+}
+
+/* Builds the manifold-space edges array exposed as `converter->edges`: for each manifold edge
+ * index, the pair of manifold vertex indices, skipping loose edges. */
+private void initialize_manifold_edges(ConverterStorage &storage,
+                                       const std::Optional<RankedBitSpan> &manifold_verts)
+{
+  const Span<int2> mesh_edges = storage.mesh->edges();
+  if (storage.manifold_edge_to_orig.is_empty() && !manifold_verts) {
+    storage.edges = mesh_edges.take_front(storage.num_manifold_edges);
+    return;
+  }
+  storage.edges_manifold.reinitialize(storage.num_manifold_edges);
+  const MutableSpan<int2> edges_manifold = storage.edges_manifold;
+  threading::parallel_for(edges_manifold.index_range(), 4096, [&](const IndexRange range) {
+    for (const i32 manifold_edge_index : range) {
+      const i32 edge_index = manifold_to_original(storage.manifold_edge_to_orig,
+                                                  manifold_edge_index);
+      const int2 &edge = mesh_edges[edge_index];
+      edges_manifold[manifold_edge_index] = int2(original_to_manifold(manifold_verts, edge[0]),
+                                                 original_to_manifold(manifold_verts, edge[1]));
+    }
+  });
+  storage.edges = storage.edges_manifold;
+}
+
+private void initialize_manifold_indices(ConverterStorage &storage)
+{
+  const Mesh *mesh = storage.mesh;
+  const IndexMask &loose_verts = mesh->verts_no_face();
+  const IndexMask &loose_edges = mesh->loose_edges();
+
+  /* Indexed by coarse mesh vertices, gives the index of the corresponding manifold vertex. */
+  IndexMaskMemory memory;
+  std::Optional<RankedBitSpan> manifold_verts;
+  storage.num_manifold_vertices = initialize_manifold_index_map(
+      loose_verts, mesh->verts_num, memory, &manifold_verts, &storage.manifold_vert_to_orig);
+  if (!manifold_verts) {
+    storage.corner_verts = mesh->corner_verts();
+  }
+  else {
+    const Span<i32> mesh_corner_verts = mesh->corner_verts();
+    storage.corner_verts_manifold.reinitialize(mesh_corner_verts.size());
+    MutableSpan<i32> corner_verts_manifold = storage.corner_verts_manifold;
+    threading::parallel_for(mesh_corner_verts.index_range(), 4096, [&](const IndexRange range) {
+      for (const i32 corner : range) {
+        corner_verts_manifold[corner] = manifold_verts->index_of(mesh_corner_verts[corner]);
+      }
+    });
+    storage.corner_verts = storage.corner_verts_manifold;
+  }
+
+  storage.num_manifold_edges = initialize_manifold_index_map(
+      loose_edges, mesh->edges_num, memory, nullptr, &storage.manifold_edge_to_orig);
+  initialize_manifold_edges(storage, manifold_verts);
+}
+
+/* Fills `sharpness` with the sharpness of every manifold element, from the crease attribute of the
+ * original elements. `manifold_to_orig` is empty when it is the identity mapping, in which case
+ * the manifold elements are simply the first `sharpness.size()` original ones. */
+private void gather_manifold_sharpness(const Span<f32> creases,
+                                       const Span<i32> manifold_to_orig,
+                                       const MutableSpan<f32> sharpness)
+{
+  if (manifold_to_orig.is_empty()) {
+    array_utils::copy(creases.take_front(sharpness.size()), sharpness);
+  }
+  else {
+    array_utils::gather(creases, manifold_to_orig, sharpness);
+  }
+  threading::parallel_for(sharpness.index_range(), 4096, [&](const IndexRange range) {
+    for (const i32 i : range) {
+      sharpness[i] = crease_to_sharpness(sharpness[i]);
+    }
+  });
+}
+
+/* Builds the sharpness of every manifold edge, exposed as `converter->edge_sharpness`. Left empty
+ * when no edge is sharp, which OpenSubdiv treats the same as all-zero sharpness. */
+private void initialize_edge_sharpness(ConverterStorage &storage)
+{
+  if (storage.settings.is_simple) {
+    /* Emulate the bilinear scheme by making every edge infinitely sharp. */
+    storage.edge_sharpness = Array<f32>(storage.num_manifold_edges,
+                                        OPENSUBDIV_SHARPNESS_INFINITE);
+    return;
+  }
+  if (storage.cd_edge_crease.is_empty()) {
+    return;
+  }
+  storage.edge_sharpness.reinitialize(storage.num_manifold_edges);
+  gather_manifold_sharpness(
+      storage.cd_edge_crease, storage.manifold_edge_to_orig, storage.edge_sharpness);
+}
+
+/* Builds the sharpness of every manifold vertex, exposed as `converter->vert_sharpness`. Besides
+ * the vertex crease this includes the infinite sharpness given to vertices adjacent to a loose
+ * edge, since OpenSubdiv expects non-manifold vertices to be sharp. Left empty when no vertex is
+ * sharp. */
+private void initialize_vert_sharpness(ConverterStorage &storage)
+{
+  if (storage.settings.is_simple) {
+    /* Emulate the bilinear scheme by making every vertex infinitely sharp. */
+    storage.vert_sharpness = Array<f32>(storage.num_manifold_vertices,
+                                        OPENSUBDIV_SHARPNESS_INFINITE);
+    return;
+  }
+  const Mesh *mesh = storage.mesh;
+  const IndexMask &loose_edges = mesh->loose_edges();
+  if (storage.cd_vertex_crease.is_empty() && loose_edges.is_empty()) {
+    return;
+  }
+
+  storage.vert_sharpness.reinitialize(storage.num_manifold_vertices);
+  const MutableSpan<f32> sharpness = storage.vert_sharpness;
+  if (storage.cd_vertex_crease.is_empty()) {
+    sharpness.fill(0.0f);
+  }
+  else {
+    gather_manifold_sharpness(storage.cd_vertex_crease, storage.manifold_vert_to_orig, sharpness);
+  }
+
+  if (loose_edges.is_empty()) {
+    return;
+  }
+
+  /* Vertices adjacent to a loose edge are infinitely sharp, which overrides the vertex crease.
+   * The map is indexed by the original vertex index, since such a vertex may itself be loose, in
+   * which case it is not one of the manifold vertices at all. */
+  BitVector<> infinite_sharp_verts(mesh->verts_num, false);
+  const Span<int2> edges = mesh->edges();
+  loose_edges.foreach_index([&](const i32 edge_index) {
+    const int2 edge = edges[edge_index];
+    infinite_sharp_verts[edge[0]].set();
+    infinite_sharp_verts[edge[1]].set();
+  });
+  threading::parallel_for(sharpness.index_range(), 4096, [&](const IndexRange range) {
+    for (const i32 manifold_vertex_index : range) {
+      const i32 vertex_index = manifold_to_original(storage.manifold_vert_to_orig,
+                                                    manifold_vertex_index);
+      if (infinite_sharp_verts[vertex_index]) {
+        sharpness[manifold_vertex_index] = OPENSUBDIV_SHARPNESS_INFINITE;
+      }
+    }
+  });
+}
+
+private void initialize_uv_layers(ConverterStorage &storage)
+{
+  const Mesh *mesh = storage.mesh;
+  const AttributeAccessor attributes = mesh->attributes();
+  const VectorSet<StringRefNull> uv_map_names = mesh->uv_map_names();
+  storage.corner_uv_indices.reinitialize(uv_map_names.size());
+  storage.uv_layers.reinitialize(uv_map_names.size());
+  if (uv_map_names.is_empty()) {
+    return;
+  }
+  /* Group corners with the original vertex indices rather than the manifold indices to use the
+   * cached topology map, which only affects the order of the UV vertices. */
+  const Span<i32> corner_verts = mesh->corner_verts();
+  const GroupedSpan<i32> vert_to_corner = mesh->vert_to_corner_map();
+  for (const i32 i : uv_map_names.index_range()) {
+    const VArraySpan uv_map = *attributes.lookup<float2>(uv_map_names[i], AttrDomain::Corner);
+    storage.corner_uv_indices[i].reinitialize(mesh->corners_num);
+    const i32 uvs_num = bke::mesh::calc_uv_verts(
+        storage.faces, corner_verts, vert_to_corner, uv_map, true, storage.corner_uv_indices[i]);
+    storage.uv_layers[i] = {uvs_num, storage.corner_uv_indices[i]};
+  }
+}
+
+private void init_user_data(OpenSubdiv_Converter *converter,
+                            const Settings *settings,
+                            const Mesh *mesh)
+{
+  ConverterStorage *user_data = MEM_new<ConverterStorage>("init_user_data");
+  user_data->settings = *settings;
+  user_data->mesh = mesh;
+  user_data->faces = mesh->faces();
+  if (settings->use_creases) {
+    const AttributeAccessor attributes = mesh->attributes();
+    user_data->cd_vertex_crease = *attributes.lookup<f32>("crease_vert", AttrDomain::Point);
+    user_data->cd_edge_crease = *attributes.lookup<f32>("crease_edge", AttrDomain::Edge);
+  }
+  initialize_manifold_indices(*user_data);
+  initialize_edge_sharpness(*user_data);
+  initialize_vert_sharpness(*user_data);
+  initialize_uv_layers(*user_data);
+  converter->user_data = user_data;
+}
+
+void converter_init_for_mesh(OpenSubdiv_Converter *converter,
+                             const Settings *settings,
+                             const Mesh *mesh)
+{
+  init_functions(converter);
+  init_user_data(converter, settings, mesh);
+  const auto &storage = *static_cast<ConverterStorage *>(converter->user_data);
+  converter->verts_num = storage.num_manifold_vertices;
+  converter->face_offsets = storage.mesh->face_offsets();
+  converter->edges = storage.edges.cast<std::Pair<i32, i32>>();
+  converter->corner_verts = storage.corner_verts;
+  converter->edge_sharpness = storage.edge_sharpness;
+  converter->vert_sharpness = storage.vert_sharpness;
+  converter->uv_layers = storage.uv_layers;
+  converter->scheme_type = get_scheme_type(*settings);
+  converter->vtx_boundary_interpolation = OpenSubdiv_VtxBoundaryInterpolation(
+      converter_vtx_boundary_interpolation_from_settings(settings));
+  converter->fvar_linear_interpolation = OpenSubdiv_FVarLinearInterpolation(
+      converter_fvar_linear_from_settings(settings));
+}
+}  // namespace blender::bke::subdiv

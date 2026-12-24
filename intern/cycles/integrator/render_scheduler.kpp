@@ -1,0 +1,1677 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+class RenderWork {
+ public:
+  f32 resolution_divider = 1;
+  f32 denoised_resolution_divider = 1;
+
+  /* Initialize render buffers.
+   * Includes steps like zeroing the buffer on the device, and optional reading of pixels from the
+   * baking target. */
+  bool init_render_buffers = false;
+
+  /* Path tracing samples information. */
+  struct {
+    i32 start_sample = 0;
+    i32 num_samples = 0;
+    i32 sample_offset = 0;
+  } path_trace;
+
+  struct {
+    /* Check for convergency and filter the mask. */
+    bool filter = false;
+
+    f32 threshold = 0.0f;
+
+    /* Reset convergency flag when filtering, forcing a re-check of whether pixel did converge. */
+    bool reset = false;
+  } adaptive_sampling;
+
+  struct {
+    bool postprocess = false;
+  } cryptomatte;
+
+  /* Work related on the current tile. */
+  struct {
+    /* Write render buffers of the current tile.
+     *
+     * It is up to the path trace to decide whether writing should happen via user-provided
+     * callback into the rendering software, or via tile manager into a partial file. */
+    bool write = false;
+
+    bool denoise = false;
+  } tile;
+
+  /* Work related on the full-frame render buffer. */
+  struct {
+    /* Write full render result.
+     * Implies reading the partial file from disk. */
+    bool write = false;
+  } full;
+
+  /* Display which is used to visualize render result. */
+  struct {
+    /* Display needs to be updated for the new render. */
+    bool update = false;
+
+    /* Display can use denoised result if available. */
+    bool use_denoised_result = true;
+  } display;
+
+  /* Re-balance multi-device scheduling after rendering this work.
+   * Note that the scheduler does not know anything about devices, so if there is only a single
+   * device used, then it is up for the PathTracer to ignore the balancing. */
+  bool rebalance = false;
+
+  /* Perform volume guiding buffer denoise. */
+  bool volume_guiding_denoise = false;
+
+  /* Conversion to bool, to simplify checks about whether there is anything to be done for this
+   * work. */
+  implicit operator bool() const
+  {
+    return this.path_trace.num_samples || this.adaptive_sampling.filter || this.display.update || this.tile.denoise ||
+           this.tile.write || this.full.write;
+  }
+};
+
+class RenderScheduler {
+ public:
+  RenderScheduler(TileManager &tile_manager, const SessionParams &params)
+      : headless_(params.headless),
+        background_(params.background),
+        pixel_size_(params.pixel_size),
+        tile_manager_(tile_manager),
+        default_start_resolution_divider_(params.use_resolution_divider ? this.pixel_size_ * 8 : 0)
+  {
+    this.use_progressive_noise_floor_ = !this.background_;
+  }
+
+  /* Specify whether cryptomatte-related works are to be scheduled. */
+  void set_need_schedule_cryptomatte(bool need_schedule_cryptomatte)
+  {
+    this.need_schedule_cryptomatte_ = need_schedule_cryptomatte;
+  }
+
+  /* Allows to disable work re-balancing works, allowing to schedule as much to a single device
+   * as possible. */
+  void set_need_schedule_rebalance(bool need_schedule_rebalance)
+  {
+    this.need_schedule_rebalance_works_ = need_schedule_rebalance;
+  }
+
+  bool is_background() const { return this.background_; }
+
+  void set_denoiser_params(const DenoiseParams &params)
+  {
+    this.denoiser_params_ = params;
+
+    if (this.is_denoiser_interactive()) {
+      this.state_.resolution_divider = this.pixel_size_;
+    }
+  }
+
+  bool is_denoiser_gpu_used() const { return this.denoiser_params_.use_gpu; }
+
+  /* Check whether a real-time denoiser like DLSS is active. */
+  bool is_denoiser_interactive() const { return this.denoiser_params_.use && this.denoiser_params_.type == DENOISER_DLSS; }
+  void set_adaptive_sampling(const AdaptiveSampling &adaptive_sampling) { this.adaptive_sampling_ = adaptive_sampling; }
+  bool is_adaptive_sampling_used() const { return this.adaptive_sampling_.use; }
+
+  /* Setup parameters defining the sampling range.
+   *
+   * It is a single function setting up multiple parameters because there are inter-dependencies
+   * between these parameters.
+   *
+   * In simple cases the subset is not used and the given num_samples samples is rendered, and the
+   * subset length and offset are ignored.
+   *
+   * It is possible to render a subset of the overall samples. This is typically used to distribute
+   * rendering of a single frame across multiple computers. This subset rendering is  enabled by
+   * setting use_sample_subset=true, and giving the desired offset and length of the subset. The
+   * subset offset is a 0-based sample index to start sampling from, and the length is the number
+   * of samples to render in this subset.
+   *
+   * When the subset rendering is enabled, num_samples is expected to be set to the overall number
+   * of samples to be rendered, and it is internally used to clamp the number of samples rendered
+   * by a subset. */
+  void set_sample_params(const i32 num_samples,
+                         const bool use_sample_subset,
+                         const i32 sample_subset_offset,
+                         const i32 sample_subset_length)
+  {
+    this.sample_offset_ = 0;
+    this.num_samples_ = min(num_samples, Integrator::MAX_SAMPLES);
+
+    if (use_sample_subset) {
+      this.sample_offset_ = sample_subset_offset;
+      this.num_samples_ = max(
+          min(sample_subset_offset + sample_subset_length, this.num_samples_) - sample_subset_offset, 0);
+    }
+  }
+
+  /* Number of samples to render, starting from start sample.
+   * The scheduler will schedule work in the range of
+   * [start_sample, start_sample + num_samples - 1], inclusively. */
+  i32 get_num_samples() const { return this.num_samples_; }
+
+  /* For sample subset rendering, extra offset to be added to sample index
+   * for the sampling pattern to be shifted. */
+  i32 get_sample_offset() const { return this.sample_offset_; }
+
+  /* Time limit for the path tracing tasks, in minutes.
+   * Zero disables the limit. */
+  void set_time_limit(const f64 time_limit) { this.time_limit_ = time_limit; }
+  f64 get_time_limit() const { return this.time_limit_; }
+
+  /* Get sample up to which rendering has been done.
+   * This is an absolute 0-based value.
+   *
+   * For example, if start sample is 10 and 5 samples were rendered, then this call will
+   * return 14.
+   *
+   * If there were no samples rendered, then the behavior is undefined. */
+  i32 get_rendered_sample() const
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((this.get_num_rendered_samples())>(0)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "render_scheduler.cpp" ":" "" "" "117", "get_rendered_sample").stream() << "Failed " << "" "" "get_num_rendered_samples()" << " (" << this.get_num_rendered_samples() << ") " << "" "" ">" << " " << "" "" "0" << " (" << 0 << ") ";
+
+    return this.get_num_rendered_samples() - 1;
+  }
+
+  /* Get number of samples rendered within the current scheduling session.
+   *
+   * For example, if start sample is 10 and 5 samples were rendered, then this call will
+   * return 5.
+   *
+   * Note that this is based on the scheduling information. In practice this means that if someone
+   * requested for work to render the scheduler considers the work done. */
+  i32 get_num_rendered_samples() const { return this.state_.num_rendered_samples; }
+
+  /* Get total number of samples rendered since the last scheduling reset, including all rendered
+   * samples across frames with an active real-time denoiser. */
+  i32 get_total_rendered_samples() const { return this.state_.total_rendered_samples; }
+
+  /* Reset scheduler, indicating that rendering will happen from scratch.
+   * Resets current rendered state, as well as scheduling information. */
+  void reset(const BufferParams &buffer_params)
+  {
+    this.buffer_params_ = buffer_params;
+
+    this.update_start_resolution_divider();
+
+    /* In background mode never do lower resolution render preview, as it is not really supported
+     * by the software. */
+    if (this.background_ || this.start_resolution_divider_ == 0) {
+      this.state_.resolution_divider = 1;
+    }
+    else {
+      this.state_.user_is_navigating = true;
+      this.state_.resolution_divider = this.start_resolution_divider_;
+    }
+
+    this.state_.num_rendered_samples = 0;
+    this.state_.total_rendered_samples = 0;
+    this.state_.last_display_update_time = 0.0;
+    this.state_.last_display_update_sample = -1;
+
+    this.state_.last_rebalance_time = 0.0;
+    this.state_.num_rebalance_requested = 0;
+    this.state_.num_rebalance_changes = 0;
+    this.state_.last_rebalance_changed = false;
+    this.state_.need_rebalance_at_next_work = false;
+
+    /* TODO(sergey): Choose better initial value. */
+    /* NOTE: The adaptive sampling settings might not be available here yet. */
+    this.state_.adaptive_sampling_threshold = 0.4f;
+
+    this.state_.last_work_tile_was_denoised = false;
+    this.state_.tile_result_was_written = false;
+    this.state_.postprocess_work_scheduled = false;
+    this.state_.full_frame_work_scheduled = false;
+    this.state_.full_frame_was_written = false;
+
+    this.state_.path_trace_finished = false;
+
+    this.state_.start_render_time = 0.0;
+    this.state_.end_render_time = 0.0;
+    this.state_.time_limit_reached = false;
+
+    this.state_.occupancy_num_samples = 0;
+    this.state_.occupancy = 1.0f;
+
+    this.first_render_time_.path_trace_per_sample = 0.0;
+    this.first_render_time_.denoise_time = 0.0;
+    this.first_render_time_.display_update_time = 0.0;
+
+    this.path_trace_time_.reset();
+    this.denoise_time_.reset();
+    this.adaptive_filter_time_.reset();
+    this.display_update_time_.reset();
+    this.rebalance_time_.reset();
+    this.volume_guiding_denoise_time_.reset();
+  }
+
+  /* Reset scheduler upon switching to a next tile.
+   * Will keep the same number of samples and full-frame render parameters, but will reset progress
+   * and allow schedule renders works from the beginning of the new tile. */
+  void reset_for_next_tile() { this.reset(this.buffer_params_); }
+
+  /* Reschedule adaptive sampling work when all pixels did converge.
+   * If there is nothing else to be done for the adaptive sampling (pixels did converge to the
+   * final threshold) then false is returned and the render scheduler will stop scheduling path
+   * tracing works. Otherwise will modify the work's adaptive sampling settings to continue with
+   * a lower threshold. */
+  bool render_work_reschedule_on_converge(RenderWork &render_work)
+  {
+    /* Move to the next resolution divider. Assume adaptive filtering is not needed during
+     * navigation. */
+    if (this.state_.resolution_divider != this.pixel_size_) {
+      return false;
+    }
+
+    if (this.render_work_reschedule_on_idle(render_work)) {
+      return true;
+    }
+
+    this.state_.path_trace_finished = true;
+
+    bool denoiser_delayed;
+    bool denoiser_ready_to_display;
+    render_work.tile.denoise = this.work_need_denoise(denoiser_delayed, denoiser_ready_to_display);
+
+    render_work.display.update = this.work_need_update_display(denoiser_delayed);
+    render_work.display.use_denoised_result = denoiser_ready_to_display;
+
+    return false;
+  }
+
+  /* Reschedule adaptive sampling work when the device is mostly on idle, but not all pixels yet
+   * converged.
+   * If re-scheduling is not possible (adaptive sampling is happening with the final threshold, and
+   * the path tracer is to finish the current pixels) then false is returned. */
+  bool render_work_reschedule_on_idle(RenderWork &render_work)
+  {
+    if (!this.use_progressive_noise_floor_) {
+      return false;
+    }
+
+    /* Move to the next resolution divider. Assume adaptive filtering is not needed during
+     * navigation. */
+    if (this.state_.resolution_divider != this.pixel_size_) {
+      return false;
+    }
+
+    if (this.adaptive_sampling_.use) {
+      if (this.state_.adaptive_sampling_threshold > this.adaptive_sampling_.threshold) {
+        this.state_.adaptive_sampling_threshold = max(this.state_.adaptive_sampling_threshold / 2,
+                                                this.adaptive_sampling_.threshold);
+
+        render_work.adaptive_sampling.threshold = this.state_.adaptive_sampling_threshold;
+        render_work.adaptive_sampling.reset = true;
+
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /* Reschedule work when rendering has been requested to cancel.
+   *
+   * Will skip all work which is not needed anymore because no more samples will be added (for
+   * example, adaptive sampling filtering and convergence check will be skipped).
+   * Will enable all work needed to make sure all passes are communicated to the software.
+   *
+   * NOTE: Should be used before passing work to `PathTrace::render_samples()`. */
+  void render_work_reschedule_on_cancel(RenderWork &render_work)
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "render_scheduler.cpp" ":" "" "" "248", "render_work_reschedule_on_cancel").stream() << "Schedule work for cancel.";
+
+    /* Un-schedule samples: they will not be rendered and should not be counted. */
+    this.state_.num_rendered_samples -= render_work.path_trace.num_samples;
+    this.state_.total_rendered_samples -= render_work.path_trace.num_samples;
+
+    const bool has_rendered_samples = this.get_num_rendered_samples() != 0;
+
+    /* Reset all fields of the previous work, canceling things like adaptive sampling filtering and
+     * denoising.
+     * However, need to preserve write requests, since those will not be possible to recover and
+     * writes are only to happen once. */
+    const bool tile_write = render_work.tile.write;
+    const bool full_write = render_work.full.write;
+
+    render_work = RenderWork();
+
+    render_work.tile.write = tile_write;
+    render_work.full.write = full_write;
+
+    /* Do not write tile if it has zero samples in it, treat it similarly to all other tiles which
+     * got canceled. */
+    if (!this.state_.tile_result_was_written && has_rendered_samples) {
+      render_work.tile.write = true;
+    }
+
+    if (!this.state_.full_frame_was_written) {
+      render_work.full.write = true;
+    }
+
+    /* Update current tile, but only if any sample was rendered.
+     * Allows to have latest state of tile visible while full buffer is being processed.
+     *
+     * Note that if there are no samples in the current tile its render buffer might have pixels
+     * remained from previous state.
+     *
+     * If the full result was written, then there is no way any updates were made to the render
+     * buffers. And the buffers might have been freed from the device, so display update is not
+     * possible. */
+    if (has_rendered_samples && !this.state_.full_frame_was_written) {
+      render_work.display.update = true;
+    }
+  }
+
+  RenderWork get_render_work()
+  {
+    this.check_time_limit_reached();
+
+    const f64 time_now = time_dt();
+
+    if (this.done()) {
+      RenderWork render_work;
+      render_work.resolution_divider = this.state_.resolution_divider;
+      render_work.denoised_resolution_divider = this.state_.resolution_divider;
+      if (this.denoiser_params_.use) {
+        render_work.resolution_divider *= this.denoiser_params_.upscale_factor;
+      }
+
+      if (!this.set_postprocess_render_work(&render_work)) {
+        this.set_full_frame_render_work(&render_work);
+      }
+
+      if (!render_work) {
+        this.state_.end_render_time = time_now;
+      }
+
+      this.update_state_for_render_work(render_work);
+
+      return render_work;
+    }
+
+    RenderWork render_work;
+
+    if (this.state_.resolution_divider != this.pixel_size_) {
+      if (this.state_.user_is_navigating) {
+        /* Don't progress the resolution divider as the user is currently navigating in the scene. */
+        this.state_.user_is_navigating = false;
+      }
+      else if (this.default_start_resolution_divider_ != 0) {
+        /* If the resolution divider is greater than or equal to default_start_resolution_divider_,
+         * drop the resolution divider down to 4. This is so users with slow hardware and thus high
+         * resolution dividers (E.G. 16), get an update to let them know something is happening
+         * rather than having to wait for the full 1:1 render to show up. */
+        this.state_.resolution_divider = this.state_.resolution_divider > this.default_start_resolution_divider_ ?
+                                        (4 * this.pixel_size_) :
+                                        1;
+      }
+
+      this.state_.resolution_divider = max(this.state_.resolution_divider, this.pixel_size_);
+      this.state_.num_rendered_samples = 0;
+      this.state_.total_rendered_samples = 0;
+      this.state_.last_display_update_sample = -1;
+    }
+
+    render_work.resolution_divider = this.state_.resolution_divider;
+    render_work.denoised_resolution_divider = this.state_.resolution_divider;
+    if (this.denoiser_params_.use) {
+      render_work.resolution_divider *= this.denoiser_params_.upscale_factor;
+    }
+    if (this.is_denoiser_interactive()) {
+      this.state_.num_rendered_samples = 0;
+    }
+
+    render_work.path_trace.start_sample = this.get_start_sample_to_path_trace();
+    render_work.path_trace.num_samples = this.get_num_samples_to_path_trace();
+    render_work.path_trace.sample_offset = this.get_sample_offset();
+
+    render_work.init_render_buffers = (render_work.path_trace.start_sample == this.get_sample_offset());
+
+    /* NOTE: Rebalance scheduler requires current number of samples to not be advanced forward. */
+    render_work.rebalance = this.work_need_rebalance();
+
+    /* NOTE: Advance number of samples now, so that filter and denoising check can see that all the
+     * samples are rendered. */
+    this.state_.num_rendered_samples += render_work.path_trace.num_samples;
+    this.state_.total_rendered_samples += render_work.path_trace.num_samples;
+
+    render_work.adaptive_sampling.filter = this.work_need_adaptive_filter();
+    render_work.adaptive_sampling.threshold = this.work_adaptive_threshold();
+    render_work.adaptive_sampling.reset = false;
+
+    /* Denoise volume guiding at power of two samples, but not needed when done. */
+    render_work.volume_guiding_denoise = is_power_of_two(this.state_.num_rendered_samples) && !this.done();
+
+    bool denoiser_delayed;
+    bool denoiser_ready_to_display;
+    render_work.tile.denoise = this.work_need_denoise(denoiser_delayed, denoiser_ready_to_display);
+
+    render_work.tile.write = this.done();
+
+    render_work.display.update = this.work_need_update_display(denoiser_delayed);
+    render_work.display.use_denoised_result = denoiser_ready_to_display;
+
+    if (this.done()) {
+      this.set_postprocess_render_work(&render_work);
+    }
+
+    this.update_state_for_render_work(render_work);
+
+    return render_work;
+  }
+
+  /* Report that the path tracer started to work, after scene update and loading kernels. */
+  void report_work_begin(const RenderWork &render_work)
+  {
+    /* Start counting render time when rendering samples at their final resolution.
+     *
+     * NOTE: The work might have the path trace part be all zero: this happens when a post-processing
+     * work is scheduled after the path tracing. Check for whether path tracing is actually happening
+     * as it is expected to happen in the first work. */
+    if (render_work.resolution_divider == this.pixel_size_ && render_work.path_trace.num_samples != 0 &&
+        this.state_.start_render_time == 0.0) { this.state_.start_render_time = time_dt(); }
+  }
+
+  /* Report time (in seconds) which corresponding part of work took. */
+  void report_path_trace_time(const RenderWork &render_work, const f64 time, bool is_cancelled)
+  {
+    this.path_trace_time_.add_wall(time);
+
+    if (is_cancelled) {
+      return;
+    }
+
+    const f64 final_time_approx = approximate_final_time(render_work, time);
+
+    if (this.work_is_usable_for_first_render_estimation(render_work)) {
+      this.first_render_time_.path_trace_per_sample = final_time_approx /
+                                                 render_work.path_trace.num_samples;
+    }
+
+    if (this.work_report_reset_average(render_work)) {
+      this.path_trace_time_.reset_average();
+    }
+
+    this.path_trace_time_.add_average(final_time_approx, render_work.path_trace.num_samples);
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "render_scheduler.cpp" ":" "" "" "530", "report_path_trace_time").stream() << "Average path tracing time: " << this.path_trace_time_.get_average() << " seconds.";
+  }
+
+  void report_path_trace_occupancy(const RenderWork &render_work, const f32 occupancy)
+  {
+    this.state_.occupancy_num_samples = render_work.path_trace.num_samples;
+    this.state_.occupancy = occupancy;
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "render_scheduler.cpp" ":" "" "" "538", "report_path_trace_occupancy").stream() << "Measured path tracing occupancy: " << occupancy;
+  }
+
+  void report_adaptive_filter_time(const RenderWork &render_work,
+                                   const f64 time,
+                                   bool is_cancelled)
+  {
+    this.adaptive_filter_time_.add_wall(time);
+
+    if (is_cancelled) {
+      return;
+    }
+
+    const f64 final_time_approx = approximate_final_time(render_work, time);
+
+    if (this.work_report_reset_average(render_work)) {
+      this.adaptive_filter_time_.reset_average();
+    }
+
+    this.adaptive_filter_time_.add_average(final_time_approx, render_work.path_trace.num_samples);
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "render_scheduler.cpp" ":" "" "" "559", "report_adaptive_filter_time").stream() << "Average adaptive sampling filter  time: " << this.adaptive_filter_time_.get_average()
+              << " seconds.";
+  }
+
+  void report_denoise_time(const RenderWork &render_work, const f64 time)
+  {
+    this.denoise_time_.add_wall(time);
+
+    const f64 final_time_approx = approximate_final_time(render_work, time);
+
+    if (this.work_is_usable_for_first_render_estimation(render_work)) {
+      this.first_render_time_.denoise_time = final_time_approx;
+    }
+
+    if (this.work_report_reset_average(render_work)) {
+      this.denoise_time_.reset_average();
+    }
+
+    this.denoise_time_.add_average(final_time_approx);
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "render_scheduler.cpp" ":" "" "" "579", "report_denoise_time").stream() << "Average denoising time: " << this.denoise_time_.get_average() << " seconds.";
+  }
+
+  void report_display_update_time(const RenderWork &render_work, const f64 time)
+  {
+    this.display_update_time_.add_wall(time);
+
+    const f64 final_time_approx = approximate_final_time(render_work, time);
+
+    if (this.work_is_usable_for_first_render_estimation(render_work)) {
+      this.first_render_time_.display_update_time = final_time_approx;
+    }
+
+    if (this.work_report_reset_average(render_work)) {
+      this.display_update_time_.reset_average();
+    }
+
+    this.display_update_time_.add_average(final_time_approx);
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "render_scheduler.cpp" ":" "" "" "615", "report_display_update_time").stream() << "Average display update time: " << this.display_update_time_.get_average()
+              << " seconds.";
+
+    /* Move the display update moment further in time, so that logic which checks when last update
+     * did happen have more reliable point in time (without path tracing and denoising parts of the
+     * render work). */
+    this.state_.last_display_update_time = time_dt();
+  }
+
+  void report_rebalance_time(const RenderWork &render_work,
+                             const f64 time,
+                             bool balance_changed)
+  {
+    this.rebalance_time_.add_wall(time);
+
+    if (this.work_report_reset_average(render_work)) {
+      this.rebalance_time_.reset_average();
+    }
+
+    this.rebalance_time_.add_average(time);
+
+    if (balance_changed) {
+      ++this.state_.num_rebalance_changes;
+    }
+
+    this.state_.last_rebalance_changed = balance_changed;
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "render_scheduler.cpp" ":" "" "" "642", "report_rebalance_time").stream() << "Average rebalance time: " << this.rebalance_time_.get_average() << " seconds.";
+  }
+
+  void report_volume_guiding_denoise_time(const RenderWork &render_work, const f64 time)
+  {
+    this.volume_guiding_denoise_time_.add_wall(time);
+
+    const f64 final_time_approx = approximate_final_time(render_work, time);
+
+    if (this.work_report_reset_average(render_work)) {
+      this.volume_guiding_denoise_time_.reset_average();
+    }
+
+    this.volume_guiding_denoise_time_.add_average(final_time_approx, render_work.path_trace.num_samples);
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "render_scheduler.cpp" ":" "" "" "595", "report_volume_guiding_denoise_time").stream() << "Average volume guiding denoising time: "
+              << this.volume_guiding_denoise_time_.get_average() << " seconds.";
+  }
+
+  /* Generate full multi-line report of the rendering process, including rendering parameters,
+   * times, and so on. */
+  std::String full_report() const
+  {
+    const f64 render_wall_time = this.state_.end_render_time - this.state_.start_render_time;
+    const i32 num_rendered_samples = this.get_total_rendered_samples();
+
+    std::String result = "\nRender Scheduler Summary\n\n";
+
+    {
+      std::String mode;
+      if (this.headless_) {
+        mode = "Headless";
+      }
+      else if (this.background_) {
+        mode = "Background";
+      }
+      else {
+        mode = "Interactive";
+      }
+      result << "Mode: " + mode + "\n";
+    }
+
+    result << "Resolution: " + to_string(this.buffer_params_.width) + "x" +
+              to_string(this.buffer_params_.height) + "\n";
+
+    result << "\nAdaptive sampling:\n";
+    result << "  Use: " + string_from_bool(this.adaptive_sampling_.use) + "\n";
+    if (this.adaptive_sampling_.use) {
+      result << "  Step: " + to_string(this.adaptive_sampling_.adaptive_step) + "\n";
+      result << "  Min Samples: " + to_string(this.adaptive_sampling_.min_samples) + "\n";
+      result << "  Threshold: " + to_string(this.adaptive_sampling_.threshold) + "\n";
+    }
+
+    result << "\nDenoiser:\n";
+    result << "  Use: " + string_from_bool(this.denoiser_params_.use) + "\n";
+    if (this.denoiser_params_.use) {
+      result << "  Type: " + std::String(denoiserTypeToHumanReadable(this.denoiser_params_.type)) + "\n";
+      result << "  Start Sample: " + to_string(this.denoiser_params_.start_sample) + "\n";
+
+      std::String passes = "Color";
+      if (this.denoiser_params_.passes & DENOISER_PASS_ALBEDO) {
+        passes << ", Albedo";
+      }
+      if (this.denoiser_params_.passes & DENOISER_PASS_SPECULAR_ALBEDO) {
+        passes << ", Specular Albedo";
+      }
+      if (this.denoiser_params_.passes & DENOISER_PASS_NORMAL) {
+        passes << ", Normal";
+      }
+      if (this.denoiser_params_.passes & DENOISER_PASS_ROUGHNESS) {
+        passes << ", Roughness";
+      }
+      if (this.denoiser_params_.passes & DENOISER_PASS_DEPTH) {
+        passes << ", Depth";
+      }
+      if (this.denoiser_params_.passes & DENOISER_PASS_BACKWARD_MOTION) {
+        passes << ", Backward Motion";
+      }
+      if (this.denoiser_params_.passes & DENOISER_PASS_SPECULAR_MOTION) {
+        passes << ", Specular Motion";
+      }
+
+      result << "  Passes: " + passes + "\n";
+    }
+
+    if (this.state_.num_rebalance_requested) {
+      result << "\nRebalancer:\n";
+      result << "  Number of requested rebalances: " + to_string(this.state_.num_rebalance_requested) +
+                "\n";
+      result << "  Number of performed rebalances: " + to_string(this.state_.num_rebalance_changes) +
+                "\n";
+    }
+
+    result << "\nTime (in seconds):\n";
+    result << string_printf("  %20s %20s %20s\n", "", "Wall", "Average");
+    result << string_printf("  %20s %20f %20f\n",
+                            "Path Tracing",
+                            this.path_trace_time_.get_wall(),
+                            this.path_trace_time_.get_average());
+
+    if (this.adaptive_sampling_.use) {
+      result << string_printf("  %20s %20f %20f\n",
+                              "Adaptive Filter",
+                              this.adaptive_filter_time_.get_wall(),
+                              this.adaptive_filter_time_.get_average());
+    }
+
+    if (this.denoiser_params_.use) {
+      result << string_printf(
+          "  %20s %20f %20f\n", "Denoiser", this.denoise_time_.get_wall(), this.denoise_time_.get_average());
+    }
+
+    result << string_printf("  %20s %20f %20f\n",
+                            "Display Update",
+                            this.display_update_time_.get_wall(),
+                            this.display_update_time_.get_average());
+
+    if (this.state_.num_rebalance_requested) {
+      result << string_printf("  %20s %20f %20f\n",
+                              "Rebalance",
+                              this.rebalance_time_.get_wall(),
+                              this.rebalance_time_.get_average());
+    }
+
+    const f64 total_time = this.path_trace_time_.get_wall() + this.adaptive_filter_time_.get_wall() +
+                              this.denoise_time_.get_wall() + this.display_update_time_.get_wall();
+    result << "\n  Total: " + to_string(total_time) + "\n";
+
+    result << string_printf(
+        "\nRendered %d samples in %f seconds\n", num_rendered_samples, render_wall_time);
+
+    /* When adaptive sampling is used the average time becomes meaningless, because different samples
+     * will likely render different number of pixels. */
+    if (!this.adaptive_sampling_.use) {
+      result << string_printf("Average time per sample: %f seconds\n",
+                              render_wall_time / num_rendered_samples);
+    }
+
+    return result;
+  }
+
+  void set_limit_samples_per_update(const i32 limit_samples)
+  {
+    if (this.limit_samples_per_update_) {
+      this.limit_samples_per_update_ = min(this.limit_samples_per_update_, limit_samples);
+    }
+    else {
+      this.limit_samples_per_update_ = limit_samples;
+    }
+  }
+
+ protected:
+  /* Check whether all work has been scheduled and time limit was not exceeded.
+   *
+   * NOTE: Tricky bit: if the time limit was reached the done() is considered to be true, but some
+   * extra work needs to be scheduled to denoise and write final result. */
+  bool done() const
+  {
+    if (this.state_.resolution_divider != this.pixel_size_) {
+      return false;
+    }
+
+    if (this.state_.path_trace_finished || this.state_.time_limit_reached) {
+      return true;
+    }
+
+    return this.get_total_rendered_samples() >= this.get_num_samples();
+  }
+
+  /* Update scheduling state for a newly scheduled work.
+   * Takes care of things like checking whether work was ever denoised, tile was written and states
+   * like that. */
+  void update_state_for_render_work(const RenderWork &render_work)
+  {
+    const f64 time_now = time_dt();
+
+    if (render_work.rebalance) {
+      this.state_.last_rebalance_time = time_now;
+      ++this.state_.num_rebalance_requested;
+    }
+
+    /* A fallback display update time, for the case there is an error of display update, or when
+     * there is no display at all. */
+    if (render_work.display.update) {
+      this.state_.last_display_update_time = time_now;
+      this.state_.last_display_update_sample = this.state_.num_rendered_samples;
+    }
+
+    this.state_.last_work_tile_was_denoised = render_work.tile.denoise;
+    this.state_.tile_result_was_written |= render_work.tile.write;
+    this.state_.full_frame_was_written |= render_work.full.write;
+  }
+
+  /* Returns true if any work was scheduled. */
+  bool set_postprocess_render_work(RenderWork *render_work)
+  {
+    if (this.state_.postprocess_work_scheduled) {
+      return false;
+    }
+    this.state_.postprocess_work_scheduled = true;
+
+    bool any_scheduled = false;
+
+    if (this.need_schedule_cryptomatte_) {
+      render_work->cryptomatte.postprocess = true;
+      any_scheduled = true;
+    }
+
+    if (this.denoiser_params_.use && !this.state_.last_work_tile_was_denoised) {
+      render_work->tile.denoise = !this.tile_manager_.has_multiple_tiles();
+      any_scheduled = true;
+    }
+
+    if (!this.state_.tile_result_was_written) {
+      render_work->tile.write = true;
+      any_scheduled = true;
+    }
+
+    if (any_scheduled) {
+      render_work->display.update = true;
+    }
+
+    return any_scheduled;
+  }
+
+  /*  Set work which is to be performed after all tiles has been rendered. */
+  void set_full_frame_render_work(RenderWork *render_work)
+  {
+    if (this.state_.full_frame_work_scheduled) {
+      return;
+    }
+
+    if (!this.tile_manager_.has_multiple_tiles()) {
+      /* There is only single tile, so all work has been performed already. */
+      return;
+    }
+
+    if (!this.tile_manager_.done()) {
+      /* There are still tiles to be rendered. */
+      return;
+    }
+
+    if (this.state_.full_frame_was_written) {
+      return;
+    }
+
+    this.state_.full_frame_work_scheduled = true;
+
+    render_work->full.write = true;
+  }
+
+  /* Update start resolution divider based on the accumulated timing information, preserving nice
+   * feeling navigation feel. */
+  void update_start_resolution_divider()
+  {
+    if (this.is_denoiser_interactive()) {
+      this.start_resolution_divider_ = 1;
+      return;
+    }
+
+    if (this.default_start_resolution_divider_ == 0) {
+      return;
+    }
+
+    /* Calculate the maximum resolution divider possible while keeping the long axis of the viewport
+     * above our preferred minimum axis size (128). */
+    const i32 long_viewport_axis = max(this.buffer_params_.width, this.buffer_params_.height);
+    const i32 max_res_divider_for_desired_size = long_viewport_axis / 128;
+
+    if (this.start_resolution_divider_ == 0) {
+      /* Resolution divider has never been calculated before: start with a high resolution divider so
+       * that we have a somewhat good initial behavior, giving a chance to collect real numbers. */
+      this.start_resolution_divider_ = min(this.default_start_resolution_divider_,
+                                                max_res_divider_for_desired_size);
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "render_scheduler.cpp" ":" "" "" "1195", "update_start_resolution_divider").stream() << "Initial resolution divider is " << this.start_resolution_divider_;
+      return;
+    }
+
+    if (this.first_render_time_.path_trace_per_sample == 0.0) {
+      /* Not enough information to calculate better resolution, keep the existing one. */
+      return;
+    }
+
+    const f64 desired_update_interval_in_seconds =
+        this.guess_viewport_navigation_update_interval_in_seconds();
+
+    const f64 actual_time_per_update = this.first_render_time_.path_trace_per_sample +
+                                          this.first_render_time_.denoise_time +
+                                          this.first_render_time_.display_update_time;
+
+    /* Allow some percent of tolerance, so that if the render time is close enough to the higher
+     * resolution we prefer to use it instead of going way lower resolution and time way below the
+     * desired one. */
+    const i32 resolution_divider_for_update = this.calculate_resolution_divider_for_time(
+        desired_update_interval_in_seconds * 1.4, actual_time_per_update);
+
+    /* TODO(sergey): Need to add hysteresis to avoid resolution divider bouncing around when actual
+     * render time is somewhere on a boundary between two resolutions. */
+
+    /* Don't let resolution drop below the desired one. It's better to be slow than provide an
+     * unreadable viewport render. */
+    this.start_resolution_divider_ = min(resolution_divider_for_update, max_res_divider_for_desired_size);
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "render_scheduler.cpp" ":" "" "" "1224", "update_start_resolution_divider").stream() << "Calculated resolution divider is " << this.start_resolution_divider_;
+  }
+
+  /* Calculate desired update interval in seconds based on the current timings and settings.
+   * Will give an interval which provides good feeling updates during viewport navigation. */
+  f64 guess_viewport_navigation_update_interval_in_seconds() const
+  {
+    if (this.is_denoise_active_during_update()) {
+      /* Use lower value than the non-denoised case to allow having more pixels to reconstruct the
+       * image from. With the faster updates and extra compute required the resolution becomes too
+       * low to give usable feedback. */
+      /* NOTE: Based on performance of OpenImageDenoise on CPU. For OptiX denoiser or other denoiser
+       * on GPU the value might need to become lower for faster navigation. */
+      return 1.0 / 12.0;
+    }
+
+    /* For the best match with the Blender's viewport the refresh ratio should be 60fps. This will
+     * avoid "jelly" effects. However, on a non-trivial scenes this can only be achieved with high
+     * values of the resolution divider which does not give very pleasant updates during navigation.
+     * Choose less frequent updates to allow more noise-free and higher resolution updates. */
+
+    /* TODO(sergey): Can look into heuristic which will allow to have 60fps if the resolution divider
+     * is not too high. Alternatively, synchronize Blender's overlays updates to Cycles updates. */
+
+    return 1.0 / 30.0;
+  }
+
+  /* Check whether denoising is active during interactive update while resolution divider is not
+   * unit. */
+  bool is_denoise_active_during_update() const
+  {
+    if (!this.denoiser_params_.use) {
+      return false;
+    }
+
+    if (this.denoiser_params_.start_sample > 1) {
+      return false;
+    }
+
+    return true;
+  }
+
+  /* Heuristic which aims to give perceptually pleasant update of display interval in a way that at
+   * lower samples and near the beginning of rendering, updates happen more often, but with higher
+   * number of samples and later in the render, updates happen less often but device occupancy
+   * goes higher. */
+  f64 guess_display_update_interval_in_seconds() const
+  {
+    return this.guess_display_update_interval_in_seconds_for_num_samples(this.state_.num_rendered_samples);
+  }
+
+  f64 guess_display_update_interval_in_seconds_for_num_samples(
+      const i32 num_rendered_samples) const;
+
+  f64 guess_display_update_interval_in_seconds_for_num_samples_no_limit(
+      i32 num_rendered_samples) const
+  {
+    /* TODO(sergey): Need a decision on whether this should be using number of samples rendered
+     * within the current render session, or use absolute number of samples with the start sample
+     * taken into account. It will depend on whether the start sample offset clears the render
+     * buffer. */
+
+    if (this.state_.need_rebalance_at_next_work) {
+      return 0.1;
+    }
+    if (this.state_.last_rebalance_changed) {
+      return 0.2;
+    }
+
+    if (this.headless_) {
+      /* In headless mode do rare updates, so that the device occupancy is high, but there are still
+       * progress messages printed to the logs. */
+      return 30.0;
+    }
+
+    if (this.background_) {
+      if (num_rendered_samples < 32) {
+        return 1.0;
+      }
+      return 2.0;
+    }
+
+    /* Render time and number of samples rendered are used to figure out the display update interval.
+     *  Render time is used to allow for fast display updates in the first few seconds of rendering
+     *  on fast devices. Number of samples rendered is used to allow for potentially quicker display
+     *  updates on slow devices during the first few samples. */
+    const f64 render_time = this.path_trace_time_.get_wall();
+    if (render_time < 1) {
+      return 0.1;
+    }
+    if (render_time < 2) {
+      return 0.25;
+    }
+    if (render_time < 4) {
+      return 0.5;
+    }
+    if (render_time < 8 || num_rendered_samples < 32) {
+      return 1.0;
+    }
+    return 2.0;
+  }
+
+  /* Calculate number of samples which can be rendered within current desired update interval which
+   * is calculated by `guess_update_interval_in_seconds()`. */
+  i32 calculate_num_samples_per_update() const
+  {
+    const f64 time_per_sample_average = this.path_trace_time_.get_average();
+    /* Fall back to 1 sample if we have not recorded a time yet. */
+    if (time_per_sample_average == 0.0) {
+      return 1;
+    }
+
+    const f64 num_samples_in_second = this.pixel_size_ * this.pixel_size_ / time_per_sample_average;
+
+    const f64 update_interval_in_seconds = this.guess_display_update_interval_in_seconds();
+
+    return max(i32(num_samples_in_second * update_interval_in_seconds), 1);
+  }
+
+  /* Get start sample and the number of samples which are to be path traces in the current work. */
+  i32 get_start_sample_to_path_trace() const { return this.sample_offset_ + this.state_.num_rendered_samples; }
+
+  i32 get_num_samples_to_path_trace() const
+  {
+    if (this.state_.resolution_divider != this.pixel_size_) {
+      return this.get_num_samples_during_navigation(this.state_.resolution_divider);
+    }
+
+    /* Always start full resolution render  with a single sample. Gives more instant feedback to
+     * artists, and allows to gather information for a subsequent path tracing works. Do it in the
+     * headless mode as well, to give some estimate of how long samples are taking. */
+    if (this.state_.num_rendered_samples == 0 && this.state_.last_display_update_sample == -1) {
+      return 1;
+    }
+
+    const i32 num_samples_per_update = this.calculate_num_samples_per_update();
+    const i32 path_trace_start_sample = this.get_start_sample_to_path_trace();
+
+    /* Round number of samples to a power of two, so that division of path states into tiles goes in
+     * a more integer manner.
+     * This might make it so updates happens more rarely due to rounding up. In the test scenes this
+     * is not huge deal because it is not seen that more than 8 samples can be rendered between
+     * updates. If that becomes a problem we can add some extra rules like never allow to round up
+     * more than N samples. */
+    const i32 num_samples_pot = round_num_samples_to_power_of_2(num_samples_per_update);
+
+    const i32 max_num_samples_to_render = this.get_num_samples() - this.get_total_rendered_samples();
+
+    i32 num_samples_to_render = min(num_samples_pot, max_num_samples_to_render);
+
+    /* When enough statistics is available and doing an offline rendering prefer to keep device
+     * occupied. */
+    if (this.state_.occupancy_num_samples && (this.background_ || this.headless_)) {
+      /* Keep occupancy at about 0.5 (this is more of an empirical figure which seems to match scenes
+       * with good performance without forcing occupancy to be higher). */
+      i32 num_samples_to_occupy = this.state_.occupancy_num_samples;
+      f32 ratio_to_increase_occupancy = 1.0f;
+      if (this.state_.occupancy > 0 && this.state_.occupancy < 0.5f) {
+        ratio_to_increase_occupancy = 0.7f / this.state_.occupancy;
+        num_samples_to_occupy = std::lround(this.state_.occupancy_num_samples * ratio_to_increase_occupancy);
+      }
+
+      /* Time limit for path tracing, which constraints the scheduler from "over-scheduling" work
+       * in scenes which have very long path trace times and low occupancy. This allows faster
+       * feedback of render results, and faster canceling when artists notice something is wrong.
+       *
+       * Additionally, when the time limit is enabled, do not render more samples than it is needed
+       * to reach the time limit. */
+      f64 path_tracing_time_limit = 0;
+      if (this.headless_) {
+        /* In the headless (command-line) render "over-scheduling" is not as bad, as it ensures the
+         * best possible render time. */
+      }
+      else if (this.background_) {
+        /* For the first few seconds prefer quicker updates, giving it a better chance for artists
+         * to cancel render early on when they notice something is wrong. After that increase the
+         * update times a lot, giving the best possible performance on a complicated scenes like
+         * the Spring splash screen (where occupancy is just very bad). */
+        if (this.state_.start_render_time == 0.0 || time_dt() - this.state_.start_render_time < 10) {
+          path_tracing_time_limit = 2.0;
+        }
+        else {
+          path_tracing_time_limit = 15.0;
+        }
+      }
+      else {
+        /* Viewport render: prefer faster updates over overall render time reduction. */
+        /* TODO: Look into enabling this entire code-path for the viewport as well, allowing
+         * compensation even in viewport (currently parent scope checks for non-viewport render). */
+        path_tracing_time_limit = this.guess_display_update_interval_in_seconds();
+      }
+      if (this.time_limit_ != 0.0 && this.state_.start_render_time != 0.0) {
+        const f64 remaining_render_time = max(
+            0.0, this.time_limit_ - (time_dt() - this.state_.start_render_time));
+        if (path_tracing_time_limit == 0) {
+          path_tracing_time_limit = remaining_render_time;
+        }
+        else {
+          path_tracing_time_limit = min(path_tracing_time_limit, remaining_render_time);
+        }
+      }
+      if (path_tracing_time_limit != 0) {
+        /* Use the per-sample time from the previously rendered batch of samples, so that the
+         * correction is applied much quicker. Also use the predicted increase in performance from
+         * increased occupancy. */
+        const f64 predicted_render_time = num_samples_to_occupy *
+                                             this.path_trace_time_.get_last_sample_time() /
+                                             ratio_to_increase_occupancy;
+        if (predicted_render_time > path_tracing_time_limit) {
+          num_samples_to_occupy = std::lround(num_samples_to_occupy *
+                                              (path_tracing_time_limit / predicted_render_time));
+        }
+      }
+
+      num_samples_to_render = max(num_samples_to_render,
+                                  min(num_samples_to_occupy, max_num_samples_to_render));
+    }
+
+    if (this.limit_samples_per_update_ && !this.is_denoiser_interactive()) {
+      num_samples_to_render = min(this.limit_samples_per_update_, num_samples_to_render);
+    }
+
+    /* If adaptive sampling is not use, render as many samples per update as possible, keeping
+     * the device fully occupied, without much overhead of display updates. */
+    if (!this.adaptive_sampling_.use) {
+      return num_samples_to_render;
+    }
+
+    /* TODO(sergey): Add extra "clamping" here so that none of the filtering points is missing. This
+     * is to ensure that the final render is pixel-matched regardless of how many samples per second
+     * compute device can do. */
+
+    return this.adaptive_sampling_.align_samples(path_trace_start_sample - this.sample_offset_,
+                                                 num_samples_to_render);
+  }
+
+  /* Calculate how many samples there are to be rendered for the very first path trace after reset.
+   */
+  i32 get_num_samples_during_navigation(const i32 resolution_divider) const
+  {
+    /* Special trick for fast navigation: schedule multiple samples during fast navigation
+     * (which will prefer to use lower resolution to keep up with refresh rate). This gives more
+     * usable visual feedback for artists. */
+
+    if (this.is_denoise_active_during_update()) {
+      /* When denoising is used during navigation prefer using a higher resolution with less samples
+       * (scheduling less samples here will make it so the resolution_divider calculation will use a
+       * lower value for the divider). This is because both OpenImageDenoise and OptiX denoiser
+       * give visually better results on a higher resolution image with less samples. */
+      return 1;
+    }
+
+    /* Schedule samples equal to the resolution divider up to a maximum of 4, limited by the maximum
+     * number of samples overall.
+     * The idea is to have enough information on the screen by increasing the sample count as the
+     * resolution is decreased. */
+    const i32 max_navigation_samples = min(this.num_samples_, 4);
+    /* NOTE: Changing this formula will change the formula in
+     * `RenderScheduler::calculate_resolution_divider_for_time()`. */
+    return min(max(1, resolution_divider / this.pixel_size_), max_navigation_samples);
+  }
+
+  /* Whether adaptive sampling convergence check and filter is to happen. */
+  bool work_need_adaptive_filter() const { return this.adaptive_sampling_.need_filter(this.get_rendered_sample()); }
+
+  /* Calculate threshold for adaptive sampling. */
+  f32 work_adaptive_threshold() const
+  {
+    if (!this.use_progressive_noise_floor_) {
+      return this.adaptive_sampling_.threshold;
+    }
+
+    return max(this.state_.adaptive_sampling_threshold, this.adaptive_sampling_.threshold);
+  }
+
+  /* Check whether current work needs denoising.
+   * Denoising is not needed if the denoiser is not configured, or when denoising is happening too
+   * often.
+   *
+   * The delayed will be true when the denoiser is configured for use, but it was delayed for a
+   * later sample, to reduce overhead.
+   *
+   * ready_to_display will be false if we may have a denoised result that is outdated due to
+   * increased samples. */
+  bool work_need_denoise(bool &delayed, bool &ready_to_display)
+  {
+    delayed = false;
+    ready_to_display = true;
+
+    if (!this.denoiser_params_.use) {
+      /* Denoising is disabled, no need to scheduler work for it. */
+      return false;
+    }
+
+    /* When multiple tiles are used the full frame will be denoised.
+     * Avoid per-tile denoising to save up render time. */
+    if (this.tile_manager_.has_multiple_tiles()) {
+      return false;
+    }
+
+    if (this.done()) {
+      /* Always denoise at the last sample. */
+      return true;
+    }
+
+    if (this.background_) {
+      /* Background render, only denoise when rendering the last sample. */
+      /* TODO(sergey): Follow similar logic to viewport, giving an overview of how final denoised
+       * image looks like even for the background rendering. */
+      return false;
+    }
+
+    /* Viewport render. */
+
+    if (this.is_denoiser_interactive()) {
+      return true;
+    }
+
+    /* Navigation might render multiple samples at a lower resolution. Those are not to be counted as
+     * final samples. */
+    const i32 num_samples_finished = this.state_.resolution_divider == this.pixel_size_ ?
+                                         this.state_.num_rendered_samples :
+                                         1;
+
+    /* Immediately denoise when we reach the start sample or last sample. */
+    if (num_samples_finished == this.denoiser_params_.start_sample ||
+        num_samples_finished == this.num_samples_) { return true; }
+
+    /* Do not denoise until the sample at which denoising should start is reached. */
+    if (num_samples_finished < this.denoiser_params_.start_sample) {
+      ready_to_display = false;
+      return false;
+    }
+
+    /* Avoid excessive denoising in viewport after reaching a certain sample count and render time.
+     */
+    /* TODO(sergey): Consider making time interval and sample configurable. */
+    delayed = (this.path_trace_time_.get_wall() > 4 && num_samples_finished >= 20 &&
+                    (time_dt() - this.state_.last_display_update_time) < 1.0);
+
+    return !delayed;
+  }
+
+  /* Check whether current work need to update display.
+   *
+   * The `denoiser_delayed` is what `work_need_denoise()` returned as delayed denoiser flag. */
+  bool work_need_update_display(const bool denoiser_delayed)
+  {
+    if (this.headless_) {
+      /* Force disable display update in headless mode. There will be nothing to display the
+       * in-progress result. */
+      return false;
+    }
+
+    if (denoiser_delayed) {
+      /* If denoiser has been delayed the display can not be updated as it will not contain
+       * up-to-date state of the render result. */
+      return false;
+    }
+
+    if (!this.adaptive_sampling_.use) {
+      /* When adaptive sampling is not used the work is scheduled in a way that they keep render
+       * device busy for long enough, so that the display update can happen right after the
+       * rendering. */
+      return true;
+    }
+
+    if (this.done() || this.state_.last_display_update_sample == -1) {
+      /* Make sure an initial and final results of adaptive sampling is communicated ot the display.
+       */
+      return true;
+    }
+
+    /* For the development purposes of adaptive sampling it might be very useful to see all updates
+     * of active pixels after convergence check. However, it would cause a slowdown for regular usage
+     * users. Possibly, make it a debug panel option to allow rapid update to ease development
+     * without need to re-compiled. */
+    // if (work_need_adaptive_filter()) {
+    //   return true;
+    // }
+
+    /* When adaptive sampling is used, its possible that only handful of samples of a very simple
+     * scene will be scheduled to a powerful device (in order to not "miss" any of filtering points).
+     * We take care of skipping updates here based on when previous display update did happen. */
+    const f64 update_interval = this.guess_display_update_interval_in_seconds_for_num_samples(
+        this.state_.last_display_update_sample);
+    return (time_dt() - this.state_.last_display_update_time) > update_interval;
+  }
+
+  /* Check whether it is time to perform rebalancing for the render work, */
+  bool work_need_rebalance()
+  {
+    /* This is the minimum time, as the rebalancing can not happen more often than the path trace
+     * work. */
+    static const f64 kRebalanceIntervalInSeconds = 1;
+
+    if (!this.need_schedule_rebalance_works_) {
+      return false;
+    }
+
+    if (this.state_.resolution_divider != this.pixel_size_) {
+      /* Don't rebalance at a non-final resolution divider. Some reasons for this:
+       *  - It will introduce unnecessary during navigation.
+       *  - Per-render device timing information is not very reliable yet. */
+      return false;
+    }
+
+    if (this.state_.num_rendered_samples == 0) {
+      this.state_.need_rebalance_at_next_work = true;
+      return false;
+    }
+
+    if (this.state_.need_rebalance_at_next_work) {
+      this.state_.need_rebalance_at_next_work = false;
+      return true;
+    }
+
+    if (this.state_.last_rebalance_changed) {
+      return true;
+    }
+
+    return (time_dt() - this.state_.last_rebalance_time) > kRebalanceIntervalInSeconds;
+  }
+
+  /* Check whether timing of the given work are usable to store timings in the `first_render_time_`
+   * for the resolution divider calculation. */
+  bool work_is_usable_for_first_render_estimation(const RenderWork &render_work)
+  {
+    return render_work.resolution_divider == this.pixel_size_ &&
+           render_work.path_trace.start_sample == this.sample_offset_;
+  }
+
+  /* Check whether timing report about the given work need to reset accumulated average time. */
+  bool work_report_reset_average(const RenderWork &render_work)
+  {
+    /* When rendering at a non-final resolution divider time average is not very useful because it
+     * will either bias average down (due to lower render times on the smaller images) or will give
+     * incorrect result when trying to estimate time which would have spent on the final resolution.
+     *
+     * So we only accumulate average for the latest resolution divider which was rendered. */
+    return render_work.resolution_divider != this.pixel_size_;
+  }
+
+  /* Check whether render time limit has been reached (or exceeded), and if so store related
+   * information in the state so that rendering is considered finished, and is possible to report
+   * average render time information. */
+  void check_time_limit_reached()
+  {
+    if (this.time_limit_ == 0.0) {
+      /* No limit is enforced. */
+      return;
+    }
+
+    if (this.state_.start_render_time == 0.0) {
+      /* Rendering did not start yet. */
+      return;
+    }
+
+    const f64 current_time = time_dt();
+
+    if (current_time - this.state_.start_render_time < this.time_limit_) {
+      /* Time limit is not reached yet. */
+      return;
+    }
+
+    this.state_.time_limit_reached = true;
+    this.state_.end_render_time = current_time;
+  }
+
+  /* Helper class to keep track of task timing.
+   *
+   * Contains two parts: wall time and average. The wall time is an actual wall time of how long it
+   * took to complete all tasks of a type. Is always advanced when PathTracer reports time update.
+   *
+   * The average time is used for scheduling purposes. It is estimated to be a time of how long it
+   * takes to perform task on the final resolution. */
+  class TimeWithAverage {
+   public:
+    void reset()
+    {
+      this.total_wall_time_ = 0.0;
+
+      this.average_time_accumulator_ = 0.0;
+      this.num_average_times_ = 0;
+
+      this.last_sample_time_ = 0.0;
+    }
+
+    void add_wall(const f64 time) { this.total_wall_time_ += time; }
+
+    void add_average(const f64 time, const i32 num_measurements = 1)
+    {
+      this.average_time_accumulator_ += time;
+      this.num_average_times_ += num_measurements;
+      this.last_sample_time_ = time / num_measurements;
+    }
+
+    f64 get_wall() const { return this.total_wall_time_; }
+
+    f64 get_average() const
+    {
+      if (this.num_average_times_ == 0) {
+        return 0;
+      }
+      return this.average_time_accumulator_ / this.num_average_times_;
+    }
+
+    f64 get_last_sample_time() const { return this.last_sample_time_; }
+
+    void reset_average()
+    {
+      this.average_time_accumulator_ = 0.0;
+      this.num_average_times_ = 0;
+    }
+
+   protected:
+    f64 total_wall_time_ = 0.0;
+
+    f64 average_time_accumulator_ = 0.0;
+    i32 num_average_times_ = 0;
+
+    f64 last_sample_time_ = 0.0;
+  };
+
+  struct {
+    bool user_is_navigating = false;
+
+    i32 resolution_divider = 1;
+
+    /* Number of rendered samples on top of the start sample. */
+    i32 num_rendered_samples = 0;
+    /* Total number of rendered samples since the last scheduling reset. */
+    i32 total_rendered_samples = 0;
+
+    /* Point in time the latest PathTraceDisplay work has been scheduled. */
+    f64 last_display_update_time = 0.0;
+    /* Value of -1 means display was never updated. */
+    i32 last_display_update_sample = -1;
+
+    /* Point in time at which last rebalance has been performed. */
+    f64 last_rebalance_time = 0.0;
+
+    /* Number of rebalance works which has been requested to be performed.
+     * The path tracer might ignore the work if there is a single device rendering. */
+    i32 num_rebalance_requested = 0;
+
+    /* Number of rebalance works handled which did change balance across devices. */
+    i32 num_rebalance_changes = 0;
+
+    bool need_rebalance_at_next_work = false;
+
+    /* Denotes whether the latest performed rebalance work cause an actual rebalance of work across
+     * devices. */
+    bool last_rebalance_changed = false;
+
+    /* Threshold for adaptive sampling which will be scheduled to work when not using progressive
+     * noise floor. */
+    f32 adaptive_sampling_threshold = 0.0f;
+
+    bool last_work_tile_was_denoised = false;
+    bool tile_result_was_written = false;
+    bool postprocess_work_scheduled = false;
+    bool full_frame_work_scheduled = false;
+    bool full_frame_was_written = false;
+
+    bool path_trace_finished = false;
+    bool time_limit_reached = false;
+
+    /* Time at which rendering started and finished. */
+    f64 start_render_time = 0.0;
+    f64 end_render_time = 0.0;
+
+    /* Measured occupancy of the render devices measured normalized to the number of samples.
+     *
+     * In a way it is "trailing": when scheduling new work this occupancy is measured when the
+     * previous work was rendered. */
+    i32 occupancy_num_samples = 0;
+    f32 occupancy = 1.0f;
+  } state_;
+
+  /* Timing of tasks which were performed at the very first render work at 100% of the
+   * resolution. This timing information is used to estimate resolution divider for fats
+   * navigation. */
+  struct {
+    f64 path_trace_per_sample;
+    f64 denoise_time;
+    f64 display_update_time;
+  } first_render_time_;
+
+  TimeWithAverage path_trace_time_;
+  TimeWithAverage adaptive_filter_time_;
+  TimeWithAverage denoise_time_;
+  TimeWithAverage display_update_time_;
+  TimeWithAverage rebalance_time_;
+  TimeWithAverage volume_guiding_denoise_time_;
+
+  /* Whether cryptomatte-related work will be scheduled. */
+  bool need_schedule_cryptomatte_ = false;
+
+  /* Whether to schedule device load rebalance works.
+   * Rebalancing requires some special treatment for update intervals and such, so if it's known
+   * that the rebalance will be ignored (due to single-device rendering i.e.) is better to fully
+   * ignore rebalancing logic. */
+  bool need_schedule_rebalance_works_ = false;
+
+  /* Path tracing work will be scheduled for samples from within
+   * [sample_offset_, sample_offset_ + num_samples_ - 1] range, inclusively. */
+  i32 sample_offset_ = 0;
+  i32 num_samples_ = 0;
+
+  /* Limit in seconds for how long path tracing is allowed to happen.
+   * Zero means no limit is applied. */
+  f64 time_limit_ = 0.0;
+
+  /* Headless rendering without interface. */
+  bool headless_;
+
+  /* Background (offline) rendering. */
+  bool background_;
+
+  /* Pixel size is used to force lower resolution render for final pass. Useful for retina or other
+   * types of hi-dpi displays. */
+  i32 pixel_size_ = 1;
+
+  TileManager &tile_manager_;
+
+  BufferParams buffer_params_;
+  DenoiseParams denoiser_params_;
+
+  AdaptiveSampling adaptive_sampling_;
+
+  /* Progressively lower adaptive sampling threshold level, keeping the image at a uniform noise
+   * level. */
+  bool use_progressive_noise_floor_ = false;
+
+  /* Default value for the resolution divider which will be used when there is no render time
+   * information available yet.
+   * It is also what defines the upper limit of the automatically calculated resolution divider. */
+  i32 default_start_resolution_divider_ = 1;
+
+  /* Initial resolution divider which will be used on render scheduler reset. */
+  i32 start_resolution_divider_ = 0;
+
+  /* Calculate smallest resolution divider which will bring down actual rendering time below the
+   * desired one. This call assumes linear dependency of render time from number of pixels
+   * (quadratic dependency from the resolution divider): resolution divider of 2 brings render time
+   * down by a factor of 4. */
+  i32 calculate_resolution_divider_for_time(const f64 desired_time, const f64 actual_time)
+  {
+    const f64 ratio_between_times = actual_time / desired_time;
+
+    /* We can pass `ratio_between_times` to `get_num_samples_during_navigation()` to get our
+     * navigation samples because the equation for calculating the resolution divider is as follows:
+     * `actual_time / desired_time = sqr(resolution_divider) / sample_count`.
+     * While `resolution_divider` is less than or equal to 4, `resolution_divider = sample_count`
+     * (This relationship is determined in `get_num_samples_during_navigation()`). With some
+     * substitution we end up with `actual_time / desired_time = resolution_divider` while the
+     * resolution divider is less than or equal to 4. Once the resolution divider increases above 4,
+     * the relationship of `actual_time / desired_time = resolution_divider` is no longer true,
+     * however the sample count retrieved from `get_num_samples_during_navigation()` is still
+     * accurate if we continue using this assumption. It should be noted that the interaction between
+     * `pixel_size`, sample count, and resolution divider are automatically accounted for and that's
+     * why `pixel_size` isn't included in any of the equations. */
+    const i32 navigation_samples = this.get_num_samples_during_navigation(
+        ceil_to_int(ratio_between_times));
+
+    return ceil_to_int(sqrt(navigation_samples * ratio_between_times));
+  }
+
+  /* If the number of samples per rendering progression should be limited because of path guiding
+   * being activated or is still inside its training phase */
+  i32 limit_samples_per_update_ = 0;
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* --------------------------------------------------------------------
+ * Render scheduler.
+ */
+
+/* Knowing time which it took to complete a task at the current resolution divider approximate how
+ * long it would have taken to complete it at a final resolution. */
+private f64 approximate_final_time(const RenderWork &render_work, const f64 time)
+{
+  if (render_work.resolution_divider == 1) {
+    return time;
+  }
+
+  const f64 resolution_divider_sq = render_work.resolution_divider *
+                                       render_work.resolution_divider;
+  return time * resolution_divider_sq;
+}
+
+f64 RenderScheduler::guess_display_update_interval_in_seconds_for_num_samples(
+    i32 num_rendered_samples) const
+{
+  f64 update_interval = this.guess_display_update_interval_in_seconds_for_num_samples_no_limit(
+      num_rendered_samples);
+
+  if (this.time_limit_ != 0.0 && this.state_.start_render_time != 0.0) {
+    const f64 remaining_render_time = max(0.0,
+                                          this.time_limit_ - (time_dt() - this.state_.start_render_time));
+
+    update_interval = min(update_interval, remaining_render_time);
+  }
+
+  return update_interval;
+}
+
+/* TODO(sergey): This is just a quick implementation, exact values might need to be tweaked based
+ * on a more careful experiments with viewport rendering. */
+
+/* Round number of samples to the closest power of two.
+ * Rounding might happen to higher or lower value depending on which one is closer. Such behavior
+ * allows to have number of samples to be power of two without diverging from the planned number of
+ * samples too much. */
+private inline uint round_num_samples_to_power_of_2(const uint num_samples)
+{
+  if (num_samples == 1) {
+    return 1;
+  }
+
+  if (is_power_of_two(num_samples)) {
+    return num_samples;
+  }
+
+  const uint num_samples_up = next_power_of_two(num_samples);
+  const uint num_samples_down = num_samples_up - (num_samples_up >> 1);
+
+  const uint delta_up = num_samples_up - num_samples;
+  const uint delta_down = num_samples - num_samples_down;
+
+  if (delta_up <= delta_down) {
+    return num_samples_up;
+  }
+
+  return num_samples_down;
+}
+
+/* --------------------------------------------------------------------
+ * Utility functions.
+ */
+
+i32 calculate_resolution_divider_for_resolution(i32 width, i32 height, const i32 resolution)
+{
+  if (resolution == INT_MAX) {
+    return 1;
+  }
+
+  i32 resolution_divider = 1;
+  while (width * height > resolution * resolution) {
+    width = max(1, width / 2);
+    height = max(1, height / 2);
+
+    resolution_divider <<= 1;
+  }
+
+  return resolution_divider;
+}
+
+i32 calculate_resolution_for_divider(const i32 width,
+                                     const i32 height,
+                                     const i32 resolution_divider)
+{
+  const i32 pixel_area = width * height;
+  const i32 resolution = std::lround(sqrt(pixel_area));
+
+  return resolution / resolution_divider;
+}
+}

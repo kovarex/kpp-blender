@@ -1,0 +1,569 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup freestyle
+ * \brief Class to define a cell grid surrounding the projected image of a scene
+ */
+
+const auto BOX_GRID_LOGGING = 0;
+
+// I would like to avoid using deque because including ViewMap.h and <deque> or <vector>
+// separately results in redefinitions of identifiers. ViewMap.h already includes <vector>
+// so it should be a safe fall-back.
+// #include <vector>
+// #include <deque>
+
+namespace Freestyle {
+class BoxGrid {
+ public:
+  // Helper classes
+  struct OccluderData {
+    OccluderData(OccluderSource &source, Polygon3r &p)
+        : poly(p), cameraSpacePolygon(source.getCameraSpacePolygon()), face(source.getWFace())
+    {
+      // Set shallowest and deepest based on bbox
+      Vec3r min, max;
+      this.poly.getBBox(min, max);
+      this.shallowest = min[2];
+      this.deepest = max[2];
+    }
+
+    Polygon3r poly;
+    Polygon3r cameraSpacePolygon;
+    real shallowest, deepest;
+    // N.B. We could, of course, store face in poly's userdata member, like the old ViewMapBuilder
+    // code does. However, code comments make it clear that userdata is deprecated, so we avoid the
+    // temptation to save 4 or 8 bytes.
+    WFace *face;
+
+    public: void *operator new(usize num_bytes)
+    {
+      return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "Freestyle:BoxGrid:OccluderData", mem_guarded::internal::DestructorType::NonTrivial);
+    }
+
+    void *operator new(usize num_bytes, std::align_val_t alignment)
+    {
+      return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "Freestyle:BoxGrid:OccluderData", mem_guarded::internal::DestructorType::NonTrivial);
+    }
+
+    void operator delete(void *mem)
+    {
+      if (mem)
+      {
+        mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+      }
+    }
+
+    void *operator new[](usize num_bytes)
+    {
+      return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "Freestyle:BoxGrid:OccluderData" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+    }
+
+    void *operator new[](usize num_bytes, std::align_val_t alignment)
+    {
+      return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "Freestyle:BoxGrid:OccluderData" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+    }
+
+    void operator delete[](void *mem)
+    {
+      if (mem)
+      {
+        mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+      }
+    }
+
+    void *operator new(usize , void *ptr) { return ptr; }
+    void operator delete(void * , void * ) {}
+  };
+
+ private:
+  struct Cell {
+    // Can't store Cell in a vector without copy and assign
+    // Cell(const Cell& other);
+    // Cell& operator=(const Cell& other);
+
+    Cell() = default;
+
+    static bool compareOccludersByShallowestPoint(const OccluderData *a, const OccluderData *b);
+
+    void setDimensions(real x, real y, real sizeX, real sizeY)
+    {
+      const real epsilon = 1.0e-06;
+      this.boundary[0] = x - epsilon;
+      this.boundary[1] = x + sizeX + epsilon;
+      this.boundary[2] = y - epsilon;
+      this.boundary[3] = y + sizeY + epsilon;
+    }
+
+    void checkAndInsert(OccluderSource &source, Polygon3r &poly, OccluderData *&occluder)
+    {
+      if (GridHelpers::insideProscenium(this.boundary, poly)) {
+        if (occluder == nullptr) {
+          // Disposal of occluder will be handled in BoxGrid::distributePolygons(),
+          // or automatically by BoxGrid::_faces;
+          occluder = new OccluderData(source, poly);
+        }
+        this.faces.push_back(occluder);
+      }
+    }
+
+    void indexPolygons()
+    {
+      using std::sort;
+      // Sort occluders by their shallowest points.
+      sort(this.faces.begin(), this.faces.end(), This::compareOccludersByShallowestPoint);
+    }
+
+    real boundary[4];
+    // deque<OccluderData*> faces;
+    std::Vector<OccluderData *> faces;
+  };
+
+ public:
+  /* Iterator needs to allow the user to avoid full 3D comparison in two cases:
+   *
+   * (1) Where (*current)->deepest < target[2], where the occluder is unambiguously in front of the
+   * target point.
+   *
+   * (2) Where (*current)->shallowest > target[2], where the occluder is unambiguously in back of
+   * the target point.
+   *
+   * In addition, when used by OptimizedFindOccludee, Iterator should stop iterating as soon as it
+   * has an occludee candidate and (*current)->shallowest > candidate[2], because at that point
+   * forward no new occluder could possibly be a better occludee.
+   */
+  class Iterator {
+   public:
+    // epsilon is not used in this class, but other grids with the same interface may need an
+    // epsilon
+    Iterator(BoxGrid &grid, Vec3r &center, real = 1.0e-06)
+        : _target(grid.transform(center)), _foundOccludee(false)
+    {
+      // Find target cell
+      this._cell = grid.findCell(this._target);
+
+      // Set iterator
+      this._current = this._cell->faces.begin();
+    }
+
+    void initBeforeTarget()
+    {
+      this._current = this._cell->faces.begin();
+      while (this._current != this._cell->faces.end() && !this.testOccluder(false)) {
+        ++this._current;
+      }
+    }
+
+    void initAfterTarget()
+    {
+      if (this._foundOccludee) {
+        this._current = this._occludeeCandidate;
+        return;
+      }
+
+      while (this._current != this._cell->faces.end() && !this.testOccluder(true)) {
+        ++this._current;
+      }
+    }
+
+    void nextOccluder()
+    {
+      if (this._current != this._cell->faces.end()) {
+        do {
+          ++this._current;
+        } while (this._current != this._cell->faces.end() && !this.testOccluder(false));
+      }
+    }
+
+    void nextOccludee()
+    {
+      if (this._current != this._cell->faces.end()) {
+        do {
+          ++this._current;
+        } while (this._current != this._cell->faces.end() && !this.testOccluder(true));
+      }
+    }
+
+    bool validBeforeTarget()
+    {
+      return this._current != this._cell->faces.end() && (*this._current)->shallowest <= this._target[2];
+    }
+
+    bool validAfterTarget() { return this._current != this._cell->faces.end(); }
+    WFace *getWFace() const { return (*this._current)->face; }
+    Polygon3r *getCameraSpacePolygon() { return &((*this._current)->cameraSpacePolygon); }
+
+    void reportDepth(Vec3r origin, Vec3r u, real t)
+    {
+      // The reported depth is the length of a ray in camera space
+      // We need to convert it into a Z-value in grid space
+      real depth = -(origin + (u * t))[2];
+      if (depth > this._target[2]) {
+        // If the current occluder is the best occludee so far, save it.
+        if (!this._foundOccludee || this._occludeeDepth > depth) {
+          this.markCurrentOccludeeCandidate(depth);
+        }
+      }
+      else {
+      }
+    }
+
+   private:
+    bool testOccluder(bool wantOccludee)
+    {
+      // End-of-list is not even a valid iterator position
+      if (this._current == this._cell->faces.end()) {
+        // Returning true seems strange, but it will break us out of whatever loop is calling
+        // testOccluder, and _current = _cell->face.end() will make the calling routine give up.
+        return true;
+      }
+
+      // If we have an occluder candidate and we are unambiguously after it, abort
+      if (this._foundOccludee && (*this._current)->shallowest > this._occludeeDepth) {
+        this._current = this._cell->faces.end();
+
+        // See note above
+        return true;
+      }
+
+      // Specific continue or stop conditions when searching for each type
+      if (wantOccludee) {
+        if ((*this._current)->deepest < this._target[2]) {
+          return false;
+        }
+      }
+      else {
+        if ((*this._current)->shallowest > this._target[2]) {
+          return true;
+        }
+      }
+
+      // Depthwise, this is a valid occluder.
+
+      // Check to see if target is in the 2D bounding box
+      Vec3r bbMin, bbMax;
+      (*this._current)->poly.getBBox(bbMin, bbMax);
+      if (this._target[0] < bbMin[0] || this._target[0] > bbMax[0] || this._target[1] < bbMin[1] ||
+          this._target[1] > bbMax[1]) { return false; }
+
+      // We've done all the corner cutting we can.
+      // Let the caller work out whether or not the geometry is correct.
+      return true;
+    }
+
+    void markCurrentOccludeeCandidate(real depth)
+    {
+      this._occludeeCandidate = this._current;
+      this._occludeeDepth = depth;
+      this._foundOccludee = true;
+    }
+
+    Cell *_cell;
+    Vec3r _target;
+    bool _foundOccludee;
+    real _occludeeDepth;
+    // deque<OccluderData*>::iterator _current, _occludeeCandidate;
+    std::Vector<OccluderData *>::iterator _current, _occludeeCandidate;
+
+    public: void *operator new(usize num_bytes)
+    {
+      return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "Freestyle:BoxGrid:Iterator", mem_guarded::internal::DestructorType::NonTrivial);
+    }
+
+    void *operator new(usize num_bytes, std::align_val_t alignment)
+    {
+      return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "Freestyle:BoxGrid:Iterator", mem_guarded::internal::DestructorType::NonTrivial);
+    }
+
+    void operator delete(void *mem)
+    {
+      if (mem)
+      {
+        mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+      }
+    }
+
+    void *operator new[](usize num_bytes)
+    {
+      return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "Freestyle:BoxGrid:Iterator" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+    }
+
+    void *operator new[](usize num_bytes, std::align_val_t alignment)
+    {
+      return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "Freestyle:BoxGrid:Iterator" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+    }
+
+    void operator delete[](void *mem)
+    {
+      if (mem)
+      {
+        mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+      }
+    }
+
+    void *operator new(usize , void *ptr) { return ptr; }
+    void operator delete(void * , void * ) {}
+  };
+
+  class Transform : public GridHelpers::Transform {
+   public:
+    Transform() = default;
+    Transform(Transform &other);
+    Vec3r operator()(const Vec3r &point) const override { return Vec3r(point[0], point[1], -point[2]); }
+  };
+
+ private:
+  // Prevent implicit copies and assignments.
+  BoxGrid(const BoxGrid &other);
+  BoxGrid &operator=(const BoxGrid &other);
+
+ public:
+  BoxGrid(OccluderSource &source,
+          GridDensityProvider &density,
+          ViewMap *viewMap,
+          Vec3r &viewpoint,
+          bool enableQI)
+      : _viewpoint(viewpoint), _enableQI(enableQI)
+  {
+    // Generate Cell structure
+    if (blender::G.debug & blender::G_DEBUG_FREESTYLE) {
+      std::cout << "Generate Cell structure" << std::endl;
+    }
+    this.assignCells(source, density, viewMap);
+
+    // Fill Cells
+    if (blender::G.debug & blender::G_DEBUG_FREESTYLE) {
+      std::cout << "Distribute occluders" << std::endl;
+    }
+    this.distributePolygons(source);
+
+    // Reorganize Cells
+    if (blender::G.debug & blender::G_DEBUG_FREESTYLE) {
+      std::cout << "Reorganize cells" << std::endl;
+    }
+    this.reorganizeCells();
+
+    if (blender::G.debug & blender::G_DEBUG_FREESTYLE) {
+      std::cout << "Ready to use BoxGrid" << std::endl;
+    }
+  }
+
+  virtual ~BoxGrid();
+
+  // Generate Cell structure
+  void assignCells(OccluderSource &, GridDensityProvider &density, ViewMap *viewMap)
+  {
+    this._cellSize = density.cellSize();
+    this._cellsX = density.cellsX();
+    this._cellsY = density.cellsY();
+    this._cellOrigin[0] = density.cellOrigin(0);
+    this._cellOrigin[1] = density.cellOrigin(1);
+    if (blender::G.debug & blender::G_DEBUG_FREESTYLE) {
+      std::cout << "Using " << this._cellsX << "x" << this._cellsY << " cells of size " << this._cellSize << " square."
+           << std::endl;
+      std::cout << "Cell origin: " << this._cellOrigin[0] << ", " << this._cellOrigin[1] << std::endl;
+    }
+
+    // Now allocate the cell table and fill it with default (empty) cells
+    this._cells.resize(this._cellsX * this._cellsY);
+    for (cellContainer::iterator i = this._cells.begin(), end = this._cells.end(); i != end; ++i) {
+      (*i) = nullptr;
+    }
+
+    // Identify cells that will be used, and set the dimensions for each
+    ViewMap::fedges_container &fedges = viewMap->FEdges();
+    for (ViewMap::fedges_container::iterator f = fedges.begin(), fend = fedges.end(); f != fend; ++f)
+    {
+      if ((*f)->isInImage()) {
+        Vec3r point = this.transform((*f)->center3d());
+        uint i, j;
+        this.getCellCoordinates(point, i, j);
+        if (this._cells[i * this._cellsY + j] == nullptr) {
+          // This is an uninitialized cell
+          real x, y, width, height;
+
+          x = this._cellOrigin[0] + this._cellSize * i;
+          width = this._cellSize;
+
+          y = this._cellOrigin[1] + this._cellSize * j;
+          height = this._cellSize;
+
+          // Initialize cell
+          Cell *b = this._cells[i * this._cellsY + j] = new Cell();
+          b->setDimensions(x, y, width, height);
+        }
+      }
+    }
+  }
+
+  // Fill Cells
+  void distributePolygons(OccluderSource &source)
+  {
+    ulong nFaces = 0;
+    ulong nKeptFaces = 0;
+
+    for (source.begin(); source.isValid(); source.next()) {
+      OccluderData *occluder = nullptr;
+
+      try {
+        if (this.insertOccluder(source, occluder)) {
+          this._faces.push_back(occluder);
+          ++nKeptFaces;
+        }
+      }
+      catch (...) {
+        // If an exception was thrown, _faces.push_back() cannot have succeeded.
+        // occluder is not owned by anyone, and must be deleted.
+        // If the exception was thrown before or during new OccluderData(), then
+        // occluder is nullptr, and this delete is harmless.
+        delete occluder;
+        throw;
+      }
+      ++nFaces;
+    }
+    if (blender::G.debug & blender::G_DEBUG_FREESTYLE) {
+      std::cout << "Distributed " << nFaces << " occluders. Retained " << nKeptFaces << "." << std::endl;
+    }
+  }
+
+  // Insert one polygon into each matching cell, return true if any cell consumes the polygon
+  bool insertOccluder(OccluderSource &source, OccluderData *&occluder)
+  {
+    Polygon3r &poly(source.getGridSpacePolygon());
+    occluder = nullptr;
+
+    Vec3r bbMin, bbMax;
+    poly.getBBox(bbMin, bbMax);
+    // Check overlapping cells
+    uint startX, startY, endX, endY;
+    this.getCellCoordinates(bbMin, startX, startY);
+    this.getCellCoordinates(bbMax, endX, endY);
+
+    for (uint i = startX; i <= endX; ++i) {
+      for (uint j = startY; j <= endY; ++j) {
+        if (this._cells[i * this._cellsY + j] != nullptr) {
+          this._cells[i * this._cellsY + j]->checkAndInsert(source, poly, occluder);
+        }
+      }
+    }
+
+    return occluder != nullptr;
+  }
+
+  // Sort occluders in each cell
+  void reorganizeCells()
+  {
+    // Sort the occluders by shallowest point
+    for (std::Vector<Cell *>::iterator i = this._cells.begin(), end = this._cells.end(); i != end; ++i) {
+      if (*i != nullptr) {
+        (*i)->indexPolygons();
+      }
+    }
+  }
+
+  Cell *findCell(const Vec3r &point)
+  {
+    uint x, y;
+    this.getCellCoordinates(point, x, y);
+    return this._cells[x * this._cellsY + y];
+  }
+
+  // Accessors:
+  bool orthographicProjection() const { return true; }
+  const Vec3r &viewpoint() const { return this._viewpoint; }
+  bool enableQI() const { return this._enableQI; }
+  Transform transform;
+
+ private:
+  void getCellCoordinates(const Vec3r &point, uint &x, uint &y)
+  {
+    using std::min;
+    using std::floor;
+    using std::max;
+    x = min(this._cellsX - 1, uint(floor(max(f64(0.0f), point[0] - this._cellOrigin[0]) / this._cellSize)));
+    y = min(this._cellsY - 1, uint(floor(max(f64(0.0f), point[1] - this._cellOrigin[1]) / this._cellSize)));
+  }
+
+  typedef PointerSequence<std::Vector<Cell *>, Cell *> cellContainer;
+  // typedef PointerSequence<deque<OccluderData*>, OccluderData*> occluderContainer;
+  typedef PointerSequence<std::Vector<OccluderData *>, OccluderData *> occluderContainer;
+  uint _cellsX, _cellsY;
+  f32 _cellSize;
+  f32 _cellOrigin[2];
+  cellContainer _cells;
+  occluderContainer _faces;
+  Vec3r _viewpoint;
+  bool _enableQI;
+
+  public: void *operator new(usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "Freestyle:BoxGrid", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new(usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "Freestyle:BoxGrid", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete(void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new[](usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "Freestyle:BoxGrid" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new[](usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "Freestyle:BoxGrid" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete[](void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new(usize , void *ptr) { return ptr; }
+  void operator delete(void * , void * ) {}
+};
+} /* namespace Freestyle */
+
+/* SPDX-FileCopyrightText: 2011-2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup freestyle
+ * \brief Class to define a cell grid surrounding the projected image of a scene
+ */
+
+namespace Freestyle {
+// Helper Classes
+
+// OccluderData
+///////////////
+
+// Cell
+/////////
+
+bool BoxGrid::Cell::compareOccludersByShallowestPoint(const BoxGrid::OccluderData *a,
+                                                      const BoxGrid::OccluderData *b) { return a->shallowest < b->shallowest; }
+
+// Iterator
+//////////////////
+
+// BoxGrid
+/////////////////
+
+BoxGrid::~BoxGrid() = default;
+} /* namespace Freestyle */

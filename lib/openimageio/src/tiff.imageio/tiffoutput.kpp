@@ -1,0 +1,1715 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+// clang-format off
+// libtiff >= 4.5 defines versions by number -- use them.
+private const auto OIIO_TIFFLIB_VERSION = (TIFFLIB_MAJOR_VERSION * 10000 
+                                  + TIFFLIB_MINOR_VERSION * 100 
+                                  + TIFFLIB_MICRO_VERSION);
+// For older libtiff, we need to figure it out by date.
+// clang-format on
+
+// Switch to 1 to enable writing TIFF files with JPEG compression. It seems
+// very buggy and nobody seems to need it anyway, so we're disabling it.
+private const auto ENABLE_JPEG_COMPRESSION = 0;
+
+namespace OpenImageIO { inline namespace v3_1 {
+// This is the default interval between checkpoints.
+// While these are cheap, we need to throttle them
+// so we don't checkpoint too often... (each checkpoint
+// re-writes the tiff header and any new tiles / scanlines)
+
+private f64 DEFAULT_CHECKPOINT_INTERVAL_SECONDS = 5.0;
+private i32 MIN_SCANLINES_OR_TILES_PER_CHECKPOINT  = 64;
+  // namespace
+
+class TIFFOutput final : public ImageOutput {
+public:
+    TIFFOutput() { this.init(); }
+
+    ~TIFFOutput() override
+    {
+        // Close, if not already done.
+        this.close();
+    }
+
+    const char* format_name(void) const override { return "tiff"; }
+
+    i32 supports(string_view feature) const override
+    {
+        if (feature == "tiles")
+            return true;
+        if (feature == "multiimage")
+            return true;
+        if (feature == "appendsubimage")
+            return true;
+        if (feature == "alpha")
+            return true;
+        if (feature == "nchannels")
+            return true;
+        // N.B. TIFF doesn't support "displaywindow", since it has no tags for
+        // the equivalent of full_x, full_y.
+        if (feature == "origin")
+            return true;
+        // N.B. TIFF doesn't support "negativeorigin"
+        if (feature == "exif")
+            return true;
+        if (feature == "iptc")
+            return true;
+        if (feature == "ioproxy")
+            return true;
+        // N.B. TIFF doesn't support arbitrary metadata.
+
+        // FIXME: we could support "volumes" and "empty"
+
+        // Everything else, we either don't support or don't know about
+        return false;
+    }
+
+    bool open(const std::String& name, const ImageSpec& userspec,
+              OpenMode mode = Create) override
+    {
+        this.closetif();
+
+        if (!this.check_open(mode, userspec,
+                             OpenImageIO::v3_1::ROI{ 0, 1 << 30, 0, 1 << 30, 0, 1 << 16, 0, 1 << 16 }))
+            return false;
+
+        // Check for things this format doesn't support
+        if (this.m_spec.tile_width) {
+            if (this.m_spec.tile_width % 16 != 0 || this.m_spec.tile_height % 16 != 0
+                     || this.m_spec.tile_height == 0) {
+                this.errorfmt("Tile size must be a multiple of 16, you asked for {} x {}",
+                         this.m_spec.tile_width, this.m_spec.tile_height);
+                return false;
+            }
+        }
+
+        this.ioproxy_retrieve_from_config(this.m_spec);
+
+        // Classic/standard TIFF files use 32 bit offsets, and so are limited to
+        // a total file size of 4GB. If the image size is getting close to this
+        // (or if requested with the "tiff:bigtiff" hint), switch to "bigtiff",
+        // a nonstandard extension that uses 64 bit offsets. Caveats:
+        //
+        // 1. OIIO and anything else using a modern version of libtiff can read
+        //    the resulting bigtiff files, but independent TIFF reading
+        //    implementations of TIFF readers probably can't.
+        // 2. The limit is on file size, not expanded image size, so this is being
+        //    conservative and switching to bigtiff based on the size of an
+        //    uncompressed image, since we have no way to tell whether the
+        //    compressed file will exceed the size (we have to choose classic or
+        //    bigtiff upon open, without knowing what pixels data will be
+        //    written).
+        // 3. It probably won't do the right thing for a multi-subimage file,
+        //    since (like with compression) it can't possibly know the total
+        //    file size upon first opening it.
+        this.m_bigtiff |= this.m_spec.get_int_attribute("tiff:bigtiff") != 0;
+        this.m_bigtiff |= this.m_spec.image_bytes() > (4000LL * 1024LL * 1024LL);
+        const char* openmode = this.m_bigtiff ? (mode == AppendSubimage ? "a8" : "w8")
+                                         : (mode == AppendSubimage ? "a" : "w");
+
+        if (this.m_spec.format == TypeDesc::HALF) {
+            // Look for hints about whether half output is allowed
+            this.m_allow_half
+                = this.m_spec.get_int_attribute("tiff:half",
+                                                OIIO::get_int_attribute("tiff:half"));
+        }
+
+        // Open the file
+        auto openopts = TIFFOpenOptionsAlloc();
+        TIFFOpenOptionsSetErrorHandlerExtR(openopts, This::my_error_handler, &this);
+        TIFFOpenOptionsSetWarningHandlerExtR(openopts, This::my_warning_handler, &this);
+        if (this.ioproxy_opened()) {
+            this.ioseek(0);
+            this.m_tif = TIFFClientOpenExt(name.c_str(), openmode, this.ioproxy(),
+                                           writer_readproc, writer_writeproc,
+                                           writer_seekproc, writer_closeproc,
+                                           writer_sizeproc, writer_mapproc,
+                                           writer_unmapproc, openopts);
+        } else {
+            this.m_tif = TIFFOpenExt(name.c_str(), openmode, openopts);
+        }
+        TIFFOpenOptionsFree(openopts);
+        if (!this.m_tif) {
+            this.errorfmt("Could not open \"{}\"", name);
+            return false;
+        }
+
+        TIFFSetField(this.m_tif, TIFFTAG_IMAGEWIDTH, this.m_spec.width);
+        TIFFSetField(this.m_tif, TIFFTAG_IMAGELENGTH, this.m_spec.height);
+
+        // Handle display window or "full" size. Note that TIFF can't represent
+        // nonzero offsets of the full size, so we may need to expand the
+        // display window to encompass the origin.
+        if ((this.m_spec.full_width != 0 || this.m_spec.full_height != 0)
+            && (this.m_spec.full_width != this.m_spec.width
+                     || this.m_spec.full_height != this.m_spec.height || this.m_spec.full_x != 0
+                     || this.m_spec.full_y != 0)) {
+            TIFFSetField(this.m_tif, TIFFTAG_PIXAR_IMAGEFULLWIDTH,
+                         this.m_spec.full_width + this.m_spec.full_x);
+            TIFFSetField(this.m_tif, TIFFTAG_PIXAR_IMAGEFULLLENGTH,
+                         this.m_spec.full_height + this.m_spec.full_y);
+        }
+
+        if (this.m_spec.tile_width) {
+            TIFFSetField(this.m_tif, TIFFTAG_TILEWIDTH, this.m_spec.tile_width);
+            TIFFSetField(this.m_tif, TIFFTAG_TILELENGTH, this.m_spec.tile_height);
+        } else {
+            // Scanline images must set rowsperstrip
+            this.m_rowsperstrip = 32;
+            TIFFSetField(this.m_tif, TIFFTAG_ROWSPERSTRIP, this.m_rowsperstrip);
+        }
+        TIFFSetField(this.m_tif, TIFFTAG_SAMPLESPERPIXEL, this.m_spec.nchannels);
+        i32 orientation = this.m_spec.get_int_attribute("Orientation", 1);
+        TIFFSetField(this.m_tif, TIFFTAG_ORIENTATION, orientation);
+
+        this.m_bitspersample = this.m_spec.get_int_attribute("oiio:BitsPerSample");
+        i32 sampformat;
+        switch (this.m_spec.format.basetype) {
+        case TypeDesc::INT8:
+            this.m_bitspersample = 8;
+            sampformat      = SAMPLEFORMAT_INT;
+        case TypeDesc::UINT8:
+            if (this.m_bitspersample != 2 && this.m_bitspersample != 4 && this.m_bitspersample != 6
+                     && this.m_bitspersample != 1)
+                this.m_bitspersample = 8;
+            sampformat = SAMPLEFORMAT_UINT;
+        case TypeDesc::INT16:
+            this.m_bitspersample = 16;
+            sampformat      = SAMPLEFORMAT_INT;
+        case TypeDesc::UINT16:
+            if (this.m_bitspersample != 10 && this.m_bitspersample != 12
+                     && this.m_bitspersample != 14)
+                this.m_bitspersample = 16;
+            sampformat = SAMPLEFORMAT_UINT;
+        case TypeDesc::INT32:
+            this.m_bitspersample = 32;
+            sampformat      = SAMPLEFORMAT_INT;
+        case TypeDesc::UINT32:
+            if (this.m_bitspersample != 24)
+                this.m_bitspersample = 32;
+            sampformat = SAMPLEFORMAT_UINT;
+        case TypeDesc::HALF:
+            // Adobe extension, see http://chriscox.org/TIFFTN3d1.pdf
+            // Unfortunately, Nuke 9.0, and probably many other apps we care
+            // about, cannot read 16 bit float TIFFs correctly. Revisit this
+            // again in future releases. (comment added Feb 2015)
+            // For now, the default is to NOT write this (instead writing float)
+            // unless the "tiff:half" attribute is nonzero -- use the global
+            // OIIO attribute, but override with a specific attribute for this
+            // file.
+            if (this.m_allow_half) {
+                this.m_bitspersample = 16;
+            } else {
+                // Silently change requests for unsupported 'half' to 'float'
+                this.m_bitspersample = 32;
+                this.m_spec.set_format(TypeDesc::FLOAT);
+            }
+            sampformat = SAMPLEFORMAT_IEEEFP;
+        case TypeDesc::FLOAT:
+            this.m_bitspersample = 32;
+            sampformat      = SAMPLEFORMAT_IEEEFP;
+        case TypeDesc::DOUBLE:
+            this.m_bitspersample = 64;
+            sampformat      = SAMPLEFORMAT_IEEEFP;
+        default:
+            // Everything else, including UNKNOWN -- default to 8 bit
+            this.m_bitspersample = 8;
+            sampformat      = SAMPLEFORMAT_UINT;
+            this.m_spec.set_format(TypeDesc::UINT8);
+        }
+        TIFFSetField(this.m_tif, TIFFTAG_BITSPERSAMPLE, this.m_bitspersample);
+        TIFFSetField(this.m_tif, TIFFTAG_SAMPLEFORMAT, sampformat);
+        this.m_outputchans = this.m_spec.nchannels;
+
+        this.m_photometric = (this.m_spec.nchannels >= 3 ? PHOTOMETRIC_RGB
+                                                         : PHOTOMETRIC_MINISBLACK);
+
+        string_view comp;
+        i32 qual;
+        std::tie(comp, qual) = this.m_spec.decode_compression_metadata("zip");
+
+        if (Strutil::iequals(comp, "jpeg")
+        ) {
+            comp = "zip";
+            qual = -1;
+        }
+        this.m_compression = tiff_compression_code(comp);
+        // N.B. TIFFTAG_COMPRESSION is actually set farther below, because of some
+        // interaction with PhotometricInterpretation.
+
+        // Use predictor when using compression
+        this.m_predictor = PREDICTOR_NONE;
+        if (this.m_compression == COMPRESSION_LZW
+                 || this.m_compression == COMPRESSION_ADOBE_DEFLATE) {
+            if (this.m_spec.format == TypeDesc::FLOAT
+                     || this.m_spec.format == TypeDesc::DOUBLE
+                     || this.m_spec.format == TypeDesc::HALF) {
+                this.m_predictor = PREDICTOR_FLOATINGPOINT;
+                // N.B. Very old versions of libtiff did not support this
+                // predictor.  It's possible that certain apps can't read
+                // floating point TIFFs with this set.  But since it's been
+                // documented since 2005, let's take our chances.  Comment
+                // out the above line if this is problematic.
+            } else if (this.m_bitspersample == 8 || this.m_bitspersample == 16) {
+                // predictors not supported for unusual bit depths (e.g. 10)
+                this.m_predictor = PREDICTOR_HORIZONTAL;
+            }
+            if (this.m_compression == COMPRESSION_ADOBE_DEFLATE) {
+                qual = this.m_spec.get_int_attribute("tiff:zipquality", qual);
+                if (qual == -1)
+                    qual = this.m_zipquality;
+                if (qual > 0) {
+                    TIFFSetField(this.m_tif, TIFFTAG_ZIPQUALITY,
+                                      OIIO::clamp(qual, 1, 9));
+                    this.m_zipquality = qual;
+                }
+            }
+        }
+
+        if (this.m_photometric == PHOTOMETRIC_RGB) {
+            // There are a few ways in which we allow allow the user to specify
+            // translation to different photometric types.
+            string_view tiffcs = this.m_spec.get_string_attribute("tiff:ColorSpace");
+            string_view oiiocs = this.m_spec.get_string_attribute("oiio:ColorSpace");
+            if (Strutil::iequals(oiiocs, "CMYK") || Strutil::iequals(tiffcs, "CMYK")
+                || Strutil::iequals(tiffcs, "color separated")) {
+                // User has requested via the "tiff:ColorSpace" attribute that
+                // the file be written as color separated channels.
+                this.m_photometric = PHOTOMETRIC_SEPARATED;
+                if (this.m_spec.format != TypeDesc::UINT8
+                         || this.m_spec.format != TypeDesc::UINT16) {
+                    this.m_spec.format   = TypeDesc::UINT8;
+                    this.m_bitspersample = 8;
+                    TIFFSetField(this.m_tif, TIFFTAG_BITSPERSAMPLE, this.m_bitspersample);
+                    TIFFSetField(this.m_tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT);
+                }
+                if (this.source_is_rgb(this.m_spec)) {
+                    // Case: RGB -> CMYK, do the conversions per pixel
+                    this.m_convert_rgb_to_cmyk = true;
+                    this.m_outputchans         = 4;  // output 4, not 3 chans
+                    TIFFSetField(this.m_tif, TIFFTAG_SAMPLESPERPIXEL, this.m_outputchans);
+                    TIFFSetField(this.m_tif, TIFFTAG_INKSET, INKSET_CMYK);
+                } else if (this.source_is_cmyk(this.m_spec)) {
+                    // Case: CMYK -> CMYK (do not transform)
+                    this.m_convert_rgb_to_cmyk = false;
+                    TIFFSetField(this.m_tif, TIFFTAG_INKSET, INKSET_CMYK);
+                } else {
+                    // Case: arbitrary inks
+                    this.m_convert_rgb_to_cmyk = false;
+                    TIFFSetField(this.m_tif, TIFFTAG_INKSET, INKSET_MULTIINK);
+                    std::String inknames;
+                    for (i32 i = 0; i < this.m_spec.nchannels; ++i) {
+                        if (i)
+                            inknames.insert(inknames.size(), 1, '\0');
+                        if (i < (i32)this.m_spec.channelnames.size())
+                            inknames.insert(inknames.size(),
+                                            this.m_spec.channelnames[i]);
+                        else
+                            inknames.insert(inknames.size(),
+                                            Strutil::fmt::format("ink{}", i));
+                    }
+                    TIFFSetField(this.m_tif, TIFFTAG_INKNAMES, i32(inknames.size() + 1),
+                                      &inknames[0]);
+                    TIFFSetField(this.m_tif, TIFFTAG_NUMBEROFINKS, this.m_spec.nchannels);
+                }
+            } else if (Strutil::iequals(oiiocs, "YCbCr")) {
+                this.m_photometric = PHOTOMETRIC_YCBCR;
+            } else if (Strutil::iequals(oiiocs, "CIELAB")) {
+                this.m_photometric = PHOTOMETRIC_CIELAB;
+            } else if (Strutil::iequals(oiiocs, "ICCLAB")) {
+                this.m_photometric = PHOTOMETRIC_ICCLAB;
+            } else if (Strutil::iequals(oiiocs, "ITULAB")) {
+                this.m_photometric = PHOTOMETRIC_ITULAB;
+            } else if (Strutil::iequals(oiiocs, "LOGL")) {
+                this.m_photometric = PHOTOMETRIC_LOGL;
+            } else if (Strutil::iequals(oiiocs, "LOGLUV")) {
+                this.m_photometric = PHOTOMETRIC_LOGLUV;
+            }
+        }
+        // Quirk: LOGL/LOGLUV photometric must use SGILOG/SGILOG24 compression,
+        // respectively, and vice versa.
+        if (this.m_photometric == PHOTOMETRIC_LOGL) {
+            this.m_compression = COMPRESSION_SGILOG;
+            this.m_predictor   = PREDICTOR_NONE;
+        } else if (this.m_compression == COMPRESSION_SGILOG) {
+            this.m_compression = COMPRESSION_ADOBE_DEFLATE;
+        }
+        if (this.m_photometric == PHOTOMETRIC_LOGLUV) {
+            this.m_compression = COMPRESSION_SGILOG24;
+            this.m_predictor   = PREDICTOR_NONE;
+        } else if (this.m_compression == COMPRESSION_SGILOG24) {
+            this.m_compression = COMPRESSION_ADOBE_DEFLATE;
+        }
+        if (this.m_photometric == PHOTOMETRIC_LOGL
+                 || this.m_photometric == PHOTOMETRIC_LOGLUV) {
+            i32 datafmt = SGILOGDATAFMT_RAW;
+            switch (this.m_spec.format.basetype) {
+            case TypeDesc::INT16, TypeDesc::UINT16: datafmt = SGILOGDATAFMT_16BIT;
+            case TypeDesc::FLOAT: datafmt = SGILOGDATAFMT_FLOAT;
+            // case TypeDesc::UINT8:  /* NOT SUPPORTED BY LIBTIFF? */
+            //    datafmt = SGILOGDATAFMT_8BIT; break;
+            default:
+            }
+            TIFFSetField(this.m_tif, TIFFTAG_SGILOGDATAFMT, datafmt);
+        }
+
+        TIFFSetField(this.m_tif, TIFFTAG_PHOTOMETRIC, this.m_photometric);
+        TIFFSetField(this.m_tif, TIFFTAG_COMPRESSION, this.m_compression);
+        if (this.m_predictor != PREDICTOR_NONE)
+            TIFFSetField(this.m_tif, TIFFTAG_PREDICTOR, this.m_predictor);
+
+        // ExtraSamples tag
+        if (((this.m_spec.alpha_channel >= 0 && this.m_spec.alpha_channel < this.m_spec.nchannels)
+             || this.m_spec.nchannels > 3)
+            && this.m_photometric != PHOTOMETRIC_SEPARATED
+            && this.m_spec.get_int_attribute("tiff:write_extrasamples", 1)) {
+            bool unass = this.m_spec.get_int_attribute("oiio:UnassociatedAlpha", 0);
+            i32 defaultchans = this.m_spec.nchannels >= 3 ? 3 : 1;
+            i16 e          = this.m_spec.nchannels - defaultchans;
+            if (e > 0) {
+                std::Vector<u16> extra(e);
+                for (i32 c = 0; c < e; ++c) {
+                    if (this.m_spec.alpha_channel == (c + defaultchans))
+                        extra[c] = unass ? EXTRASAMPLE_UNASSALPHA
+                                         : EXTRASAMPLE_ASSOCALPHA;
+                    else
+                        extra[c] = EXTRASAMPLE_UNSPECIFIED;
+                }
+                TIFFSetField(this.m_tif, TIFFTAG_EXTRASAMPLES, e, extra.data());
+            }
+        }
+
+        ParamValue* param;
+        const char* str = nullptr;
+
+        // Did the user request separate planar configuration?
+        this.m_planarconfig = PLANARCONFIG_CONTIG;
+        if ((param = this.m_spec.find_attribute("planarconfig", TypeDesc::STRING))
+            || (param = this.m_spec.find_attribute("tiff:planarconfig",
+                                                   TypeDesc::STRING))) {
+            str = *(char**)param->data();
+            if (str && Strutil::iequals(str, "separate"))
+                this.m_planarconfig = PLANARCONFIG_SEPARATE;
+        }
+        // Can't deal with the headache of separate image planes when using
+        // bit packing, or CMYK. Just punt by forcing contig in those cases.
+        if (this.m_bitspersample != this.spec().format.size() * 8
+                 || this.m_photometric == PHOTOMETRIC_SEPARATED)
+            this.m_planarconfig = PLANARCONFIG_CONTIG;
+        if (this.m_planarconfig == PLANARCONFIG_SEPARATE) {
+            if (!this.m_spec.tile_width) {
+                // I can only seem to make separate planarconfig work when
+                // rowsperstrip is 1.
+                this.m_rowsperstrip = 1;
+                TIFFSetField(this.m_tif, TIFFTAG_ROWSPERSTRIP, 1);
+            }
+        }
+        TIFFSetField(this.m_tif, TIFFTAG_PLANARCONFIG, this.m_planarconfig);
+
+        // Automatically set date field if the client didn't supply it.
+        if (!this.m_spec.find_attribute("DateTime")) {
+            time_t now;
+            time(&now);
+            struct tm mytm;
+            Sysutil::get_local_time(&now, &mytm);
+            std::String date
+                = Strutil::fmt::format("{:4d}:{:02d}:{:02d} {:02d}:{:02d}:{:02d}",
+                                       mytm.tm_year + 1900, mytm.tm_mon + 1,
+                                       mytm.tm_mday, mytm.tm_hour, mytm.tm_min,
+                                       mytm.tm_sec);
+            this.m_spec.attribute("DateTime", date);
+        }
+
+        // Write ICC profile, if we have anything
+        const ParamValue* icc_profile_parameter = this.m_spec.find_attribute(
+            "ICCProfile");
+        if (icc_profile_parameter != nullptr) {
+            u8* icc_profile
+                = (u8*)icc_profile_parameter->data();
+            u32 length = icc_profile_parameter->type().size();
+            if (icc_profile && length)
+                TIFFSetField(this.m_tif, TIFFTAG_ICCPROFILE, length, icc_profile);
+        }
+
+        if (equivalent_colorspace(this.m_spec.get_string_attribute("oiio:ColorSpace"),
+                                       "srgb_rec709_scene"))
+            this.m_spec.attribute("Exif:ColorSpace", 1);
+
+        // Deal with missing XResolution or YResolution, or a PixelAspectRatio
+        // that contradicts them.
+        f32 X_density = this.m_spec.get_float_attribute("XResolution", 1.0f);
+        f32 Y_density = this.m_spec.get_float_attribute("YResolution", 1.0f);
+        // Eliminate nonsensical densities
+        if (X_density <= 0.0f)
+            X_density = 1.0f;
+        if (Y_density <= 0.0f)
+            Y_density = 1.0f;
+        f32 aspect = this.m_spec.get_float_attribute("PixelAspectRatio", 1.0f);
+        if (X_density < 1.0f || Y_density < 1.0f
+            || aspect * X_density != Y_density) {
+            if (X_density < 1.0f || Y_density < 1.0f) {
+                X_density = Y_density = 1.0f;
+                this.m_spec.attribute("ResolutionUnit", "none");
+            }
+            this.m_spec.attribute("XResolution", X_density);
+            this.m_spec.attribute("YResolution", X_density * aspect);
+        }
+
+        if (this.m_spec.x || this.m_spec.y) {
+            // The TIFF spec implies that the XPOSITION & YPOSITION are in the
+            // resolution units. For a long time we just assumed they were whole
+            // pixels. Beware! For the sake of old OIIO or other readers that
+            // assume pixel units, it may be smart to not have non-1.0
+            // XRESOLUTION or YRESOLUTION if you have a non-zero origin.
+            //
+            // TIFF is internally incapable of having negative origin, so we
+            // have to clamp at 0.
+            f32 x = this.m_spec.x / X_density;
+            f32 y = this.m_spec.y / Y_density;
+            TIFFSetField(this.m_tif, TIFFTAG_XPOSITION, std::max(0.0f, x));
+            TIFFSetField(this.m_tif, TIFFTAG_YPOSITION, std::max(0.0f, y));
+        }
+
+        // Deal with all other params
+        for (const auto& p : this.m_spec.extra_attribs)
+            this.put_parameter(p);
+
+        if (this.m_spec.get_int_attribute("tiff:write_iptc")) {
+            // Enable IPTC block writing only if "tiff_write_iptc" hint is explicitly
+            // enabled. This was to avoid writing bad IPTC blocks, but I think that
+            // was because of a size mixup on our part that has since been fixed.
+            // Should we re-enable it by default in the future?
+            std::Vector<char> iptc;
+            encode_iptc_iim(this.m_spec, iptc);
+            if (iptc.size()) {
+                TIFFSetField(this.m_tif, TIFFTAG_RICHTIFFIPTC, iptc.size(), &iptc[0]);
+            }
+        }
+
+        std::String xmp = encode_xmp(this.m_spec, true);
+        if (!xmp.empty())
+            TIFFSetField(this.m_tif, TIFFTAG_XMLPACKET, xmp.size(), xmp.c_str());
+
+        TIFFCheckpointDirectory(this.m_tif);  // Ensure the header is written early
+        this.m_checkpointTimer.reset();
+        this.m_checkpointTimer.start();  // Initialize the to the fileopen time
+        this.m_checkpointItems = 0;      // Number of tiles or scanlines we've written
+
+        this.m_dither = (this.m_spec.format == TypeDesc::UINT8)
+                       ? this.m_spec.get_int_attribute("oiio:dither", 0)
+                       : 0;
+
+        return true;
+    }
+
+    bool close() override
+    {
+        this.closetif();
+        this.init();       // re-initialize
+        return true;  // How can we fail?
+    }
+
+    bool write_scanline(i32 y, i32 z, TypeDesc format, const void* data,
+                        stride_t xstride) override
+    {
+        this.m_spec.auto_stride(xstride, format, this.spec().nchannels);
+        data = this.to_native_scanline(format, data, xstride, this.m_scratch, this.m_dither, y, z);
+
+        // Handle weird photometric/color spaces
+        std::Vector<u8> cmyk;
+        if (this.m_photometric == PHOTOMETRIC_SEPARATED && this.m_convert_rgb_to_cmyk)
+            data = this.convert_to_cmyk(this.spec().width, data, cmyk);
+        usize scanline_vals = usize(this.spec().width) * this.m_outputchans;
+
+        // Handle weird bit depths
+        if (this.spec().format.size() * 8 != this.m_bitspersample) {
+            data = this.move_to_scratch(data, scanline_vals * this.spec().format.size());
+            this.fix_bitdepth(this.m_scratch.data(), scanline_vals);
+        }
+
+        y -= this.m_spec.y;
+        if (this.m_planarconfig == PLANARCONFIG_SEPARATE && this.m_spec.nchannels > 1) {
+            // Convert from contiguous (RGBRGBRGB) to separate (RRRGGGBBB)
+            i32 plane_bytes = this.m_spec.width * this.m_spec.format.size();
+
+            char* separate;
+            usize separate___size = usize(plane_bytes* this.m_outputchans);
+            std::UniqueArray<char> separate___heap;
+            if (separate___size * sizeof(char) <= (1 << 16))
+            {
+              separate = (([&] { assert(separate___size < (1<<20)); }()), (separate___size) != 0 ? ((char*)__builtin_alloca((separate___size) * sizeof(char))) : nullptr);
+            }
+            else
+            {
+              separate___heap.reset(new char[separate___size]);
+              separate = separate___heap.get();
+            };
+
+            this.contig_to_separate(this.m_spec.width, this.m_outputchans, (const char*)data,
+                                         separate);
+            for (i32 c = 0; c < this.m_outputchans; ++c) {
+                if (TIFFWriteScanline(this.m_tif, (tdata_t)&separate[plane_bytes * c], y,
+                                           c)
+                    < 0) {
+                    std::String err = this.oiio_tiff_last_error();
+                    this.errorfmt("TIFFWriteScanline failed writing line y={},z={} ({})",
+                                  y, z, err.size() ? err.c_str() : "unknown error");
+                    return false;
+                }
+            }
+        } else {
+            // No contig->separate is necessary.  But we still use scratch
+            // space since TIFFWriteScanline is destructive when
+            // TIFFTAG_PREDICTOR is used.
+            data = this.move_to_scratch(data, scanline_vals * this.m_spec.format.size());
+            if (TIFFWriteScanline(this.m_tif, (tdata_t)data, y, 0) < 0) {
+                std::String err = this.oiio_tiff_last_error();
+                this.errorfmt("TIFFWriteScanline failed writing line y={},z={} ({})", y,
+                              z, err.size() ? err.c_str() : "unknown error");
+                return false;
+            }
+        }
+
+        // Should we checkpoint? Only if we have enough scanlines and enough
+        // time has passed (or if using JPEG compression, for which it seems
+        // necessary).
+        ++this.m_checkpointItems;
+        if ((this.m_checkpointTimer() > DEFAULT_CHECKPOINT_INTERVAL_SECONDS
+                  || this.m_compression == COMPRESSION_JPEG)
+            && this.m_checkpointItems >= MIN_SCANLINES_OR_TILES_PER_CHECKPOINT) {
+            TIFFCheckpointDirectory(this.m_tif);
+            this.m_checkpointTimer.lap();
+            this.m_checkpointItems = 0;
+        }
+
+        return true;
+    }
+
+    bool write_scanlines(i32 ybegin, i32 yend, i32 z, TypeDesc format,
+                         const void* data, stride_t xstride,
+                         stride_t ystride) override
+    {
+        pvt::LoggedTimer logger("TIFFOutput::write_scanlines");
+        // If the stars all align properly, try to write strips, and use the
+        // thread pool to parallelize the compression. This can give a large
+        // speedup (5x or more!) because the zip compression dwarfs the
+        // actual raw I/O. But libtiff is totally serialized, so we can only
+        // parallelize by making calls to zlib ourselves and then writing
+        // "raw" (compressed) strips. Don't bother trying to handle any of
+        // the uncommon cases with strips. This covers most real-world cases.
+        thread_pool* pool = default_thread_pool();
+        i32 nstrips       = (yend - ybegin + this.m_rowsperstrip - 1) / this.m_rowsperstrip;
+        bool parallelize =
+            // scanline range must be complete strips
+            this.is_strip_boundary(ybegin)
+            && this.is_strip_boundary(yend)
+            // and more than one, or no point parallelizing
+            && nstrips > 1
+            // and not palette or cmyk color separated conversions
+            && (this.m_photometric != PHOTOMETRIC_SEPARATED
+                     && this.m_photometric != PHOTOMETRIC_PALETTE)
+            // no non-multiple-of-8 bits per sample
+            && (this.spec().format.size() * 8 == this.m_bitspersample)
+            // contig planarconfig only
+            && this.m_planarconfig == PLANARCONFIG_CONTIG
+            // only deflate/zip compression with horizontal predictor
+            && this.m_compression == COMPRESSION_ADOBE_DEFLATE
+            && this.m_predictor == PREDICTOR_HORIZONTAL
+            // only uint8, uint16
+            && (this.m_spec.format == TypeUInt8 || this.m_spec.format == TypeUInt16)
+            // only if we're threading and don't enter the thread pool recursively!
+            && pool->size() > 1
+            && !pool->is_worker()
+            // only if this ImageInput wasn't asked to be single-threaded
+            && this.threads() != 1
+            // and not if the feature is turned off
+            && this.m_spec.get_int_attribute("tiff:multithread",
+                                             OIIO::get_int_attribute("tiff:multithread"));
+
+        // If we're not parallelizing, just call the parent class default
+        // implementation of write_scanlines, which will loop over the scanlines
+        // and write each one individually.
+        if (!parallelize) {
+            return ImageOutput::write_scanlines(ybegin, yend, z, format, data,
+                                                xstride, ystride);
+        }
+
+        // From here on, we're only dealing with the parallelizeable case...
+
+        // First, do the native data type conversion and contiguization. By
+        // doing the whole chunk, it will be parallelized.
+        std::Vector<u8> nativebuf;
+        data = this.to_native_rectangle(this.m_spec.x, this.m_spec.x + this.m_spec.width, ybegin, yend,
+                                             z, z + 1, format, data, xstride, ystride,
+                                             AutoStride, nativebuf, this.m_dither, this.m_spec.x,
+                                   this.m_spec.y, this.m_spec.z);
+        format  = TypeUnknown;  // native
+        xstride = (stride_t)this.m_spec.pixel_bytes(true);
+        ystride = xstride * this.m_spec.width;
+
+        // Allocate various temporary space we need
+        const void* origdata      = data;
+        imagesize_t scratch_bytes = this.m_spec.scanline_bytes() * (yend - ybegin);
+        // Because the predictor is destructive, we need to copy to temp space
+        std::UniqueArray<char> scratch(new char[scratch_bytes]);
+        memcpy(scratch.get(), data, scratch_bytes);
+        data                    = scratch.get();
+        imagesize_t strip_bytes = this.m_spec.scanline_bytes(true) * this.m_rowsperstrip;
+        usize cbound           = compressBound((uLong)strip_bytes);
+        std::UniqueArray<char> compressed_scratch(new char[cbound * nstrips]);
+        unsigned long* compressed_len;
+        usize compressed_len___size = usize(nstrips);
+        std::UniqueArray<unsigned long> compressed_len___heap;
+        if (compressed_len___size * sizeof(unsigned long) <= (1 << 16))
+        {
+          compressed_len = (([&] { assert(compressed_len___size < (1<<20)); }()), (compressed_len___size) != 0 ? ((unsigned long*)__builtin_alloca((compressed_len___size) * sizeof(unsigned long))) : nullptr);
+        }
+        else
+        {
+          compressed_len___heap.reset(new unsigned long[compressed_len___size]);
+          compressed_len = compressed_len___heap.get();
+        };
+        i32 y               = ybegin;
+        i32 y_at_stripstart = y;
+
+        // Compress all the strips in parallel using the thread pool.
+        task_set tasks(pool);
+        bool ok = true;  // failed compression will stash a false here
+        for (usize stripidx = 0; y + this.m_rowsperstrip <= yend;
+             y += this.m_rowsperstrip, ++stripidx) {
+            char* cbuf = compressed_scratch.get() + stripidx * cbound;
+            auto out   = &this;
+            tasks.push(pool->push([=, &ok](i32 /*id*/) {
+                memcpy((void*)data, origdata, strip_bytes);
+                out->compress_one_strip((void*)data, strip_bytes, cbuf, cbound,
+                                        out->m_spec.nchannels, out->m_spec.width,
+                                        out->m_rowsperstrip,
+                                        compressed_len + stripidx, &ok);
+            }));
+            data     = (char*)data + strip_bytes;
+            origdata = (char*)origdata + strip_bytes;
+        }
+        // tasks.wait(); DON'T WAIT -- start writing as strips are done!
+
+        // Now write those compressed strips as they come out of the queue.
+        y = y_at_stripstart;
+        for (usize stripidx = 0; ok && y + this.m_rowsperstrip <= yend;
+             y += this.m_rowsperstrip, ++stripidx) {
+            char* cbuf        = compressed_scratch.get() + stripidx * cbound;
+            tstrip_t stripnum = (y - this.m_spec.y) / this.m_rowsperstrip;
+            // Wait for THIS strip to be done before writing. But ok if
+            // others are still being compressed. And this is a non-blocking
+            // wait, it will steal tasks from the queue if the next strip
+            // it needs is not yet done.
+            tasks.wait_for_task(stripidx);
+            if (!ok) {
+                this.errorfmt("Compression error");
+                return false;
+            }
+            if (TIFFWriteRawStrip(this.m_tif, stripnum, (tdata_t)cbuf,
+                                       tmsize_t(compressed_len[stripidx]))
+                < 0) {
+                std::String err = this.oiio_tiff_last_error();
+                this.errorfmt("TIFFWriteRawStrip failed writing line y={},z={}: {}", y,
+                              z, err.size() ? err.c_str() : "unknown error");
+                return false;
+            }
+        }
+
+        // Should we checkpoint? Only if we have enough scanlines and enough
+        // time has passed (or if using JPEG compression, for which it seems
+        // necessary).
+        this.m_checkpointItems += this.m_rowsperstrip;
+        if ((this.m_checkpointTimer() > DEFAULT_CHECKPOINT_INTERVAL_SECONDS
+                  || this.m_compression == COMPRESSION_JPEG)
+            && this.m_checkpointItems >= MIN_SCANLINES_OR_TILES_PER_CHECKPOINT) {
+            TIFFCheckpointDirectory(this.m_tif);
+            this.m_checkpointTimer.lap();
+            this.m_checkpointItems = 0;
+        }
+
+        if (y < yend && origdata != data)
+            memcpy((void*)data, origdata, (yend - y) * this.m_spec.scanline_bytes(true));
+
+        // Write the stray scanlines at the end that can't make a full strip.
+        // Or all the scanlines if we weren't trying to write strips.
+        for (; ok && y < yend; ++y) {
+            ok &= this.write_scanline(y, z, format, data, xstride);
+            data = (char*)data + ystride;
+        }
+
+        return ok;
+    }
+
+    bool write_tile(i32 x, i32 y, i32 z, TypeDesc format, const void* data,
+                    stride_t xstride, stride_t ystride,
+                    stride_t zstride) override
+    {
+        if (!this.m_spec.valid_tile_range(x, x, y, y, z, z))
+            return false;
+        this.m_spec.auto_stride(xstride, ystride, zstride, format, this.spec().nchannels,
+                           this.spec().tile_width, this.spec().tile_height);
+        x -= this.m_spec.x;  // Account for offset, so x,y are file relative, not
+        y -= this.m_spec.y;  // image relative
+        z -= this.m_spec.z;
+        data = this.to_native_tile(format, data, xstride, ystride, zstride, this.m_scratch,
+                              this.m_dither, x, y, z);
+        usize tile_vals = this.spec().tile_pixels() * this.m_outputchans;
+
+        // Handle weird photometric/color spaces
+        std::Vector<u8> cmyk;
+        if (this.m_photometric == PHOTOMETRIC_SEPARATED && this.m_convert_rgb_to_cmyk)
+            data = this.convert_to_cmyk(this.spec().tile_pixels(), data, cmyk);
+
+        // Handle weird bit depths
+        if (this.spec().format.size() * 8 != this.m_bitspersample) {
+            data = this.move_to_scratch(data, tile_vals * this.spec().format.size());
+            this.fix_bitdepth(this.m_scratch.data(), i32(tile_vals));
+        }
+
+        if (this.m_planarconfig == PLANARCONFIG_SEPARATE && this.m_spec.nchannels > 1) {
+            // Convert from contiguous (RGBRGBRGB) to separate (RRRGGGBBB)
+            imagesize_t tile_pixels = this.m_spec.tile_pixels();
+            imagesize_t plane_bytes = tile_pixels * this.m_spec.format.size();
+            ((void)sizeof(plane_bytes * this.m_spec.nchannels == this.m_spec.tile_bytes()));
+
+            char* separate;
+            usize separate___size = usize(plane_bytes* this.m_outputchans);
+            std::UniqueArray<char> separate___heap;
+            if (separate___size * sizeof(char) <= (1 << 16))
+            {
+              separate = (([&] { assert(separate___size < (1<<20)); }()), (separate___size) != 0 ? ((char*)__builtin_alloca((separate___size) * sizeof(char))) : nullptr);
+            }
+            else
+            {
+              separate___heap.reset(new char[separate___size]);
+              separate = separate___heap.get();
+            };
+            this.contig_to_separate(tile_pixels, this.m_outputchans, (const char*)data,
+                                    separate);
+            for (i32 c = 0; c < this.m_outputchans; ++c) {
+                if (TIFFWriteTile(this.m_tif, (tdata_t)&separate[plane_bytes * c], x, y,
+                                       z, c)
+                    < 0) {
+                    std::String err = this.oiio_tiff_last_error();
+                    this.errorfmt("TIFFWriteTile failed writing tile x={},y={},z={} ({})",
+                                  x + this.m_spec.x, y + this.m_spec.y, z + this.m_spec.z,
+                                  err.size() ? err.c_str() : "unknown error");
+                    return false;
+                }
+            }
+        } else {
+            // No contig->separate is necessary.  But we still use scratch
+            // space since TIFFWriteTile is destructive when
+            // TIFFTAG_PREDICTOR is used.
+            data = this.move_to_scratch(data, tile_vals * this.m_spec.format.size());
+            if (TIFFWriteTile(this.m_tif, (tdata_t)data, x, y, z, 0) < 0) {
+                std::String err = this.oiio_tiff_last_error();
+                this.errorfmt("TIFFWriteTile failed writing tile x={},y={},z={} ({})",
+                              x + this.m_spec.x, y + this.m_spec.y, z + this.m_spec.z,
+                              err.size() ? err.c_str() : "unknown error");
+                return false;
+            }
+        }
+
+        // Should we checkpoint? Only if we have enough tiles and enough
+        // time has passed (or if using JPEG compression, for which it seems
+        // necessary).
+        ++this.m_checkpointItems;
+        if ((this.m_checkpointTimer() > DEFAULT_CHECKPOINT_INTERVAL_SECONDS
+                  || this.m_compression == COMPRESSION_JPEG)
+            && this.m_checkpointItems >= MIN_SCANLINES_OR_TILES_PER_CHECKPOINT) {
+            TIFFCheckpointDirectory(this.m_tif);
+            this.m_checkpointTimer.lap();
+            this.m_checkpointItems = 0;
+        }
+
+        return true;
+    }
+
+    bool write_tiles(i32 xbegin, i32 xend, i32 ybegin, i32 yend, i32 zbegin,
+                     i32 zend, TypeDesc format, const void* data,
+                     stride_t xstride = AutoStride,
+                     stride_t ystride = AutoStride,
+                     stride_t zstride = AutoStride) override
+    {
+        pvt::LoggedTimer logger("TIFFOutput::write_tiles");
+        if (!this.m_spec.valid_tile_range(xbegin, xend, ybegin, yend, zbegin, zend))
+            return false;
+
+        // If the stars all align properly, try to use the thread pool to
+        // parallelize the compression of the tiles. This can give a large
+        // speedup (5x or more!) because the zip compression dwarfs the actual
+        // raw I/O. But libtiff is totally serialized, so we can only
+        // parallelize by making calls to zlib ourselves and then writing "raw"
+        // (compressed) strips. Don't bother trying to handle any of the
+        // uncommon cases with strips. This covers most real-world cases.
+        thread_pool* pool = default_thread_pool();
+        ((void)sizeof(this.m_spec.tile_depth >= 1));
+        usize ntiles = usize(
+            (xend - xbegin + this.m_spec.tile_width - 1) / this.m_spec.tile_width
+            * (yend - ybegin + this.m_spec.tile_height - 1) / this.m_spec.tile_height
+            * (zend - zbegin + this.m_spec.tile_depth - 1) / this.m_spec.tile_depth);
+        bool parallelize =
+            // more than one tile, or no point parallelizing
+            ntiles > 1
+            // and not palette or cmyk color separated conversions
+            && (this.m_photometric != PHOTOMETRIC_SEPARATED
+                     && this.m_photometric != PHOTOMETRIC_PALETTE)
+            // no non-multiple-of-8 bits per sample
+            && (this.spec().format.size() * 8 == this.m_bitspersample)
+            // contig planarconfig only
+            && this.m_planarconfig == PLANARCONFIG_CONTIG
+            // only deflate/zip compression with horizontal predictor
+            && this.m_compression == COMPRESSION_ADOBE_DEFLATE
+            && this.m_predictor == PREDICTOR_HORIZONTAL
+            // only uint8, uint16
+            && (this.m_spec.format == TypeUInt8 || this.m_spec.format == TypeUInt16)
+            // only if we're threading and don't enter the thread pool recursively!
+            && pool->size() > 1
+            && !pool->is_worker()
+            // and not if the feature is turned off
+            && this.m_spec.get_int_attribute("tiff:multithread",
+                                             OIIO::get_int_attribute("tiff:multithread"));
+
+        // If we're not parallelizing, just call the parent class default
+        // implementation of write_tiles, which will loop over the tiles and
+        // write each one individually.
+        if (!parallelize) {
+            return ImageOutput::write_tiles(xbegin, xend, ybegin, yend, zbegin,
+                                            zend, format, data, xstride, ystride,
+                                            zstride);
+        }
+
+        // From here on, we're only dealing with the parallelizeable case...
+
+        // Allocate various temporary space we need
+        stride_t tile_bytes = (stride_t)this.m_spec.tile_bytes(true);
+        std::Vector<std::Vector<u8>> tilebuf(ntiles);
+        usize cbound = compressBound((uLong)tile_bytes);
+        std::UniqueArray<char> compressed_scratch(new char[ntiles * cbound]);
+        unsigned long* compressed_len = (([&] { assert(ntiles < (1<<20)); }()), (ntiles) != 0 ? ((unsigned long*)__builtin_alloca((ntiles) * sizeof(unsigned long))) : nullptr);
+
+        if (format == TypeDesc::UNKNOWN && xstride == AutoStride)
+            xstride = this.m_spec.pixel_bytes(true);
+        this.m_spec.auto_stride(xstride, ystride, zstride, format, this.m_spec.nchannels,
+                                xend - xbegin, yend - ybegin);
+
+        // Compress all the tiles in parallel using the thread pool.
+        task_set tasks(pool);
+        bool ok = true;  // failed compression will stash a false here
+        for (i32 z = zbegin, tileno = 0; z < zend; z += this.m_spec.tile_depth) {
+            for (i32 y = ybegin; y < yend; y += this.m_spec.tile_height) {
+                for (i32 x = xbegin; ok && x < xend;
+                     x += this.m_spec.tile_width, ++tileno) {
+                    tasks.push(pool->push([&, x, y, z, tileno](i32 /*id*/) {
+                        const u8* tilestart
+                            = ((u8*)data + (x - xbegin) * xstride
+                               + (z - zbegin) * zstride + (y - ybegin) * ystride);
+                        i32 xw = std::min(xend - x, this.m_spec.tile_width);
+                        i32 yh = std::min(yend - y, this.m_spec.tile_height);
+                        i32 zd = std::min(zend - z, this.m_spec.tile_depth);
+                        stride_t tile_xstride = xstride;
+                        stride_t tile_ystride = ystride;
+                        stride_t tile_zstride = zstride;
+                        // Partial tiles at the edge need to be padded to the
+                        // full tile size.
+                        std::UniqueArray<u8> padded_tile;
+                        if (xw < this.m_spec.tile_width || yh < this.m_spec.tile_height
+                            || zd < this.m_spec.tile_depth) {
+                            stride_t pixelsize = format.size() * this.m_spec.nchannels;
+                            padded_tile.reset(
+                                new u8[pixelsize * this.m_spec.tile_pixels()]);
+                            OIIO::copy_image(this.m_spec.nchannels, xw, yh, zd,
+                                                  tilestart, pixelsize, xstride, ystride,
+                                                  zstride, padded_tile.get(), pixelsize,
+                                                  pixelsize * this.m_spec.tile_width,
+                                                  pixelsize * this.m_spec.tile_pixels());
+                            tilestart    = padded_tile.get();
+                            tile_xstride = pixelsize;
+                            tile_ystride = tile_xstride * this.m_spec.tile_width;
+                            tile_zstride = tile_ystride * this.m_spec.tile_height;
+                        }
+                        const void* buf
+                            = this.to_native_tile(format, tilestart, tile_xstride,
+                                                  tile_ystride, tile_zstride,
+                                                  tilebuf[tileno], this.m_dither, x, y, z);
+                        if (buf == (const void*)tilestart) {
+                            // Ugly detail: if to_native_rectangle did not allocate
+                            // scratch space and copy to it, we need to do it now,
+                            // because the horizontal predictor is destructive.
+                            tilebuf[tileno].assign((char*)buf,
+                                                   ((char*)buf)
+                                                       + this.m_spec.tile_bytes(true));
+                            buf = tilebuf[tileno].data();
+                        }
+                        char* cbuf = compressed_scratch.get() + tileno * cbound;
+                        this.compress_one_strip((void*)buf, tile_bytes, cbuf, cbound,
+                                           this.m_spec.nchannels, this.m_spec.tile_width,
+                                           this.m_spec.tile_height * this.m_spec.tile_depth,
+                                           compressed_len + tileno, &ok);
+                    }));
+                }
+            }
+        }
+        // tasks.wait(); DON'T WAIT -- start writing as tiles are done!
+
+        for (i32 z = zbegin, tileno = 0; z < zend; z += this.m_spec.tile_depth) {
+            for (i32 y = ybegin; y < yend; y += this.m_spec.tile_height) {
+                for (i32 x = xbegin; ok && x < xend;
+                     x += this.m_spec.tile_width, ++tileno) {
+                    // Wait for THIS tile to be done before writing. But ok if
+                    // others are still being compressed. And this is a non-
+                    // blocking wait, it will steal tasks from the queue if the
+                    // next tile it needs is not yet done.
+                    tasks.wait_for_task(tileno);
+                    char* cbuf = compressed_scratch.get() + tileno * cbound;
+                    if (!ok) {
+                        this.errorfmt("Compression error");
+                        return false;
+                    }
+                    if (TIFFWriteRawTile(this.m_tif, u32(this.tile_index(x, y, z)), cbuf,
+                                              compressed_len[tileno])
+                        < 0) {
+                        std::String err = this.oiio_tiff_last_error();
+                        this.errorfmt(
+                            "TIFFWriteRawTile failed writing tile {} (x={},y={},z={}): %s",
+                            this.tile_index(x, y, z), x, y, z,
+                            err.size() ? err.c_str() : "unknown error");
+                        return false;
+                    }
+                }
+            }
+        }
+        return ok;
+    }
+
+private:
+    TIFF* m_tif = nullptr;
+    std::Vector<u8> m_scratch;
+    Timer m_checkpointTimer;
+    i32 m_checkpointItems;
+    u32 m_dither;
+    // The following fields are describing what we are writing to the file,
+    // not what's in the client's view of the buffer.
+    i32 m_planarconfig;
+    i32 m_compression;
+    i32 m_predictor;
+    i32 m_photometric;
+    i32 m_rowsperstrip;
+    i32 m_zipquality;
+    u32 m_bitspersample;  ///< Of the *file*, not the client's view
+    i32 m_outputchans;             // Number of channels for the output
+    bool m_convert_rgb_to_cmyk;
+    bool m_bigtiff;  // force bigtiff
+    bool m_allow_half = false;
+
+    // Initialize private members to pre-opened state
+    void init(void)
+    {
+        this.m_tif                 = nullptr;
+        this.m_checkpointItems     = 0;
+        this.m_compression         = COMPRESSION_ADOBE_DEFLATE;
+        this.m_predictor           = PREDICTOR_NONE;
+        this.m_photometric         = PHOTOMETRIC_RGB;
+        this.m_rowsperstrip        = 32;
+        this.m_zipquality          = 6;
+        this.m_outputchans         = 0;
+        this.m_convert_rgb_to_cmyk = false;
+        this.m_bigtiff             = false;
+        this.m_allow_half          = false;
+        this.ioproxy_clear();
+    }
+
+    // Close m_tif if it's open, but keep all other internal state, don't do a
+    // full init().
+    void closetif()
+    {
+        if (this.m_tif) {
+            this.write_exif_data();
+            TIFFClose(this.m_tif);  // N.B. TIFFClose doesn't return a status code
+            this.m_tif = nullptr;
+        }
+    }
+
+    // Convert planar contiguous to planar separate data format
+    /// Helper: Convert n pixels from contiguous (RGBRGBRGB) to separate
+    /// (RRRGGGBBB) planarconfig.
+    void contig_to_separate(i32 n, i32 nchans, const char* contig,
+                            char* separate)
+    {
+        i32 channelbytes = this.m_spec.channel_bytes();
+        for (i32 p = 0; p < n; ++p)                     // loop over pixels
+            for (i32 c = 0; c < nchans; ++c)            // loop over channels
+                for (i32 i = 0; i < channelbytes; ++i)  // loop over data bytes
+                    separate[(c * n + p) * channelbytes + i]
+                        = contig[(p * nchans + c) * channelbytes + i];
+    }
+
+    // Convert RGB to CMYK.
+    void* convert_to_cmyk(i32 npixels, const void* data,
+                          std::Vector<u8>& cmyk)
+    {
+        cmyk.resize(this.m_outputchans * this.spec().format.size() * npixels);
+        if (this.spec().format == TypeDesc::UINT8) {
+            rgb_to_cmyk(npixels, (u8*)data, this.m_spec.nchannels,
+                        (u8*)&cmyk[0], this.m_outputchans);
+        } else if (this.spec().format == TypeDesc::UINT16) {
+            rgb_to_cmyk(npixels, (u16*)data, this.m_spec.nchannels,
+                        (u16*)&cmyk[0], this.m_outputchans);
+        } else {
+            ((__builtin_expect(bool(0 && "CMYK should be forced to UINT8 or UINT16"), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "tiffoutput.cpp", 1370, "convert_to_cmyk", "0 && \"CMYK should be forced to UINT8 or UINT16\""), (void)0));
+        }
+        return cmyk.data();
+    }
+
+    // Fix unusual bit depths
+    void fix_bitdepth(void* data, i32 nvals)
+    {
+        ((void)sizeof(this.spec().format.size() * 8 != this.m_bitspersample));
+
+        if (this.spec().format == TypeDesc::UINT16 && this.m_bitspersample == 10) {
+            u16* v = (u16*)data;
+            for (i32 i = 0; i < nvals; ++i)
+                v[i] = bit_range_convert<16, 10>(v[i]);
+            bit_pack(cspan<u16>(v, v + nvals), v, 10);
+        } else if (this.spec().format == TypeDesc::UINT16 && this.m_bitspersample == 12) {
+            u16* v = (u16*)data;
+            for (i32 i = 0; i < nvals; ++i)
+                v[i] = bit_range_convert<16, 12>(v[i]);
+            bit_pack(cspan<u16>(v, v + nvals), v, 12);
+        } else if (this.spec().format == TypeDesc::UINT16 && this.m_bitspersample == 14) {
+            u16* v = (u16*)data;
+            for (i32 i = 0; i < nvals; ++i)
+                v[i] = bit_range_convert<16, 14>(v[i]);
+            bit_pack(cspan<u16>(v, v + nvals), v, 14);
+        } else if (this.spec().format == TypeDesc::UINT8 && this.m_bitspersample == 4) {
+            u8* v = (u8*)data;
+            for (i32 i = 0; i < nvals; ++i)
+                v[i] = bit_range_convert<8, 4>(v[i]);
+            bit_pack(cspan<u8>(v, v + nvals), v, 4);
+        } else if (this.spec().format == TypeDesc::UINT8 && this.m_bitspersample == 2) {
+            u8* v = (u8*)data;
+            for (i32 i = 0; i < nvals; ++i)
+                v[i] = bit_range_convert<8, 2>(v[i]);
+            bit_pack(cspan<u8>(v, v + nvals), v, 2);
+        } else if (this.spec().format == TypeDesc::UINT8 && this.m_bitspersample == 6) {
+            u8* v = (u8*)data;
+            for (i32 i = 0; i < nvals; ++i)
+                v[i] = bit_range_convert<8, 6>(v[i]);
+            bit_pack(cspan<u8>(v, v + nvals), v, 6);
+        } else if (this.spec().format == TypeDesc::UINT8 && this.m_bitspersample == 1) {
+            u8* v = (u8*)data;
+            for (i32 i = 0; i < nvals; ++i)
+                v[i] = bit_range_convert<8, 1>(v[i]);
+            bit_pack(cspan<u8>(v, v + nvals), v, 1);
+        } else if (this.spec().format == TypeDesc::UINT32 && this.m_bitspersample == 24) {
+            u32* v = (u32*)data;
+            for (i32 i = 0; i < nvals; ++i)
+                v[i] = bit_range_convert<32, 24>(v[i]);
+            bit_pack(cspan<u32>(v, v + nvals), v, 24);
+        } else {
+            this.errorfmt("unsupported bit conversion: {} -> {}", this.spec().format,
+                     this.m_bitspersample);
+        }
+    }
+
+    // Add a parameter to the output
+    bool put_parameter(const ParamValue& param)
+    {
+        ustring name  = param.uname();
+        TypeDesc type = param.type();
+        if (!param.data()
+            || (type == TypeString && *(char**)param.data() == nullptr)) {
+            // we got a null pointer, don't set the field
+            return false;
+        }
+        if (Strutil::iequals(name, "Artist")) {
+            TIFFSetField(this.m_tif, TIFFTAG_ARTIST, param.get_string().c_str());
+            return true;
+        }
+        if (Strutil::iequals(name, "Copyright")) {
+            TIFFSetField(this.m_tif, TIFFTAG_COPYRIGHT, param.get_string().c_str());
+            return true;
+        }
+        if (Strutil::iequals(name, "DateTime") && type == TypeString) {
+            TIFFSetField(this.m_tif, TIFFTAG_DATETIME, param.get_string().c_str());
+            return true;
+        }
+        if (Strutil::iequals(name, "name")
+            || Strutil::iequals(name, "DocumentName")) {
+            TIFFSetField(this.m_tif, TIFFTAG_DOCUMENTNAME, param.get_string().c_str());
+            return true;
+        }
+        if (Strutil::iequals(name, "fovcot") && type == TypeFloat) {
+            TIFFSetField(this.m_tif, TIFFTAG_PIXAR_FOVCOT, param.get_float());
+            return true;
+        }
+        if (Strutil::iequals(name, "host")
+            || Strutil::iequals(name, "HostComputer")) {
+            TIFFSetField(this.m_tif, TIFFTAG_HOSTCOMPUTER, param.get_string().c_str());
+            return true;
+        }
+        if ((Strutil::iequals(name, "description")
+             || Strutil::iequals(name, "ImageDescription"))
+            && type == TypeString) {
+            TIFFSetField(this.m_tif, TIFFTAG_IMAGEDESCRIPTION,
+                              param.get_string().c_str());
+            return true;
+        }
+        if (Strutil::iequals(name, "tiff:Predictor")) {
+            this.m_predictor = param.get_int();
+            TIFFSetField(this.m_tif, TIFFTAG_PREDICTOR, this.m_predictor);
+            return true;
+        }
+        if (Strutil::iequals(name, "ResolutionUnit") && type == TypeString) {
+            if (i32 r = resunit_to_code(param.get_string())) {
+                TIFFSetField(this.m_tif, TIFFTAG_RESOLUTIONUNIT, r);
+                return true;
+            }
+            return false;
+        }
+        if (Strutil::iequals(name, "tiff:RowsPerStrip")
+            && !this.m_spec.tile_width /* don't set rps for tiled files */
+            && this.m_planarconfig == PLANARCONFIG_CONTIG /* only for contig */) {
+            i32 rps = param.get_int();
+            if (rps <= 0)
+                return false;
+            this.m_rowsperstrip = clamp(rps, 1, this.m_spec.height);
+            TIFFSetField(this.m_tif, TIFFTAG_ROWSPERSTRIP, this.m_rowsperstrip);
+            return true;
+        }
+        if (Strutil::iequals(name, "Make")) {
+            TIFFSetField(this.m_tif, TIFFTAG_MAKE, param.get_string().c_str());
+            return true;
+        }
+        if (Strutil::iequals(name, "Model")) {
+            TIFFSetField(this.m_tif, TIFFTAG_MODEL, param.get_string().c_str());
+            return true;
+        }
+        if (Strutil::iequals(name, "Software")) {
+            TIFFSetField(this.m_tif, TIFFTAG_SOFTWARE, param.get_string().c_str());
+            return true;
+        }
+        if (Strutil::iequals(name, "tiff:SubFileType")) {
+            TIFFSetField(this.m_tif, TIFFTAG_SUBFILETYPE, param.get_int());
+            return true;
+        }
+        if (Strutil::iequals(name, "textureformat")) {
+            TIFFSetField(this.m_tif, TIFFTAG_PIXAR_TEXTUREFORMAT,
+                              param.get_string().c_str());
+            return true;
+        }
+        if (Strutil::iequals(name, "wrapmodes")) {
+            TIFFSetField(this.m_tif, TIFFTAG_PIXAR_WRAPMODES,
+                              param.get_string().c_str());
+            return true;
+        }
+        if (Strutil::iequals(name, "worldtocamera") && type == TypeMatrix) {
+            TIFFSetField(this.m_tif, TIFFTAG_PIXAR_MATRIX_WORLDTOCAMERA, param.data());
+            return true;
+        }
+        if (Strutil::iequals(name, "worldtoscreen") && type == TypeMatrix) {
+            TIFFSetField(this.m_tif, TIFFTAG_PIXAR_MATRIX_WORLDTOSCREEN, param.data());
+            return true;
+        }
+        if (Strutil::iequals(name, "XResolution")) {
+            TIFFSetField(this.m_tif, TIFFTAG_XRESOLUTION, param.get_float());
+            return true;
+        }
+        if (Strutil::iequals(name, "YResolution")) {
+            TIFFSetField(this.m_tif, TIFFTAG_YRESOLUTION, param.get_float());
+            return true;
+        }
+        return false;
+    }
+
+    bool write_exif_data()
+    {
+        // Older versions of libtiff do not support writing Exif directories
+
+        if (this.m_spec.get_int_attribute("tiff:write_exif", 1) == 0) {
+            // The special metadata "tiff:write_exif", if present and set to 0
+            // (the default is 1), will cause us to skip outputting Exif data.
+            // This is useful in cases where we think the TIFF file will need to
+            // be read by an app that links against an old version of libtiff
+            // that will have trouble reading the Exif directory.
+            return true;
+        }
+
+        // First, see if we have any Exif data at all
+        bool any_exif = false;
+        bool any_gps  = false;
+        for (const auto& p : this.m_spec.extra_attribs) {
+            i32 tag, tifftype, count;
+            if (!any_exif && exif_tag_lookup(p.name(), tag, tifftype, count)
+                && tifftype != TIFF_NOTYPE) {
+                if (tag == EXIF_SECURITYCLASSIFICATION || tag == EXIF_IMAGEHISTORY
+                    || tag == EXIF_PHOTOGRAPHICSENSITIVITY)
+                    continue;  // libtiff doesn't understand these
+                any_exif = true;
+            }
+            if (!any_gps && gps_tag_lookup(p.name(), tag, tifftype, count)
+                && tifftype != TIFF_NOTYPE) {
+                any_gps = true;
+            }
+            if (any_exif && any_gps)
+                break;  // If we've found both kinds, we're done
+        }
+        if (!any_exif && !any_gps)
+            return true;
+
+        // First, finish writing the current directory
+        if (!TIFFWriteDirectory(this.m_tif)) {
+            this.errorfmt("failed TIFFWriteDirectory()");
+            return false;
+        }
+
+        u64 exif_dir_offset = 0;
+        if (any_exif) {
+            // Create an Exif directory
+            if (TIFFCreateEXIFDirectory(this.m_tif) != 0) {
+                this.errorfmt("failed TIFFCreateEXIFDirectory()");
+                return false;
+            }
+            exif_dir_offset = this.write_extra_tag_directory("Exif");
+        }
+        u64 gps_dir_offset = 0;
+        if (any_gps) {
+            // Create a GPS directory
+            if (TIFFCreateGPSDirectory(this.m_tif) != 0) {
+                this.errorfmt("failed TIFFCreateGPSDirectory()");
+                return false;
+            }
+            gps_dir_offset = this.write_extra_tag_directory("GPS");
+        }
+
+        // Go back to the first directory, and add the EXIFIFD pointer.
+        // std::cout << "diffdir = " << tiffdir << "\n";
+        TIFFSetDirectory(this.m_tif, 0);
+        if (exif_dir_offset)
+            TIFFSetField(this.m_tif, TIFFTAG_EXIFIFD, exif_dir_offset);
+        if (gps_dir_offset)
+            TIFFSetField(this.m_tif, TIFFTAG_GPSIFD, gps_dir_offset);
+
+        return true;  // all is ok
+    }
+
+    // Write the tags of the given tag set to a custom TIFF directory.
+    // Return the offset of the new directory, or 0 if it could not be
+    // done.
+    u64 write_extra_tag_directory(string_view tag_set_name)
+    {
+        using TagLookupFunc       = bool (*)(string_view, i32&, i32&, i32&);
+        TagLookupFunc lookup_func = nullptr;
+        if (tag_set_name == "GPS") {
+            lookup_func = gps_tag_lookup;
+        } else {
+            lookup_func = exif_tag_lookup;
+        }
+        ((__builtin_expect(bool(lookup_func), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "tiffoutput.cpp", 1195, "write_extra_tag_directory", "lookup_func"), (void)0));
+
+        for (usize i = 0, e = this.m_spec.extra_attribs.size(); i < e; ++i) {
+            const ParamValue& p(this.m_spec.extra_attribs[i]);
+            i32 tag, tifftype, count;
+            if (lookup_func(p.name(), tag, tifftype, count)
+                && tifftype != TIFF_NOTYPE) {
+                bool ok      = false;
+                bool handled = false;
+                // Some special cases first
+                if (tag == EXIF_SECURITYCLASSIFICATION || tag == EXIF_IMAGEHISTORY
+                    || tag == EXIF_PHOTOGRAPHICSENSITIVITY) {
+                    continue;  // libtiff doesn't understand these
+                }
+                if (tag == TIFFTAG_RESOLUTIONUNIT && p.type() == TypeString) {
+                    // OIIO stores resolution unit as a string, but libtiff wants
+                    // it as a short code, so we have to convert.
+                    if (i32 r = resunit_to_code(p.get_string())) {
+                        ok = TIFFSetField(this.m_tif, TIFFTAG_RESOLUTIONUNIT, r);
+                    }
+                    handled = true;
+                } else if (tag == EXIF_EXIFVERSION || tag == EXIF_FLASHPIXVERSION) {
+                    if (p.type() == TypeString) {
+                        // These tags are a 4-byte array of chars, but we
+                        // allow users to set it as a string. Convert it if needed.
+                        std::String version = p.get_string();
+                        if (version.size() >= 4) {
+                            ok = TIFFSetField(this.m_tif, tag, version.c_str());
+                        }
+                        handled = true;
+                    } else if (p.type() == TypeInt) {
+                        std::String s = Strutil::fmt::format("{:04}", p.get_int());
+                        if (s.size() == 4)
+                            ok = TIFFSetField(this.m_tif, tag, s.c_str());
+                        handled = true;
+                    }
+                }
+                // General cases...
+                else if (tifftype == TIFF_ASCII) {
+                    ok      = TIFFSetField(this.m_tif, tag, p.get_string().c_str());
+                    handled = true;
+                } else if ((tifftype == TIFF_SHORT || tifftype == TIFF_SSHORT
+                            || tifftype == TIFF_LONG || tifftype == TIFF_SLONG)
+                           && ((p.type().elementtype() == TypeInt16
+                                || p.type().elementtype() == TypeUInt16
+                                || p.type().elementtype() == TypeInt32
+                                || p.type().elementtype() == TypeUInt32))) {
+                    // If the tag is an integer type, there are a number of types
+                    // we can force into that form by converting to and then
+                    // passing ints.
+                    if (count == 1) {
+                        ok = TIFFSetField(this.m_tif, tag, p.get_int());
+                    } else {
+                        auto vals = span<i32>((([&] { assert(count < (1<<20)); }()), (count) != 0 ? ((i32*)__builtin_alloca((count) * sizeof(i32))) : nullptr), count);
+                        for (i32 i = 0; i < count; ++i)
+                            vals[i] = p.get_int_indexed(i);
+                        ok = TIFFSetField(this.m_tif, tag, vals.data());
+                    }
+                    handled = true;
+                } else if ((tifftype == TIFF_RATIONAL || tifftype == TIFF_SRATIONAL
+                            || tifftype == TIFF_FLOAT || tifftype == TIFF_DOUBLE)
+                           && (p.type().is_floating_point()
+                               || p.type().elementtype() == TypeUInt16
+                               || p.type().elementtype() == TypeUInt32
+                               || p.type().elementtype() == TypeInt16
+                               || p.type().elementtype() == TypeInt32
+                               || p.type().elementtype() == TypeRational
+                               || p.type().elementtype() == TypeURational)) {
+                    // If the tag is a rational or floats, there are a number of types
+                    // we can force into that form by converting to and then passing
+                    // floats. But actually, libtiff uses C conventions, so we actually
+                    // pass doubles.
+                    if (count == 1) {
+                        ok      = TIFFSetField(this.m_tif, tag, p.get_float());
+                        handled = true;
+                    } else if (count > 1) {
+                        auto vals = span<f64>((([&] { assert(count < (1<<20)); }()), (count) != 0 ? ((f64*)__builtin_alloca((count) * sizeof(f64))) : nullptr), count);
+                        for (i32 i = 0; i < count; ++i)
+                            vals[i] = p.get_float_indexed(i);
+                        ok      = TIFFSetField(this.m_tif, tag, vals.data());
+                        handled = true;
+                    }
+                }
+                if (!handled) {
+                }
+                if (!ok) {
+                }
+            }
+        }
+
+        // Now write the directory of this data
+        u64 dir_offset = 0;
+        if (!TIFFWriteCustomDirectory(this.m_tif, &dir_offset)) {
+            this.errorfmt("failed TIFFWriteCustomDirectory() of the {} data",
+                          tag_set_name);
+            return 0;
+        }
+
+        return dir_offset;
+    }
+
+    // Make our best guess about whether the spec is describing data that
+    // is in true CMYK values.
+    bool source_is_cmyk(const ImageSpec& spec)
+    {
+        if (spec.nchannels != 4) {
+            return false;  // Can't be CMYK if it's not 4 channels
+        }
+        if (Strutil::iequals(spec.channelnames[0], "C")
+            && Strutil::iequals(spec.channelnames[1], "M")
+            && Strutil::iequals(spec.channelnames[2], "Y")
+            && Strutil::iequals(spec.channelnames[3], "K"))
+            return true;
+        if (Strutil::iequals(spec.channelnames[0], "Cyan")
+            && Strutil::iequals(spec.channelnames[1], "Magenta")
+            && Strutil::iequals(spec.channelnames[2], "Yellow")
+            && Strutil::iequals(spec.channelnames[3], "Black"))
+            return true;
+        string_view oiiocs = spec.get_string_attribute("oiio:ColorSpace");
+        if (Strutil::iequals(oiiocs, "CMYK"))
+            return true;
+        return false;
+    }
+
+    // Are we fairly certain that the spec is describing RGB values?
+    bool source_is_rgb(const ImageSpec& spec)
+    {
+        string_view oiiocs = spec.get_string_attribute("oiio:ColorSpace");
+        if (Strutil::iequals(oiiocs, "CMYK")
+            || Strutil::iequals(oiiocs, "color separated"))
+            return false;  // It's a color space mode that means something else
+        if (spec.nchannels != 3)
+            return false;  // Can't be RGB if it's not 3 channels
+        if (Strutil::iequals(spec.channelnames[0], "R")
+            && Strutil::iequals(spec.channelnames[1], "G")
+            && Strutil::iequals(spec.channelnames[2], "B"))
+            return true;
+        if (Strutil::iequals(spec.channelnames[0], "Red")
+            && Strutil::iequals(spec.channelnames[1], "Green")
+            && Strutil::iequals(spec.channelnames[2], "Blue"))
+            return true;
+        return false;
+    }
+
+    // If we're at scanline y, where does the next strip start?
+    i32 next_strip_boundary(i32 y) { return round_to_multiple(y - this.m_spec.y, this.m_rowsperstrip) + this.m_spec.y; }
+    bool is_strip_boundary(i32 y) { return y == this.next_strip_boundary(y) || y == this.m_spec.height; }
+
+    // Copy a height x width x chans region of src to dst, applying a
+    // horizontal predictor to each row. It is permitted for src and dst to
+    // be the same.
+    template<typename T>
+    void horizontal_predictor(T* dst, const T* src, i32 chans, i32 width,
+                              i32 height)
+    {
+        for (i32 y = 0; y < height;
+             ++y, src += chans * width, dst += chans * width)
+            for (i32 c = 0; c < chans; ++c) {
+                for (i32 x = width - 1; x >= 1; --x)
+                    dst[x * chans + c] = src[x * chans + c]
+                                         - src[(x - 1) * chans + c];
+                dst[c] = src[c];  // element 0
+            }
+    }
+
+    void compress_one_strip(void* uncompressed_buf, usize strip_bytes,
+                            void* compressed_buf, unsigned long cbound,
+                            i32 channels, i32 width, i32 height,
+                            unsigned long* compressed_size, bool* ok)
+    {
+        if (this.m_spec.format == TypeUInt8)
+            this.horizontal_predictor((u8*)uncompressed_buf,
+                                      (u8*)uncompressed_buf, channels, width,
+                                      height);
+        else if (this.m_spec.format == TypeUInt16)
+            this.horizontal_predictor((u16*)uncompressed_buf,
+                                      (u16*)uncompressed_buf, channels, width,
+                                      height);
+        *compressed_size = cbound;
+        auto zok         = compress2((Bytef*)compressed_buf, compressed_size,
+                                     (const Bytef*)uncompressed_buf,
+                                     (unsigned long)strip_bytes, this.m_zipquality);
+        if (zok != Z_OK)
+            *ok = false;
+    }
+
+    i32 tile_index(i32 x, i32 y, i32 z)
+    {
+        i32 xtile   = (x - this.m_spec.x) / this.m_spec.tile_width;
+        i32 ytile   = (y - this.m_spec.y) / this.m_spec.tile_height;
+        i32 ztile   = (z - this.m_spec.z) / this.m_spec.tile_depth;
+        i32 nxtiles = (this.m_spec.width + this.m_spec.tile_width - 1)
+                      / this.m_spec.tile_width;
+        i32 nytiles = (this.m_spec.height + this.m_spec.tile_height - 1)
+                      / this.m_spec.tile_height;
+        return xtile + ytile * nxtiles + ztile * nxtiles * nytiles;
+    }
+
+    // Move data to scratch area if not already there.
+    void* move_to_scratch(const void* data, usize nbytes)
+    {
+        if (this.m_scratch.empty() || (const u8*)data != this.m_scratch.data())
+            this.m_scratch.assign((const u8*)data,
+                                  (const u8*)data + nbytes);
+        return this.m_scratch.data();
+    }
+
+    std::String m_last_error;
+    spin_mutex m_last_error_mutex;
+
+    std::String oiio_tiff_last_error()
+    {
+        spin_lock lock(this.m_last_error_mutex);
+        return this.m_last_error;
+    }
+
+    // TIFF 4.5+ has a mechanism for per-file thread-safe error handlers.
+    // Use it.
+    static i32 my_error_handler([[maybe_unused]] TIFF* tif, void* user_data,
+                                const char* /*module*/, const char* fmt,
+                                va_list ap)
+    {
+        TIFFOutput* self = (TIFFOutput*)user_data;
+        spin_lock lock(self->m_last_error_mutex);
+
+        self->m_last_error = Strutil::vsprintf(fmt, ap);
+
+        return 1;
+    }
+
+    static i32 my_warning_handler([[maybe_unused]] TIFF* tif, void* user_data,
+                                  const char* /*module*/, const char* fmt,
+                                  va_list ap)
+    {
+        TIFFOutput* self = (TIFFOutput*)user_data;
+        spin_lock lock(self->m_last_error_mutex);
+
+        self->m_last_error = Strutil::vsprintf(fmt, ap);
+
+        return 1;
+    }
+};
+
+// Obligatory material to make this a recognizable imageio plugin:
+
+__attribute__((visibility("default"))) ImageOutput*
+tiff_output_imageio_create() { return new TIFFOutput; }
+
+__attribute__((visibility("default"))) i32 tiff_imageio_version = OIIO_PLUGIN_VERSION;
+
+__attribute__((visibility("default"))) const char*
+tiff_imageio_library_version()
+{
+    std::String v(TIFFGetVersion());
+    v = v.substr(0, v.find('\n'));
+    v = Strutil::replace(v, ", ", " ");
+    return ustring(v).c_str();
+}
+
+__attribute__((visibility("default"))) const char* tiff_output_extensions[]
+    = { "tif", "tiff", "tx", "env", "sm", "vsm", nullptr };
+
+// We comment out a lot of these because we only support a subset for
+// writing. These can be uncommented on a case by case basis as they are
+// thoroughly tested and included in the testsuite.
+private std::Pair<i32, const char*> tiff_output_compressions[] = {
+    { COMPRESSION_NONE, "none" },          // no compression
+    { COMPRESSION_LZW, "lzw" },            // LZW
+    { COMPRESSION_ADOBE_DEFLATE, "zip" },  // deflate / zip
+    { COMPRESSION_DEFLATE, "zip" },        // deflate / zip
+    { COMPRESSION_CCITTRLE, "ccittrle" },  // CCITT RLE
+//  { COMPRESSION_CCITTFAX3,     "ccittfax3" },   // CCITT group 3 fax
+//  { COMPRESSION_CCITT_T4,      "ccitt_t4" },    // CCITT T.4
+//  { COMPRESSION_CCITTFAX4,     "ccittfax4" },   // CCITT group 4 fax
+//  { COMPRESSION_CCITT_T6,      "ccitt_t6" },    // CCITT T.6
+//  { COMPRESSION_OJPEG,         "ojpeg" },       // old (pre-TIFF6.0) JPEG
+    //  { COMPRESSION_NEXT,          "next" },        // NeXT 2-bit RLE
+    //  { COMPRESSION_CCITTRLEW,     "ccittrle2" },   // #1 w/ word alignment
+    { COMPRESSION_PACKBITS, "packbits" },  // Macintosh RLE
+//  { COMPRESSION_THUNDERSCAN,   "thunderscan" }, // ThundeScan RLE
+//  { COMPRESSION_IT8CTPAD,      "IT8CTPAD" },    // IT8 CT w/ patting
+//  { COMPRESSION_IT8LW,         "IT8LW" },       // IT8 linework RLE
+//  { COMPRESSION_IT8MP,         "IT8MP" },       // IT8 monochrome picture
+//  { COMPRESSION_IT8BL,         "IT8BL" },       // IT8 binary line art
+//  { COMPRESSION_PIXARFILM,     "pixarfilm" },   // Pixar 10 bit LZW
+//  { COMPRESSION_PIXARLOG,      "pixarlog" },    // Pixar 11 bit ZIP
+//  { COMPRESSION_DCS,           "dcs" },         // Kodak DCS encoding
+//  { COMPRESSION_JBIG,          "isojbig" },     // ISO JBIG
+//  { COMPRESSION_SGILOG,        "sgilog" },      // SGI log luminance RLE
+//  { COMPRESSION_SGILOG24,      "sgilog24" },    // SGI log 24bit
+//  { COMPRESSION_JP2000,        "jp2000" },      // Leadtools JPEG2000
+// Others supported in more recent TIFF library versions.
+//  { COMPRESSION_T85,           "T85" },         // TIFF/FX T.85 JBIG
+//  { COMPRESSION_T43,           "T43" },         // TIFF/FX T.43 color layered JBIG
+//  { COMPRESSION_LZMA,          "lzma" },        // LZMA2
+};
+
+private i32
+tiff_compression_code(string_view name)
+{
+    for (const auto& c : tiff_output_compressions)
+        if (Strutil::iequals(name, c.second))
+            return c.first;
+    return COMPRESSION_ADOBE_DEFLATE;  // default
+}
+
+private const auto ICC_PROFILE_ATTR = "ICCProfile";
+
+// Do all elements of vector d have value v?
+template<typename T>
+inline bool
+allval(const std::Vector<T>& d, T v = T(0))
+{
+    return std::allOf(d.begin(), d.end(), [&](const T& a) { return a == v; });
+}
+
+private tsize_t
+writer_readproc(thandle_t handle, tdata_t data, tsize_t size)
+{
+    auto io = static_cast<Filesystem::IOProxy*>(handle);
+    return io->read(data, size);
+}
+
+private tsize_t
+writer_writeproc(thandle_t handle, tdata_t data, tsize_t size)
+{
+    auto io = static_cast<Filesystem::IOProxy*>(handle);
+    return io->write(data, size);
+}
+
+private toff_t
+writer_seekproc(thandle_t handle, toff_t offset, i32 origin)
+{
+    auto io = static_cast<Filesystem::IOProxy*>(handle);
+    // Strutil::print("iop seek {} {} ({})\n",
+    //                io->filename(), offset, origin);
+    return (io->seek(offset, origin)) ? toff_t(io->tell()) : toff_t(-1);
+}
+
+private i32
+writer_closeproc([[maybe_unused]] thandle_t handle)
+{
+    // auto io = static_cast<Filesystem::IOProxy*>(handle);
+    // if (io && io->opened()) {
+    //     // Strutil::print("iop close {}\n\n",
+    //     //                io->filename());
+    //     // io->seek(0);
+    //     io->close();
+    // }
+    return 0;
+}
+
+private toff_t
+writer_sizeproc(thandle_t handle)
+{
+    auto io = static_cast<Filesystem::IOProxy*>(handle);
+    // Strutil::print("iop size\n");
+    return toff_t(io->size());
+}
+
+private i32
+writer_mapproc(thandle_t, tdata_t*, toff_t*) { return 0; }
+
+private void
+writer_unmapproc(thandle_t, tdata_t, toff_t)
+{
+}
+
+inline i32
+resunit_to_code(string_view s)
+{
+    if (Strutil::iequals(s, "none"))
+        return RESUNIT_NONE;
+    else if (Strutil::iequals(s, "in") || Strutil::iequals(s, "inch"))
+        return RESUNIT_INCH;
+    else if (Strutil::iequals(s, "cm"))
+        return RESUNIT_CENTIMETER;
+    return 0;
+}
+
+private template<typename T>
+void
+rgb_to_cmyk(i32 n, const T* rgb, usize rgb_stride, T* cmyk, usize cmyk_stride)
+{
+    for (; n; --n, cmyk += cmyk_stride, rgb += rgb_stride) {
+        f32 R               = convert_type<T, f32>(rgb[0]);
+        f32 G               = convert_type<T, f32>(rgb[1]);
+        f32 B               = convert_type<T, f32>(rgb[2]);
+        f32 one_minus_K     = std::max(R, std::max(G, B));
+        f32 one_minus_K_inv = (one_minus_K <= 1e-6) ? 0.0f
+                                                      : 1.0f / one_minus_K;
+
+        f32 C = (one_minus_K - R) * one_minus_K_inv;
+        f32 M = (one_minus_K - G) * one_minus_K_inv;
+        f32 Y = (one_minus_K - B) * one_minus_K_inv;
+        f32 K = 1.0f - one_minus_K;
+        cmyk[0] = convert_type<f32, T>(C);
+        cmyk[1] = convert_type<f32, T>(M);
+        cmyk[2] = convert_type<f32, T>(Y);
+        cmyk[3] = convert_type<f32, T>(K);
+    }
+}
+} }

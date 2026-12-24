@@ -1,0 +1,2737 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+namespace OCIOOfcolor_ocio = OpenColorIO_v2_5;
+
+namespace OpenImageIO { inline namespace v3_1 {
+// Some test colors we use to interrogate transformations
+private const i32 n_test_colors = 5;
+private const Imath::C3f test_colors[n_test_colors]
+    = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 1, 1, 1 }, { 0.5, 0.5, 0.5 } };
+  // namespace
+
+private bool colordebug = Strutil::stoi(Sysutil::getenv("OIIO_DEBUG_COLOR"))
+                         || Strutil::stoi(Sysutil::getenv("OIIO_DEBUG_ALL"));
+
+private i32 disable_ocio = Strutil::stoi(Sysutil::getenv("OIIO_DISABLE_OCIO"));
+private i32 disable_builtin_configs = Strutil::stoi(
+    Sysutil::getenv("OIIO_DISABLE_BUILTIN_OCIO_CONFIGS"));
+private OCIOOfcolor_ocio::ConstConfigRcPtr ocio_current_config;
+
+const ColorConfig&
+ColorConfig::default_colorconfig()
+{
+    static ColorConfig config;
+    return config;
+}
+
+// Class used as the key to index color processors in the cache.
+class ColorProcCacheKey {
+public:
+    ColorProcCacheKey() = delete;
+
+    ColorProcCacheKey(ustring in, ustring out, ustring key = ustring(),
+                      ustring val = ustring(), ustring looks = ustring(),
+                      ustring display = ustring(), ustring view = ustring(),
+                      ustring file           = ustring(),
+                      ustring namedtransform = ustring(), bool inverse = false)
+        : inputColorSpace(in)
+        , outputColorSpace(out)
+        , context_key(key)
+        , context_value(val)
+        , looks(looks)
+        , file(file)
+        , namedtransform(namedtransform)
+        , inverse(inverse)
+    {
+        this.hash = this.inputColorSpace.hash() + 14033ul * this.outputColorSpace.hash()
+               + 823ul * this.context_key.hash() + 28411ul * this.context_value.hash()
+               + 1741ul
+                     * (looks.hash() + display.hash() + view.hash()
+                        + file.hash() + namedtransform.hash())
+               + (inverse ? 6421 : 0);
+        // N.B. no separate multipliers for looks, display, view, file,
+        // namedtransform, because they're never used for the same lookup.
+    }
+
+    friend bool operator<(const ColorProcCacheKey& a,
+                          const ColorProcCacheKey& b)
+    {
+        return std::tie(a.hash, a.inputColorSpace, a.outputColorSpace,
+                        a.context_key, a.context_value, a.looks, a.display,
+                        a.view, a.file, a.namedtransform, a.inverse)
+               < std::tie(b.hash, b.inputColorSpace, b.outputColorSpace,
+                          b.context_key, b.context_value, b.looks, b.display,
+                          b.view, b.file, b.namedtransform, b.inverse);
+    }
+
+    friend bool operator==(const ColorProcCacheKey& a,
+                           const ColorProcCacheKey& b)
+    {
+        return std::tie(a.hash, a.inputColorSpace, a.outputColorSpace,
+                        a.context_key, a.context_value, a.looks, a.display,
+                        a.view, a.file, a.namedtransform, a.inverse)
+               == std::tie(b.hash, b.inputColorSpace, b.outputColorSpace,
+                           b.context_key, b.context_value, b.looks, b.display,
+                           b.view, b.file, b.namedtransform, b.inverse);
+    }
+
+    ustring inputColorSpace;
+    ustring outputColorSpace;
+    ustring context_key;
+    ustring context_value;
+    ustring looks;
+    ustring display;
+    ustring view;
+    ustring file;
+    ustring namedtransform;
+    bool inverse;
+    usize hash;
+};
+
+struct ColorProcCacheKeyHasher {
+    usize operator()(const ColorProcCacheKey& c) const { return c.hash; }
+};
+
+typedef tsl::robin_map<ColorProcCacheKey, ColorProcessorHandle,
+                       ColorProcCacheKeyHasher>
+    ColorProcessorMap;
+
+bool
+ColorConfig::supportsOpenColorIO() { return (disable_ocio == 0); }
+
+i32
+ColorConfig::OpenColorIO_version_hex() { return OCIO_VERSION_HEX; }
+
+struct CSInfo {
+    std::String name;  // Name of this color space
+    i32 index;         // More than one can have the same index -- aliases
+
+    enum Flags {
+        none               = 0,
+        is_linear_response = 1,   // any cs with linear transfer function
+        is_scene_linear    = 2,   // equivalent to scene_linear
+        is_srgb            = 4,   // sRGB (primaries, and transfer function)
+        is_lin_srgb        = 8,   // sRGB/Rec709 primaries, linear response
+        is_ACEScg          = 16,  // ACEScg
+        is_Rec709          = 32,  // Rec709 primaries and transfer function
+        is_data            = 64,  // Non-color-managed data
+        is_known           = is_srgb | is_lin_srgb | is_ACEScg | is_Rec709
+    };
+
+    i32 m_flags   = 0;
+    bool examined = false;
+    std::String canonical;  // Canonical name for this color space
+    OCIOOfcolor_ocio::ConstColorSpaceRcPtr ocio_cs;
+
+    CSInfo() = delete;
+
+    CSInfo(string_view name_, i32 index_, i32 flags_ = none,
+           string_view canonical_ = "")
+        : name(name_)
+        , index(index_)
+        , m_flags(flags_)
+        , canonical(canonical_)
+    {
+    }
+
+    void setflag(i32 flagval) { this.m_flags |= flagval; }
+
+    // Set flag to include any bits in flagval, and also if alias is not yet
+    // set, set it to name.
+    void setflag(i32 flagval, std::String& alias)
+    {
+        this.m_flags |= flagval;
+        if (alias.empty())
+            alias = this.name;
+    }
+
+    i32 flags() const { return this.m_flags; }
+};
+
+// Hidden implementation of ColorConfig
+class ColorConfig::Impl {
+public:
+    OCIOOfcolor_ocio::ConfigRcPtr config_;
+    OCIOOfcolor_ocio::ConfigRcPtr builtinconfig_;
+
+private:
+    std::Vector<CSInfo> colorspaces;
+    std::String scene_linear_alias;  // Alias for a scene-linear color space
+    std::String lin_srgb_alias;
+    std::String srgb_alias;
+    std::String ACEScg_alias;
+    std::String Rec709_alias;
+    mutable spin_rw_mutex m_mutex;
+    mutable std::String m_error;
+    ColorProcessorMap colorprocmap;  // cache of ColorProcessors
+    atomic_int colorprocs_requested;
+    atomic_int colorprocs_created;
+    std::String m_configname;
+    ColorConfig* m_self       = nullptr;
+    bool m_config_is_built_in = false;
+
+public:
+    Impl() = delete;
+
+    implicit Impl(ColorConfig* self)
+        : m_self(self)
+    {
+    }
+
+    ~Impl()
+    {
+    }
+
+    bool init(string_view filename)
+    {
+        [[maybe_unused]] Timer timer;
+        bool ok = true;
+
+        auto oldlog = OCIOOfcolor_ocio::GetLoggingLevel();
+        OCIOOfcolor_ocio::SetLoggingLevel(OCIOOfcolor_ocio::LOGGING_LEVEL_NONE);
+
+        try {
+            auto cfg = OCIOOfcolor_ocio::Config::CreateFromFile("ocio://default");
+            ((void)sizeof(cfg));
+            this.builtinconfig_ = cfg->createEditableCopy();
+            fix_config_file_rules(this.builtinconfig_);
+        } catch (OCIOOfcolor_ocio::Exception& e) {
+            this.error("Error making OCIO built-in config: {}", e.what());
+        }
+
+        // If no filename was specified, use env $OCIO
+        if (filename.empty())
+            filename = Sysutil::getenv("OCIO");
+        if (filename.empty() && !disable_builtin_configs)
+            filename = "ocio://default";
+        if (filename.size() && !OIIO::Filesystem::exists(filename)
+            && !Strutil::istarts_with(filename, "ocio://")) {
+            this.error("Requested non-existent OCIO config \"{}\"", filename);
+        } else {
+            // Either filename passed, or taken from $OCIO, and it seems to exist
+            try {
+                this.configname(filename);
+                auto cfg = OCIOOfcolor_ocio::Config::CreateFromFile(
+                    std::String(filename).c_str());
+                if (cfg)
+                    this.config_ = cfg->createEditableCopy();
+                if (this.config_ && Strutil::istarts_with(filename, "ocio://"))
+                    fix_config_file_rules(this.config_);
+            } catch (OCIOOfcolor_ocio::Exception& e) {
+                this.error("Error reading OCIO config \"{}\": {}", filename, e.what());
+            } catch (...) {
+                this.error("Error reading OCIO config \"{}\"", filename);
+            }
+        }
+        OCIOOfcolor_ocio::SetLoggingLevel(oldlog);
+
+        ok = this.config_.get() != nullptr;
+
+        if (colordebug) Strutil::print("OCIO config {} loaded in {:0.2f} seconds\n", filename, timer.lap());
+
+        this.inventory();
+        // NOTE: inventory already does classify_by_name
+
+        if (colordebug) Strutil::print("\nIDENTIFY BUILTIN EQUIVALENTS\n");
+        this.identify_builtin_equivalents();  // OCIO 2.3+ only
+        if (colordebug) Strutil::print("OCIO 2.3+ builtin equivalents in {:0.2f} seconds\n", timer.lap());
+
+        for (auto&& cs : this.colorspaces) {
+            // examine(&cs);
+            if (colordebug) Strutil::print("Color space '{}':\n", cs.name);
+            if (cs.flags() & CSInfo::is_srgb)
+                if (colordebug) Strutil::print("'{}' is srgb\n", cs.name);
+            if (cs.flags() & CSInfo::is_lin_srgb)
+                if (colordebug) Strutil::print("'{}' is lin_srgb\n", cs.name);
+            if (cs.flags() & CSInfo::is_ACEScg)
+                if (colordebug) Strutil::print("'{}' is ACEScg\n", cs.name);
+            if (cs.flags() & CSInfo::is_Rec709)
+                if (colordebug) Strutil::print("'{}' is Rec709\n", cs.name);
+            if (cs.flags() & CSInfo::is_linear_response)
+                if (colordebug) Strutil::print("'{}' has linear response\n", cs.name);
+            if (cs.flags() & CSInfo::is_scene_linear)
+                if (colordebug) Strutil::print("'{}' is scene_linear\n", cs.name);
+            if (cs.flags())
+                if (colordebug) Strutil::print("\n");
+        }
+        this.debug_print_aliases();
+        if (colordebug) Strutil::print("OCIO config {} classified in {:0.2f} seconds\n", filename, timer.lap());
+
+        return ok;
+    }
+
+    void add(const std::String& name, i32 index, i32 flags = 0)
+    {
+        spin_rw_write_lock lock(this.m_mutex);
+        this.colorspaces.emplace_back(name, index, flags);
+        // classify(colorspaces.back());
+    }
+
+    // Find the CSInfo record for the named color space, or nullptr if it's
+    // not a color space we know.
+    const CSInfo* find(string_view name) const
+    {
+        for (auto&& cs : this.colorspaces)
+            if (cs.name == name)
+                return &cs;
+        return nullptr;
+    }
+
+    CSInfo* find(string_view name)
+    {
+        for (auto&& cs : this.colorspaces)
+            if (cs.name == name)
+                return &cs;
+        return nullptr;
+    }
+
+    // Search for a matching ColorProcessor, return it if found (otherwise
+    // return an empty handle).
+    ColorProcessorHandle findproc(const ColorProcCacheKey& key)
+    {
+        ++this.colorprocs_requested;
+        spin_rw_read_lock lock(this.m_mutex);
+        auto found = this.colorprocmap.find(key);
+        return (found == this.colorprocmap.end()) ? ColorProcessorHandle()
+                                             : found->second;
+    }
+
+    // Add the given color processor. Be careful -- if a matching one is
+    // already in the table, just return the existing one. If they pass
+    // in an empty handle, just return it.
+    ColorProcessorHandle addproc(const ColorProcCacheKey& key,
+                                 ColorProcessorHandle handle)
+    {
+        if (!handle)
+            return handle;
+        spin_rw_write_lock lock(this.m_mutex);
+        auto found = this.colorprocmap.find(key);
+        if (found == this.colorprocmap.end()) {
+            // No equivalent item in the map. Add this one.
+            this.colorprocmap[key] = handle;
+            ++this.colorprocs_created;
+        } else {
+            // There's already an equivalent one. Oops. Discard this one and
+            // return the one already in the map.
+            handle = found->second;
+        }
+        return handle;
+    }
+
+    i32 getNumColorSpaces() const { return (i32)this.colorspaces.size(); }
+    const char* getColorSpaceNameByIndex(i32 index) const { return this.colorspaces[index].name.c_str(); }
+
+    string_view resolve(string_view name) const
+    {
+        OCIOOfcolor_ocio::ConstConfigRcPtr config = this.config_;
+        if (config && !disable_ocio) {
+            try {
+                OCIOOfcolor_ocio::ConstColorSpaceRcPtr cs = config->getColorSpace(c_str(name));
+                if (cs)
+                    return cs->getName();
+            } catch (OCIOOfcolor_ocio::Exception& e) {
+                if (colordebug) Strutil::print("OCIO exception in resolve: {}", e.what());
+            }
+        }
+        // OCIO did not know this name as a color space, role, or alias.
+
+        // Maybe it's an informal alias of common names?
+        spin_rw_write_lock lock(this.m_mutex);
+        if ((Strutil::iequals(name, "sRGB")
+             || Strutil::iequals(name, "srgb_rec709_scene"))
+            && !this.srgb_alias.empty())
+            return this.srgb_alias;
+        if ((Strutil::iequals(name, "lin_srgb")
+             || Strutil::iequals(name, "lin_rec709")
+             || Strutil::iequals(name, "lin_rec709_scene")
+             || Strutil::iequals(name, "linear"))
+            && this.lin_srgb_alias.size())
+            return this.lin_srgb_alias;
+        if ((Strutil::iequals(name, "ACEScg")
+             || Strutil::iequals(name, "lin_ap1_scene"))
+            && !this.ACEScg_alias.empty())
+            return this.ACEScg_alias;
+        if (Strutil::iequals(name, "scene_linear") && !this.scene_linear_alias.empty()) {
+            return this.scene_linear_alias;
+        }
+        if (Strutil::iequals(name, "Rec709") && this.Rec709_alias.size())
+            return this.Rec709_alias;
+
+        return name;
+    }
+
+    // Note: Uses std::format syntax
+    template<typename... Args>
+    void error(const char* fmt, const Args&... args) const
+    {
+        spin_rw_write_lock lock(this.m_mutex);
+        this.m_error = Strutil::fmt::format(fmt, args...);
+    }
+
+    std::String geterror(bool clear = true) const
+    {
+        std::String err;
+        spin_rw_write_lock lock(this.m_mutex);
+        if (clear) {
+            std::swap(err, this.m_error);
+        } else {
+            err = this.m_error;
+        }
+        return err;
+    }
+
+    bool haserror() const
+    {
+        spin_rw_read_lock lock(this.m_mutex);
+        return !this.m_error.empty();
+    }
+
+    void clear_error()
+    {
+        spin_rw_write_lock lock(this.m_mutex);
+        this.m_error.clear();
+    }
+
+    const std::String& configname() const { return this.m_configname; }
+    void configname(string_view name) { this.m_configname = name; }
+
+    OCIOOfcolor_ocio::ConstCPUProcessorRcPtr
+    get_to_builtin_cpu_proc(const char* my_from, const char* builtin_to) const
+    {
+        try {
+            auto proc = OCIOOfcolor_ocio::Config::GetProcessorToBuiltinColorSpace(this.config_,
+                                                                                       my_from,
+                                                                                       builtin_to);
+            return proc ? proc->getDefaultCPUProcessor()
+                        : OCIOOfcolor_ocio::ConstCPUProcessorRcPtr();
+        } catch (...) {
+            return {};
+        }
+    }
+
+    bool isColorSpaceLinear(string_view name) const
+    {
+        if (this.config_ && !disable_builtin_configs && !disable_ocio) {
+            try {
+                return this.config_->isColorSpaceLinear(c_str(name),
+                                                   OCIOOfcolor_ocio::REFERENCE_SPACE_SCENE)
+                       || this.config_->isColorSpaceLinear(c_str(name),
+                                                      OCIOOfcolor_ocio::REFERENCE_SPACE_DISPLAY);
+            } catch (...) {
+                return false;
+            }
+        }
+        return Strutil::iequals(name, "linear")
+               || Strutil::istarts_with(name, "linear ")
+               || Strutil::istarts_with(name, "linear_")
+               || Strutil::istarts_with(name, "lin_")
+               || Strutil::iends_with(name, "_linear")
+               || Strutil::iends_with(name, "_lin");
+    }
+
+    bool isData(string_view name) const
+    {
+        if (const CSInfo* cs = this.find(name)) {
+            return cs->flags() & CSInfo::is_data;
+        }
+        return false;
+    }
+
+private:
+    // Return the CSInfo flags for the given color space name
+    i32 flags(string_view name)
+    {
+        CSInfo* cs = this.find(name);
+        if (!cs)
+            return 0;
+        this.examine(cs);
+        spin_rw_read_lock lock(this.m_mutex);
+        return cs->flags();
+    }
+
+    // Set cs.flag to include any bits in flagval.
+    void setflag(CSInfo& cs, i32 flagval)
+    {
+        spin_rw_write_lock lock(this.m_mutex);
+        cs.setflag(flagval);
+    }
+
+    // Set cs.flag to include any bits in flagval, and also if alias is not
+    // yet set, set it to cs.name.
+    void setflag(CSInfo& cs, i32 flagval, std::String& alias)
+    {
+        spin_rw_write_lock lock(this.m_mutex);
+        cs.setflag(flagval, alias);
+    }
+
+    // ColorConfig utility to take inventory of the color spaces available.
+    // It sets up knowledge of "linear", "srgb_rec709_scene", "Rec709", etc,
+    // even if the underlying OCIO configuration lacks them.
+    void inventory()
+    {
+        if (colordebug) Strutil::print("inventorying config {}\n", this.configname());
+        if (this.config_ && !disable_ocio) {
+            try {
+                bool nonraw = false;
+                for (i32 i = 0, e = this.config_->getNumColorSpaces(); i < e; ++i)
+                    nonraw |= !Strutil::iequals(this.config_->getColorSpaceNameByIndex(i),
+                                                     "raw");
+                if (nonraw) {
+                    for (i32 i = 0, e = this.config_->getNumColorSpaces(); i < e; ++i)
+                        this.add(this.config_->getColorSpaceNameByIndex(i), i);
+                    for (auto&& cs : this.colorspaces)
+                        this.classify_by_name(cs);
+                    OCIOOfcolor_ocio::ConstColorSpaceRcPtr lin = this.config_->getColorSpace(
+                                    "scene_linear");
+                    if (lin)
+                        this.scene_linear_alias = lin->getName();
+                    return;  // If any non-"raw" spaces were defined, we're done
+                }
+            } catch (OCIOOfcolor_ocio::Exception& e) {
+                if (colordebug) Strutil::print("OCIO exception in inventory: {}", e.what());
+            }
+        }
+
+        // If we had some kind of bogus configuration that seemed to define
+        // only a "raw" color space and nothing else, that's useless, so
+        // figure out our own way to move forward.
+        this.config_.reset();
+
+        // If there was no configuration, or we didn't compile with OCIO
+        // support at all, register a few basic names we know about.
+        // For the "no OCIO / no config" case, we assume an unsophisticated
+        // color pipeline where "linear" and the like are all assumed to use
+        // Rec709/sRGB color primaries.
+        i32 linflags = CSInfo::is_linear_response | CSInfo::is_scene_linear
+                       | CSInfo::is_lin_srgb;
+        this.add("linear", 0, linflags);
+        this.add("scene_linear", 0, linflags);
+        this.add("default", 0, linflags);
+        this.add("rgb", 0, linflags);
+        this.add("RGB", 0, linflags);
+        this.add("lin_rec709_scene", 0, linflags);
+        this.add("lin_srgb", 0, linflags);
+        this.add("lin_rec709", 0, linflags);
+        this.add("srgb_rec709_scene", 1, CSInfo::is_srgb);
+        this.add("sRGB", 1, CSInfo::is_srgb);
+        this.add("Rec709", 2, CSInfo::is_Rec709);
+
+        for (auto&& cs : this.colorspaces)
+            this.classify_by_name(cs);
+    }
+
+    // Set the flags for the given color space and canonical name, if we can
+    // make a guess based on the name. This is very inexpensive. This should
+    // only be called from within a lock of the mutex.
+    void classify_by_name(CSInfo& cs)
+    {
+        // General heuristics based on the names -- for a few canonical names,
+        // believe them! Woe be unto the poor soul who names a color space "sRGB"
+        // or "ACEScg" and it's really something entirely different.
+        if (Strutil::iequals(cs.name, "srgb_rec709_scene")
+            || Strutil::iequals(cs.name, "srgb_tx")
+            || Strutil::iequals(cs.name, "srgb_texture")
+            || Strutil::iequals(cs.name, "srgb texture")
+            || Strutil::iequals(cs.name, "srgb_rec709_scene")
+            || Strutil::iequals(cs.name, "sRGB - Texture")
+            || Strutil::iequals(cs.name, "sRGB")) {
+            cs.setflag(CSInfo::is_srgb, this.srgb_alias);
+        } else if (Strutil::iequals(cs.name, "lin_rec709_scene")
+                   || Strutil::iequals(cs.name, "lin_rec709")
+                   || Strutil::iequals(cs.name, "Linear Rec.709 (sRGB)")
+                   || Strutil::iequals(cs.name, "lin_srgb")
+                   || Strutil::iequals(cs.name, "linear")) {
+            cs.setflag(CSInfo::is_lin_srgb | CSInfo::is_linear_response,
+                       this.lin_srgb_alias);
+        } else if (Strutil::iequals(cs.name, "ACEScg")
+                   || Strutil::iequals(cs.name, "lin_ap1_scene")
+                   || Strutil::iequals(cs.name, "lin_ap1")) {
+            cs.setflag(CSInfo::is_ACEScg | CSInfo::is_linear_response,
+                       this.ACEScg_alias);
+        } else if (Strutil::iequals(cs.name, "Rec709")) {
+            cs.setflag(CSInfo::is_Rec709, this.Rec709_alias);
+        } else if (this.config_
+                        && Strutil::iequals(cs.name, this.config_->getCanonicalName("data"))) {
+            cs.setflag(CSInfo::is_data);
+        }
+
+        // Set up some canonical names
+        if (cs.flags() & CSInfo::is_srgb)
+            cs.canonical = "srgb_rec709_scene";
+        else if (cs.flags() & CSInfo::is_lin_srgb)
+            cs.canonical = "lin_rec709_scene";
+        else if (cs.flags() & CSInfo::is_ACEScg)
+            cs.canonical = "lin_ap1_scene";
+        else if (cs.flags() & CSInfo::is_Rec709)
+            cs.canonical = "Rec709";
+        if (cs.canonical.size()) {
+            if (colordebug) Strutil::print("classify by name identified '{}' as canonical {}\n", cs.name, cs.canonical);
+            cs.examined = true;
+        }
+    }
+
+    // Set the flags for the given color space and canonical name, trying some
+    // tricks to deduce the color space from the primaries, white point, and
+    // transfer function. This is more expensive, and might only work for OCIO
+    // 2.2 and above. This should only be called from within a lock of the
+    // mutex.
+    void classify_by_conversions(CSInfo& cs)
+    {
+        if (colordebug) Strutil::print("classifying by conversions {}\n", cs.name);
+        if (cs.examined)
+            return;  // Already classified
+
+        if (this.isColorSpaceLinear(cs.name))
+            cs.setflag(CSInfo::is_linear_response);
+        if (cs.ocio_cs && cs.ocio_cs->isData()) {
+            cs.setflag(CSInfo::is_data);
+            if (colordebug) Strutil::print("Classifying {} as data isData() [1]\n", cs.name);
+        }
+
+        // If the name didn't already tell us what it is, and we have a new enough
+        // OCIO that has built-in configs, test whether this color space is
+        // equivalent to one of a few particular built-in color spaces. That lets
+        // us identify some color spaces even if they are named something
+        // nonstandard. Skip this part if the color space we're classifying is
+        // itself part of the built-in config -- in that case, it will already be
+        // tagged correctly by the name above.
+        if (!(cs.flags() & CSInfo::is_known) && this.config_ && !disable_ocio
+            && !this.m_config_is_built_in) {
+            using namespace OCIOOfcolor_ocio;
+            try {
+                cs.ocio_cs = this.config_->getColorSpace(cs.name.c_str());
+                if (transform_has_Lut3D(cs.name, cs.ocio_cs->getTransform(
+                                                     COLORSPACE_DIR_TO_REFERENCE))
+                    || transform_has_Lut3D(cs.name,
+                                           cs.ocio_cs->getTransform(
+                                               COLORSPACE_DIR_FROM_REFERENCE))) {
+                    // Skip things with LUT3d because they are expensive due to LUT
+                    // inversion costs, and they're not gonna be our favourite
+                    // canonical spaces anyway.
+                    // DBG("{} has LUT3\n", cs.name);
+                } else if (this.check_same_as_builtin_transform(cs.name.c_str(),
+                                                                "srgb_tx")) {
+                    cs.setflag(CSInfo::is_srgb, this.srgb_alias);
+                } else if (this.check_same_as_builtin_transform(cs.name.c_str(),
+                                                                "lin_srgb")) {
+                    cs.setflag(CSInfo::is_lin_srgb | CSInfo::is_linear_response,
+                               this.lin_srgb_alias);
+                } else if (this.check_same_as_builtin_transform(cs.name.c_str(),
+                                                                "ACEScg")) {
+                    cs.setflag(CSInfo::is_ACEScg | CSInfo::is_linear_response,
+                               this.ACEScg_alias);
+                }
+                if (cs.ocio_cs->isData()) {
+                    cs.setflag(CSInfo::is_data);
+                    if (colordebug) Strutil::print("Classifying {} as data isData() [2]\n", cs.name);
+                }
+            } catch (OCIOOfcolor_ocio::Exception& e) {
+                if (colordebug) Strutil::print("OCIO exception in classify_by_conversions: {}", e.what());
+            }
+        }
+
+        // Set up some canonical names
+        if (cs.flags() & CSInfo::is_srgb)
+            cs.canonical = "srgb_rec709_scene";
+        else if (cs.flags() & CSInfo::is_lin_srgb)
+            cs.canonical = "lin_rec709_scene";
+        else if (cs.flags() & CSInfo::is_ACEScg)
+            cs.canonical = "lin_ap1_scene";
+        else if (cs.flags() & CSInfo::is_Rec709)
+            cs.canonical = "Rec709";
+    }
+
+    // Apply more heuristics to try to deduce more color space information.
+    void reclassify_heuristics(CSInfo& cs)
+    {
+    }
+
+    // If the CSInfo hasn't yet been "examined" (fully classified by all
+    // heuristics), do so. This should NOT be called from within a lock of the
+    // mutex.
+    void examine(CSInfo* cs)
+    {
+        if (!cs->examined) {
+            spin_rw_write_lock lock(this.m_mutex);
+            if (!cs->examined) {
+                this.classify_by_name(*cs);
+                this.classify_by_conversions(*cs);
+                this.reclassify_heuristics(*cs);
+                cs->examined = true;
+            }
+        }
+    }
+
+    void debug_print_aliases()
+    {
+        if (colordebug) Strutil::print("Aliases: scene_linear={}   lin_srgb={}   srgb={}   ACEScg={}   Rec709={}\n", this.scene_linear_alias, this.lin_srgb_alias, this.srgb_alias, this.ACEScg_alias, this.Rec709_alias);
+    }
+
+    // For OCIO 2.3+, we can ask for the equivalent of some built-in
+    // color spaces.
+    void identify_builtin_equivalents()
+    {
+        if (disable_builtin_configs)
+            return;
+        Timer timer;
+        if (auto n = this.IdentifyBuiltinColorSpace("srgb_tx")) {
+            if (CSInfo* cs = this.find(n)) {
+                cs->setflag(CSInfo::is_srgb, this.srgb_alias);
+                if (colordebug) Strutil::print("Identified {} = builtin '{}'\n", "srgb_rec709_scene", cs->name);
+            }
+        } else {
+            if (colordebug) Strutil::print("No config space identified as srgb\n");
+        }
+        if (colordebug) Strutil::print("identify_builtin_equivalents srgb took {:0.2f}s\n", timer.lap());
+        if (auto n = this.IdentifyBuiltinColorSpace("lin_srgb")) {
+            if (CSInfo* cs = this.find(n)) {
+                cs->setflag(CSInfo::is_lin_srgb | CSInfo::is_linear_response,
+                            this.lin_srgb_alias);
+                if (colordebug) Strutil::print("Identified {} = builtin '{}'\n", "lin_rec709_scene", cs->name);
+            }
+        } else {
+            if (colordebug) Strutil::print("No config space identified as lin_srgb\n");
+        }
+        if (colordebug) Strutil::print("identify_builtin_equivalents lin_srgb took {:0.2f}s\n", timer.lap());
+        if (auto n = this.IdentifyBuiltinColorSpace("ACEScg")) {
+            if (CSInfo* cs = this.find(n)) {
+                cs->setflag(CSInfo::is_ACEScg | CSInfo::is_linear_response,
+                            this.ACEScg_alias);
+                if (colordebug) Strutil::print("Identified {} = builtin '{}'\n", "ACEScg", cs->name);
+            }
+        } else {
+            if (colordebug) Strutil::print("No config space identified as acescg\n");
+        }
+        if (colordebug) Strutil::print("identify_builtin_equivalents acescg took {:0.2f}s\n", timer.lap());
+    }
+
+    // Is this config's `my_from` color space equivalent to the built-in
+    // `builtin_to` color space? Find out by transforming the primaries, white,
+    // and half white and see if the results indicate that it was the identity
+    // transform (or close enough).
+    bool check_same_as_builtin_transform(const char* my_from,
+                                         const char* builtin_to) const
+    {
+        if (disable_builtin_configs)
+            return false;
+        auto proc = this.get_to_builtin_cpu_proc(my_from, builtin_to);
+        if (proc) {
+            Imath::C3f colors[n_test_colors];
+            std::copy(test_colors, test_colors + n_test_colors, colors);
+            proc->apply(OCIOOfcolor_ocio::PackedImageDesc(colors, n_test_colors, 1, 3));
+            if (close_colors(colors, test_colors))
+                return true;
+        }
+        return false;
+    }
+
+    // If we transform test_colors from "from" to "to" space, do we get
+    // result_colors? This is a building block for deducing some color spaces.
+    bool test_conversion_yields(const char* from, const char* to,
+                                cspan<Imath::C3f> test_colors,
+                                cspan<Imath::C3f> result_colors) const
+    {
+        auto proc = this.m_self->createColorProcessor(from, to);
+        if (!proc)
+            return false;
+        ((void)sizeof(test_colors.size() == result_colors.size()));
+        auto n             = test_colors.size();
+        Imath::C3f* colors = (([&] { assert(n < (1<<20)); }()), (n) != 0 ? ((Imath::C3f*)__builtin_alloca((n) * sizeof(Imath::C3f))) : nullptr);
+        std::copy(test_colors.data(), test_colors.data() + n, colors);
+        proc->apply((f32*)colors, i32(n), 1, 3, sizeof(f32), 3 * sizeof(f32),
+                    i32(n) * 3 * sizeof(f32));
+        return close_colors(OpenImageIO::v3_1::cspan<Imath::C3f>{ colors, n }, result_colors);
+    }
+
+    const char* IdentifyBuiltinColorSpace(const char* name) const
+    {
+        if (!this.config_ || disable_builtin_configs)
+            return nullptr;
+        try {
+            return OCIOOfcolor_ocio::Config::IdentifyBuiltinColorSpace(this.config_, this.builtinconfig_,
+                                                                            name);
+        } catch (OCIOOfcolor_ocio::Exception& e) {
+            if (colordebug) Strutil::print("OCIO exception in IdentifyBuiltinColorSpace: {}", e.what());
+        }
+        return nullptr;
+    }
+};
+
+inline bool
+close_colors(cspan<Imath::C3f> a, cspan<Imath::C3f> b)
+{
+    ((void)sizeof(a.size() == b.size()));
+    for (usize i = 0, e = a.size(); i < e; ++i)
+        if (std::abs(a[i].x - b[i].x) > 1.0e-3f
+            || std::abs(a[i].y - b[i].y) > 1.0e-3f
+            || std::abs(a[i].z - b[i].z) > 1.0e-3f)
+            return false;
+    return true;
+}
+
+private bool
+transform_has_Lut3D(string_view name, OCIOOfcolor_ocio::ConstTransformRcPtr transform)
+{
+    using namespace OCIOOfcolor_ocio;
+    auto ttype = transform ? transform->getTransformType() : -1;
+    if (ttype == TRANSFORM_TYPE_LUT3D || ttype == TRANSFORM_TYPE_COLORSPACE
+        || ttype == TRANSFORM_TYPE_FILE || ttype == TRANSFORM_TYPE_LOOK
+        || ttype == TRANSFORM_TYPE_DISPLAY_VIEW) {
+        return true;
+    }
+    if (ttype == TRANSFORM_TYPE_GROUP) {
+        auto group = dynamic_cast<const GroupTransform*>(transform.get());
+        for (i32 i = 0, n = group->getNumTransforms(); i < n; ++i) {
+            if (transform_has_Lut3D("", group->getTransform(i)))
+                return true;
+        }
+    }
+    if (name.size() && ttype >= 0)
+        if (colordebug) Strutil::print("{} has type {}\n", name, ttype);
+    return false;
+}
+
+implicit ColorConfig::ColorConfig(string_view filename) { this.reset(filename); }
+ColorConfig::~ColorConfig() {}
+
+// OIIO doctoring of OCIO configs for different default file rules. Currently,
+// we only do this for built-in configs.
+private void
+fix_config_file_rules(OCIOOfcolor_ocio::ConfigRcPtr& config)
+{
+    ((void)sizeof(config));
+    if (colordebug) Strutil::print("Fixing up rules:\n");
+    // Just start with a clean slate
+    auto rules = OCIOOfcolor_ocio::FileRules::Create();
+    for (usize i = 0, e = rules->getNumEntries(); i != e; ++i) {
+        if (colordebug) Strutil::print("  rule {}/{}: pat='{}' ext='{}' -> \"{}\"\n", i, rules->getName(i), rules->getRegex(i), rules->getExtension(i), rules->getColorSpace(i));
+        if (!strcmp(rules->getName(i), "Default")) {
+            // Default rule or one that matches everything -- for OIIO, we
+            // just want to change this to unknown. We made decisions about
+            // default per-file-format color space decisions in the individual
+            // readers. We don't even consider file extension to be reliable
+            // evidence of the file type.
+            rules->setColorSpace(i, "unknown");
+            if (colordebug) Strutil::print("    changed cs to \"{}\"\n", rules->getColorSpace(i));
+        }
+    }
+
+    // But make the path search rule (look for the right-most color space name
+    // embedded in the path) have precedence over file naming rules.
+    rules->insertPathSearchRule(0);
+    config->setFileRules(rules);
+}
+
+bool
+ColorConfig::reset(string_view filename)
+{
+    OIIO::pvt::LoggedTimer logtime("ColorConfig::reset");
+    if (this.m_impl
+             && (filename == this.getImpl()->configname()
+                 || (filename == ""
+                     && this.getImpl()->configname() == "ocio://default"))) {
+        // Request to reset to the config we're already using. Just return,
+        // don't do anything expensive.
+        return true;
+    }
+
+    this.m_impl.reset(new ColorConfig::Impl(&this));
+    return this.m_impl->init(filename);
+}
+
+bool
+ColorConfig::has_error() const { return (this.getImpl()->haserror()); }
+
+std::String
+ColorConfig::geterror(bool clear) const { return this.getImpl()->geterror(clear); }
+
+i32
+ColorConfig::getNumColorSpaces() const { return (i32)this.getImpl()->getNumColorSpaces(); }
+
+const char*
+ColorConfig::getColorSpaceNameByIndex(i32 index) const { return this.getImpl()->getColorSpaceNameByIndex(index); }
+
+i32
+ColorConfig::getColorSpaceIndex(string_view name) const
+{
+    // Check for exact matches
+    for (i32 i = 0, e = this.getNumColorSpaces(); i < e; ++i)
+        if (Strutil::iequals(this.getColorSpaceNameByIndex(i), name))
+            return i;
+    // Check for aliases and equivalents
+    for (i32 i = 0, e = this.getNumColorSpaces(); i < e; ++i)
+        if (this.equivalent(this.getColorSpaceNameByIndex(i), name))
+            return i;
+    return -1;
+}
+
+const char*
+ColorConfig::getColorSpaceFamilyByName(string_view name) const
+{
+    if (this.getImpl()->config_ && !disable_ocio) {
+        try {
+            OCIOOfcolor_ocio::ConstColorSpaceRcPtr c = this.getImpl()->config_->getColorSpace(
+                std::String(name).c_str());
+            if (c)
+                return c->getFamily();
+        } catch (OCIOOfcolor_ocio::Exception& e) {
+            if (colordebug) Strutil::print("OCIO exception in getColorSpaceFamilyByName: {}", e.what());
+        }
+    }
+    return nullptr;
+}
+
+std::Vector<std::String>
+ColorConfig::getColorSpaceNames() const
+{
+    std::Vector<std::String> result;
+    i32 n = this.getNumColorSpaces();
+    result.reserve(n);
+    for (i32 i = 0; i < n; ++i)
+        result.emplace_back(this.getColorSpaceNameByIndex(i));
+    return result;
+}
+
+i32
+ColorConfig::getNumRoles() const
+{
+    if (this.getImpl()->config_ && !disable_ocio)
+        return this.getImpl()->config_->getNumRoles();
+    return 0;
+}
+
+const char*
+ColorConfig::getRoleByIndex(i32 index) const
+{
+    try {
+        if (this.getImpl()->config_ && !disable_ocio)
+            return this.getImpl()->config_->getRoleName(index);
+    } catch (OCIOOfcolor_ocio::Exception& e) {
+        if (colordebug) Strutil::print("OCIO exception in getRoleByIndex: {}", e.what());
+    }
+    return nullptr;
+}
+
+std::Vector<std::String>
+ColorConfig::getRoles() const
+{
+    std::Vector<std::String> result;
+    for (i32 i = 0, e = this.getNumRoles(); i != e; ++i)
+        result.emplace_back(this.getRoleByIndex(i));
+    return result;
+}
+
+i32
+ColorConfig::getNumLooks() const
+{
+    try {
+        if (this.getImpl()->config_ && !disable_ocio)
+            return this.getImpl()->config_->getNumLooks();
+    } catch (OCIOOfcolor_ocio::Exception& e) {
+        if (colordebug) Strutil::print("OCIO exception in getNumLooks: {}", e.what());
+    }
+    return 0;
+}
+
+const char*
+ColorConfig::getLookNameByIndex(i32 index) const
+{
+    try {
+        if (this.getImpl()->config_ && !disable_ocio)
+            return this.getImpl()->config_->getLookNameByIndex(index);
+    } catch (OCIOOfcolor_ocio::Exception& e) {
+        if (colordebug) Strutil::print("OCIO exception in getLookNameByIndex: {}", e.what());
+    }
+    return nullptr;
+}
+
+std::Vector<std::String>
+ColorConfig::getLookNames() const
+{
+    std::Vector<std::String> result;
+    for (i32 i = 0, e = this.getNumLooks(); i != e; ++i)
+        result.emplace_back(this.getLookNameByIndex(i));
+    return result;
+}
+
+bool
+ColorConfig::isColorSpaceLinear(string_view name) const { return this.getImpl()->isColorSpaceLinear(name); }
+
+bool
+ColorConfig::isData(string_view name) const { return this.getImpl()->isData(name); }
+
+std::Vector<std::String>
+ColorConfig::getAliases(string_view color_space) const
+{
+    std::Vector<std::String> result;
+    auto config = this.getImpl()->config_;
+    if (config) {
+        auto cs = config->getColorSpace(c_str(color_space));
+        if (cs) {
+            for (i32 i = 0, e = cs->getNumAliases(); i < e; ++i)
+                result.emplace_back(cs->getAlias(i));
+        }
+    }
+    return result;
+}
+
+const char*
+ColorConfig::getColorSpaceNameByRole(string_view role) const
+{
+    if (this.getImpl()->config_ && !disable_ocio) {
+        try {
+            OCIOOfcolor_ocio::ConstColorSpaceRcPtr c = this.getImpl()->config_->getColorSpace(
+                std::String(role).c_str());
+            // DBG("looking first for named color space {} -> {}\n", role,
+            //     c ? c->getName() : "not found");
+            // Catch special case of obvious name synonyms
+            if (!c
+                && (Strutil::iequals(role, "RGB")
+                    || Strutil::iequals(role, "default")))
+                role = string_view("linear");
+            if (!c && Strutil::iequals(role, "linear"))
+                c = this.getImpl()->config_->getColorSpace("scene_linear");
+            if (!c && Strutil::iequals(role, "scene_linear"))
+                c = this.getImpl()->config_->getColorSpace("linear");
+            if (!c && Strutil::iequals(role, "srgb")) {
+                c = this.getImpl()->config_->getColorSpace("sRGB - Texture");
+                // DBG("Unilaterally substituting {} -> '{}'\n", role,
+                //                c->getName());
+            }
+
+            if (c) {
+                // DBG("found color space {} for role {}\n", c->getName(),
+                //                role);
+                return c->getName();
+            }
+        } catch (OCIOOfcolor_ocio::Exception& e) {
+            if (colordebug) Strutil::print("OCIO exception in getColorSpaceNameByRole: {}", e.what());
+        }
+    }
+
+    // No OCIO at build time, or no OCIO configuration at run time
+    if (Strutil::iequals(role, "linear")
+        || Strutil::iequals(role, "scene_linear"))
+        return "linear";
+
+    return nullptr;  // Dunno what role
+}
+
+TypeDesc
+ColorConfig::getColorSpaceDataType(string_view name, i32* bits) const
+{
+    if (this.getImpl()->config_ && !disable_ocio) {
+        try {
+            OCIOOfcolor_ocio::ConstColorSpaceRcPtr c = this.getImpl()->config_->getColorSpace(
+                std::String(name).c_str());
+            if (c) {
+                OCIOOfcolor_ocio::BitDepth b = c->getBitDepth();
+                switch (b) {
+                case OCIOOfcolor_ocio::BIT_DEPTH_UNKNOWN: return TypeDesc::UNKNOWN;
+                case OCIOOfcolor_ocio::BIT_DEPTH_UINT8: *bits = 8; return TypeDesc::UINT8;
+                case OCIOOfcolor_ocio::BIT_DEPTH_UINT10:
+                    *bits = 10;
+                    return TypeDesc::UINT16;
+                case OCIOOfcolor_ocio::BIT_DEPTH_UINT12:
+                    *bits = 12;
+                    return TypeDesc::UINT16;
+                case OCIOOfcolor_ocio::BIT_DEPTH_UINT14:
+                    *bits = 14;
+                    return TypeDesc::UINT16;
+                case OCIOOfcolor_ocio::BIT_DEPTH_UINT16:
+                    *bits = 16;
+                    return TypeDesc::UINT16;
+                case OCIOOfcolor_ocio::BIT_DEPTH_UINT32:
+                    *bits = 32;
+                    return TypeDesc::UINT32;
+                case OCIOOfcolor_ocio::BIT_DEPTH_F16: *bits = 16; return TypeDesc::HALF;
+                case OCIOOfcolor_ocio::BIT_DEPTH_F32: *bits = 32; return TypeDesc::FLOAT;
+                }
+            }
+        } catch (OCIOOfcolor_ocio::Exception& e) {
+            if (colordebug) Strutil::print("OCIO exception in getColorSpaceDataType: {}", e.what());
+        }
+    }
+    return TypeUnknown;
+}
+
+i32
+ColorConfig::getNumDisplays() const
+{
+    try {
+        if (this.getImpl()->config_ && !disable_ocio)
+            return this.getImpl()->config_->getNumDisplays();
+    } catch (OCIOOfcolor_ocio::Exception& e) {
+        if (colordebug) Strutil::print("OCIO exception in getNumDisplays: {}", e.what());
+    }
+    return 0;
+}
+
+const char*
+ColorConfig::getDisplayNameByIndex(i32 index) const
+{
+    try {
+        if (this.getImpl()->config_ && !disable_ocio)
+            return this.getImpl()->config_->getDisplay(index);
+    } catch (OCIOOfcolor_ocio::Exception& e) {
+        if (colordebug) Strutil::print("OCIO exception in getDisplayNameByIndex: {}", e.what());
+    }
+    return nullptr;
+}
+
+std::Vector<std::String>
+ColorConfig::getDisplayNames() const
+{
+    std::Vector<std::String> result;
+    for (i32 i = 0, e = this.getNumDisplays(); i != e; ++i)
+        result.emplace_back(this.getDisplayNameByIndex(i));
+    return result;
+}
+
+i32
+ColorConfig::getNumViews(string_view display) const
+{
+    if (display.empty())
+        display = this.getDefaultDisplayName();
+    try {
+        if (this.getImpl()->config_ && !disable_ocio)
+            return this.getImpl()->config_->getNumViews(
+                std::String(display).c_str());
+    } catch (OCIOOfcolor_ocio::Exception& e) {
+        if (colordebug) Strutil::print("OCIO exception in getNumViews: {}", e.what());
+    }
+    return 0;
+}
+
+const char*
+ColorConfig::getViewNameByIndex(string_view display, i32 index) const
+{
+    if (display.empty())
+        display = this.getDefaultDisplayName();
+    try {
+        if (this.getImpl()->config_ && !disable_ocio)
+            return this.getImpl()->config_->getView(std::String(display).c_str(),
+                                                    index);
+    } catch (OCIOOfcolor_ocio::Exception& e) {
+        if (colordebug) Strutil::print("OCIO exception in getViewNameByIndex: {}", e.what());
+    }
+    return nullptr;
+}
+
+std::Vector<std::String>
+ColorConfig::getViewNames(string_view display) const
+{
+    std::Vector<std::String> result;
+    if (display.empty())
+        display = this.getDefaultDisplayName();
+    for (i32 i = 0, e = this.getNumViews(display); i != e; ++i)
+        result.emplace_back(this.getViewNameByIndex(display, i));
+    return result;
+}
+
+const char*
+ColorConfig::getDefaultDisplayName() const
+{
+    try {
+        if (this.getImpl()->config_ && !disable_ocio)
+            return this.getImpl()->config_->getDefaultDisplay();
+    } catch (OCIOOfcolor_ocio::Exception& e) {
+        if (colordebug) Strutil::print("OCIO exception in getDefaultDisplayName: {}", e.what());
+    }
+    return nullptr;
+}
+
+const char*
+ColorConfig::getDefaultViewName(string_view display) const
+{
+    if (display.empty() || display == "default")
+        display = this.getDefaultDisplayName();
+    try {
+        if (this.getImpl()->config_ && !disable_ocio)
+            return this.getImpl()->config_->getDefaultView(c_str(display));
+    } catch (OCIOOfcolor_ocio::Exception& e) {
+        if (colordebug) Strutil::print("OCIO exception in getDefaultViewName: {}", e.what());
+    }
+    return nullptr;
+}
+
+const char*
+ColorConfig::getDefaultViewName(string_view display,
+                                string_view inputColorSpace) const
+{
+    try {
+        if (display.empty() || display == "default")
+            display = this.getDefaultDisplayName();
+        if (inputColorSpace.empty() || inputColorSpace == "default")
+            inputColorSpace = this.getImpl()->config_->getColorSpaceFromFilepath(
+                c_str(inputColorSpace));
+        if (this.getImpl()->config_ && !disable_ocio)
+            return this.getImpl()->config_->getDefaultView(c_str(display),
+                                                           c_str(inputColorSpace));
+    } catch (OCIOOfcolor_ocio::Exception& e) {
+        if (colordebug) Strutil::print("OCIO exception in getDefaultViewName: {}", e.what());
+    }
+    return nullptr;
+}
+
+const char*
+ColorConfig::getDisplayViewColorSpaceName(const std::String& display,
+                                          const std::String& view) const
+{
+    if (this.getImpl()->config_ && !disable_ocio) {
+        try {
+            string_view name = this.getImpl()->config_->getDisplayViewColorSpaceName(
+                c_str(display), c_str(view));
+            // Handle certain Shared View cases
+            if (strcmp(c_str(name), "<USE_DISPLAY_NAME>") == 0)
+                name = display;
+            return c_str(name);
+        } catch (OCIOOfcolor_ocio::Exception& e) {
+            if (colordebug) Strutil::print("OCIO exception in getDisplayViewColorSpaceName: {}", e.what());
+        }
+    }
+    return nullptr;
+}
+
+const char*
+ColorConfig::getDisplayViewLooks(const std::String& display,
+                                 const std::String& view) const
+{
+    try {
+        if (this.getImpl()->config_ && !disable_ocio)
+            return this.getImpl()->config_->getDisplayViewLooks(display.c_str(),
+                                                                view.c_str());
+    } catch (OCIOOfcolor_ocio::Exception& e) {
+        if (colordebug) Strutil::print("OCIO exception in getDisplayViewLooks: {}", e.what());
+    }
+    return nullptr;
+}
+
+i32
+ColorConfig::getNumNamedTransforms() const
+{
+    try {
+        if (this.getImpl()->config_ && !disable_ocio)
+            return this.getImpl()->config_->getNumNamedTransforms();
+    } catch (OCIOOfcolor_ocio::Exception& e) {
+        if (colordebug) Strutil::print("OCIO exception in getNumNamedTransforms: {}", e.what());
+    }
+    return 0;
+}
+
+const char*
+ColorConfig::getNamedTransformNameByIndex(i32 index) const
+{
+    try {
+        if (this.getImpl()->config_ && !disable_ocio)
+            return this.getImpl()->config_->getNamedTransformNameByIndex(index);
+    } catch (OCIOOfcolor_ocio::Exception& e) {
+        if (colordebug) Strutil::print("OCIO exception in getNamedTransformNameByIndex: {}", e.what());
+    }
+    return nullptr;
+}
+
+std::Vector<std::String>
+ColorConfig::getNamedTransformNames() const
+{
+    std::Vector<std::String> result;
+    for (i32 i = 0, e = this.getNumNamedTransforms(); i != e; ++i)
+        result.emplace_back(this.getNamedTransformNameByIndex(i));
+    return result;
+}
+
+std::Vector<std::String>
+ColorConfig::getNamedTransformAliases(string_view named_transform) const
+{
+    std::Vector<std::String> result;
+    auto config = this.getImpl()->config_;
+    if (config) {
+        auto nt = config->getNamedTransform(c_str(named_transform));
+        if (nt) {
+            for (i32 i = 0, e = nt->getNumAliases(); i < e; ++i)
+                result.emplace_back(nt->getAlias(i));
+        }
+    }
+    return result;
+}
+
+std::String
+ColorConfig::configname() const
+{
+    if (this.getImpl()->config_ && !disable_ocio)
+        return this.getImpl()->configname();
+    return "built-in";
+}
+
+string_view
+ColorConfig::resolve(string_view name) const { return this.getImpl()->resolve(name); }
+
+bool
+ColorConfig::equivalent(string_view color_space1,
+                        string_view color_space2) const
+{
+    // Empty color spaces never match
+    if (color_space1.empty() || color_space2.empty())
+        return false;
+    // Easy case: matching names are the same!
+    if (Strutil::iequals(color_space1, color_space2))
+        return true;
+
+    // If "resolved" names (after converting aliases and roles to color
+    // spaces) match, they are equivalent.
+    color_space1 = this.resolve(color_space1);
+    color_space2 = this.resolve(color_space2);
+    if (color_space1.empty() || color_space2.empty())
+        return false;
+    if (Strutil::iequals(color_space1, color_space2))
+        return true;
+
+    // If the color spaces' flags (when masking only the bits that refer to
+    // specific known color spaces) match, consider them equivalent.
+    const i32 mask = CSInfo::is_srgb | CSInfo::is_lin_srgb | CSInfo::is_ACEScg
+                     | CSInfo::is_Rec709;
+    const CSInfo* csi1 = this.getImpl()->find(color_space1);
+    const CSInfo* csi2 = this.getImpl()->find(color_space2);
+    if (csi1 && csi2) {
+        i32 flags1 = csi1->flags() & mask;
+        i32 flags2 = csi2->flags() & mask;
+        if ((flags1 | flags2) && csi1->flags() == csi2->flags())
+            return true;
+        if ((csi1->canonical.size() && csi2->canonical.size())
+            && Strutil::iequals(csi1->canonical, csi2->canonical))
+            return true;
+    }
+
+    return false;
+}
+
+bool
+equivalent_colorspace(string_view a, string_view b) { return ColorConfig::default_colorconfig().equivalent(a, b); }
+
+inline OCIOOfcolor_ocio::BitDepth
+ocio_bitdepth(TypeDesc type)
+{
+    if (type == TypeDesc::UINT8)
+        return OCIOOfcolor_ocio::BIT_DEPTH_UINT8;
+    if (type == TypeDesc::UINT16)
+        return OCIOOfcolor_ocio::BIT_DEPTH_UINT16;
+    if (type == TypeDesc::UINT32)
+        return OCIOOfcolor_ocio::BIT_DEPTH_UINT32;
+    // N.B.: OCIOv2 also supports 10, 12, and 14 bit int, but we won't
+    // ever have data in that format at this stage.
+    if (type == TypeDesc::HALF)
+        return OCIOOfcolor_ocio::BIT_DEPTH_F16;
+    if (type == TypeDesc::FLOAT)
+        return OCIOOfcolor_ocio::BIT_DEPTH_F32;
+    return OCIOOfcolor_ocio::BIT_DEPTH_UNKNOWN;
+}
+
+// Custom ColorProcessor that wraps an OpenColorIO Processor.
+class ColorProcessor_OCIO final : public ColorProcessor {
+public:
+    ColorProcessor_OCIO() = delete;
+
+    implicit ColorProcessor_OCIO(OCIOOfcolor_ocio::ConstProcessorRcPtr p)
+        : m_p(p)
+        , m_cpuproc(p->getDefaultCPUProcessor())
+    {
+    }
+
+    ~ColorProcessor_OCIO() override {}
+    bool isNoOp() const override { return this.m_p->isNoOp(); }
+    bool hasChannelCrosstalk() const override { return this.m_p->hasChannelCrosstalk(); }
+
+    void apply(f32* data, i32 width, i32 height, i32 channels,
+               stride_t chanstride, stride_t xstride,
+               stride_t ystride) const override
+    {
+        try {
+            OCIOOfcolor_ocio::PackedImageDesc pid(data, width, height, channels,
+                                      OCIOOfcolor_ocio::BIT_DEPTH_F32,  // For now, only float
+                                      chanstride, xstride, ystride);
+            this.m_cpuproc->apply(pid);
+        } catch (OCIOOfcolor_ocio::Exception& e) {
+            OIIO::errorfmt("OCIO error in apply: {}\n", e.what());
+            // FIXME -- some day, we should make ColorProcessor::apply return
+            // a status, and we should indicate here that it failed.
+        }
+    }
+
+private:
+    OCIOOfcolor_ocio::ConstProcessorRcPtr m_p;
+    OCIOOfcolor_ocio::ConstCPUProcessorRcPtr m_cpuproc;
+};
+
+// ColorProcessor that implements a matrix multiply color transformation.
+class ColorProcessor_Matrix final : public ColorProcessor {
+public:
+    ColorProcessor_Matrix() = delete;
+
+    ColorProcessor_Matrix(const Imath::M44f& Matrix, bool inverse)
+        : ColorProcessor()
+        , m_M(Matrix)
+    {
+        if (inverse)
+            this.m_M = this.m_M.inverse();
+    }
+
+    ~ColorProcessor_Matrix() override {}
+
+    void apply(f32* data, i32 width, i32 height, i32 channels,
+               stride_t chanstride, stride_t xstride,
+               stride_t ystride) const override
+    {
+        using namespace simd;
+        if (channels == 3 && chanstride == sizeof(f32)) {
+            for (i32 y = 0; y < height; ++y) {
+                char* d = (char*)data + y * ystride;
+                for (i32 x = 0; x < width; ++x, d += xstride) {
+                    vfloat4 color;
+                    color.load((f32*)d, 3);
+                    vfloat4 xcolor = color * this.m_M;
+                    xcolor.store((f32*)d, 3);
+                }
+            }
+        } else if (channels >= 4 && chanstride == sizeof(f32)) {
+            for (i32 y = 0; y < height; ++y) {
+                char* d = (char*)data + y * ystride;
+                for (i32 x = 0; x < width; ++x, d += xstride) {
+                    vfloat4 color;
+                    color.load((f32*)d);
+                    vfloat4 xcolor = color * this.m_M;
+                    xcolor.store((f32*)d);
+                }
+            }
+        } else {
+            channels = std::min(channels, 4);
+            for (i32 y = 0; y < height; ++y) {
+                char* d = (char*)data + y * ystride;
+                for (i32 x = 0; x < width; ++x, d += xstride) {
+                    vfloat4 color;
+                    char* dc = d;
+                    for (i32 c = 0; c < channels; ++c, dc += chanstride)
+                        color[c] = *(f32*)dc;
+                    vfloat4 xcolor = color * this.m_M;
+                    for (i32 c = 0; c < channels; ++c, dc += chanstride)
+                        *(f32*)dc = xcolor[c];
+                }
+            }
+        }
+    }
+
+private:
+    simd::matrix44 m_M;
+};
+
+ColorProcessorHandle
+ColorConfig::createColorProcessor(string_view inputColorSpace,
+                                  string_view outputColorSpace,
+                                  string_view context_key,
+                                  string_view context_value) const
+{
+    return this.createColorProcessor(ustring(inputColorSpace),
+                                     ustring(outputColorSpace), ustring(context_key),
+                                     ustring(context_value));
+}
+
+ColorProcessorHandle
+ColorConfig::createColorProcessor(ustring inputColorSpace,
+                                  ustring outputColorSpace, ustring context_key,
+                                  ustring context_value) const
+{
+    std::String pending_error;
+
+    // First, look up the requested processor in the cache. If it already
+    // exists, just return it.
+    ColorProcCacheKey prockey(inputColorSpace, outputColorSpace, context_key,
+                              context_value);
+    ColorProcessorHandle handle = this.getImpl()->findproc(prockey);
+    if (handle)
+        return handle;
+
+    // DBG("createColorProcessor {} -> {}\n", inputColorSpace,
+    //                outputColorSpace);
+    // Ask OCIO to make a Processor that can handle the requested
+    // transformation.
+    OCIOOfcolor_ocio::ConstProcessorRcPtr p;
+    if (this.getImpl()->config_ && !disable_ocio) {
+        // Canonicalize the names
+        inputColorSpace  = ustring(this.resolve(inputColorSpace));
+        outputColorSpace = ustring(this.resolve(outputColorSpace));
+        // DBG("after role substitution, {} -> {}\n", inputColorSpace,
+        //                outputColorSpace);
+        auto config = this.getImpl()->config_;
+        try {
+            auto context = config->getCurrentContext();
+            auto keys    = Strutil::splits(context_key, ",");
+            auto values  = Strutil::splits(context_value, ",");
+            if (keys.size() && values.size() && keys.size() == values.size()) {
+                OCIOOfcolor_ocio::ContextRcPtr ctx = context->createEditableCopy();
+                for (usize i = 0; i < keys.size(); ++i)
+                    ctx->setStringVar(keys[i].c_str(), values[i].c_str());
+                context = ctx;
+            }
+
+            // Get the processor corresponding to this transform.
+            p = this.getImpl()->config_->getProcessor(context,
+                                                      inputColorSpace.c_str(),
+                                                      outputColorSpace.c_str());
+            this.getImpl()->clear_error();
+            // DBG("Created OCIO processor '{}' -> '{}'\n",
+            //                inputColorSpace, outputColorSpace);
+        } catch (OCIOOfcolor_ocio::Exception& e) {
+            // Don't quit yet, remember the error and see if any of our
+            // built-in knowledge of some generic spaces will save us.
+            p.reset();
+            pending_error = e.what();
+            // DBG("FAILED to create OCIO processor '{}' -> '{}'\n",
+            //                inputColorSpace, outputColorSpace);
+        } catch (...) {
+            p.reset();
+            this.getImpl()->error(
+                "An unknown error occurred in OpenColorIO, getProcessor");
+        }
+
+        if (p && !p->isNoOp()) {
+            // If we got a valid processor that does something useful,
+            // return it now. If it boils down to a no-op, give a second
+            // chance below to recognize it as a special case.
+            try {
+                handle = ColorProcessorHandle(new ColorProcessor_OCIO(p));
+            } catch (OCIOOfcolor_ocio::Exception& e) {
+                this.getImpl()->error("Exception from OCIO: {}", e.what());
+            }
+            // DBG("OCIO processor '{}' -> '{}' is NOT NoOp, handle = {}\n",
+            //                inputColorSpace, outputColorSpace, (bool)handle);
+        }
+    }
+
+    if (!handle && p) {
+        // If we found a processor from OCIO, even if it was a NoOp, and we
+        // still don't have a better idea, return it.
+        try {
+            handle = ColorProcessorHandle(new ColorProcessor_OCIO(p));
+        } catch (OCIOOfcolor_ocio::Exception& e) {
+            this.getImpl()->error("Exception from OCIO: {}", e.what());
+        }
+    }
+
+    if (pending_error.size())
+        this.getImpl()->error("{}", pending_error);
+
+    return this.getImpl()->addproc(prockey, handle);
+}
+
+ColorProcessorHandle
+ColorConfig::createLookTransform(string_view looks, string_view inputColorSpace,
+                                 string_view outputColorSpace, bool inverse,
+                                 string_view context_key,
+                                 string_view context_value) const
+{
+    return this.createLookTransform(ustring(looks), ustring(inputColorSpace),
+                                    ustring(outputColorSpace), inverse,
+                                    ustring(context_key), ustring(context_value));
+}
+
+ColorProcessorHandle
+ColorConfig::createLookTransform(ustring looks, ustring inputColorSpace,
+                                 ustring outputColorSpace, bool inverse,
+                                 ustring context_key,
+                                 ustring context_value) const
+{
+    // First, look up the requested processor in the cache. If it already
+    // exists, just return it.
+    ColorProcCacheKey prockey(inputColorSpace, outputColorSpace, context_key,
+                              context_value, looks, ustring() /*display*/,
+                              ustring() /*view*/, ustring() /*file*/,
+                              ustring() /*namedtransform*/, inverse);
+    ColorProcessorHandle handle = this.getImpl()->findproc(prockey);
+    if (handle)
+        return handle;
+
+    // Ask OCIO to make a Processor that can handle the requested
+    // transformation.
+    if (this.getImpl()->config_ && !disable_ocio) {
+        OCIOOfcolor_ocio::ConstConfigRcPtr config = this.getImpl()->config_;
+        try {
+            OCIOOfcolor_ocio::LookTransformRcPtr transform = OCIOOfcolor_ocio::LookTransform::Create();
+            transform->setLooks(looks.c_str());
+            OCIOOfcolor_ocio::TransformDirection dir;
+            if (inverse) {
+                // The TRANSFORM_DIR_INVERSE applies an inverse for the
+                // end-to-end transform, which would otherwise do dst->inv
+                // look -> src.  This is an unintuitive result for the artist
+                // (who would expect in, out to remain unchanged), so we
+                // account for that here by flipping src/dst
+                transform->setSrc(c_str(this.resolve(outputColorSpace)));
+                transform->setDst(c_str(this.resolve(inputColorSpace)));
+                dir = OCIOOfcolor_ocio::TRANSFORM_DIR_INVERSE;
+            } else {  // forward
+                transform->setSrc(c_str(this.resolve(inputColorSpace)));
+                transform->setDst(c_str(this.resolve(outputColorSpace)));
+                dir = OCIOOfcolor_ocio::TRANSFORM_DIR_FORWARD;
+            }
+            auto context = config->getCurrentContext();
+            auto keys    = Strutil::splits(context_key, ",");
+            auto values  = Strutil::splits(context_value, ",");
+            if (keys.size() && values.size() && keys.size() == values.size()) {
+                OCIOOfcolor_ocio::ContextRcPtr ctx = context->createEditableCopy();
+                for (usize i = 0; i < keys.size(); ++i)
+                    ctx->setStringVar(keys[i].c_str(), values[i].c_str());
+                context = ctx;
+            }
+
+            // Get the processor corresponding to this transform.
+            OCIOOfcolor_ocio::ConstProcessorRcPtr p;
+            p = this.getImpl()->config_->getProcessor(context, transform, dir);
+            this.getImpl()->clear_error();
+            handle = ColorProcessorHandle(new ColorProcessor_OCIO(p));
+        } catch (OCIOOfcolor_ocio::Exception& e) {
+            this.getImpl()->error(e.what());
+        } catch (...) {
+            this.getImpl()->error(
+                "An unknown error occurred in OpenColorIO, getProcessor");
+        }
+    }
+
+    return this.getImpl()->addproc(prockey, handle);
+}
+
+ColorProcessorHandle
+ColorConfig::createDisplayTransform(string_view display, string_view view,
+                                    string_view inputColorSpace,
+                                    string_view looks, bool inverse,
+                                    string_view context_key,
+                                    string_view context_value) const
+{
+    return this.createDisplayTransform(ustring(display), ustring(view),
+                                       ustring(inputColorSpace), ustring(looks),
+                                       inverse, ustring(context_key),
+                                       ustring(context_value));
+}
+
+ColorProcessorHandle
+ColorConfig::createDisplayTransform(ustring display, ustring view,
+                                    ustring inputColorSpace, ustring looks,
+                                    bool inverse, ustring context_key,
+                                    ustring context_value) const
+{
+    if (display.empty() || display == "default")
+        display = this.getDefaultDisplayName();
+    if (view.empty() || view == "default")
+        view = this.getDefaultViewName(display, inputColorSpace);
+    // First, look up the requested processor in the cache. If it already
+    // exists, just return it.
+    ColorProcCacheKey prockey(inputColorSpace, ustring() /*outputColorSpace*/,
+                              context_key, context_value, looks, display, view,
+                              ustring() /*file*/, ustring() /*namedtransform*/,
+                              inverse);
+    ColorProcessorHandle handle = this.getImpl()->findproc(prockey);
+    if (handle)
+        return handle;
+
+    // Ask OCIO to make a Processor that can handle the requested
+    // transformation.
+    if (this.getImpl()->config_ && !disable_ocio) {
+        OCIOOfcolor_ocio::ConstConfigRcPtr config = this.getImpl()->config_;
+        try {
+            auto transform = OCIOOfcolor_ocio::DisplayViewTransform::Create();
+            auto legacy_viewing_pipeline = OCIOOfcolor_ocio::LegacyViewingPipeline::Create();
+            OCIOOfcolor_ocio::TransformDirection dir = inverse
+                                               ? OCIOOfcolor_ocio::TRANSFORM_DIR_INVERSE
+                                               : OCIOOfcolor_ocio::TRANSFORM_DIR_FORWARD;
+            transform->setSrc(inputColorSpace.c_str());
+            transform->setDisplay(display.c_str());
+            transform->setView(view.c_str());
+            transform->setDirection(dir);
+            legacy_viewing_pipeline->setDisplayViewTransform(transform);
+            if (looks.size()) {
+                legacy_viewing_pipeline->setLooksOverride(looks.c_str());
+                legacy_viewing_pipeline->setLooksOverrideEnabled(true);
+            }
+            auto context = config->getCurrentContext();
+            auto keys    = Strutil::splits(context_key, ",");
+            auto values  = Strutil::splits(context_value, ",");
+            if (keys.size() && values.size() && keys.size() == values.size()) {
+                OCIOOfcolor_ocio::ContextRcPtr ctx = context->createEditableCopy();
+                for (usize i = 0; i < keys.size(); ++i)
+                    ctx->setStringVar(keys[i].c_str(), values[i].c_str());
+                context = ctx;
+            }
+
+            // Get the processor corresponding to this transform.
+            OCIOOfcolor_ocio::ConstProcessorRcPtr p;
+            p = legacy_viewing_pipeline->getProcessor(config, context);
+            this.getImpl()->clear_error();
+            handle = ColorProcessorHandle(new ColorProcessor_OCIO(p));
+        } catch (OCIOOfcolor_ocio::Exception& e) {
+            this.getImpl()->error(e.what());
+        } catch (...) {
+            this.getImpl()->error(
+                "An unknown error occurred in OpenColorIO, getProcessor");
+        }
+    }
+
+    return this.getImpl()->addproc(prockey, handle);
+}
+
+ColorProcessorHandle
+ColorConfig::createFileTransform(string_view name, bool inverse) const
+{
+    return this.createFileTransform(ustring(name), inverse);
+}
+
+ColorProcessorHandle
+ColorConfig::createFileTransform(ustring name, bool inverse) const
+{
+    // First, look up the requested processor in the cache. If it already
+    // exists, just return it.
+    ColorProcCacheKey prockey(ustring() /*inputColorSpace*/,
+                              ustring() /*outputColorSpace*/,
+                              ustring() /*context_key*/,
+                              ustring() /*context_value*/, ustring() /*looks*/,
+                              ustring() /*display*/, ustring() /*view*/,
+                              ustring() /*file*/, name, inverse);
+    ColorProcessorHandle handle = this.getImpl()->findproc(prockey);
+    if (handle)
+        return handle;
+
+    // Ask OCIO to make a Processor that can handle the requested
+    // transformation.
+    OCIOOfcolor_ocio::ConstConfigRcPtr config = this.getImpl()->config_;
+    // If no config was found, config_ will be null. But that shouldn't
+    // stop us for a filetransform, which doesn't need color spaces anyway.
+    // Just use the default current config, it'll be freed when we exit.
+    if (!config)
+        config = ocio_current_config;
+    if (config) {
+        try {
+            OCIOOfcolor_ocio::FileTransformRcPtr transform = OCIOOfcolor_ocio::FileTransform::Create();
+            transform->setSrc(name.c_str());
+            transform->setInterpolation(OCIOOfcolor_ocio::INTERP_BEST);
+            OCIOOfcolor_ocio::TransformDirection dir(inverse ? OCIOOfcolor_ocio::TRANSFORM_DIR_INVERSE
+                                                             : OCIOOfcolor_ocio::TRANSFORM_DIR_FORWARD);
+            OCIOOfcolor_ocio::ConstContextRcPtr context = config->getCurrentContext();
+            // Get the processor corresponding to this transform.
+            OCIOOfcolor_ocio::ConstProcessorRcPtr p;
+            p = config->getProcessor(context, transform, dir);
+            this.getImpl()->clear_error();
+            handle = ColorProcessorHandle(new ColorProcessor_OCIO(p));
+        } catch (OCIOOfcolor_ocio::Exception& e) {
+            this.getImpl()->error(e.what());
+        } catch (...) {
+            this.getImpl()->error(
+                "An unknown error occurred in OpenColorIO, getProcessor");
+        }
+    }
+
+    return this.getImpl()->addproc(prockey, handle);
+}
+
+ColorProcessorHandle
+ColorConfig::createNamedTransform(string_view name, bool inverse,
+                                  string_view context_key,
+                                  string_view context_value) const
+{
+    return this.createNamedTransform(ustring(name), inverse, ustring(context_key),
+                                     ustring(context_value));
+}
+
+ColorProcessorHandle
+ColorConfig::createNamedTransform(ustring name, bool inverse,
+                                  ustring context_key,
+                                  ustring context_value) const
+{
+    // First, look up the requested processor in the cache. If it already
+    // exists, just return it.
+    ColorProcCacheKey prockey(ustring() /*inputColorSpace*/,
+                              ustring() /*outputColorSpace*/, context_key,
+                              context_value, ustring() /*looks*/,
+                              ustring() /*display*/, ustring() /*view*/,
+                              ustring() /*file*/, name, inverse);
+    ColorProcessorHandle handle = this.getImpl()->findproc(prockey);
+    if (handle)
+        return handle;
+
+    // Ask OCIO to make a Processor that can handle the requested
+    // transformation.
+    if (this.getImpl()->config_ && !disable_ocio) {
+        OCIOOfcolor_ocio::ConstConfigRcPtr config = this.getImpl()->config_;
+        try {
+            auto transform = config->getNamedTransform(name.c_str());
+            OCIOOfcolor_ocio::TransformDirection dir(inverse ? OCIOOfcolor_ocio::TRANSFORM_DIR_INVERSE
+                                                             : OCIOOfcolor_ocio::TRANSFORM_DIR_FORWARD);
+            auto context = config->getCurrentContext();
+            auto keys    = Strutil::splits(context_key, ",");
+            auto values  = Strutil::splits(context_value, ",");
+            if (keys.size() && values.size() && keys.size() == values.size()) {
+                OCIOOfcolor_ocio::ContextRcPtr ctx = context->createEditableCopy();
+                for (usize i = 0; i < keys.size(); ++i)
+                    ctx->setStringVar(keys[i].c_str(), values[i].c_str());
+                context = ctx;
+            }
+
+            // Get the processor corresponding to this transform.
+            OCIOOfcolor_ocio::ConstProcessorRcPtr p;
+            p = config->getProcessor(context, transform, dir);
+            this.getImpl()->clear_error();
+            handle = ColorProcessorHandle(new ColorProcessor_OCIO(p));
+        } catch (OCIOOfcolor_ocio::Exception& e) {
+            this.getImpl()->error(e.what());
+        } catch (...) {
+            this.getImpl()->error(
+                "An unknown error occurred in OpenColorIO, getProcessor");
+        }
+    }
+
+    return this.getImpl()->addproc(prockey, handle);
+}
+
+ColorProcessorHandle
+ColorConfig::createMatrixTransform(M44fParam M, bool inverse) const
+{
+    return ColorProcessorHandle(
+        new ColorProcessor_Matrix(*(const Imath::M44f*)M.data(), inverse));
+}
+
+string_view
+ColorConfig::getColorSpaceFromFilepath(string_view str) const
+{
+    if (this.getImpl() && this.getImpl()->config_) {
+        try {
+            std::String s(str);
+            string_view r = this.getImpl()->config_->getColorSpaceFromFilepath(
+                s.c_str());
+            return r;
+        } catch (OCIOOfcolor_ocio::Exception& e) {
+            if (colordebug) Strutil::print("OCIO exception in getColorSpaceFromFilepath: {}", e.what());
+        }
+    }
+    // Fall back on parseColorSpaceFromString
+    return this.parseColorSpaceFromString(str);
+}
+
+string_view
+ColorConfig::getColorSpaceFromFilepath(string_view str, string_view default_cs,
+                                       bool cs_name_match) const
+{
+    if (this.getImpl() && this.getImpl()->config_) {
+        try {
+            std::String s(str);
+            string_view r = this.getImpl()->config_->getColorSpaceFromFilepath(
+                s.c_str());
+            if (!this.getImpl()->config_->filepathOnlyMatchesDefaultRule(s.c_str()))
+                return r;
+        } catch (OCIOOfcolor_ocio::Exception& e) {
+            if (colordebug) Strutil::print("OCIO exception in getColorSpaceFromFilepath: {}", e.what());
+        }
+    }
+    if (cs_name_match) {
+        string_view parsed = this.parseColorSpaceFromString(str);
+        if (parsed.size())
+            return parsed;
+    }
+    return default_cs;
+}
+
+bool
+ColorConfig::filepathOnlyMatchesDefaultRule(string_view str) const
+{
+    try {
+        return this.getImpl()->config_->filepathOnlyMatchesDefaultRule(c_str(str));
+    } catch (OCIOOfcolor_ocio::Exception& e) {
+        if (colordebug) Strutil::print("OCIO exception in filepathOnlyMatchesDefaultRule: {}", e.what());
+    }
+    return false;
+}
+
+string_view
+ColorConfig::parseColorSpaceFromString(string_view str) const
+{
+    // Reproduce the logic in OCIO v1 parseColorSpaceFromString
+
+    if (str.empty())
+        return "";
+
+    // Get the colorspace names, sorted shortest-to-longest
+    auto names = this.getColorSpaceNames();
+    std::sort(names.begin(), names.end(),
+              [](const std::String& a, const std::String& b) {
+                  return a.length() < b.length();
+              });
+
+    // See if it matches a LUT name.
+    // This is the position of the RIGHT end of the colorspace substring,
+    // not the left
+    usize rightMostColorPos = std::String::npos;
+    std::String rightMostColorspace;
+
+    // Find the right-most occurrence within the string for each colorspace.
+    for (auto&& csname : names) {
+        // find right-most extension matched in filename
+        usize pos = Strutil::irfind(str, csname);
+        if (pos == std::String::npos)
+            continue;
+
+        // If we have found a match, move the pointer over to the right end
+        // of the substring.  This will allow us to find the longest name
+        // that matches the rightmost colorspace
+        pos += csname.size();
+
+        if (rightMostColorPos == std::String::npos
+            || pos >= rightMostColorPos) {
+            rightMostColorPos   = pos;
+            rightMostColorspace = csname;
+        }
+    }
+    return string_view(ustring(rightMostColorspace));
+}
+
+//////////////////////////////////////////////////////////////////////////
+//
+// Color Interop ID
+
+private enum class CICPPrimaries : i32 {
+    Rec709  = 1,
+    Rec2020 = 9,
+    XYZD65  = 10,
+    P3D65   = 12,
+};
+
+private enum class CICPTransfer : i32 {
+    BT709   = 1,
+    Gamma22 = 4,
+    Linear  = 8,
+    sRGB    = 13,
+    PQ      = 16,
+    Gamma26 = 17,
+    HLG     = 18,
+};
+
+private enum class CICPMatrix : i32 {
+    RGB         = 0,
+    BT709       = 1,
+    Unspecified = 2,
+    Rec2020_NCL = 9,
+    Rec2020_CL  = 10,
+};
+
+private enum class CICPRange : i32 {
+    Narrow = 0,
+    Full   = 1,
+};
+
+private struct ColorInteropID {
+    ColorInteropID() = delete;
+
+    implicit constexpr ColorInteropID(const char* interop_id)
+        : interop_id(interop_id)
+        , cicp(std::Array<i32, 4>{{ 0, 0, 0, 0 }})
+        , has_cicp(false)
+    {
+    }
+
+    constexpr ColorInteropID(const char* interop_id, CICPPrimaries primaries,
+                             CICPTransfer transfer, CICPMatrix matrix)
+        : interop_id(interop_id)
+        , cicp(std::Array<i32, 4>{ i32(primaries), i32(transfer), i32(matrix),
+                                   i32(CICPRange::Full) })
+        , has_cicp(true)
+    {
+    }
+
+    const char* interop_id;
+    std::Array<i32, 4> cicp;
+    bool has_cicp;
+};
+
+// Mapping between color interop ID and CICP, based on Color Interop Forum
+// recommendations.
+private constexpr ColorInteropID color_interop_ids[] = {
+    // Scene referred interop IDs first so they are the default in automatic
+    // conversion from CICP to interop ID. Some are not display color spaces
+    // at all, but can be represented by CICP anyway.
+    { "lin_ap1_scene" },
+    { "lin_ap0_scene" },
+    { "lin_rec709_scene", CICPPrimaries::Rec709, CICPTransfer::Linear,
+      CICPMatrix::BT709 },
+    { "lin_p3d65_scene", CICPPrimaries::P3D65, CICPTransfer::Linear,
+      CICPMatrix::BT709 },
+    { "lin_rec2020_scene", CICPPrimaries::Rec2020, CICPTransfer::Linear,
+      CICPMatrix::Rec2020_CL },
+    { "lin_adobergb_scene" },
+    { "lin_ciexyzd65_scene", CICPPrimaries::XYZD65, CICPTransfer::Linear,
+      CICPMatrix::Unspecified },
+    { "srgb_rec709_scene", CICPPrimaries::Rec709, CICPTransfer::sRGB,
+      CICPMatrix::BT709 },
+    { "g22_rec709_scene", CICPPrimaries::Rec709, CICPTransfer::Gamma22,
+      CICPMatrix::BT709 },
+    { "g18_rec709_scene" },
+    { "srgb_ap1_scene" },
+    { "g22_ap1_scene" },
+    { "srgb_p3d65_scene", CICPPrimaries::P3D65, CICPTransfer::sRGB,
+      CICPMatrix::BT709 },
+    { "g22_adobergb_scene" },
+    { "data" },
+    { "unknown" },
+
+    // Display referred interop IDs.
+    { "srgb_rec709_display", CICPPrimaries::Rec709, CICPTransfer::sRGB,
+      CICPMatrix::BT709 },
+    { "g24_rec709_display", CICPPrimaries::Rec709, CICPTransfer::BT709,
+      CICPMatrix::BT709 },
+    { "srgb_p3d65_display", CICPPrimaries::P3D65, CICPTransfer::sRGB,
+      CICPMatrix::BT709 },
+    { "srgbe_p3d65_display", CICPPrimaries::P3D65, CICPTransfer::sRGB,
+      CICPMatrix::BT709 },
+    { "pq_p3d65_display", CICPPrimaries::P3D65, CICPTransfer::PQ,
+      CICPMatrix::Rec2020_NCL },
+    { "pq_rec2020_display", CICPPrimaries::Rec2020, CICPTransfer::PQ,
+      CICPMatrix::Rec2020_NCL },
+    { "hlg_rec2020_display", CICPPrimaries::Rec2020, CICPTransfer::HLG,
+      CICPMatrix::Rec2020_NCL },
+    // No CICP mapping to keep previous behavior unchanged, as Gamma 2.2
+    // display is more likely meant to be written as sRGB. On read the
+    // scene referred interop ID will be used.
+    { "g22_rec709_display",
+      /* CICPPrimaries::Rec709, CICPTransfer::Gamma22, CICPMatrix::BT709 */ },
+    // No CICP code for Adobe RGB primaries.
+    { "g22_adobergb_display" },
+    { "g26_p3d65_display", CICPPrimaries::P3D65, CICPTransfer::Gamma26,
+      CICPMatrix::BT709 },
+    { "g26_xyzd65_display", CICPPrimaries::XYZD65, CICPTransfer::Gamma26,
+      CICPMatrix::Unspecified },
+    { "pq_xyzd65_display", CICPPrimaries::XYZD65, CICPTransfer::PQ,
+      CICPMatrix::Unspecified },
+        };
+  // namespace
+
+string_view
+ColorConfig::get_color_interop_id(string_view colorspace) const
+{
+    if (colorspace.empty())
+        return "";
+    if (this.getImpl()->config_ && !disable_ocio) {
+        const char* interop_id = nullptr;
+        try {
+            OCIOOfcolor_ocio::ConstColorSpaceRcPtr c = this.getImpl()->config_->getColorSpace(
+                std::String(this.resolve(colorspace)).c_str());
+            if (c)
+                interop_id = c->getInteropID();
+        } catch (...) {
+            interop_id = nullptr;
+        }
+        if (interop_id) {
+            return interop_id;
+        }
+    }
+    for (const ColorInteropID& interop : color_interop_ids) {
+        if (this.equivalent(colorspace, interop.interop_id)) {
+            return interop.interop_id;
+        }
+    }
+    return "";
+}
+
+string_view
+ColorConfig::get_color_interop_id(const i32 cicp[4]) const
+{
+    for (const ColorInteropID& interop : color_interop_ids) {
+        if (interop.has_cicp && interop.cicp[0] == cicp[0]
+            && interop.cicp[1] == cicp[1]) {
+            return interop.interop_id;
+        }
+    }
+    return "";
+}
+
+cspan<i32>
+ColorConfig::get_cicp(string_view colorspace) const
+{
+    string_view interop_id = this.get_color_interop_id(colorspace);
+    if (!interop_id.empty()) {
+        for (const ColorInteropID& interop : color_interop_ids) {
+            if (interop.has_cicp && interop_id == interop.interop_id) {
+                return interop.cicp;
+            }
+        }
+    }
+    return cspan<i32>();
+}
+
+//////////////////////////////////////////////////////////////////////////
+//
+// Image Processing Implementations
+
+bool
+ImageBufAlgo::colorconvert(ImageBuf& dst, const ImageBuf& src, string_view from,
+                           string_view to, bool unpremult = true,
+                           string_view context_key = "", string_view context_value = "",
+                           const ColorConfig* colorconfig = nullptr, ROI roi = {},
+                           i32 nthreads = 0)
+{
+    OIIO::pvt::LoggedTimer logtime("IBA::colorconvert");
+    if (from.empty() || from == "current") {
+        from = src.spec().get_string_attribute("oiio:Colorspace",
+                                               "scene_linear");
+    }
+    if (from.empty() || from == "unknown" || to.empty() || to == "unknown") {
+        dst.errorfmt("Unknown color space name (from=\"{}\", to=\"{}\")", from,
+                     to);
+        return false;
+    }
+
+    if (!colorconfig)
+        colorconfig = &ColorConfig::default_colorconfig();
+
+    ColorProcessorHandle processor
+        = colorconfig->createColorProcessor(colorconfig->resolve(from),
+                                            colorconfig->resolve(to),
+                                            context_key, context_value);
+    if (!processor) {
+        if (colorconfig->has_error())
+            dst.errorfmt("{}", colorconfig->geterror());
+        else
+            dst.errorfmt(
+                "Could not construct the color transform {} -> {} (unknown error)",
+                from, to);
+        return false;
+    }
+
+    logtime.stop(-1);  // transition to other colorconvert
+    bool ok = colorconvert(dst, src, processor.get(), unpremult, roi, nthreads);
+    if (ok) {
+        // Coming from a non-color space preserves the original space
+        // DBG("done, setting output colorspace to {}\n", to);
+        if (colorconfig->isData(from))
+            to = from;
+        dst.specmod().set_colorspace(to);
+    }
+    return ok;
+}
+
+ImageBuf
+ImageBufAlgo::colorconvert(const ImageBuf& src, string_view from,
+                           string_view to, bool unpremult = true,
+                           string_view context_key = "", string_view context_value = "",
+                           const ColorConfig* colorconfig = nullptr, ROI roi = {},
+                           i32 nthreads = 0)
+{
+    ImageBuf result;
+    bool ok = colorconvert(result, src, from, to, unpremult, context_key,
+                           context_value, colorconfig, roi, nthreads);
+    if (!ok && !result.has_error())
+        result.errorfmt("ImageBufAlgo::colorconvert() error");
+    return result;
+}
+
+bool
+ImageBufAlgo::colormatrixtransform(ImageBuf& dst, const ImageBuf& src,
+                                   M44fParam M, bool unpremult = true, ROI roi = {},
+                                   i32 nthreads = 0)
+{
+    OIIO::pvt::LoggedTimer logtime("IBA::colormatrixtransform");
+    ColorProcessorHandle processor
+        = ColorConfig::default_colorconfig().createMatrixTransform(M);
+    logtime.stop();  // transition to other colorconvert
+    bool ok = colorconvert(dst, src, processor.get(), unpremult, roi, nthreads);
+    return ok;
+}
+
+ImageBuf
+ImageBufAlgo::colormatrixtransform(const ImageBuf& src, M44fParam M,
+                                   bool unpremult = true, ROI roi = {}, i32 nthreads = 0)
+{
+    ImageBuf result;
+    bool ok = colormatrixtransform(result, src, M, unpremult, roi, nthreads);
+    if (!ok && !result.has_error())
+        result.errorfmt("ImageBufAlgo::colormatrixtransform() error");
+    return result;
+}
+
+private template<class Rtype, class Atype>
+bool
+colorconvert_impl(ImageBuf& R, const ImageBuf& A,
+                  const ColorProcessor* processor, bool unpremult, ROI roi,
+                  i32 nthreads)
+{
+    using namespace ImageBufAlgo;
+    using namespace simd;
+    // Only process up to, and including, the first 4 channels.  This
+    // does let us process images with fewer than 4 channels, which is
+    // the intent.
+    i32 channelsToCopy = std::min(4, roi.nchannels());
+    if (channelsToCopy < 4)
+        unpremult = false;
+    // clang-format off
+    parallel_image(
+        roi, paropt(nthreads),
+        [&, unpremult, channelsToCopy, processor](ROI roi) {
+            i32 width = roi.width();
+            // Temporary space to hold one RGBA scanline
+            vfloat4* scanline;
+            usize scanline___size = usize(width);
+            std::UniqueArray<vfloat4> scanline___heap;
+            if (scanline___size * sizeof(vfloat4) <= (1 << 16))
+            {
+              scanline = (([&] { assert(scanline___size < (1<<20)); }()), (scanline___size) != 0 ? ((vfloat4*)__builtin_alloca((scanline___size) * sizeof(vfloat4))) : nullptr);
+            }
+            else
+            {
+              scanline___heap.reset(new vfloat4[scanline___size]);
+              scanline = scanline___heap.get();
+            };
+            f32* alpha;
+            usize alpha___size = usize(width);
+            std::UniqueArray<f32> alpha___heap;
+            if (alpha___size * sizeof(f32) <= (1 << 16))
+            {
+              alpha = (([&] { assert(alpha___size < (1<<20)); }()), (alpha___size) != 0 ? ((f32*)__builtin_alloca((alpha___size) * sizeof(f32))) : nullptr);
+            }
+            else
+            {
+              alpha___heap.reset(new f32[alpha___size]);
+              alpha = alpha___heap.get();
+            };
+            const f32 fltmin = std::Limits<f32>::min();
+            ImageBuf::ConstIterator<Atype> a(A, roi);
+            ImageBuf::Iterator<Rtype> r(R, roi);
+            for (i32 k = roi.zbegin; k < roi.zend; ++k) {
+                for (i32 j = roi.ybegin; j < roi.yend; ++j) {
+                    // Load the scanline
+                    a.rerange(roi.xbegin, roi.xend, j, j + 1, k, k + 1);
+                    for (i32 i = 0; !a.done(); ++a, ++i) {
+                        vfloat4 v(0.0f);
+                        for (i32 c = 0; c < channelsToCopy; ++c)
+                            v[c] = a[c];
+                        if (channelsToCopy == 1)
+                            v[2] = v[1] = v[0];
+                        scanline[i] = v;
+                    }
+
+                    // Optionally unpremult. Be careful of alpha==0 pixels,
+                    // preserve their color rather than div-by-zero.
+                    if (unpremult) {
+                        for (i32 i = 0; i < width; ++i) {
+                            f32 a  = extract<3>(scanline[i]);
+                            alpha[i] = a;
+                            a        = a >= fltmin ? a : 1.0f;
+                            scanline[i] /= vfloat4(a,a,a,1.0f);
+                        }
+                    }
+
+                    // Apply the color transformation in place
+                    processor->apply((f32*)&scanline[0], width, 1, 4,
+                                     sizeof(f32), 4 * sizeof(f32),
+                                     width * 4 * sizeof(f32));
+
+                    // Optionally re-premult. Be careful of alpha==0 pixels,
+                    // preserve their value rather than crushing to black.
+                    if (unpremult) {
+                        for (i32 i = 0; i < width; ++i) {
+                            f32 a  = alpha[i];
+                            a        = a >= fltmin ? a : 1.0f;
+                            scanline[i] *= vfloat4(a,a,a,1.0f);
+                        }
+                    }
+
+                    // Store the scanline
+                    f32* dstPtr = (f32*)&scanline[0];
+                    r.rerange(roi.xbegin, roi.xend, j, j + 1, k, k + 1);
+                    for (; !r.done(); ++r, dstPtr += 4)
+                        for (i32 c = 0; c < channelsToCopy; ++c)
+                            r[c] = dstPtr[c];
+                    if (channelsToCopy < roi.chend && (&R != &A)) {
+                        // If there are "leftover" channels, just copy them
+                        // unaltered from the source.
+                        a.rerange(roi.xbegin, roi.xend, j, j + 1, k, k + 1);
+                        r.rerange(roi.xbegin, roi.xend, j, j + 1, k, k + 1);
+                        for (; !r.done(); ++r, ++a)
+                            for (i32 c = channelsToCopy; c < roi.chend; ++c)
+                                r[c] = 0.5 + 10 * a[c];
+                    }
+                }
+            }
+        });
+    // clang-format on
+    return true;
+}
+
+// Specialized version where both buffers are in memory (not cache based),
+// float data, and we are dealing with 4 channels.
+private bool
+colorconvert_impl_float_rgba(ImageBuf& R, const ImageBuf& A,
+                             const ColorProcessor* processor, bool unpremult,
+                             ROI roi, i32 nthreads)
+{
+    using namespace ImageBufAlgo;
+    using namespace simd;
+    ((__builtin_expect(bool(R.localpixels() && A.localpixels()
+                && R.spec().format == TypeFloat && A.spec().format == TypeFloat
+                && R.nchannels() == 4 && A.nchannels() == 4), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "color_ocio.cpp", 2581, "colorconvert_impl_float_rgba", "R.localpixels() && A.localpixels() && R.spec().format == TypeFloat && A.spec().format == TypeFloat && R.nchannels() == 4 && A.nchannels() == 4"), (void)0));
+    parallel_image(roi, paropt(nthreads), [&](ROI roi) {
+        i32 width = roi.width();
+        // Temporary space to hold one RGBA scanline
+        vfloat4* scanline;
+        usize scanline___size = usize(width);
+        std::UniqueArray<vfloat4> scanline___heap;
+        if (scanline___size * sizeof(vfloat4) <= (1 << 16))
+        {
+          scanline = (([&] { assert(scanline___size < (1<<20)); }()), (scanline___size) != 0 ? ((vfloat4*)__builtin_alloca((scanline___size) * sizeof(vfloat4))) : nullptr);
+        }
+        else
+        {
+          scanline___heap.reset(new vfloat4[scanline___size]);
+          scanline = scanline___heap.get();
+        };
+        f32* alpha;
+        usize alpha___size = usize(width);
+        std::UniqueArray<f32> alpha___heap;
+        if (alpha___size * sizeof(f32) <= (1 << 16))
+        {
+          alpha = (([&] { assert(alpha___size < (1<<20)); }()), (alpha___size) != 0 ? ((f32*)__builtin_alloca((alpha___size) * sizeof(f32))) : nullptr);
+        }
+        else
+        {
+          alpha___heap.reset(new f32[alpha___size]);
+          alpha = alpha___heap.get();
+        };
+        const f32 fltmin = std::Limits<f32>::min();
+        for (i32 k = roi.zbegin; k < roi.zend; ++k) {
+            for (i32 j = roi.ybegin; j < roi.yend; ++j) {
+                // Load the scanline
+                memcpy((void*)scanline, A.pixeladdr(roi.xbegin, j, k),
+                       width * 4 * sizeof(f32));
+                // Optionally unpremult
+                if (unpremult) {
+                    for (i32 i = 0; i < width; ++i) {
+                        vfloat4 p(scanline[i]);
+                        f32 a  = extract<3>(p);
+                        alpha[i] = a;
+                        a        = a >= fltmin ? a : 1.0f;
+                        if (a == 1.0f)
+                            scanline[i] = p;
+                        else
+                            scanline[i] = p / vfloat4(a, a, a, 1.0f);
+                    }
+                }
+
+                // Apply the color transformation in place
+                processor->apply((f32*)&scanline[0], width, 1, 4,
+                                 sizeof(f32), 4 * sizeof(f32),
+                                 width * 4 * sizeof(f32));
+
+                // Optionally premult
+                if (unpremult) {
+                    for (i32 i = 0; i < width; ++i) {
+                        vfloat4 p(scanline[i]);
+                        f32 a = alpha[i];
+                        a       = a >= fltmin ? a : 1.0f;
+                        p *= vfloat4(a, a, a, 1.0f);
+                        scanline[i] = p;
+                    }
+                }
+                memcpy(R.pixeladdr(roi.xbegin, j, k), scanline,
+                       width * 4 * sizeof(f32));  //NOSONAR
+            }
+        }
+    });
+    return true;
+}
+
+bool
+ImageBufAlgo::colorconvert(ImageBuf& dst, const ImageBuf& src,
+                           const ColorProcessor* processor, bool unpremult,
+                           ROI roi = {}, i32 nthreads = 0)
+{
+    OIIO::pvt::LoggedTimer logtime("IBA::colorconvert");
+    // If the processor is NULL, return false (error)
+    if (!processor) {
+        dst.errorfmt(
+            "Passed NULL ColorProcessor to colorconvert() [probable application bug]");
+        return false;
+    }
+
+    // If the processor is a no-op and the conversion is being done
+    // in place, no work needs to be done. Early exit.
+    if (processor->isNoOp() && (&dst == &src))
+        return true;
+
+    if (!IBAprep(roi, &dst, &src))
+        return false;
+
+    // If the processor is a no-op (and it's not an in-place conversion),
+    // use copy() to simplify the operation.
+    if (processor->isNoOp()) {
+        logtime.stop();  // transition to copy
+        return ImageBufAlgo::copy(dst, src, TypeUnknown, roi, nthreads);
+    }
+
+    if (unpremult && src.spec().alpha_channel >= 0
+        && src.spec().get_int_attribute("oiio:UnassociatedAlpha") != 0) {
+        // If we appear to be operating on an image that already has
+        // unassociated alpha, don't do a redundant unpremult step.
+        unpremult = false;
+    }
+
+    if (dst.localpixels() && src.localpixels() && dst.spec().format == TypeFloat
+        && src.spec().format == TypeFloat && dst.nchannels() == 4
+        && src.nchannels() == 4) {
+        return colorconvert_impl_float_rgba(dst, src, processor, unpremult, roi,
+                                            nthreads);
+    }
+
+    bool ok = true;
+    { ((__builtin_expect(bool((dst).initialized()), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "color_ocio.cpp", 2679, "colorconvert", "(dst).initialized()"), (void)0)); ok = false; auto Rptr = &dst; auto Aptr = &src; ImageBuf Rtmp, Atmp; TypeDesc Rtype = dst.spec().format, Atype = src.spec().format; if (!ImageBufAlgo::is_common_pixel_type(Atype)) { Atype = TypeDesc::FLOAT; Atmp.copy(src, Atype); Aptr = &Atmp; } if (!ImageBufAlgo::is_common_pixel_type(Rtype) || (Rtype != Atype && Rtype != TypeFloat)) { Rtype = TypeDesc::FLOAT; Rtmp.copy(dst, Rtype); Rptr = &Rtmp; } ((__builtin_expect(bool(Rtype == TypeFloat || Rtype == Atype), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "color_ocio.cpp", 2679, "colorconvert", "Rtype == TypeFloat || Rtype == Atype"), (void)0)); if (Rtype == TypeFloat) { switch (Atype.basetype) { case TypeDesc::FLOAT : ok = colorconvert_impl<f32,f32> (*Rptr, *Aptr, processor, unpremult, roi, nthreads); case TypeDesc::UINT8 : ok = colorconvert_impl<f32,u8> (*Rptr, *Aptr, processor, unpremult, roi, nthreads); case TypeDesc::HALF : ok = colorconvert_impl<f32,half> (*Rptr, *Aptr, processor, unpremult, roi, nthreads); case TypeDesc::UINT16: ok = colorconvert_impl<f32,u16> (*Rptr, *Aptr, processor, unpremult, roi, nthreads); default: ((void)sizeof(0 && "bad type")); ok = false; } } else if (Rtype == TypeUInt8) { switch (Atype.basetype) { case TypeDesc::FLOAT : ok = colorconvert_impl<u8,f32> (*Rptr, *Aptr, processor, unpremult, roi, nthreads); case TypeDesc::UINT8 : ok = colorconvert_impl<u8,u8> (*Rptr, *Aptr, processor, unpremult, roi, nthreads); default: ((void)sizeof(0 && "bad type")); ok = false; } } else if (Rtype == TypeHalf) { switch (Atype.basetype) { case TypeDesc::FLOAT : ok = colorconvert_impl<half,f32> (*Rptr, *Aptr, processor, unpremult, roi, nthreads); case TypeDesc::HALF : ok = colorconvert_impl<half,half> (*Rptr, *Aptr, processor, unpremult, roi, nthreads); default: ((void)sizeof(0 && "bad type")); ok = false; } } else if (Rtype == TypeUInt16) { switch (Atype.basetype) { case TypeDesc::FLOAT : ok = colorconvert_impl<u16,f32> (*Rptr, *Aptr, processor, unpremult, roi, nthreads); case TypeDesc::UINT16: ok = colorconvert_impl<u16,u16> (*Rptr, *Aptr, processor, unpremult, roi, nthreads); default: ((void)sizeof(0 && "bad type")); ok = false; } } else { ((void)sizeof(0 && "bad type")); } if (Rptr != &(dst)) { if (ok) (dst).copy(*Rptr, (dst).pixeltype()); else (dst).errorfmt("{}", Rptr->geterror()); } };
+    return ok;
+}
+
+ImageBuf
+ImageBufAlgo::colorconvert(const ImageBuf& src, const ColorProcessor* processor,
+                           bool unpremult, ROI roi = {}, i32 nthreads = 0)
+{
+    ImageBuf result;
+    bool ok = colorconvert(result, src, processor, unpremult, roi, nthreads);
+    if (!ok && !result.has_error())
+        result.errorfmt("ImageBufAlgo::colorconvert() error");
+    return result;
+}
+
+bool
+ImageBufAlgo::ociolook(ImageBuf& dst, const ImageBuf& src, string_view looks,
+                       string_view from, string_view to, bool unpremult = true,
+                       bool inverse = false, string_view key = "", string_view value = "",
+                       const ColorConfig* colorconfig = nullptr, ROI roi = {}, i32 nthreads = 0)
+{
+    OIIO::pvt::LoggedTimer logtime("IBA::ociolook");
+    if (from.empty() || from == "current") {
+        auto linearspace = colorconfig->resolve("scene_linear");
+        from = src.spec().get_string_attribute("oiio:Colorspace", linearspace);
+    }
+    if (to.empty() || to == "current") {
+        auto linearspace = colorconfig->resolve("scene_linear");
+        to = src.spec().get_string_attribute("oiio:Colorspace", linearspace);
+    }
+    if (from.empty() || to.empty()) {
+        dst.errorfmt("Unknown color space name");
+        return false;
+    }
+    ColorProcessorHandle processor;
+    {
+        if (!colorconfig)
+            colorconfig = &ColorConfig::default_colorconfig();
+        processor = colorconfig->createLookTransform(looks,
+                                                     colorconfig->resolve(from),
+                                                     colorconfig->resolve(to),
+                                                     inverse, key, value);
+        if (!processor) {
+            if (colorconfig->has_error())
+                dst.errorfmt("{}", colorconfig->geterror());
+            else
+                dst.errorfmt(
+                    "Could not construct the color transform (unknown error)");
+            return false;
+        }
+    }
+
+    logtime.stop();  // transition to colorconvert
+    bool ok = colorconvert(dst, src, processor.get(), unpremult, roi, nthreads);
+    if (ok)
+        dst.specmod().set_colorspace(to);
+    return ok;
+}
+
+ImageBuf
+ImageBufAlgo::ociolook(const ImageBuf& src, string_view looks, string_view from,
+                       string_view to, bool unpremult = true, bool inverse = false,
+                       string_view key = "", string_view value = "",
+                       const ColorConfig* colorconfig = nullptr, ROI roi = {}, i32 nthreads = 0)
+{
+    ImageBuf result;
+    bool ok = ociolook(result, src, looks, from, to, unpremult, inverse, key,
+                       value, colorconfig, roi, nthreads);
+    if (!ok && !result.has_error())
+        result.errorfmt("ImageBufAlgo::ociolook() error");
+    return result;
+}
+
+bool
+ImageBufAlgo::ociodisplay(ImageBuf& dst, const ImageBuf& src,
+                          string_view display, string_view view,
+                          string_view from = "", string_view looks = "", bool unpremult = true,
+                          bool inverse = false, string_view key = "", string_view value = "",
+                          const ColorConfig* colorconfig = nullptr, ROI roi = {}, i32 nthreads = 0)
+{
+    OIIO::pvt::LoggedTimer logtime("IBA::ociodisplay");
+    ColorProcessorHandle processor;
+    {
+        if (!colorconfig)
+            colorconfig = &ColorConfig::default_colorconfig();
+        if (from.empty() || from == "current") {
+            auto linearspace = colorconfig->resolve("scene_linear");
+            from = src.spec().get_string_attribute("oiio:ColorSpace",
+                                                   linearspace);
+        }
+        if (from.empty()) {
+            dst.errorfmt("Unknown color space name");
+            return false;
+        }
+        processor
+            = colorconfig->createDisplayTransform(display, view,
+                                                  colorconfig->resolve(from),
+                                                  looks, inverse, key, value);
+        if (!processor) {
+            if (colorconfig->has_error())
+                dst.errorfmt("{}", colorconfig->geterror());
+            else
+                dst.errorfmt(
+                    "Could not construct the color transform (unknown error)");
+            return false;
+        }
+    }
+
+    logtime.stop();  // transition to colorconvert
+    bool ok = colorconvert(dst, src, processor.get(), unpremult, roi, nthreads);
+    if (ok) {
+        if (inverse)
+            dst.specmod().set_colorspace(colorconfig->resolve(from));
+        else {
+            if (display.empty() || display == "default")
+                display = colorconfig->getDefaultDisplayName();
+            if (view.empty() || view == "default")
+                view = colorconfig->getDefaultViewName(display,
+                                                       colorconfig->resolve(
+                                                           from));
+            dst.specmod().set_colorspace(
+                colorconfig->getDisplayViewColorSpaceName(display, view));
+        }
+    }
+    return ok;
+}
+
+ImageBuf
+ImageBufAlgo::ociodisplay(const ImageBuf& src, string_view display,
+                          string_view view, string_view from = "", string_view looks = "",
+                          bool unpremult = true, bool inverse = false, string_view key = "",
+                          string_view value = "", const ColorConfig* colorconfig = nullptr,
+                          ROI roi = {}, i32 nthreads = 0)
+{
+    ImageBuf result;
+    bool ok = ociodisplay(result, src, display, view, from, looks, unpremult,
+                          inverse, key, value, colorconfig, roi, nthreads);
+    if (!ok && !result.has_error())
+        result.errorfmt("ImageBufAlgo::ociodisplay() error");
+    return result;
+}
+
+bool
+ImageBufAlgo::ociofiletransform(ImageBuf& dst, const ImageBuf& src,
+                                string_view name, bool unpremult = true, bool inverse = false,
+                                const ColorConfig* colorconfig = nullptr, ROI roi = {},
+                                i32 nthreads = 0)
+{
+    OIIO::pvt::LoggedTimer logtime("IBA::ociofiletransform");
+    if (name.empty()) {
+        dst.errorfmt("Unknown filetransform name");
+        return false;
+    }
+    ColorProcessorHandle processor;
+    {
+        if (!colorconfig)
+            colorconfig = &ColorConfig::default_colorconfig();
+        processor = colorconfig->createFileTransform(name, inverse);
+        if (!processor) {
+            if (colorconfig->has_error())
+                dst.errorfmt("{}", colorconfig->geterror());
+            else
+                dst.errorfmt(
+                    "Could not construct the color transform (unknown error)");
+            return false;
+        }
+    }
+
+    logtime.stop();  // transition to colorconvert
+    bool ok = colorconvert(dst, src, processor.get(), unpremult, roi, nthreads);
+    if (ok)
+        // If we can parse a color space from the file name, and we're not inverting
+        // the transform, then we'll use the color space name from the file.
+        // Otherwise, we'll leave `oiio:ColorSpace` alone.
+        // TODO: Use OCIO to extract InputDescription and OutputDescription CLF
+        // metadata attributes, if present.
+        if (!colorconfig->filepathOnlyMatchesDefaultRule(name))
+            dst.specmod().set_colorspace(
+                colorconfig->getColorSpaceFromFilepath(name));
+    return ok;
+}
+
+ImageBuf
+ImageBufAlgo::ociofiletransform(const ImageBuf& src, string_view name,
+                                bool unpremult = true, bool inverse = false,
+                                const ColorConfig* colorconfig = nullptr, ROI roi = {},
+                                i32 nthreads = 0)
+{
+    ImageBuf result;
+    bool ok = ociofiletransform(result, src, name, unpremult, inverse,
+                                colorconfig, roi, nthreads);
+    if (!ok && !result.has_error())
+        result.errorfmt("ImageBufAlgo::ociofiletransform() error");
+    return result;
+}
+
+bool
+ImageBufAlgo::ocionamedtransform(ImageBuf& dst, const ImageBuf& src,
+                                 string_view name, bool unpremult = true, bool inverse = false,
+                                 string_view key = "", string_view value = "",
+                                 const ColorConfig* colorconfig = nullptr, ROI roi = {},
+                                 i32 nthreads = 0)
+{
+    OIIO::pvt::LoggedTimer logtime("IBA::ocionamedtransform");
+    ColorProcessorHandle processor;
+    {
+        if (!colorconfig)
+            colorconfig = &ColorConfig::default_colorconfig();
+        processor = colorconfig->createNamedTransform(name, inverse, key,
+                                                      value);
+        if (!processor) {
+            if (colorconfig->has_error())
+                dst.errorfmt("{}", colorconfig->geterror());
+            else
+                dst.errorfmt(
+                    "Could not construct the color transform (unknown error)");
+            return false;
+        }
+    }
+
+    logtime.stop();  // transition to colorconvert
+    bool ok = colorconvert(dst, src, processor.get(), unpremult, roi, nthreads);
+    return ok;
+}
+
+ImageBuf
+ImageBufAlgo::ocionamedtransform(const ImageBuf& src, string_view name,
+                                 bool unpremult = true, bool inverse = false, string_view key = "",
+                                 string_view value = "",
+                                 const ColorConfig* colorconfig = nullptr, ROI roi = {},
+                                 i32 nthreads = 0)
+{
+    ImageBuf result;
+    bool ok = ocionamedtransform(result, src, name, unpremult, inverse, key,
+                                 value, colorconfig, roi, nthreads);
+    if (!ok && !result.has_error())
+        result.errorfmt("ImageBufAlgo::ocionamedtransform() error");
+    return result;
+}
+
+bool
+ImageBufAlgo::colorconvert(span<f32> color, const ColorProcessor* processor,
+                           bool unpremult)
+{
+    // If the processor is NULL, return false (error)
+    if (!processor) {
+        return false;
+    }
+
+    // If the processor is a no-op, no work needs to be done. Early exit.
+    if (processor->isNoOp())
+        return true;
+
+    // Load the pixel
+    f32 rgba[4]      = { 0.0f, 0.0f, 0.0f, 0.0f };
+    i32 channelsToCopy = std::min(4, (i32)color.size());
+    memcpy(rgba, color.data(), channelsToCopy * sizeof(f32));
+
+    const f32 fltmin = std::Limits<f32>::min();
+
+    // Optionally unpremult
+    if ((channelsToCopy >= 4) && unpremult) {
+        f32 alpha = rgba[3];
+        if (alpha > fltmin) {
+            rgba[0] /= alpha;
+            rgba[1] /= alpha;
+            rgba[2] /= alpha;
+        }
+    }
+
+    // Apply the color transformation
+    processor->apply(rgba, 1, 1, 4, sizeof(f32), 4 * sizeof(f32),
+                     4 * sizeof(f32));
+
+    // Optionally premult
+    if ((channelsToCopy >= 4) && unpremult) {
+        f32 alpha = rgba[3];
+        if (alpha > fltmin) {
+            rgba[0] *= alpha;
+            rgba[1] *= alpha;
+            rgba[2] *= alpha;
+        }
+    }
+
+    // Store the scanline
+    memcpy(color.data(), rgba, channelsToCopy * sizeof(f32));
+
+    return true;
+}
+
+void
+ColorConfig::set_colorspace(ImageSpec& spec, string_view colorspace) const
+{
+    // If we're not changing color space, don't mess with anything
+    string_view oldspace = spec.get_string_attribute("oiio:ColorSpace");
+    if (oldspace.size() && colorspace.size() && oldspace == colorspace)
+        return;
+
+    // Set or clear the main "oiio:ColorSpace" attribute
+    if (colorspace.empty()) {
+        spec.erase_attribute("oiio:ColorSpace");
+    } else {
+        spec.attribute("oiio:ColorSpace", colorspace);
+    }
+
+    // Clear a bunch of other metadata that might contradict the colorspace,
+    // including some format-specific things that we don't want to propagate
+    // from input to output if we know that color space transformations have
+    // occurred.
+    if (!this.equivalent(colorspace, "srgb_rec709_scene"))
+        spec.erase_attribute("Exif:ColorSpace");
+    spec.erase_attribute("tiff:ColorSpace");
+    spec.erase_attribute("tiff:PhotometricInterpretation");
+    spec.erase_attribute("oiio:Gamma");
+}
+
+void
+ColorConfig::set_colorspace_rec709_gamma(ImageSpec& spec, f32 gamma) const
+{
+    // Round gamma to the nearest hundredth to prevent stupid precision choices
+    // and make it easier for apps to make decisions based on known gamma values.
+    f32 g_rounded = std::round(gamma * 100.0f) / 100.0f;
+    if (fabsf(g_rounded - 1.0f) <= 0.01f) {
+        this.set_colorspace(spec, "lin_rec709_scene");
+    } else if (fabsf(g_rounded - 1.8f) <= 0.01f) {
+        this.set_colorspace(spec, "g18_rec709_scene");
+        spec.attribute("oiio:Gamma", 1.8f);
+    } else if (fabsf(g_rounded - 2.2f) <= 0.01f) {
+        this.set_colorspace(spec, "g22_rec709_scene");
+        spec.attribute("oiio:Gamma", 2.2f);
+    } else if (fabsf(g_rounded - 2.4f) <= 0.01f) {
+        this.set_colorspace(spec, "g24_rec709_scene");
+        spec.attribute("oiio:Gamma", 2.4f);
+    } else {
+        this.set_colorspace(spec,
+                            Strutil::fmt::format("g{}_rec709_scene",
+                                            std::lround(g_rounded * 10.0f)));
+        // Preserve the original gamma value for use in color conversions.
+        spec.attribute("oiio:Gamma", gamma);
+    }
+}
+
+void
+set_colorspace(ImageSpec& spec, string_view colorspace) { ColorConfig::default_colorconfig().set_colorspace(spec, colorspace); }
+
+void
+set_colorspace_rec709_gamma(ImageSpec& spec, f32 gamma)
+{
+    ColorConfig::default_colorconfig().set_colorspace_rec709_gamma(spec, gamma);
+}
+} }

@@ -1,0 +1,198 @@
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+namespace blender::nodes::node_composite_convert_to_display_cc {
+[[maybe_unused]] NodeConvertToDisplay &node_storage(bNode &node) { return *static_cast<NodeConvertToDisplay *>(node.storage); } [[maybe_unused]] const NodeConvertToDisplay &node_storage(const bNode &node) { return *static_cast<const NodeConvertToDisplay *>(node.storage); }
+
+private void node_declare(NodeDeclarationBuilder &b)
+{
+  b.add_input<decl::Color>("Image"_ustr)
+      .default_value(blender::ColorGeometry4f{1.0f, 1.0f, 1.0f, 1.0f})
+      .structure_type(StructureType::Dynamic);
+  b.add_input<decl::Bool>("Invert"_ustr)
+      .default_value(false)
+      .description(
+          "Convert from display to scene linear instead. Not all view transforms can be inverted "
+          "exactly, and the result may not match the original scene linear image");
+
+  b.add_output<decl::Color>("Image"_ustr).structure_type(StructureType::Dynamic);
+}
+
+private void node_init(bNodeTree * /*ntree*/, bNode *node)
+{
+  NodeConvertToDisplay *nctd = MEM_new<NodeConvertToDisplay>("node_init");
+  BKE_color_managed_display_settings_init(&nctd->display_settings);
+  BKE_color_managed_view_settings_init(&nctd->view_settings, &nctd->display_settings, nullptr);
+  nctd->view_settings.flag |= COLORMANAGE_VIEW_ONLY_VIEW_LOOK;
+  node->storage = nctd;
+}
+
+private void node_free(bNode *node)
+{
+  NodeConvertToDisplay *nctd = static_cast<NodeConvertToDisplay *>(node->storage);
+  BKE_color_managed_view_settings_free(&nctd->view_settings);
+  MEM_delete(nctd);
+}
+
+private void node_copy(bNodeTree * /*dest_ntree*/, bNode *dest_node, const bNode *src_node)
+{
+  NodeConvertToDisplay *dest = MEM_new<NodeConvertToDisplay>("node_copy");
+  const NodeConvertToDisplay *src = static_cast<const NodeConvertToDisplay *>(src_node->storage);
+  BKE_color_managed_view_settings_copy(&dest->view_settings, &src->view_settings);
+  BKE_color_managed_display_settings_copy(&dest->display_settings, &src->display_settings);
+  dest_node->storage = dest;
+}
+
+private void node_blend_write(const bNodeTree & /*tree*/, const bNode &node, BlendWriter &writer)
+{
+  const NodeConvertToDisplay *nctd = static_cast<const NodeConvertToDisplay *>(node.storage);
+  BKE_color_managed_view_settings_blend_write(&writer, &nctd->view_settings);
+}
+
+private void node_blend_read(bNodeTree & /*tree*/, bNode &node, BlendDataReader &reader)
+{
+  NodeConvertToDisplay *nctd = static_cast<NodeConvertToDisplay *>(node.storage);
+  BKE_color_managed_view_settings_blend_read_data(&reader, &nctd->view_settings);
+}
+
+private void node_draw_buttons(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
+{
+  PointerRNA display_ptr = RNA_pointer_get(ptr, "display_settings");
+  PointerRNA view_ptr = RNA_pointer_get(ptr, "view_settings");
+
+  layout.prop(&display_ptr, "display_device", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+  layout.prop(&view_ptr, "view_transform", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+  layout.prop(&view_ptr, "look", ui::eUI_Item_Flag(0), BLT_translate_do_iface(nullptr, "Look"), ICON_NONE);
+}
+
+class ConvertToDisplayOperation : public blender::compositor::NodeOperation {
+ public:
+  using blender::compositor::NodeOperation::NodeOperation;
+
+  bool do_inverse() { return this.get_input("Invert").get_single_value_default<bool>(); }
+
+  void execute() override
+  {
+    const blender::compositor::Result &input_image = this.get_input("Image");
+
+    if (input_image.is_single_value()) {
+      this.execute_single();
+      return;
+    }
+    if (this.context().use_gpu()) {
+      this.execute_gpu();
+    }
+    else {
+      this.execute_cpu();
+    }
+  }
+
+  void execute_gpu()
+  {
+    const NodeConvertToDisplay &nctd = node_storage(this.node());
+
+    blender::compositor::OCIOToDisplayShader &ocio_shader = this.context().cache_manager().ocio_to_display_shaders.get(
+        this.context(), nctd.display_settings, nctd.view_settings, this.do_inverse());
+
+    gpu::Shader *shader = ocio_shader.bind_shader_and_resources();
+
+    /* A null shader indicates that the conversion shader is just a stub implementation since OCIO
+     * is disabled at compile time, so pass the input through in that case. */
+    const blender::compositor::Result &input_image = this.get_input("Image");
+    blender::compositor::Result &output_image = this.get_result("Image");
+    if (!shader) {
+      output_image.share_data(input_image);
+      return;
+    }
+
+    input_image.bind_as_texture(shader, ocio_shader.input_sampler_name());
+
+    const blender::compositor::Domain domain = this.compute_domain();
+    output_image.allocate_texture(domain);
+    output_image.bind_as_image(shader, ocio_shader.output_image_name());
+
+    blender::compositor::compute_dispatch_threads_at_least(shader, domain.data_size);
+
+    input_image.unbind_as_texture();
+    output_image.unbind_as_image();
+    ocio_shader.unbind_shader_and_resources();
+  }
+
+  void execute_cpu()
+  {
+    const NodeConvertToDisplay &nctd = node_storage(this.node());
+    ColormanageProcessor color_processor = ColormanageProcessor::display_processor_new(
+        &nctd.view_settings, &nctd.display_settings, DISPLAY_SPACE_VIDEO_OUTPUT, this.do_inverse());
+
+    blender::compositor::Result &input_image = this.get_input("Image");
+
+    const blender::compositor::Domain domain = this.compute_domain();
+    blender::compositor::Result &output_image = this.get_result("Image");
+    output_image.allocate_texture(domain);
+
+    blender::compositor::parallel_for(domain.data_size, [&](const int2 texel) {
+      output_image.store_pixel(texel, input_image.load_pixel<blender::compositor::Color>(texel));
+    });
+
+    color_processor.apply(static_cast<f32 *>(output_image.cpu_data_for_write().data()),
+                          domain.data_size.x,
+                          domain.data_size.y,
+                          input_image.channels_count(),
+                          false);
+  }
+
+  void execute_single()
+  {
+    const NodeConvertToDisplay &nctd = node_storage(this.node());
+    ColormanageProcessor color_processor = ColormanageProcessor::display_processor_new(
+        &nctd.view_settings, &nctd.display_settings, DISPLAY_SPACE_VIDEO_OUTPUT, this.do_inverse());
+
+    blender::compositor::Result &input_image = this.get_input("Image");
+    blender::compositor::Color color = input_image.get_single_value<blender::compositor::Color>();
+
+    color_processor.apply_pixel(color, 3);
+
+    blender::compositor::Result &output_image = this.get_result("Image");
+    output_image.allocate_single_value();
+    output_image.set_single_value(color);
+  }
+
+  bool uses_asynchronous_execution() const override
+  {
+    const blender::compositor::Result &input_image = this.get_input("Image");
+    return !input_image.is_single_value();
+  }
+};
+
+private blender::compositor::NodeOperation *get_compositor_operation(blender::compositor::Context &context, const bNode &node)
+{
+  return new ConvertToDisplayOperation(context, node);
+}
+
+private void node_register()
+{
+  static bke::bNodeType ntype;
+
+  cmp_node_type_base(&ntype, "CompositorNodeConvertToDisplay"_ustr, CMP_NODE_CONVERT_TO_DISPLAY);
+  ntype.ui_name = "Convert to Display";
+  ntype.ui_description =
+      "Convert from scene linear to display color space, with a view transform and look for tone "
+      "mapping";
+  ntype.enum_name_legacy = "CONVERT_TO_DISPLAY";
+  ntype.nclass = NODE_CLASS_CONVERTER;
+  ntype.declare = node_declare;
+  ntype.draw_buttons = node_draw_buttons;
+  ntype.default_width = bke::NodeWidth::_160;
+  ntype.initfunc = node_init;
+  bke::node_type_storage(ntype, "NodeConvertToDisplay", node_free, node_copy);
+  ntype.blend_data_read_storage_content = node_blend_read;
+  ntype.blend_write_storage_content = node_blend_write;
+  ntype.get_compositor_operation = get_compositor_operation;
+  ntype.default_width = bke::NodeWidth::_240;
+
+  bke::node_register_type(ntype);
+}
+
+void node_register_discover(); void node_register_discover() { node_register(); }
+}  // namespace blender::nodes::node_composite_convert_to_display_cc

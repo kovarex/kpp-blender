@@ -1,0 +1,448 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup edrend
+ */
+
+namespace blender {
+/* -------------------------------------------------------------------- */
+/** \name Texture Cache Image Gathering
+ * \{ */
+
+/* Gather all images referenced by shader node trees. */
+private Set<const Image *> gather_cache_images(Main *bmain)
+{
+  Set<const Image *> images;
+
+  { bke::NodeTreeIterStore _nstore; bNodeTree *ntree; ID *id; bke::node_tree_iterator_init(&_nstore, bmain); while (bke::node_tree_iterator_step(&_nstore, &ntree, &id) == true) { if (ntree) { {
+    if (ntree->type != NTREE_SHADER) {
+      continue;
+    }
+    BKE_library_foreach_ID_link(
+        bmain,
+        &ntree->id,
+        [&](LibraryIDLinkCallbackData *cb_data) {
+          ID *image_id = *cb_data->id_pointer;
+          if (image_id && GS(image_id->name) == ID_IM) {
+            Image *image = blender::id_cast<Image *>(image_id);
+            images.add(image);
+          }
+          return IDWALK_RET_NOP;
+        },
+        nullptr,
+        IDWALK_READONLY);
+  }
+  }    }    }    ((void)0);
+
+  return images;
+}
+
+/* Gather all source image files to the texture cache, expanding UDIM tiles and
+ * optionally image sequences. */
+private Vector<std::Pair<const Image *, std::String>> gather_cache_filepaths(
+    Main *bmain, const bool include_sequences)
+{
+  Vector<std::Pair<const Image *, std::String>> filepaths;
+
+  for (const Image *image : gather_cache_images(bmain)) {
+    if (((((image->source) == (IMA_SRC_MOVIE)) || ((image->source) == (IMA_SRC_GENERATED))) || ((image->source) == (IMA_SRC_VIEWER)))) {
+      continue;
+    }
+    if (BKE_image_has_packedfile(image)) {
+      continue;
+    }
+    if (image->filepath[0] == '\0') {
+      continue;
+    }
+
+    /* Get regular absolute path. */
+    char filepath[FILE_MAX];
+    STRNCPY(filepath, image->filepath);
+    BLI_path_abs(filepath, ((&image->id)->lib ? BKE_main_blendfile_path_from_library(*(&image->id)->lib) : BKE_main_blendfile_path_from_global()));
+    BLI_path_normalize(filepath);
+
+    /* Handle each UDIM tile. */
+    if (image->source == IMA_SRC_TILED) {
+      eUDIM_TILE_FORMAT tile_format = UDIM_TILE_FORMAT_NONE;
+      char *udim_pattern = BKE_image_get_tile_strformat(filepath, &tile_format);
+
+      if (tile_format != UDIM_TILE_FORMAT_NONE) {
+        for (const ImageTile &tile : image->tiles) {
+          char tile_filepath[FILE_MAX];
+          BKE_image_set_filepath_from_tile_number(
+              tile_filepath, udim_pattern, tile_format, tile.tile_number);
+          if (BLI_is_file(tile_filepath)) {
+            filepaths.append(std::Pair<const blender::Image*, std::String>{image, tile_filepath});
+          }
+        }
+        MEM_delete(udim_pattern);
+        continue;
+      }
+    }
+
+    /* Handle each image sequence frame. */
+    if (image->source == IMA_SRC_SEQUENCE) {
+      if (include_sequences) {
+        BKE_bpath_sequence_filepaths_foreach(filepath, [&](StringRef frame_filepath) {
+          filepaths.append(std::Pair<const blender::Image*, std::String>{image, frame_filepath});
+        });
+      }
+      continue;
+    }
+
+    /* Handle regular image. */
+    if (BLI_is_file(filepath)) {
+      filepaths.append(std::Pair<const blender::Image*, std::String>{image, filepath});
+    }
+  }
+
+  return filepaths;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Generate Texture Cache Operator
+ * \{ */
+
+struct GenerateTextureCacheJob {
+  Main *bmain;
+  bool include_sequences;
+};
+
+struct GenerateTextureCacheUI {
+  i32 sequence_generate_num = 0;
+};
+
+private void generate_texture_cache(Main *bmain,
+                                    ReportList *reports,
+                                    const bool include_sequences,
+                                    wmJobWorkerStatus *worker_status = nullptr)
+{
+  const Vector<std::Pair<const Image *, std::String>> filepaths = gather_cache_filepaths(
+      bmain, include_sequences);
+
+  /* Determine which texture cache files need to be generated. */
+  Set<std::String> found_tx;
+  i32 uptodate_num = 0;
+  Vector<std::Pair<const Image *, std::String>> outdated;
+  for (const auto &item : filepaths) {
+    std::String tx_filepath;
+    const bool up_to_date = CCL_resolve_texture_cache(
+        item.first, item.second.c_str(), U.texture_cachedir, tx_filepath);
+    if (tx_filepath.empty() || !found_tx.add(tx_filepath)) {
+      continue;
+    }
+    if (up_to_date) {
+      uptodate_num++;
+    }
+    else {
+      outdated.append(item);
+    }
+  }
+
+  /* Generate texture cache. */
+  std::Atomic<i32> completed_num = 0;
+  std::Atomic<i32> failed_num = 0;
+  std::Mutex reports_mutex;
+
+  const auto cancel = [&]() { return worker_status && (G.is_break || worker_status->stop); };
+
+  blender::threading::parallel_for_each(outdated, [&](const auto &item) {
+    if (cancel()) {
+      return;
+    }
+    if (worker_status) {
+      worker_status->progress = (completed_num + failed_num) / f32(outdated.size());
+      worker_status->do_update = true;
+    }
+
+    /* Track if generation stopped due to cancel or failure. */
+    bool cancelled = false;
+    const auto item_cancel = [&]() {
+      cancelled = cancelled || cancel();
+      return cancelled;
+    };
+
+    if (CCL_generate_texture_cache(
+            item.first, item.second.c_str(), U.texture_cachedir, item_cancel)) { completed_num++; }
+    else if (!cancelled) {
+      std::ScopedLock lock(reports_mutex);
+      BKE_reportf(
+          reports, RPT_ERROR, "Failed to generate texture cache for: %s", item.second.c_str());
+      failed_num++;
+    }
+  });
+
+  /* Report stats. */
+  if (found_tx.is_empty()) {
+    BKE_report(reports, RPT_INFO, "No image files found to generate tx files");
+  }
+  else {
+    BKE_reportf(reports,
+                (failed_num) ? RPT_WARNING : RPT_INFO,
+                "Generated %d tx files, %d failed, %d up to date",
+                completed_num.load(),
+                failed_num.load(),
+                uptodate_num);
+  }
+}
+
+private void generate_texture_cache_startjob(void *customdata, wmJobWorkerStatus *worker_status)
+{
+  GenerateTextureCacheJob *job = static_cast<GenerateTextureCacheJob *>(customdata);
+  generate_texture_cache(
+      job->bmain, worker_status->reports, job->include_sequences, worker_status);
+}
+
+private wmOperatorStatus generate_texture_cache_exec(bContext *C, wmOperator *op)
+{
+  Main *bmain = CTX_data_main(C);
+  const bool include_sequences = RNA_boolean_get(op->ptr, "generate_sequences");
+
+  /* No dialog, execute immediately without job. */
+  if (op->customdata == nullptr) {
+    generate_texture_cache(bmain, op->reports, include_sequences);
+    return OPERATOR_FINISHED;
+  }
+
+  MEM_delete(static_cast<GenerateTextureCacheUI *>(op->customdata));
+  op->customdata = nullptr;
+
+  wmWindowManager *wm = CTX_wm_manager(C);
+  wmJob *wm_job = WM_jobs_get(wm,
+                              CTX_wm_window(C),
+                              bmain,
+                              BLT_translate_do_report(nullptr, "Generating texture cache..."),
+                              WM_JOB_PRIORITY | WM_JOB_PROGRESS,
+                              WM_JOB_TYPE_GENERATE_TEXTURE_CACHE);
+
+  GenerateTextureCacheJob *job = MEM_new<GenerateTextureCacheJob>("generate_texture_cache_exec");
+  job->bmain = bmain;
+  job->include_sequences = include_sequences;
+  WM_jobs_customdata_set(wm_job, job, [](void *customdata) {
+    MEM_delete(static_cast<GenerateTextureCacheJob *>(customdata));
+  });
+
+  WM_jobs_timer(wm_job, 0.2, NC_WM | ND_JOB, 0);
+  WM_jobs_callbacks(wm_job, generate_texture_cache_startjob, nullptr, nullptr, nullptr);
+
+  G.is_break = false;
+  WM_jobs_start(wm, wm_job);
+
+  return OPERATOR_FINISHED;
+}
+
+private wmOperatorStatus generate_texture_cache_invoke(bContext *C,
+                                                       wmOperator *op,
+                                                       const wmEvent * /*event*/)
+{
+  Main *bmain = CTX_data_main(C);
+
+  /* Count files. */
+  Set<std::String> found_tx;
+  i32 regular_generate_num = 0;
+  i32 sequence_generate_num = 0;
+  i32 uptodate_num = 0;
+
+  const bool include_sequences = true;
+  const Vector<std::Pair<const Image *, std::String>> filepaths = gather_cache_filepaths(
+      bmain, include_sequences);
+  for (const auto &item : filepaths) {
+    const bool is_sequence = item.first->source == IMA_SRC_SEQUENCE;
+    std::String tx_filepath;
+    const bool up_to_date = CCL_resolve_texture_cache(
+        item.first, item.second.c_str(), U.texture_cachedir, tx_filepath);
+    if (tx_filepath.empty() || !found_tx.add(tx_filepath)) {
+      continue;
+    }
+    if (up_to_date) {
+      uptodate_num++;
+    }
+    else if (is_sequence) {
+      sequence_generate_num++;
+    }
+    else {
+      regular_generate_num++;
+    }
+  }
+
+  /* Nothing to generate, just execute to show the message. */
+  if (regular_generate_num == 0 && sequence_generate_num == 0) {
+    return generate_texture_cache_exec(C, op);
+  }
+
+  /* Show confirmation dialog. */
+  std::String message;
+  if (uptodate_num > 0) {
+    message << std::formatRuntime(BLT_translate_do_iface(nullptr, "{} tx files up to date"), uptodate_num);
+  }
+  if (regular_generate_num > 0) {
+    if (!message.empty()) {
+      message << '\n';
+    }
+    message << std::formatRuntime(BLT_translate_do_iface(nullptr, "{} tx files to be generated"),
+                                  regular_generate_num);
+  }
+
+  GenerateTextureCacheUI *data = MEM_new<GenerateTextureCacheUI>("generate_texture_cache_invoke");
+  data->sequence_generate_num = sequence_generate_num;
+  op->customdata = data;
+
+  return WM_operator_props_dialog_popup(C,
+                                        op,
+                                        300,
+                                        BLT_translate_do_iface(nullptr, "Generate Texture Cache?"),
+                                        BLT_translate_do_iface(nullptr, "Generate"),
+                                        false,
+                                        std::move(message),
+                                        true);
+}
+
+private void generate_texture_cache_ui(bContext * /*C*/, wmOperator *op)
+{
+  ui::Layout &layout = *op->layout;
+  const GenerateTextureCacheUI *data = static_cast<GenerateTextureCacheUI *>(op->customdata);
+
+  if (data) {
+    if (data->sequence_generate_num > 0) {
+      const std::String label = std::formatRuntime(
+          BLT_translate_do_iface(nullptr, "Include {} image sequence tx files"), data->sequence_generate_num);
+      layout.prop(op->ptr, "generate_sequences", ui::eUI_Item_Flag(0), label, ICON_NONE);
+    }
+  }
+  else {
+    /* Show unconditionally outside the confirmation dialog, like a redo panel. */
+    layout.prop(op->ptr, "generate_sequences", ui::eUI_Item_Flag(0), nullptr, ICON_NONE);
+  }
+}
+
+private void generate_texture_cache_cancel(bContext * /*C*/, wmOperator *op)
+{
+  if (op->customdata) {
+    MEM_delete(static_cast<GenerateTextureCacheUI *>(op->customdata));
+    op->customdata = nullptr;
+  }
+}
+
+void RENDER_OT_generate_texture_cache(wmOperatorType *ot)
+{
+  /* identifiers */
+  ot->name = "Generate Texture Cache";
+  ot->idname = "RENDER_OT_generate_texture_cache";
+  ot->description = "Generate Cycles texture cache files for all images used in shader nodes";
+
+  /* API callbacks. */
+  ot->exec = generate_texture_cache_exec;
+  ot->invoke = generate_texture_cache_invoke;
+  ot->ui = generate_texture_cache_ui;
+  ot->cancel = generate_texture_cache_cancel;
+
+  /* flags */
+  ot->flag = OPTYPE_REGISTER;
+
+  /* properties */
+  RNA_def_boolean(ot->srna,
+                  "generate_sequences",
+                  true,
+                  "Image Sequences",
+                  "Generate texture cache files for all frames of image sequences");
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Clear Texture Cache Operator
+ * \{ */
+
+private Set<std::String> gather_clear_tx_files(Main *bmain)
+{
+  Set<std::String> tx_files;
+
+  const bool include_sequences = true;
+  const Vector<std::Pair<const Image *, std::String>> filepaths = gather_cache_filepaths(
+      bmain, include_sequences);
+
+  Set<std::String> source_filepaths;
+  for (const auto &item : filepaths) {
+    source_filepaths.add(item.second);
+  }
+
+  for (const auto &item : filepaths) {
+    BKE_image_texture_cache_filepaths_foreach(
+        item.second.c_str(), U.texture_cachedir, [&](StringRef cache_filepath) {
+          /* Defensive check just in case a tx file was referenced directly even
+           * though this should not be done. */
+          if (source_filepaths.contains(cache_filepath)) {
+            return;
+          }
+          tx_files.add(cache_filepath);
+        });
+  }
+
+  return tx_files;
+}
+
+private wmOperatorStatus clear_texture_cache_exec(bContext *C, wmOperator *op)
+{
+  Main *bmain = CTX_data_main(C);
+
+  const Set<std::String> tx_files = gather_clear_tx_files(bmain);
+
+  i32 deleted_num = 0;
+  for (const std::String &tx_filepath : tx_files) {
+    if (BLI_delete(tx_filepath.c_str(), false, false) == 0) {
+      deleted_num++;
+    }
+    else {
+      BKE_reportf(op->reports, RPT_ERROR, "Failed to delete tx file: %s", tx_filepath.c_str());
+    }
+  }
+
+  BKE_reportf(op->reports, RPT_INFO, "Deleted %d tx files", deleted_num);
+  return OPERATOR_FINISHED;
+}
+
+private wmOperatorStatus clear_texture_cache_invoke(bContext *C,
+                                                    wmOperator *op,
+                                                    const wmEvent * /*event*/)
+{
+  Main *bmain = CTX_data_main(C);
+  const i32 used_num = gather_clear_tx_files(bmain).size();
+
+  if (used_num == 0) {
+    BKE_report(op->reports, RPT_INFO, "No tx files to delete");
+    return OPERATOR_CANCELLED;
+  }
+
+  const std::String message = std::formatRuntime(BLT_translate_do_iface(nullptr, "{} tx files to be deleted"),
+                                                 used_num);
+
+  return WM_operator_confirm_ex(C,
+                                op,
+                                BLT_translate_do_iface(nullptr, "Clear Texture Cache?"),
+                                message.c_str(),
+                                BLT_translate_do_iface(nullptr, "Clear Cache"),
+                                ui::AlertIcon::Info,
+                                false);
+}
+
+void RENDER_OT_clear_texture_cache(wmOperatorType *ot)
+{
+  /* identifiers */
+  ot->name = "Clear Texture Cache";
+  ot->idname = "RENDER_OT_clear_texture_cache";
+  ot->description = "Delete Cycles texture cache files from disk";
+
+  /* API callbacks. */
+  ot->exec = clear_texture_cache_exec;
+  ot->invoke = clear_texture_cache_invoke;
+
+  /* flags */
+  ot->flag = OPTYPE_REGISTER;
+}
+
+/** \} */
+}  // namespace blender

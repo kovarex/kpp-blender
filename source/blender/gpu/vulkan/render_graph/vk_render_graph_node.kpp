@@ -1,0 +1,339 @@
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+private using namespace volk;
+
+namespace blender::gpu::render_graph {
+/**
+ * Index of a node inside the render graph.
+ */
+using NodeHandle = u64;
+
+/**
+ * Block-allocated storage for node data.
+ *
+ * Uses an index counter (`next`) instead of clear + append.
+ * On reset, only the counter resets to 0 (memory is preserved and reused).
+ * When storage is full, grows by 1024-element blocks.
+ */
+template<typename T, i32 BlockSize = 1024> struct VKNodeStorage {
+  Vector<T> data;
+  i64 next = 0;
+
+  T &alloc(i64 &r_index)
+  {
+    if (this.next >= this.data.size()) {
+      this.data.resize(this.data.size() + BlockSize);
+    }
+    i64 index = this.next++;
+    r_index = index;
+    return this.data[index];
+  }
+
+  void reset() { this.next = 0; }
+  T &operator[](i64 index) { return this.data[index]; }
+  const T &operator[](i64 index) const { return this.data[index]; }
+  i64 size() const { return this.next; }
+  i64 capacity() const { return this.data.capacity(); }
+};
+
+/**
+ * Node storage for nodes that uses large data structs.
+ *
+ * Some node structs are to large to store them as part of the node. The data are stored as a
+ * vector of structs. Typically structs that occupy more than one cache line (64 bytes) should be
+ * considered to be moved here.
+ *
+ */
+struct VKRenderGraphStorage {
+  Vector<VKBeginRenderingNode::Data, 1024> begin_rendering;
+  Vector<VKClearAttachmentsNode::Data, 1024> clear_attachments;
+  Vector<VKBlitImageNode::Data, 1024> blit_image;
+  Vector<VKCopyBufferToImageNode::Data, 1024> copy_buffer_to_image;
+  Vector<VKCopyImageNode::Data, 1024> copy_image;
+  Vector<VKCopyImageToBufferNode::Data, 1024> copy_image_to_buffer;
+  VKNodeStorage<VKDrawNode::Data> draw;
+  VKNodeStorage<VKDrawIndexedNode::Data> draw_indexed;
+  VKNodeStorage<VKDrawIndexedIndirectNode::Data> draw_indexed_indirect;
+  VKNodeStorage<VKDrawIndirectNode::Data> draw_indirect;
+  VKNodeStorage<VKCopyBufferNode::Data> copy_buffer;
+  Vector<u8> push_constants;
+  Vector<VKBuildAccelerationStructureNode::Data, 1024> build_acceleration_structure;
+
+  void reset()
+  {
+    this.begin_rendering.clear();
+    this.clear_attachments.clear();
+    this.blit_image.clear();
+    this.copy_buffer_to_image.clear();
+    this.copy_image.clear();
+    this.copy_image_to_buffer.clear();
+    this.draw.reset();
+    this.draw_indexed.reset();
+    this.draw_indexed_indirect.reset();
+    this.draw_indirect.reset();
+    this.copy_buffer.reset();
+    this.push_constants.clear();
+    this.build_acceleration_structure.clear_and_shrink();
+  }
+};
+
+/**
+ * Node stored inside a render graph.
+ *
+ * Node specific data in the render graph are stored in a vector to ensure that the data can be
+ * prefetched and removing a level of indirection. A consequence is that we cannot use class based
+ * nodes.
+ */
+struct VKRenderGraphNode {
+  VKNodeType type;
+
+  union {
+    VKBeginQueryNode::Data begin_query;
+    VKClearColorImageNode::Data clear_color_image;
+    VKClearDepthStencilImageNode::Data clear_depth_stencil_image;
+    VKDispatchNode::Data dispatch;
+    VKDispatchIndirectNode::Data dispatch_indirect;
+    VKEndQueryNode::Data end_query;
+    VKEndRenderingNode::Data end_rendering;
+    VKFillBufferNode::Data fill_buffer;
+    VKResetQueryPoolNode::Data reset_query_pool;
+    VKSynchronizationNode::Data synchronization;
+    VKSynchronizeReadbackNode::Data synchronize_readback;
+    VKUpdateBufferNode::Data update_buffer;
+    VKUpdateMipmapsNode::Data update_mipmaps;
+    i64 storage_index = -1;
+  };
+
+  struct {
+    /** Range where the input/output buffers are stored inside #VKRenderGraph.buffer_links_. */
+    IndexRange buffers;
+    /** Range where the input/output images are stored inside #VKRenderGraph.image_links_. */
+    IndexRange images;
+  } links;
+
+  /**
+   * Set the data of the node.
+   *
+   * Pre-conditions:
+   * - type of the node should be `VKNodeType::UNUSED`. Memory allocated for nodes are reused
+   *   between consecutive use. Checking for unused node types will ensure that previous usage has
+   *   been reset. Resetting is done as part of `free_data`
+   */
+  template<typename NodeInfo>
+  void set_node_data(VKRenderGraphStorage &storage,
+                     const NodeInfo::CreateInfo &create_info)
+  {
+    assert(this.type == VKNodeType::UNUSED);
+    /* Instance of NodeInfo is needed to call virtual methods. CPP doesn't support overloading of
+     * static methods. */
+    NodeInfo node_info;
+    this.type = NodeInfo::node_type;
+    node_info.set_node_data(this, storage, create_info);
+  }
+
+  /**
+   * Build the input/output links for this.
+   *
+   * Newly created links are added to the `links` parameter.
+   */
+  template<typename NodeInfo>
+  void build_links(VKResourceStateTracker &resources,
+                   VKRenderGraphLinks &links,
+                   const NodeInfo::CreateInfo &create_info)
+  {
+    /* Instance of NodeInfo is needed to call virtual methods. CPP doesn't support overloading of
+     * static methods. */
+    NodeInfo node_info;
+    i64 buffer_index_start = links.buffers.size();
+    i64 image_index_start = links.images.size();
+    node_info.build_links(resources, links, create_info);
+    this.links.buffers = IndexRange::from_begin_end(buffer_index_start, links.buffers.size());
+    this.links.images = IndexRange::from_begin_end(image_index_start, links.images.size());
+  }
+
+  /**
+   * Allocate node data in storage for the new draw node model.
+   *
+   * Sets the node type and returns a reference to the in-place data inside the render graph.
+   * Caller can then update the data directly, what will remove a copy later on.
+   * After the data is set, the caller needs to call finalize_node.
+   *
+   * Currently only implemented for Draw nodes as other nodes don't benefit from this pattern.
+   */
+  template<typename NodeInfo>
+  NodeInfo::Data &alloc_node_data(VKRenderGraphStorage &storage)
+  {
+    assert(this.type == VKNodeType::UNUSED);
+    this.type = NodeInfo::node_type;
+    return NodeInfo::alloc_node_data(storage, this.storage_index);
+  }
+
+  /**
+   * Finalize a node by building its resource links.
+   *
+   * To be called after the caller has written data into the storage slot
+   * obtained via alloc_node_data.
+   */
+  template<typename NodeInfo>
+  void finalize_node(VKRenderGraphStorage &storage,
+                     VKResourceStateTracker &resources,
+                     VKRenderGraphLinks &links,
+                     const NodeInfo::CreateInfo &create_info)
+  {
+    NodeInfo node_info;
+    i64 buffer_index_start = links.buffers.size();
+    i64 image_index_start = links.images.size();
+    node_info.build_links(
+        resources, links, create_info, NodeInfo::storage_data(storage, this.storage_index));
+    this.links.buffers = IndexRange::from_begin_end(buffer_index_start, links.buffers.size());
+    this.links.images = IndexRange::from_begin_end(image_index_start, links.images.size());
+  }
+
+  /**
+   * Get the pipeline stage of the node.
+   *
+   * Pipeline stage is used to update `src/dst_stage_masks` of the VKCommandBuilder.
+   */
+  VkPipelineStageFlags pipeline_stage_get() const
+  {
+    switch (this.type) {
+      case VKNodeType::UNUSED:
+        return VK_PIPELINE_STAGE_NONE;
+      case VKNodeType::BEGIN_QUERY:
+        return VKBeginQueryNode::pipeline_stage;
+      case VKNodeType::BEGIN_RENDERING:
+        return VKBeginRenderingNode::pipeline_stage;
+      case VKNodeType::BUILD_ACCELERATION_STRUCTURE:
+        return VKBuildAccelerationStructureNode::pipeline_stage;
+      case VKNodeType::CLEAR_ATTACHMENTS:
+        return VKClearAttachmentsNode::pipeline_stage;
+      case VKNodeType::CLEAR_COLOR_IMAGE:
+        return VKClearColorImageNode::pipeline_stage;
+      case VKNodeType::CLEAR_DEPTH_STENCIL_IMAGE:
+        return VKClearDepthStencilImageNode::pipeline_stage;
+      case VKNodeType::END_QUERY:
+        return VKEndQueryNode::pipeline_stage;
+      case VKNodeType::END_RENDERING:
+        return VKEndRenderingNode::pipeline_stage;
+      case VKNodeType::FILL_BUFFER:
+        return VKFillBufferNode::pipeline_stage;
+      case VKNodeType::COPY_BUFFER:
+        return VKCopyBufferNode::pipeline_stage;
+      case VKNodeType::COPY_IMAGE:
+        return VKCopyImageNode::pipeline_stage;
+      case VKNodeType::COPY_IMAGE_TO_BUFFER:
+        return VKCopyImageToBufferNode::pipeline_stage;
+      case VKNodeType::COPY_BUFFER_TO_IMAGE:
+        return VKCopyBufferToImageNode::pipeline_stage;
+      case VKNodeType::BLIT_IMAGE:
+        return VKBlitImageNode::pipeline_stage;
+      case VKNodeType::DISPATCH:
+        return VKDispatchNode::pipeline_stage;
+      case VKNodeType::DISPATCH_INDIRECT:
+        return VKDispatchIndirectNode::pipeline_stage;
+      case VKNodeType::DRAW:
+        return VKDrawNode::pipeline_stage;
+      case VKNodeType::DRAW_INDEXED:
+        return VKDrawIndexedNode::pipeline_stage;
+      case VKNodeType::DRAW_INDEXED_INDIRECT:
+        return VKDrawIndexedIndirectNode::pipeline_stage;
+      case VKNodeType::DRAW_INDIRECT:
+        return VKDrawIndirectNode::pipeline_stage;
+      case VKNodeType::RESET_QUERY_POOL:
+        return VKResetQueryPoolNode::pipeline_stage;
+      case VKNodeType::SYNCHRONIZATION:
+        return VKSynchronizationNode::pipeline_stage;
+      case VKNodeType::SYNCHRONIZE_READBACK:
+        return VKSynchronizeReadbackNode::pipeline_stage;
+      case VKNodeType::UPDATE_BUFFER:
+        return VKUpdateBufferNode::pipeline_stage;
+      case VKNodeType::UPDATE_MIPMAPS:
+        return VKUpdateMipmapsNode::pipeline_stage;
+    }
+    { _BLI_assert_unreachable_print("vk_render_graph_node.hh", 304, "pipeline_stage_get"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+    return VK_PIPELINE_STAGE_NONE;
+  }
+
+  /**
+   * Build commands for this node and record them in the given command_buffer.
+   *
+   * NOTE: Pipeline barriers should already be added. See
+   * `VKCommandBuilder::build_node` and `VKCommandBuilder::build_pipeline_barriers`.
+   */
+  void build_commands(VKCommandBufferInterface &command_buffer,
+                      VKRenderGraphStorage &storage,
+                      VKBoundPipelines &r_bound_pipelines)
+  {
+    switch (this.type) {
+      case VKNodeType::UNUSED: {
+      }
+
+        case VKNodeType::BEGIN_QUERY: { VKBeginQueryNode node_info; node_info.build_commands( command_buffer, this.begin_query, storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::BEGIN_RENDERING: { VKBeginRenderingNode node_info; node_info.build_commands(command_buffer, storage.begin_rendering[this.storage_index], storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::BUILD_ACCELERATION_STRUCTURE: { VKBuildAccelerationStructureNode node_info; node_info.build_commands(command_buffer, storage.build_acceleration_structure[this.storage_index], storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::CLEAR_ATTACHMENTS: { VKClearAttachmentsNode node_info; node_info.build_commands(command_buffer, storage.clear_attachments[this.storage_index], storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::CLEAR_COLOR_IMAGE: { VKClearColorImageNode node_info; node_info.build_commands( command_buffer, this.clear_color_image, storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::CLEAR_DEPTH_STENCIL_IMAGE: { VKClearDepthStencilImageNode node_info; node_info.build_commands( command_buffer, this.clear_depth_stencil_image, storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::END_QUERY: { VKEndQueryNode node_info; node_info.build_commands( command_buffer, this.end_query, storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::END_RENDERING: { VKEndRenderingNode node_info; node_info.build_commands( command_buffer, this.end_rendering, storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::FILL_BUFFER: { VKFillBufferNode node_info; node_info.build_commands( command_buffer, this.fill_buffer, storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::UPDATE_BUFFER: { VKUpdateBufferNode node_info; node_info.build_commands( command_buffer, this.update_buffer, storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::COPY_BUFFER: { VKCopyBufferNode node_info; node_info.build_commands(command_buffer, storage.copy_buffer[this.storage_index], storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::COPY_BUFFER_TO_IMAGE: { VKCopyBufferToImageNode node_info; node_info.build_commands(command_buffer, storage.copy_buffer_to_image[this.storage_index], storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::COPY_IMAGE: { VKCopyImageNode node_info; node_info.build_commands(command_buffer, storage.copy_image[this.storage_index], storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::COPY_IMAGE_TO_BUFFER: { VKCopyImageToBufferNode node_info; node_info.build_commands(command_buffer, storage.copy_image_to_buffer[this.storage_index], storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::BLIT_IMAGE: { VKBlitImageNode node_info; node_info.build_commands(command_buffer, storage.blit_image[this.storage_index], storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::RESET_QUERY_POOL: { VKResetQueryPoolNode node_info; node_info.build_commands( command_buffer, this.reset_query_pool, storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::SYNCHRONIZATION: { VKSynchronizationNode node_info; node_info.build_commands( command_buffer, this.synchronization, storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::SYNCHRONIZE_READBACK: { VKSynchronizeReadbackNode node_info; node_info.build_commands( command_buffer, this.synchronize_readback, storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::UPDATE_MIPMAPS: { VKUpdateMipmapsNode node_info; node_info.build_commands( command_buffer, this.update_mipmaps, storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::DISPATCH: { VKDispatchNode node_info; node_info.build_commands( command_buffer, this.dispatch, storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::DISPATCH_INDIRECT: { VKDispatchIndirectNode node_info; node_info.build_commands( command_buffer, this.dispatch_indirect, storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::DRAW: { VKDrawNode node_info; node_info.build_commands(command_buffer, storage.draw[this.storage_index], storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::DRAW_INDEXED: { VKDrawIndexedNode node_info; node_info.build_commands(command_buffer, storage.draw_indexed[this.storage_index], storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::DRAW_INDEXED_INDIRECT: { VKDrawIndexedIndirectNode node_info; node_info.build_commands(command_buffer, storage.draw_indexed_indirect[this.storage_index], storage.push_constants, r_bound_pipelines); }
+        case VKNodeType::DRAW_INDIRECT: { VKDrawIndirectNode node_info; node_info.build_commands(command_buffer, storage.draw_indirect[this.storage_index], storage.push_constants, r_bound_pipelines); }
+    }
+  }
+
+  /**
+   * Free data kept by the node
+   */
+  void free_data()
+  {
+    switch (this.type) {
+      case VKNodeType::UPDATE_BUFFER: { VKUpdateBufferNode node_info; node_info.free_data(this.update_buffer); }
+
+      case VKNodeType::UNUSED, VKNodeType::BEGIN_QUERY, VKNodeType::BEGIN_RENDERING, VKNodeType::BUILD_ACCELERATION_STRUCTURE,
+           VKNodeType::CLEAR_ATTACHMENTS, VKNodeType::CLEAR_COLOR_IMAGE, VKNodeType::CLEAR_DEPTH_STENCIL_IMAGE,
+           VKNodeType::END_QUERY, VKNodeType::END_RENDERING, VKNodeType::FILL_BUFFER, VKNodeType::COPY_BUFFER,
+           VKNodeType::COPY_IMAGE, VKNodeType::COPY_IMAGE_TO_BUFFER, VKNodeType::COPY_BUFFER_TO_IMAGE, VKNodeType::BLIT_IMAGE,
+           VKNodeType::RESET_QUERY_POOL, VKNodeType::SYNCHRONIZATION, VKNodeType::SYNCHRONIZE_READBACK,
+           VKNodeType::UPDATE_MIPMAPS, VKNodeType::DISPATCH, VKNodeType::DISPATCH_INDIRECT, VKNodeType::DRAW,
+           VKNodeType::DRAW_INDEXED, VKNodeType::DRAW_INDEXED_INDIRECT, VKNodeType::DRAW_INDIRECT:
+    }
+  }
+
+  /**
+   * Reset nodes.
+   *
+   * Nodes are reset so they can be reused in consecutive calls. Data allocated by the node are
+   * freed. This function dispatches the free_data to the actual node implementation.
+   */
+  void reset()
+  {
+    this.free_data();
+    this.type = VKNodeType::UNUSED;
+    this.storage_index = -1;
+  }
+};
+
+static_assert(sizeof(VKRenderGraphNode) <= 104, "VKRenderGraphNode should be kept small. Consider moving data to the "
+                  "VKRenderGraphStorage class.");;
+}  // namespace blender::gpu::render_graph

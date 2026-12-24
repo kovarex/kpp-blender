@@ -1,0 +1,1149 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bli
+ *
+ * A virtual array is a data structure that behaves similarly to an array, but its elements are
+ * accessed through virtual methods. This improves the decoupling of a function from its callers,
+ * because it does not have to know exactly how the data is laid out in memory, or if it is stored
+ * in memory at all. It could just as well be computed on the fly.
+ *
+ * Taking a virtual array as parameter instead of a more specific non-virtual type has some
+ * tradeoffs. Access to individual elements of the individual elements is slower due to function
+ * call overhead. On the other hand, potential callers don't have to convert the data into the
+ * specific format required for the function. This can be a costly conversion if only few of the
+ * elements are accessed in the end.
+ *
+ * Functions taking a virtual array as input can still optimize for different data layouts. For
+ * example, they can check if the array references contiguous memory internally or if it is the
+ * same value for all indices. Whether it is worth optimizing for different data layouts in a
+ * function has to be decided on a case by case basis. One should always do some benchmarking to
+ * see if the increased compile time and binary size is worth it.
+ */
+
+namespace blender {
+/** Forward declarations for generic virtual arrays. */
+
+/**
+ * Used to quickly check if a varray is a span or a single value. This struct also allows
+ * retrieving multiple pieces of data with a single virtual method call.
+ */
+struct CommonVArrayInfo {
+  enum class Type : u8 {
+    /* Is not one of the common special types below. */
+    Any,
+    Span,
+    Single,
+  };
+
+  Type type = Type::Any;
+
+  /** True when the #data becomes a dangling pointer when the virtual array is destructed. */
+  bool may_have_ownership = true;
+
+  /**
+   * Points either to nothing, a single value, or an array of values, depending on #type.
+   * If this is a span of a mutable virtual array, it is safe to cast away const.
+   */
+  const void *data;
+
+  CommonVArrayInfo() = default;
+
+  CommonVArrayInfo(const Type _type, const bool _may_have_ownership, const void *_data)
+      : type(_type), may_have_ownership(_may_have_ownership), data(_data)
+  {
+  }
+};
+
+/**
+ * Implements the specifics of how the elements of a virtual array are accessed. It contains a
+ * bunch of virtual methods that are wrapped by #VArray.
+ */
+template<typename T> class VArrayImpl {
+ protected:
+  /**
+   * Number of elements in the virtual array. All virtual arrays have a size, but in some cases it
+   * may make sense to set it to the max value.
+   */
+  i64 size_;
+
+ public:
+  VArrayImpl() = delete;
+  implicit VArrayImpl(const i64 size) : size_(size) { assert(this.size_ >= 0); }
+
+  virtual ~VArrayImpl() = default;
+
+  i64 size() const { return this.size_; }
+
+  /**
+   * Get the element at #index. This does not return a reference, because the value may be computed
+   * on the fly.
+   */
+  virtual T get(i64 index) const = 0;
+
+  virtual CommonVArrayInfo common_info() const
+  {
+    return {};
+  }
+
+  /**
+   * Copy values from the virtual array into the provided span. The index of the value in the
+   * virtual array is the same as the index in the span.
+   */
+  virtual void materialize(const IndexMask &mask, T *dst, const bool dst_is_uninitialized) const
+  {
+    if constexpr (std::isTriviallyCopyable<T>) {
+      mask.foreach_index([&](const i64 i) { dst[i] = this.get(i); });
+    }
+    else {
+      if (dst_is_uninitialized) {
+        mask.foreach_index([&](const i64 i) { new (dst + i) T(this.get(i)); });
+      }
+      else {
+        mask.foreach_index([&](const i64 i) { dst[i] = this.get(i); });
+      }
+    }
+  }
+
+  /**
+   * Copy values from the virtual array into the provided span. Contrary to #materialize, the index
+   * in virtual array is not the same as the index in the output span. Instead, the span is filled
+   * without gaps.
+   */
+  virtual void materialize_compressed(const IndexMask &mask,
+                                      T *dst,
+                                      const bool dst_is_uninitialized) const
+  {
+    if constexpr (std::isTriviallyCopyable<T>) {
+      mask.foreach_index([&](const i64 i, const i64 pos) { dst[pos] = this.get(i); });
+    }
+    else {
+      if (dst_is_uninitialized) {
+        mask.foreach_index(
+            [&](const i64 i, const i64 pos) { new (dst + pos) T(this.get(i)); });
+      }
+      else {
+        mask.foreach_index([&](const i64 i, const i64 pos) { dst[pos] = this.get(i); });
+      }
+    }
+  }
+
+  /**
+   * If this virtual wraps another #GVArray, this method should assign the wrapped array to the
+   * provided reference. This allows losslessly converting between generic and typed virtual
+   * arrays in all cases.
+   * Return true when the virtual array was assigned and false when nothing was done.
+   */
+  virtual bool try_assign_GVArray(GVArray & /*varray*/) const
+  {
+    return false;
+  }
+};
+
+/** Similar to #VArrayImpl, but adds methods that allow modifying the referenced elements. */
+template<typename T> class VMutableArrayImpl : public VArrayImpl<T> {
+ public:
+  using VArrayImpl<T>::VArrayImpl;
+
+  /**
+   * Assign the provided #value to the #index.
+   */
+  virtual void set(i64 index, T value) = 0;
+
+  /**
+   * Copy all elements from the provided span into the virtual array.
+   */
+  virtual void set_all(Span<T> src)
+  {
+    const CommonVArrayInfo info = this.common_info();
+    if (info.type == CommonVArrayInfo::Type::Span) {
+      initialized_copy_n(
+          src.data(), this.size_, const_cast<T *>(static_cast<const T *>(info.data)));
+    }
+    else {
+      const i64 size = this.size_;
+      for (i64 i = 0; i < size; i++) {
+        this.set(i, src[i]);
+      }
+    }
+  }
+
+  /**
+   * Similar to #VArrayImpl::try_assign_GVArray but for mutable virtual arrays.
+   */
+  virtual bool try_assign_GVMutableArray(GVMutableArray & /*varray*/) const
+  {
+    return false;
+  }
+};
+
+/**
+ * A virtual array implementation that references that wraps a span. This implementation is used by
+ * mutable and immutable spans to avoid code duplication.
+ */
+template<typename T> class VArrayImpl_For_Span : public VMutableArrayImpl<T> {
+ protected:
+  T *data_ = nullptr;
+
+ public:
+  VArrayImpl_For_Span() = delete;
+
+  implicit VArrayImpl_For_Span(const MutableSpan<T> data)
+      : VMutableArrayImpl<T>(data.size()), data_(data.data())
+  {
+  }
+
+ protected:
+  implicit VArrayImpl_For_Span(const i64 size) : VMutableArrayImpl<T>(size) {}
+  T get(const i64 index) const final { return this.data_[index]; }
+  void set(const i64 index, T value) final { this.data_[index] = value; }
+  CommonVArrayInfo common_info() const override { return CommonVArrayInfo(CommonVArrayInfo::Type::Span, true, this.data_); }
+
+  void materialize(const IndexMask &mask, T *dst, const bool dst_is_uninitialized) const override
+  {
+    if constexpr (std::isTriviallyCopyable<T>) {
+      using U = bytes_type::BytesType<T>;
+      index_mask::detail::copy_assign(
+          reinterpret_cast<const U *>(this.data_), mask, reinterpret_cast<U *>(dst));
+    }
+    else {
+      if (dst_is_uninitialized) {
+        mask.foreach_index([&](const i64 i) { new (dst + i) T(this.data_[i]); });
+      }
+      else {
+        mask.foreach_index([&](const i64 i) { dst[i] = this.data_[i]; });
+      }
+    }
+  }
+
+  void materialize_compressed(const IndexMask &mask,
+                              T *dst,
+                              const bool dst_is_uninitialized) const override
+  {
+    if constexpr (std::isTriviallyCopyable<T>) {
+      using U = bytes_type::BytesType<T>;
+      index_mask::detail::gather_assign(
+          reinterpret_cast<const U *>(this.data_), mask, reinterpret_cast<U *>(dst));
+    }
+    else {
+      if (dst_is_uninitialized) {
+        mask.foreach_index(
+            [&](const i64 i, const i64 pos) { new (dst + pos) T(this.data_[i]); });
+      }
+      else {
+        mask.foreach_index([&](const i64 i, const i64 pos) { dst[pos] = this.data_[i]; });
+      }
+    }
+  }
+};
+
+/**
+ * A version of #VArrayImpl_For_Span that can not be subclassed. This allows safely overwriting the
+ * #may_have_ownership method.
+ */
+template<typename T> class VArrayImpl_For_Span_final final : public VArrayImpl_For_Span<T> {
+ public:
+  using VArrayImpl_For_Span<T>::VArrayImpl_For_Span;
+
+  implicit VArrayImpl_For_Span_final(const Span<T> data)
+
+      /* Cast const away, because the implementation for const and non const spans is shared. */
+      : VArrayImpl_For_Span<T>(MutableSpan<T>{const_cast<T *>(data.data()), data.size()})
+  {
+  }
+
+ private:
+  CommonVArrayInfo common_info() const final { return CommonVArrayInfo(CommonVArrayInfo::Type::Span, false, this.data_); }
+};
+
+template<typename T>
+inline constexpr bool is_trivial_extended_v<VArrayImpl_For_Span_final<T>> = true;
+
+/**
+ * A variant of `VArrayImpl_For_Span` that owns the underlying data.
+ * The `Container` type has to implement a `size()` and `data()` method.
+ * The `data()` method has to return a pointer to the first element in the continuous array of
+ * elements.
+ */
+template<typename Container, typename T = Container::value_type>
+class VArrayImpl_For_ArrayContainer : public VArrayImpl_For_Span<T> {
+ private:
+  Container container_;
+
+ public:
+  VArrayImpl_For_ArrayContainer() = delete;
+
+  implicit VArrayImpl_For_ArrayContainer(Container container)
+      : VArrayImpl_For_Span<T>(i64(container.size())), container_(std::move(container))
+  {
+    this.data_ = const_cast<T *>(this.container_.data());
+  }
+};
+
+/**
+ * A virtual array implementation that returns the same value for every index. This class is final
+ * so that it can be devirtualized by the compiler in some cases (e.g. when #devirtualize_varray is
+ * used).
+ */
+template<typename T> class VArrayImpl_For_Single final : public VArrayImpl<T> {
+ private:
+  T value_;
+
+ public:
+  VArrayImpl_For_Single() = delete;
+
+  VArrayImpl_For_Single(T value, const i64 size)
+      : VArrayImpl<T>(size), value_(std::move(value))
+  {
+  }
+
+ protected:
+  T get(const i64 /*index*/) const override
+  {
+    return this.value_;
+  }
+
+  CommonVArrayInfo common_info() const override { return CommonVArrayInfo(CommonVArrayInfo::Type::Single, true, &this.value_); }
+
+  void materialize(const IndexMask &mask, T *dst, const bool dst_is_uninitialized) const override
+  {
+    if constexpr (std::isTriviallyCopyable<T>) {
+      using U = bytes_type::BytesType<T>;
+      index_mask::detail::fill(
+          reinterpret_cast<U *>(dst), *reinterpret_cast<const U *>(&this.value_), mask);
+    }
+    else {
+      if (dst_is_uninitialized) {
+        mask.foreach_index([&](const i64 i) { new (dst + i) T(this.value_); });
+      }
+      else {
+        mask.foreach_index([&](const i64 i) { dst[i] = this.value_; });
+      }
+    }
+  }
+
+  void materialize_compressed(const IndexMask &mask,
+                              T *dst,
+                              const bool dst_is_uninitialized) const override
+  {
+    if constexpr (std::isTriviallyCopyable<T>) {
+      initialized_fill_n(dst, mask.size(), this.value_);
+    }
+    else {
+      if (dst_is_uninitialized) {
+        uninitialized_fill_n(dst, mask.size(), this.value_);
+      }
+      else {
+        initialized_fill_n(dst, mask.size(), this.value_);
+      }
+    }
+  }
+};
+
+template<typename T>
+inline constexpr bool is_trivial_extended_v<VArrayImpl_For_Single<T>> = is_trivial_extended_v<T>;
+
+/**
+ * This class makes it easy to create a virtual array for an existing function or lambda. The
+ * `GetFunc` should take a single `index` argument and return the value at that index.
+ */
+template<typename T, typename GetFunc> class VArrayImpl_For_Func final : public VArrayImpl<T> {
+ private:
+  GetFunc get_func_;
+
+ public:
+  VArrayImpl_For_Func() = delete;
+
+  VArrayImpl_For_Func(const i64 size, GetFunc get_func)
+      : VArrayImpl<T>(size), get_func_(std::move(get_func))
+  {
+  }
+
+ private:
+  T get(const i64 index) const override { return this.get_func_(index); }
+
+  void materialize(const IndexMask &mask, T *dst, const bool dst_is_uninitialized) const override
+  {
+    if constexpr (std::isTriviallyCopyable<T>) {
+      mask.foreach_index([&](const i64 i) { dst[i] = this.get_func_(i); });
+    }
+    else {
+      if (dst_is_uninitialized) {
+        mask.foreach_index([&](const i64 i) { new (dst + i) T(this.get_func_(i)); });
+      }
+      else {
+        mask.foreach_index([&](const i64 i) { dst[i] = this.get_func_(i); });
+      }
+    }
+  }
+
+  void materialize_compressed(const IndexMask &mask,
+                              T *dst,
+                              const bool dst_is_uninitialized) const override
+  {
+    if constexpr (std::isTriviallyCopyable<T>) {
+      mask.foreach_index([&](const i64 i, const i64 pos) { dst[pos] = this.get_func_(i); });
+    }
+    else {
+      if (dst_is_uninitialized) {
+        mask.foreach_index(
+            [&](const i64 i, const i64 pos) { new (dst + pos) T(this.get_func_(i)); });
+      }
+      else {
+        mask.foreach_index([&](const i64 i, const i64 pos) { dst[pos] = this.get_func_(i); });
+      }
+    }
+  }
+};
+
+/**
+ * \note This is `final` so that #may_have_ownership can be implemented reliably.
+ */
+template<typename StructT,
+         typename ElemT,
+         ElemT (*GetFunc)(const StructT &),
+         void (*SetFunc)(StructT &, ElemT) = nullptr>
+class VArrayImpl_For_DerivedSpan final : public VMutableArrayImpl<ElemT> {
+ private:
+  StructT *data_;
+
+ public:
+  VArrayImpl_For_DerivedSpan() = delete;
+
+  implicit VArrayImpl_For_DerivedSpan(const MutableSpan<StructT> data)
+      : VMutableArrayImpl<ElemT>(data.size()), data_(data.data())
+  {
+  }
+
+  template<typename OtherStructT,
+           typename OtherElemT,
+           OtherElemT (*OtherGetFunc)(const OtherStructT &),
+           void (*OtherSetFunc)(OtherStructT &, OtherElemT)>
+  friend class VArrayImpl_For_DerivedSpan;
+
+ private:
+  ElemT get(const i64 index) const override { return GetFunc(this.data_[index]); }
+  void set(const i64 index, ElemT value) override { SetFunc(this.data_[index], std::move(value)); }
+
+  void materialize(const IndexMask &mask,
+                   ElemT *dst,
+                   const bool dst_is_uninitialized) const override
+  {
+    if constexpr (std::isTriviallyCopyable<ElemT>) {
+      mask.foreach_index([&](const i64 i) { dst[i] = GetFunc(this.data_[i]); });
+    }
+    else {
+      if (dst_is_uninitialized) {
+        mask.foreach_index([&](const i64 i) { new (dst + i) ElemT(GetFunc(this.data_[i])); });
+      }
+      else {
+        mask.foreach_index([&](const i64 i) { dst[i] = GetFunc(this.data_[i]); });
+      }
+    }
+  }
+
+  void materialize_compressed(const IndexMask &mask,
+                              ElemT *dst,
+                              const bool dst_is_uninitialized) const override
+  {
+    if constexpr (std::isTriviallyCopyable<ElemT>) {
+      mask.foreach_index(
+          [&](const i64 i, const i64 pos) { dst[pos] = GetFunc(this.data_[i]); });
+    }
+    else {
+      if (dst_is_uninitialized) {
+        mask.foreach_index(
+            [&](const i64 i, const i64 pos) { new (dst + pos) ElemT(GetFunc(this.data_[i])); });
+      }
+      else {
+        mask.foreach_index(
+            [&](const i64 i, const i64 pos) { dst[pos] = GetFunc(this.data_[i]); });
+      }
+    }
+  }
+};
+
+template<typename StructT,
+         typename ElemT,
+         ElemT (*GetFunc)(const StructT &),
+         void (*SetFunc)(StructT &, ElemT)>
+inline constexpr bool
+    is_trivial_extended_v<VArrayImpl_For_DerivedSpan<StructT, ElemT, GetFunc, SetFunc>> = true;
+
+/**
+ * Utility class to reduce code duplication for methods available on #VArray and #VMutableArray.
+ * Deriving #VMutableArray from #VArray would have some issues:
+ * - Static methods on #VArray would also be available on #VMutableArray.
+ * - It would allow assigning a #VArray to a #VMutableArray under some circumstances which is not
+ *   allowed and could result in hard to find bugs.
+ */
+template<typename T> class VArrayCommon {
+ public:
+  using value_type = T;
+
+ protected:
+  AnyDerived<const VArrayImpl<T>> impl_;
+
+  VArrayCommon() = default;
+
+  /**
+   * Wrap an existing #VArrayImpl and don't take ownership of it. This should rarely be used in
+   * practice.
+   */
+  implicit VArrayCommon(const VArrayImpl<T> *impl) : impl_(impl) {}
+
+  /**
+   * Wrap an existing #VArrayImpl that is contained in a #std::SharedPtr. This takes ownership.
+   */
+  implicit VArrayCommon(std::SharedPtr<const VArrayImpl<T>> impl) : impl_(std::move(impl)) {}
+
+  /**
+   * Replace the contained #VArrayImpl.
+   */
+  template<typename ImplT, typename... Args> void emplace(Args &&...args)
+  {
+    this.impl_.emplace<ImplT>(std::forward<Args>(args)...);
+  }
+
+ public:
+  /** Return false when there is no virtual array implementation currently. */
+  implicit operator bool() const { return this.impl_; }
+
+  /**
+   * Get the element at a specific index.
+   * \note This can't return a reference because the value may be computed on the fly. This also
+   * implies that one can not use this method for assignments.
+   */
+  T operator[](const i64 index) const
+  {
+    assert(bool(this));
+    assert(index >= 0);
+    assert(index < this.size());
+    return this.impl_->get(index);
+  }
+
+  /**
+   * Same as the #operator[] but is sometimes easier to use when one has a pointer to a virtual
+   * array.
+   */
+  T get(const i64 index) const { return (this)[index]; }
+
+  /**
+   * Return the size of the virtual array. It's allowed to call this method even when there is no
+   * virtual array. In this case 0 is returned.
+   */
+  i64 size() const
+  {
+    if (!this.impl_) {
+      return 0;
+    }
+    return this.impl_->size();
+  }
+
+  /**
+   * Get the first element.
+   */
+  T first() const { return (this)[0]; }
+  /**
+   * Get the nth last element.
+   */
+  T last(const i64 n = 0) const { return (this)[this.size() - 1 - n]; }
+
+  /** True when the size is zero or when there is no virtual array. */
+  bool is_empty() const { return this.size() == 0; }
+  IndexRange index_range() const { return IndexRange(this.size()); }
+
+  CommonVArrayInfo common_info() const
+  {
+    assert(bool(this));
+    return this.impl_->common_info();
+  }
+
+  /** Return true when the virtual array is stored as a span internally. */
+  bool is_span() const
+  {
+    assert(bool(this));
+    const CommonVArrayInfo info = this.impl_->common_info();
+    return info.type == CommonVArrayInfo::Type::Span;
+  }
+
+  /**
+   * Returns the internally used span of the virtual array. This invokes undefined behavior if the
+   * virtual array is not stored as a span internally.
+   */
+  Span<T> get_internal_span() const
+  {
+    assert(this.is_span());
+    const CommonVArrayInfo info = this.impl_->common_info();
+    return Span<T>(static_cast<const T *>(info.data), this.size());
+  }
+
+  /** Return true when the virtual array returns the same value for every index. */
+  bool is_single() const
+  {
+    assert(bool(this));
+    const CommonVArrayInfo info = this.impl_->common_info();
+    return info.type == CommonVArrayInfo::Type::Single;
+  }
+
+  /**
+   * Return the value that is returned for every index. This invokes undefined behavior if the
+   * virtual array would not return the same value for every index.
+   */
+  T get_internal_single() const
+  {
+    assert(this.is_single());
+    const CommonVArrayInfo info = this.impl_->common_info();
+    return *static_cast<const T *>(info.data);
+  }
+
+  /**
+   * Return the value that is returned for every index, if the array is stored as a single value.
+   */
+  std::Optional<T> get_if_single() const
+  {
+    const CommonVArrayInfo info = this.impl_->common_info();
+    if (info.type != CommonVArrayInfo::Type::Single) {
+      return std::nullopt;
+    }
+    return *static_cast<const T *>(info.data);
+  }
+
+  /** Copy the entire virtual array into a span. */
+  void materialize(MutableSpan<T> r_span) const { this.materialize(IndexMask(this.size()), r_span); }
+
+  /** Copy some indices of the virtual array into a span. */
+  void materialize(const IndexMask &mask, MutableSpan<T> r_span) const
+  {
+    assert(mask.min_array_size() <= this.size());
+    this.impl_->materialize(mask, r_span.data(), false);
+  }
+
+  void materialize_to_uninitialized(MutableSpan<T> r_span) const
+  {
+    this.materialize_to_uninitialized(IndexMask(this.size()), r_span);
+  }
+
+  void materialize_to_uninitialized(const IndexMask &mask, MutableSpan<T> r_span) const
+  {
+    assert(mask.min_array_size() <= this.size());
+    this.impl_->materialize(mask, r_span.data(), true);
+  }
+
+  /** Copy some elements of the virtual array into a span. */
+  void materialize_compressed(const IndexMask &mask, MutableSpan<T> r_span) const
+  {
+    this.impl_->materialize_compressed(mask, r_span.data(), false);
+  }
+
+  void materialize_compressed_to_uninitialized(const IndexMask &mask, MutableSpan<T> r_span) const
+  {
+    this.impl_->materialize_compressed(mask, r_span.data(), true);
+  }
+
+  /** See #GVArrayImpl::try_assign_GVArray. */
+  bool try_assign_GVArray(GVArray &varray) const { return this.impl_->try_assign_GVArray(varray); }
+  const VArrayImpl<T> *get_implementation() const { return this.impl_.get(); }
+};
+
+/**
+ * Various tags to disambiguate constructors of virtual arrays.
+ * Generally it is easier to use `VArray::from_*` functions to construct virtual arrays, but
+ * sometimes being able to use the constructor can result in better performance. For example, when
+ * constructing the virtual array directly in a vector. Without the constructor one would have to
+ * construct the virtual array first and then move it into the vector.
+ */
+namespace varray_tag {
+struct span {};
+struct single_ref {};
+struct single {};
+}  // namespace varray_tag
+
+/**
+ * A #VArray wraps a virtual array implementation and provides easy access to its elements. It can
+ * be copied and moved. While it is relatively small, it should still be passed by reference if
+ * possible (other than e.g. #Span).
+ */
+template<typename T> class VArray : public VArrayCommon<T> {
+  friend VMutableArray<T>;
+
+ public:
+  VArray() = default;
+
+  implicit VArray(const VArrayImpl<T> *impl) : VArrayCommon<T>(impl) {}
+  implicit VArray(std::SharedPtr<const VArrayImpl<T>> impl) : VArrayCommon<T>(std::move(impl)) {}
+
+  VArray(varray_tag::span /*tag*/, Span<T> span)
+  {
+    this.emplace<VArrayImpl_For_Span_final<T>>(span);
+  }
+
+  VArray(varray_tag::single /*tag*/, T value, const i64 size)
+  {
+    this.emplace<VArrayImpl_For_Single<T>>(std::move(value), size);
+  }
+
+  /**
+   * Construct a new virtual array for a custom #VArrayImpl.
+   */
+  template<typename ImplT, typename... Args> static VArray from(Args &&...args)
+  {
+    static_assert(std::isBaseOf<VArrayImpl<T>, ImplT>);
+    VArray varray;
+    varray.emplace<ImplT>(std::forward<Args>(args)...);
+    return varray;
+  }
+
+  /**
+   * Construct a new virtual array that has the same value at every index.
+   */
+  static VArray from_single(T value, const i64 size)
+  {
+    return VArray(varray_tag::single{}, std::move(value), size);
+  }
+
+  /**
+   * Construct a new virtual array for an existing span. This does not take ownership of the
+   * underlying memory.
+   */
+  static VArray from_span(Span<T> values)
+  {
+    return VArray(varray_tag::span{}, values);
+  }
+
+  /**
+   * Construct a new virtual that will invoke the provided function whenever an element is
+   * accessed.
+   */
+  template<typename GetFunc> static VArray from_func(const i64 size, GetFunc get_func)
+  {
+    return VArray::from<VArrayImpl_For_Func<T, decltype(get_func)>>(size, std::move(get_func));
+  }
+
+  /**
+   * Same as #from_func, but uses a std::Function instead of a template. This is slower, but
+   * requires less code generation. Therefore this should be used in non-performance critical code.
+   */
+  static VArray from_std_func(const i64 size, std::Function<T(i64 index)> get_func) { return VArray::from_func(size, get_func); }
+
+  /**
+   * Construct a new virtual array for an existing span with a mapping function. This does not take
+   * ownership of the span.
+   */
+  template<typename StructT, T (*GetFunc)(const StructT &)>
+  static VArray from_derived_span(Span<StructT> values)
+  {
+    /* Cast const away, because the virtual array implementation for const and non const derived
+     * spans is shared. */
+    MutableSpan<StructT> span{const_cast<StructT *>(values.data()), values.size()};
+    return VArray::from<VArrayImpl_For_DerivedSpan<StructT, T, GetFunc>>(span);
+  }
+
+  /**
+   * Construct a new virtual array for an existing container. Every container that lays out the
+   * elements in a plain array works. This takes ownership of the passed in container. If that is
+   * not desired, use #from_span instead.
+   */
+  template<typename ContainerT> static VArray from_container(ContainerT container)
+  {
+    return VArray::from<VArrayImpl_For_ArrayContainer<ContainerT>>(std::move(container));
+  }
+};
+
+/**
+ * Similar to #VArray but references a virtual array that can be modified.
+ */
+template<typename T> class VMutableArray : public VArrayCommon<T> {
+ public:
+  VMutableArray() = default;
+
+  implicit VMutableArray(const VMutableArrayImpl<T> *impl) : VArrayCommon<T>(impl) {}
+
+  implicit VMutableArray(std::SharedPtr<const VMutableArrayImpl<T>> impl)
+      : VArrayCommon<T>(std::move(impl))
+  {
+  }
+
+  /**
+   * Construct a new virtual array for a custom #VMutableArrayImpl.
+   */
+  template<typename ImplT, typename... Args> static VMutableArray from(Args &&...args)
+  {
+    static_assert(std::isBaseOf<VMutableArrayImpl<T>, ImplT>);
+    VMutableArray varray;
+    varray.emplace<ImplT>(std::forward<Args>(args)...);
+    return varray;
+  }
+
+  /**
+   * Construct a new virtual array for an existing span. This does not take ownership of the span.
+   */
+  static VMutableArray from_span(MutableSpan<T> values) { return VMutableArray::from<VArrayImpl_For_Span_final<T>>(values); }
+
+  /**
+   * Construct a new virtual array for an existing span with a mapping function. This does not take
+   * ownership of the span.
+   */
+  template<typename StructT, T (*GetFunc)(const StructT &), void (*SetFunc)(StructT &, T)>
+  static VMutableArray from_derived_span(MutableSpan<StructT> values)
+  {
+    return VMutableArray::from<VArrayImpl_For_DerivedSpan<StructT, T, GetFunc, SetFunc>>(values);
+  }
+
+  /**
+   * Construct a new virtual array for an existing container. Every container that lays out the
+   * elements in a plain array works. This takes ownership of the passed in container. If that is
+   * not desired, use #from_span instead.
+   */
+  template<typename ContainerT> static VMutableArray from_container(ContainerT container)
+  {
+    return VMutableArray::from<VArrayImpl_For_ArrayContainer<ContainerT>>(std::move(container));
+  }
+
+  /** Convert to a #VArray by copying. */
+  implicit operator VArray<T>() const &
+  {
+    VArray<T> varray;
+    *static_cast<VArrayCommon<T> *>(&varray) = this;
+    return varray;
+  }
+
+  /** Convert to a #VArray by moving. */
+  implicit operator VArray<T>() && noexcept
+  {
+    VArray<T> varray;
+    *static_cast<VArrayCommon<T> *>(&varray) = std::move(this);
+    return varray;
+  }
+
+  /**
+   * Get access to the internal span. This invokes undefined behavior if the #is_span returned
+   * false.
+   */
+  MutableSpan<T> get_internal_span() const
+  {
+    assert(this.is_span());
+    const CommonVArrayInfo info = this.get_impl()->common_info();
+    return MutableSpan<T>(const_cast<T *>(static_cast<const T *>(info.data)), this.size());
+  }
+
+  /**
+   * Set the value at the given index.
+   */
+  void set(const i64 index, T value)
+  {
+    assert(index >= 0);
+    assert(index < this.size());
+/* Quiet false-positive warning in GCC. */
+    this.get_impl()->set(index, std::move(value));
+  }
+
+  /**
+   * Copy the values from the source span to all elements in the virtual array.
+   */
+  void set_all(Span<T> src)
+  {
+    assert(src.size() == this.size());
+    this.get_impl()->set_all(src);
+  }
+
+  /** See #GVMutableArrayImpl::try_assign_GVMutableArray. */
+  bool try_assign_GVMutableArray(GVMutableArray &varray) const { return this.get_impl()->try_assign_GVMutableArray(varray); }
+
+ private:
+  /** Utility to get the pointer to the wrapped #VMutableArrayImpl. */
+  VMutableArrayImpl<T> *get_impl() const
+  {
+    /* This cast is valid by the invariant that a #VMutableArray->impl_ is always a
+     * #VMutableArrayImpl. */
+    return reinterpret_cast<VMutableArrayImpl<T> *>(
+        const_cast<VArrayImpl<T> *>((this.impl_.get())));
+  }
+};
+
+template<typename T> constexpr bool is_VArray_v = false;
+template<typename T> constexpr bool is_VArray_v<VArray<T>> = true;
+
+template<typename T> constexpr bool is_VMutableArray_v = false;
+template<typename T> constexpr bool is_VMutableArray_v<VMutableArray<T>> = true;
+
+/**
+ * In many cases a virtual array is a span internally. In those cases, access to individual could
+ * be much more efficient than calling a virtual method. When the underlying virtual array is not a
+ * span, this class allocates a new array and copies the values over.
+ *
+ * This should be used in those cases:
+ *  - All elements in the virtual array are accessed multiple times.
+ *  - In most cases, the underlying virtual array is a span, so no copy is necessary to benefit
+ *    from faster access.
+ *  - An API is called, that does not accept virtual arrays, but only spans.
+ */
+template<typename T> class VArraySpan final : public Span<T> {
+ private:
+  VArray<T> varray_;
+  Array<T> owned_data_;
+
+ public:
+  VArraySpan() = default;
+
+  implicit VArraySpan(const VArray<T> &varray) : VArraySpan(VArray<T>(varray)) {}
+
+  implicit VArraySpan(VArray<T> &&varray) : Span<T>(), varray_(std::move(varray))
+  {
+    if (!this.varray_) {
+      return;
+    }
+    this.size_ = this.varray_.size();
+    const CommonVArrayInfo info = this.varray_.common_info();
+    if (info.type == CommonVArrayInfo::Type::Span) {
+      this.data_ = static_cast<const T *>(info.data);
+    }
+    else {
+      this.owned_data_.~Array();
+      new (&this.owned_data_) Array<T>(this.varray_.size(), NoInitialization{});
+      this.varray_.materialize_to_uninitialized(this.owned_data_);
+      this.data_ = this.owned_data_.data();
+    }
+  }
+
+  VArraySpan(VArraySpan &&other)
+      : varray_(std::move(other.varray_)), owned_data_(std::move(other.owned_data_))
+  {
+    if (!this.varray_) {
+      return;
+    }
+    this.size_ = this.varray_.size();
+    const CommonVArrayInfo info = this.varray_.common_info();
+    if (info.type == CommonVArrayInfo::Type::Span) {
+      this.data_ = static_cast<const T *>(info.data);
+    }
+    else {
+      this.data_ = this.owned_data_.data();
+    }
+    other.data_ = nullptr;
+    other.size_ = 0;
+  }
+
+  VArraySpan &operator=(VArraySpan &&other)
+  {
+    if (&this == &other) {
+      return this;
+    }
+    std::destroyAt(&this);
+    new (&this) VArraySpan(std::move(other));
+    return this;
+  }
+};
+
+namespace internal {
+}
+
+/**
+ * Same as #VArraySpan, but for a mutable span.
+ * The important thing to note is that when changing this span, the results might not be
+ * immediately reflected in the underlying virtual array (only when the virtual array is a span
+ * internally). The #save method can be used to write all changes to the underlying virtual array,
+ * if necessary.
+ */
+template<typename T> class MutableVArraySpan final : public MutableSpan<T> {
+ private:
+  VMutableArray<T> varray_;
+  Array<T> owned_data_;
+  bool save_has_been_called_ = false;
+  bool show_not_saved_warning_ = true;
+
+ public:
+  MutableVArraySpan() = default;
+
+  /* Create a span for any virtual array. This is cheap when the virtual array is a span itself. If
+   * not, a new array has to be allocated as a wrapper for the underlying virtual array. */
+  implicit MutableVArraySpan(VMutableArray<T> varray, const bool copy_values_to_span = true)
+      : MutableSpan<T>(), varray_(std::move(varray))
+  {
+    if (!this.varray_) {
+      return;
+    }
+
+    this.size_ = this.varray_.size();
+    const CommonVArrayInfo info = this.varray_.common_info();
+    if (info.type == CommonVArrayInfo::Type::Span) {
+      this.data_ = const_cast<T *>(static_cast<const T *>(info.data));
+    }
+    else {
+      if (copy_values_to_span) {
+        this.owned_data_.~Array();
+        new (&this.owned_data_) Array<T>(this.varray_.size(), NoInitialization{});
+        this.varray_.materialize_to_uninitialized(this.owned_data_);
+      }
+      else {
+        this.owned_data_.reinitialize(this.varray_.size());
+      }
+      this.data_ = this.owned_data_.data();
+    }
+  }
+
+  MutableVArraySpan(MutableVArraySpan &&other)
+      : varray_(std::move(other.varray_)),
+        owned_data_(std::move(other.owned_data_)),
+        show_not_saved_warning_(other.show_not_saved_warning_)
+  {
+    if (!this.varray_) {
+      return;
+    }
+
+    this.size_ = this.varray_.size();
+    const CommonVArrayInfo info = this.varray_.common_info();
+    if (info.type == CommonVArrayInfo::Type::Span) {
+      this.data_ = static_cast<T *>(const_cast<void *>(info.data));
+    }
+    else {
+      this.data_ = this.owned_data_.data();
+    }
+    other.data_ = nullptr;
+    other.size_ = 0;
+  }
+
+  ~MutableVArraySpan()
+  {
+    if (this.varray_) {
+      if (this.show_not_saved_warning_) {
+        if (!this.save_has_been_called_) {
+          internal::print_mutable_varray_span_warning();
+        }
+      }
+    }
+  }
+
+  MutableVArraySpan &operator=(MutableVArraySpan &&other)
+  {
+    if (&this == &other) {
+      return this;
+    }
+    std::destroyAt(&this);
+    new (&this) MutableVArraySpan(std::move(other));
+    return this;
+  }
+
+  const VMutableArray<T> &varray() const { return this.varray_; }
+
+  /* Write back all values from a temporary allocated array to the underlying virtual array. */
+  void save()
+  {
+    this.save_has_been_called_ = true;
+    if (this.data_ != this.owned_data_.data()) {
+      return;
+    }
+    this.varray_.set_all(this.owned_data_);
+  }
+
+  void disable_not_applied_warning() { this.show_not_saved_warning_ = false; }
+};
+
+template<typename T> class SingleAsSpan {
+ private:
+  T value_;
+  i64 size_;
+
+ public:
+  SingleAsSpan() = delete;
+  SingleAsSpan(T value, i64 size) : value_(std::move(value)), size_(size) { assert(this.size_ >= 0); }
+
+  implicit SingleAsSpan(const VArray<T> &varray) : SingleAsSpan(varray.get_internal_single(), varray.size())
+  {
+  }
+
+  const T &operator[](const i64 index) const
+  {
+    assert(index >= 0);
+    assert(index < this.size_);
+    ((void)(index));
+    return this.value_;
+  }
+};
+
+template<typename T> class VArrayRef {
+ private:
+  const VArray<T> &ref_;
+
+ public:
+  implicit VArrayRef(const VArray<T> &ref) : ref_(ref) {}
+  T operator[](const i64 index) const { return this.ref_[index]; }
+};
+
+/** To be used with #call_with_devirtualized_parameters. */
+template<typename T, bool UseSingle, bool UseSpan> class VArrayDevirtualizer {
+public:
+ private:
+  CommonVArrayInfo info_;
+  i64 size_;
+
+ public:
+  VArrayDevirtualizer() = delete;
+
+  template<typename VArrayT>
+  implicit VArrayDevirtualizer(const VArrayT &varray) : info_(varray.common_info()), size_(varray.size())
+  {
+    assert_value_type<T>(varray);
+  }
+
+  VArrayDevirtualizer(CommonVArrayInfo info, const i64 size)
+      : info_(std::move(info)), size_(size)
+  {
+  }
+
+  template<typename Fn> bool devirtualize(const Fn &fn) const
+  {
+    if constexpr (UseSingle) {
+      if (this.info_.type == CommonVArrayInfo::Type::Single) {
+        return fn(SingleAsSpan<T>(*static_cast<const T *>(this.info_.data), this.size_));
+      }
+    }
+    if constexpr (UseSpan) {
+      if (this.info_.type == CommonVArrayInfo::Type::Span) {
+        return fn(Span<T>(static_cast<const T *>(this.info_.data), this.size_));
+      }
+    }
+    return false;
+  }
+};
+
+/**
+ * Generate multiple versions of the given function optimized for different virtual arrays.
+ * One has to be careful with nesting multiple devirtualizations, because that results in an
+ * exponential number of function instantiations (increasing compile time and binary size).
+ *
+ * Generally, this function should only be used when the virtual method call overhead to get an
+ * element from a virtual array is significant.
+ */
+template<typename T, typename Func>
+inline void devirtualize_varray(const VArray<T> &varray, const Func &func, bool enable = true)
+{
+  if (enable) {
+    if (call_with_devirtualized_parameters(
+            std::makeTuple(VArrayDevirtualizer<T, true, true>{varray}), func)) { return; }
+  }
+  func(VArrayRef<T>(varray));
+}
+
+/**
+ * Same as `devirtualize_varray`, but devirtualizes two virtual arrays at the same time.
+ * This is better than nesting two calls to `devirtualize_varray`, because it instantiates fewer
+ * cases.
+ */
+template<typename T1, typename T2, typename Func>
+inline void devirtualize_varray2(const VArray<T1> &varray1,
+                                 const VArray<T2> &varray2,
+                                 const Func &func,
+                                 bool enable = true)
+{
+  if (enable) {
+    if (call_with_devirtualized_parameters(
+            std::makeTuple(VArrayDevirtualizer<T1, true, true>{varray1},
+                           VArrayDevirtualizer<T2, true, true>{varray2}),
+            func)) { return; }
+  }
+  func(VArrayRef<T1>(varray1), VArrayRef<T2>(varray2));
+}
+}  // namespace blender

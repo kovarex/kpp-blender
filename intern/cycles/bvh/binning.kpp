@@ -1,0 +1,342 @@
+/* SPDX-FileCopyrightText: 2009-2011 Intel Corporation
+ * SPDX-FileCopyrightText: 2012-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from Intel Corporation. */
+
+namespace ccl {
+/* Single threaded object binner. Finds the split with the best SAH heuristic
+ * by testing for each dimension multiple partitionings for regular spaced
+ * partition locations. A partitioning for a partition location is computed,
+ * by putting primitives whose centroid is on the left and right of the split
+ * location to different sets. The SAH is evaluated by computing the number of
+ * blocks occupied by the primitives in the partitions. */
+
+class BVHObjectBinning : public BVHRange {
+ public:
+  inline __attribute__((always_inline)) BVHObjectBinning() : leafSAH(FLT_MAX) {}
+
+  BVHObjectBinning(const BVHRange &job,
+                   BVHReference *prims,
+                   const BVHUnaligned *unaligned_heuristic = nullptr,
+                   const Transform *aligned_space = nullptr)
+      : BVHRange(job),
+        splitSAH(FLT_MAX),
+        dim(0),
+        pos(0),
+        unaligned_heuristic_(unaligned_heuristic),
+        aligned_space_(aligned_space)
+  {
+    if (this.aligned_space_ == nullptr) {
+      this.bounds_ = this.bounds();
+      this.cent_bounds_ = this.cent_bounds();
+    }
+    else {
+      /* TODO(sergey): With some additional storage we can avoid
+       * need in re-calculating this.
+       */
+      this.bounds_ = unaligned_heuristic->compute_aligned_boundbox(
+          this, prims, *aligned_space, &this.cent_bounds_);
+    }
+
+    /* compute number of bins to use and precompute scaling factor for binning */
+    this.num_bins = min(usize(MAX_BINS), usize(4.0f + 0.05f * this.size()));
+    this.scale = safe_divide(make_float3((f32)this.num_bins), this.cent_bounds_.size());
+
+    /* initialize binning counter and bounds */
+    BoundBox bin_bounds[MAX_BINS][4]; /* bounds for every bin in every dimension */
+    int4 bin_count[MAX_BINS];         /* number of primitives mapped to bin */
+
+    for (usize i = 0; i < this.num_bins; i++) {
+      bin_count[i] = make_int4(0);
+      bin_bounds[i][0] = bin_bounds[i][1] = bin_bounds[i][2] = BoundBox::empty;
+    }
+
+    /* map geometry to bins, unrolled once */
+    {
+      i64 i;
+
+      for (i = 0; i < i64(this.size()) - 1; i += 2) {
+        prefetch_L2(&prims[this.start() + i + 8]);
+
+        /* map even and odd primitive to bin */
+        const BVHReference &prim0 = prims[this.start() + i + 0];
+        const BVHReference &prim1 = prims[this.start() + i + 1];
+
+        const BoundBox bounds0 = this.get_prim_bounds(prim0);
+        const BoundBox bounds1 = this.get_prim_bounds(prim1);
+
+        const int4 bin0 = this.get_bin(bounds0);
+        const int4 bin1 = this.get_bin(bounds1);
+
+        /* increase bounds for bins for even primitive */
+        const i32 b00 = (i32)extract<0>(bin0);
+        bin_count[b00][0]++;
+        bin_bounds[b00][0].grow(bounds0);
+        const i32 b01 = (i32)extract<1>(bin0);
+        bin_count[b01][1]++;
+        bin_bounds[b01][1].grow(bounds0);
+        const i32 b02 = (i32)extract<2>(bin0);
+        bin_count[b02][2]++;
+        bin_bounds[b02][2].grow(bounds0);
+
+        /* increase bounds of bins for odd primitive */
+        const i32 b10 = (i32)extract<0>(bin1);
+        bin_count[b10][0]++;
+        bin_bounds[b10][0].grow(bounds1);
+        const i32 b11 = (i32)extract<1>(bin1);
+        bin_count[b11][1]++;
+        bin_bounds[b11][1].grow(bounds1);
+        const i32 b12 = (i32)extract<2>(bin1);
+        bin_count[b12][2]++;
+        bin_bounds[b12][2].grow(bounds1);
+      }
+
+      /* for uneven number of primitives */
+      if (i < i64(this.size())) {
+        /* map primitive to bin */
+        const BVHReference &prim0 = prims[this.start() + i];
+        const BoundBox bounds0 = this.get_prim_bounds(prim0);
+        const int4 bin0 = this.get_bin(bounds0);
+
+        /* increase bounds of bins */
+        const i32 b00 = (i32)extract<0>(bin0);
+        bin_count[b00][0]++;
+        bin_bounds[b00][0].grow(bounds0);
+        const i32 b01 = (i32)extract<1>(bin0);
+        bin_count[b01][1]++;
+        bin_bounds[b01][1].grow(bounds0);
+        const i32 b02 = (i32)extract<2>(bin0);
+        bin_count[b02][2]++;
+        bin_bounds[b02][2].grow(bounds0);
+      }
+    }
+
+    /* sweep from right to left and compute parallel prefix of merged bounds */
+    float4 r_area[MAX_BINS];  /* area of bounds of primitives on the right */
+    float4 r_count[MAX_BINS]; /* number of primitives on the right */
+    int4 count = make_int4(0);
+
+    BoundBox bx = BoundBox::empty;
+    BoundBox by = BoundBox::empty;
+    BoundBox bz = BoundBox::empty;
+
+    for (usize i = this.num_bins - 1; i > 0; i--) {
+      count = count + bin_count[i];
+      r_count[i] = this.blocks(count);
+
+      bx = merge(bx, bin_bounds[i][0]);
+      r_area[i][0] = bx.half_area();
+      by = merge(by, bin_bounds[i][1]);
+      r_area[i][1] = by.half_area();
+      bz = merge(bz, bin_bounds[i][2]);
+      r_area[i][2] = bz.half_area();
+      r_area[i][3] = r_area[i][2];
+    }
+
+    /* sweep from left to right and compute SAH */
+    int4 ii = make_int4(1);
+    float4 bestSAH = make_float4(FLT_MAX);
+    int4 bestSplit = make_int4(-1);
+
+    count = make_int4(0);
+
+    bx = BoundBox::empty;
+    by = BoundBox::empty;
+    bz = BoundBox::empty;
+
+    for (usize i = 1; i < this.num_bins; i++, ii += make_int4(1)) {
+      count = count + bin_count[i - 1];
+
+      bx = merge(bx, bin_bounds[i - 1][0]);
+      const f32 Ax = bx.half_area();
+      by = merge(by, bin_bounds[i - 1][1]);
+      const f32 Ay = by.half_area();
+      bz = merge(bz, bin_bounds[i - 1][2]);
+      const f32 Az = bz.half_area();
+
+      const float4 lCount = this.blocks(count);
+      const float4 lArea = make_float4(Ax, Ay, Az, Az);
+      const float4 sah = lArea * lCount + r_area[i] * r_count[i];
+
+      bestSplit = select(sah < bestSAH, ii, bestSplit);
+      bestSAH = min(sah, bestSAH);
+    }
+
+    const int4 mask = make_float4(this.cent_bounds_.size()) <= zero_float4();
+    bestSAH = insert<3>(select(mask, make_float4(FLT_MAX), bestSAH), FLT_MAX);
+
+    /* find best dimension */
+    this.dim = get_best_dimension(bestSAH);
+    this.splitSAH = bestSAH[this.dim];
+    this.pos = bestSplit[this.dim];
+    this.leafSAH = this.bounds_.half_area() * this.blocks(this.size());
+  }
+
+  void split(BVHReference *prims, BVHObjectBinning &left_o, BVHObjectBinning &right_o) const
+  {
+    const usize N = this.size();
+
+    BoundBox lgeom_bounds = BoundBox::empty;
+    BoundBox rgeom_bounds = BoundBox::empty;
+    BoundBox lcent_bounds = BoundBox::empty;
+    BoundBox rcent_bounds = BoundBox::empty;
+
+    i64 l = 0;
+    i64 r = N - 1;
+
+    while (l <= r) {
+      prefetch_L2(&prims[this.start() + l + 8]);
+      prefetch_L2(&prims[this.start() + r - 8]);
+
+      const BVHReference prim = prims[this.start() + l];
+      const BoundBox unaligned_bounds = this.get_prim_bounds(prim);
+      const float3 unaligned_center = unaligned_bounds.center2();
+      const float3 center = prim.bounds().center2();
+
+      if (this.get_bin(unaligned_center)[this.dim] < this.pos) {
+        lgeom_bounds.grow(prim.bounds());
+        lcent_bounds.grow(center);
+        l++;
+      }
+      else {
+        using std::swap;
+        rgeom_bounds.grow(prim.bounds());
+        rcent_bounds.grow(center);
+        swap(prims[this.start() + l], prims[this.start() + r]);
+        r--;
+      }
+    }
+    /* finish */
+    if (l != 0 && N - 1 - r != 0) {
+      right_o = BVHObjectBinning(BVHRange(rgeom_bounds, rcent_bounds, this.start() + l, N - 1 - r),
+                                 prims);
+      left_o = BVHObjectBinning(BVHRange(lgeom_bounds, lcent_bounds, this.start(), l), prims);
+      return;
+    }
+
+    /* object medium split if we did not make progress, can happen when all
+     * primitives have same centroid */
+    lgeom_bounds = BoundBox::empty;
+    rgeom_bounds = BoundBox::empty;
+    lcent_bounds = BoundBox::empty;
+    rcent_bounds = BoundBox::empty;
+
+    for (usize i = 0; i < N / 2; i++) {
+      lgeom_bounds.grow(prims[this.start() + i].bounds());
+      lcent_bounds.grow(prims[this.start() + i].bounds().center2());
+    }
+
+    for (usize i = N / 2; i < N; i++) {
+      rgeom_bounds.grow(prims[this.start() + i].bounds());
+      rcent_bounds.grow(prims[this.start() + i].bounds().center2());
+    }
+
+    right_o = BVHObjectBinning(BVHRange(rgeom_bounds, rcent_bounds, this.start() + N / 2, N / 2 + N % 2),
+                               prims);
+    left_o = BVHObjectBinning(BVHRange(lgeom_bounds, lcent_bounds, this.start(), N / 2), prims);
+  }
+
+  inline __attribute__((always_inline)) const BoundBox &unaligned_bounds() { return this.bounds_; }
+
+  f32 splitSAH; /* SAH cost of the best split */
+  f32 leafSAH;  /* SAH cost of creating a leaf */
+
+ protected:
+  i32 dim;         /* best split dimension */
+  i32 pos;         /* best split position */
+  usize num_bins; /* actual number of bins to use */
+  float3 scale;    /* scaling factor to compute bin */
+
+  /* Effective bounds and centroid bounds. */
+  BoundBox bounds_;
+  BoundBox cent_bounds_;
+
+  const BVHUnaligned *unaligned_heuristic_;
+  const Transform *aligned_space_;
+
+  enum { MAX_BINS = 32 };
+  enum { LOG_BLOCK_SIZE = 2 };
+
+  /* computes the bin numbers for each dimension for a box. */
+  inline __attribute__((always_inline)) int4 get_bin(const BoundBox &box) const
+  {
+    const int4 a = make_int4((box.center2() - this.cent_bounds_.min) * this.scale - make_float3(0.5f));
+    const int4 mn = make_int4(0);
+    const int4 mx = make_int4((i32)this.num_bins - 1);
+
+    return clamp(a, mn, mx);
+  }
+
+  /* computes the bin numbers for each dimension for a point. */
+  inline __attribute__((always_inline)) int4 get_bin(const float3 &c) const
+  {
+    return make_int4((c - this.cent_bounds_.min) * this.scale - make_float3(0.5f));
+  }
+
+  /* compute the number of blocks occupied for each dimension. */
+  inline __attribute__((always_inline)) float4 blocks(const int4 &a) const
+  {
+    return make_float4((a + make_int4((1 << LOG_BLOCK_SIZE) - 1)) >> LOG_BLOCK_SIZE);
+  }
+
+  /* compute the number of blocks occupied in one dimension. */
+  inline __attribute__((always_inline)) i32 blocks(const usize a) const
+  {
+    return (i32)((a + ((1LL << LOG_BLOCK_SIZE) - 1)) >> LOG_BLOCK_SIZE);
+  }
+
+  inline __attribute__((always_inline)) BoundBox get_prim_bounds(const BVHReference &prim) const
+  {
+    if (this.aligned_space_ == nullptr) {
+      return prim.bounds();
+    }
+    return this.unaligned_heuristic_->compute_aligned_prim_boundbox(prim, *this.aligned_space_);
+  }
+};
+}
+
+/* SPDX-FileCopyrightText: 2009-2011 Intel Corporation
+ * SPDX-FileCopyrightText: 2012-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from Intel Corporation. */
+
+// #define __KERNEL_SSE__
+
+namespace ccl {
+/* SSE replacements */
+
+inline __attribute__((always_inline)) void prefetch_L1(const void * /*ptr*/) {}
+inline __attribute__((always_inline)) void prefetch_L2(const void * /*ptr*/) {}
+inline __attribute__((always_inline)) void prefetch_L3(const void * /*ptr*/) {}
+inline __attribute__((always_inline)) void prefetch_NTA(const void * /*ptr*/) {}
+
+template<usize src> inline __attribute__((always_inline)) f32 extract(const int4 &b) { return b[src]; }
+
+private template<usize dst> inline __attribute__((always_inline)) const float4 insert(const float4 &a, const f32 b)
+{
+  float4 r = a;
+  r[dst] = b;
+  return r;
+}
+
+inline __attribute__((always_inline)) i32 get_best_dimension(const float4 &bestSAH)
+{
+  // return (int)__bsf(movemask(reduce_min(bestSAH) == bestSAH));
+
+  const f32 minSAH = min(bestSAH.x, min(bestSAH.y, bestSAH.z));
+
+  if (bestSAH.x == minSAH) {
+    return 0;
+  }
+  if (bestSAH.y == minSAH) {
+    return 1;
+  }
+  return 2;
+}
+
+/* BVH Object Binning */
+}

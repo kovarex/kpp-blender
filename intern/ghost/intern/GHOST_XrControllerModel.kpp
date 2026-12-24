@@ -1,0 +1,612 @@
+/* SPDX-FileCopyrightText: 2021-2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup GHOST
+ */
+
+/* NOTE: Requires OpenXR headers to be included before this one for OpenXR types (XrInstance,
+ * XrSession, etc.). */
+
+/**
+ * OpenXR glTF controller model.
+ */
+class GHOST_XrControllerModel {
+ public:
+  GHOST_XrControllerModel() = delete;
+
+  GHOST_XrControllerModel(XrInstance instance, const char *subaction_path_str)
+  {
+    init_controller_model_extension_functions(instance);
+
+    { XrResult _res = xrStringToPath(instance, subaction_path_str, &this.subaction_path_); if (XR_FAILED(_res)) { throw GHOST_XrException((std::String("Failed to get user path \"") + subaction_path_str + "\".").data(), _res); } } (void)0;
+  }
+
+  ~GHOST_XrControllerModel()
+  {
+    if (this.load_task_.valid()) {
+      this.load_task_.wait();
+    }
+  }
+
+  void load(XrSession session)
+  {
+    if (this.data_loaded_ || this.load_task_.valid()) {
+      return;
+    }
+
+    /* Get model key. */
+    XrControllerModelKeyStateMSFT key_state{XR_TYPE_CONTROLLER_MODEL_KEY_STATE_MSFT};
+    { XrResult _res = g_xrGetControllerModelKeyMSFT(session, this.subaction_path_, &key_state); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get controller model key state.", _res); } } (void)0;
+
+    if (key_state.modelKey != XR_NULL_CONTROLLER_MODEL_KEY_MSFT) {
+      this.model_key_ = key_state.modelKey;
+      /* Load asynchronously. */
+      this.load_task_ = std::async(std::Launch::async,
+                                   [&, session = session]() { return this.loadControllerModel(session); });
+    }
+  }
+
+  void updateComponents(XrSession session)
+  {
+    if (!this.data_loaded_) {
+      return;
+    }
+
+    /* Get node states. */
+    XrControllerModelStateMSFT model_state{XR_TYPE_CONTROLLER_MODEL_STATE_MSFT};
+    model_state.nodeCapacityInput = 0;
+    { XrResult _res = g_xrGetControllerModelStateMSFT(session, this.model_key_, &model_state); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get controller model node state count.", _res); } } (void)0;
+
+    const u32 count = model_state.nodeCountOutput;
+    std::Vector<XrControllerModelNodeStateMSFT> node_states(
+        count, XrControllerModelNodeStateMSFT{XR_TYPE_CONTROLLER_MODEL_NODE_STATE_MSFT});
+    model_state.nodeCapacityInput = count;
+    model_state.nodeStates = node_states.data();
+    { XrResult _res = g_xrGetControllerModelStateMSFT(session, this.model_key_, &model_state); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get controller model node states.", _res); } } (void)0;
+
+    /* Update node local transforms. */
+    assert(this.node_state_indices_.size() == count);
+
+    for (u32 state_idx = 0; state_idx < count; ++state_idx) {
+      const i32 &node_idx = this.node_state_indices_[state_idx];
+      if (node_idx >= 0) {
+        const XrPosef &pose = node_states[state_idx].nodePose;
+        Eigen::Matrix4f &m = *(Eigen::Matrix4f *)this.nodes_[node_idx].local_transform;
+        Eigen::Quaternionf q(
+            pose.orientation.w, pose.orientation.x, pose.orientation.y, pose.orientation.z);
+        m.setIdentity();
+        m.block<3, 3>(0, 0) = q.toRotationMatrix();
+        m.block<3, 1>(0, 3) = Eigen::Vector3f(pose.position.x, pose.position.y, pose.position.z);
+      }
+    }
+
+    /* Calculate component transforms (in world space). */
+    std::Vector<Eigen::Matrix4f> world_transforms(this.nodes_.size());
+    u32 i = 0;
+    for (const GHOST_XrControllerModelNode &node : this.nodes_) {
+      world_transforms[i] = (node.parent_idx >= 0) ? world_transforms[node.parent_idx] *
+                                                         *(Eigen::Matrix4f *)node.local_transform :
+                                                     *(Eigen::Matrix4f *)node.local_transform;
+      if (node.component_idx >= 0) {
+        memcpy(this.components_[node.component_idx].transform,
+                    world_transforms[i].data(),
+                    sizeof(this.components_[node.component_idx].transform));
+      }
+      ++i;
+    }
+  }
+
+  void getData(GHOST_XrControllerModelData &r_data)
+  {
+    if (this.data_loaded_) {
+      r_data.count_vertices = u32(this.vertices_.size());
+      r_data.vertices = this.vertices_.data();
+      r_data.count_indices = u32(this.indices_.size());
+      r_data.indices = this.indices_.data();
+      r_data.count_components = u32(this.components_.size());
+      r_data.components = this.components_.data();
+    }
+    else {
+      r_data.count_vertices = 0;
+      r_data.vertices = nullptr;
+      r_data.count_indices = 0;
+      r_data.indices = nullptr;
+      r_data.count_components = 0;
+      r_data.components = nullptr;
+    }
+  }
+
+ private:
+  XrPath subaction_path_ = XR_NULL_PATH;
+  XrControllerModelKeyMSFT model_key_ = XR_NULL_CONTROLLER_MODEL_KEY_MSFT;
+
+  std::Future<void> load_task_;
+  std::Atomic<bool> data_loaded_ = false;
+
+  std::Vector<GHOST_XrControllerModelVertex> vertices_;
+  std::Vector<u32> indices_;
+  std::Vector<GHOST_XrControllerModelComponent> components_;
+  std::Vector<GHOST_XrControllerModelNode> nodes_;
+  /** Maps node states to nodes. */
+  std::Vector<i32> node_state_indices_;
+
+  void loadControllerModel(XrSession session)
+  {
+    /* Load binary buffers. */
+    u32 buf_size = 0;
+    { XrResult _res = g_xrLoadControllerModelMSFT(session, this.model_key_, 0, &buf_size, nullptr); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get controller model buffer size.", _res); } } (void)0;
+
+    std::Vector<u8> buf((usize(buf_size)));
+    { XrResult _res = g_xrLoadControllerModelMSFT(session, this.model_key_, buf_size, &buf_size, buf.data()); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to load controller model binary buffers.", _res); } } (void)0;
+
+    /* Convert to glTF model. */
+    tinygltf::TinyGLTF gltf_loader;
+    tinygltf::Model gltf_model;
+    std::String err_msg;
+    {
+      /* Workaround for TINYGLTF_NO_STB_IMAGE define. Set custom image loader to prevent failure when
+       * parsing image data. */
+      auto load_img_func = [](tinygltf::Image *img,
+                              const i32 p0,
+                              std::String *p1,
+                              std::String *p2,
+                              i32 p3,
+                              i32 p4,
+                              const uchar *p5,
+                              i32 p6,
+                              void *user_pointer) -> bool {
+        (void)img;
+        (void)p0;
+        (void)p1;
+        (void)p2;
+        (void)p3;
+        (void)p4;
+        (void)p5;
+        (void)p6;
+        (void)user_pointer;
+        return true;
+      };
+      gltf_loader.SetImageLoader(load_img_func, nullptr);
+    }
+
+    if (!gltf_loader.LoadBinaryFromMemory(&gltf_model, &err_msg, nullptr, buf.data(), buf_size)) {
+      throw GHOST_XrException(("Failed to load glTF controller model: " + err_msg).c_str());
+    }
+
+    /* Get node properties. */
+    XrControllerModelPropertiesMSFT model_properties{XR_TYPE_CONTROLLER_MODEL_PROPERTIES_MSFT};
+    model_properties.nodeCapacityInput = 0;
+    { XrResult _res = g_xrGetControllerModelPropertiesMSFT(session, this.model_key_, &model_properties); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get controller model node properties count.", _res); } } (void)0;
+
+    std::Vector<XrControllerModelNodePropertiesMSFT> node_properties(
+        model_properties.nodeCountOutput, XrControllerModelNodePropertiesMSFT{XR_TYPE_CONTROLLER_MODEL_NODE_PROPERTIES_MSFT});
+    model_properties.nodeCapacityInput = u32(node_properties.size());
+    model_properties.nodeProperties = node_properties.data();
+    { XrResult _res = g_xrGetControllerModelPropertiesMSFT(session, this.model_key_, &model_properties); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get controller model node properties.", _res); } } (void)0;
+
+    this.node_state_indices_.resize(node_properties.size(), -1);
+
+    /* Get mesh vertex data. */
+    const tinygltf::Scene &default_scene = gltf_model.scenes.at(
+        (gltf_model.defaultScene == -1) ? 0 : gltf_model.defaultScene);
+    const i32 root_idx = -1;
+    const std::String root_name = "";
+    f32 root_transform[4][4] = {{0}};
+    root_transform[0][0] = root_transform[1][1] = root_transform[2][2] = root_transform[3][3] = 1.0f;
+
+    for (const i32 node_id : default_scene.nodes) {
+      load_node(gltf_model,
+                node_id,
+                root_idx,
+                root_transform,
+                root_name,
+                node_properties,
+                this.vertices_,
+                this.indices_,
+                this.components_,
+                this.nodes_,
+                this.node_state_indices_);
+    }
+
+    this.data_loaded_ = true;
+  }
+};
+
+/* SPDX-FileCopyrightText: 2021-2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup GHOST
+ */
+
+// macro written out at its uses: TINYGLTF_IMPLEMENTATION
+// macro written out at its uses: TINYGLTF_NO_STB_IMAGE
+// macro written out at its uses: TINYGLTF_NO_STB_IMAGE_WRITE
+// macro written out at its uses: STBIWDEF
+
+private using nlohmann::literals::json_literals::operator""_json;
+private using nlohmann::literals::json_literals::operator""_json_pointer;
+
+struct GHOST_XrControllerModelNode {
+  i32 parent_idx = -1;
+  i32 component_idx = -1;
+  f32 local_transform[4][4];
+};
+
+/* -------------------------------------------------------------------- */
+/** \name glTF Utilities
+ *
+ * Adapted from Microsoft OpenXR-Mixed Reality Samples (MIT License):
+ * https://github.com/microsoft/OpenXR-MixedReality
+ * \{ */
+
+struct GHOST_XrPrimitive {
+  std::Vector<GHOST_XrControllerModelVertex> vertices;
+  std::Vector<u32> indices;
+};
+
+/**
+ * Validate that an accessor does not go out of bounds of the buffer view that it references and
+ * that the buffer view does not exceed the bounds of the buffer that it references
+ */
+private void validate_accessor(const tinygltf::Accessor &accessor,
+                               const tinygltf::BufferView &buffer_view,
+                               const tinygltf::Buffer &buffer,
+                               usize byte_stride,
+                               usize element_size)
+{
+  /* Make sure the accessor does not go out of range of the buffer view. */
+  if (accessor.byteOffset + (accessor.count - 1) * byte_stride + element_size >
+      buffer_view.byteLength) { throw GHOST_XrException("glTF: Accessor goes out of range of bufferview."); }
+
+  /* Make sure the buffer view does not go out of range of the buffer. */
+  if (buffer_view.byteOffset + buffer_view.byteLength > buffer.data.size()) {
+    throw GHOST_XrException("glTF: BufferView goes out of range of buffer.");
+  }
+}
+
+private template<f32 (GHOST_XrControllerModelVertex::*field)[3]>
+void read_vertices(const tinygltf::Accessor &accessor,
+                          const tinygltf::BufferView &buffer_view,
+                          const tinygltf::Buffer &buffer,
+                          GHOST_XrPrimitive &primitive)
+{
+  if (accessor.type != TINYGLTF_TYPE_VEC3) {
+    throw GHOST_XrException(
+        "glTF: Accessor for primitive attribute has incorrect type (VEC3 expected).");
+  }
+
+  if (accessor.componentType != TINYGLTF_COMPONENT_TYPE_FLOAT) {
+    throw GHOST_XrException(
+        "glTF: Accessor for primitive attribute has incorrect component type (FLOAT expected).");
+  }
+
+  /* If stride is not specified, it is tightly packed. */
+  constexpr usize packed_size = sizeof(f32) * 3;
+  const usize stride = buffer_view.byteStride == 0 ? packed_size : buffer_view.byteStride;
+  validate_accessor(accessor, buffer_view, buffer, stride, packed_size);
+
+  /* Resize the vertices vector, if necessary, to include room for the attribute data.
+   * If there are multiple attributes for a primitive, the first one will resize, and the
+   * subsequent will not need to. */
+  primitive.vertices.resize(accessor.count);
+
+  /* Copy the attribute value over from the glTF buffer into the appropriate vertex field. */
+  const u8 *buffer_ptr = buffer.data.data() + buffer_view.byteOffset + accessor.byteOffset;
+  for (usize i = 0; i < accessor.count; i++, buffer_ptr += stride) {
+    memcpy(primitive.vertices[i].*field, buffer_ptr, stride);
+  }
+}
+
+private void load_attribute_accessor(const tinygltf::Model &gltf_model,
+                                     const std::String &attribute_name,
+                                     i32 accessor_id,
+                                     GHOST_XrPrimitive &primitive)
+{
+  const auto &accessor = gltf_model.accessors.at(accessor_id);
+
+  if (accessor.bufferView == -1) {
+    throw GHOST_XrException("glTF: Accessor for primitive attribute specifies no bufferview.");
+  }
+
+  const tinygltf::BufferView &buffer_view = gltf_model.bufferViews.at(accessor.bufferView);
+  if (!(((buffer_view.target) == (TINYGLTF_TARGET_ARRAY_BUFFER)) || ((buffer_view.target) == (0)))) {
+    throw GHOST_XrException(
+        "glTF: Accessor for primitive attribute uses bufferview with invalid 'target' type.");
+  }
+
+  const tinygltf::Buffer &buffer = gltf_model.buffers.at(buffer_view.buffer);
+
+  if (attribute_name.compare("POSITION") == 0) {
+    read_vertices<&GHOST_XrControllerModelVertex::position>(
+        accessor, buffer_view, buffer, primitive);
+  }
+  else if (attribute_name.compare("NORMAL") == 0) {
+    read_vertices<&GHOST_XrControllerModelVertex::normal>(
+        accessor, buffer_view, buffer, primitive);
+  }
+}
+
+/**
+ * Reads index data from a glTF primitive into a GHOST_XrPrimitive. glTF indices may be 8bit, 16bit
+ * or 32bit integers. This will coalesce indices from the source type(s) into a 32bit integer.
+ */
+private template<typename TSrcIndex>
+void read_indices(const tinygltf::Accessor &accessor,
+                  const tinygltf::BufferView &buffer_view,
+                  const tinygltf::Buffer &buffer,
+                  GHOST_XrPrimitive &primitive)
+{
+  /* Allow 0 (not specified) even though spec doesn't seem to allow this (BoomBox GLB fails). */
+  if (!(((buffer_view.target) == (TINYGLTF_TARGET_ELEMENT_ARRAY_BUFFER)) || ((buffer_view.target) == (0)))) {
+    throw GHOST_XrException(
+        "glTF: Accessor for indices uses bufferview with invalid 'target' type.");
+  }
+
+  constexpr usize component_size_bytes = sizeof(TSrcIndex);
+  /* Index buffer must be packed per glTF spec. */
+  if (!(((buffer_view.byteStride) == (0)) || ((buffer_view.byteStride) == (component_size_bytes)))) {
+    throw GHOST_XrException(
+        "glTF: Accessor for indices uses bufferview with invalid 'byteStride'.");
+  }
+
+  validate_accessor(accessor, buffer_view, buffer, component_size_bytes, component_size_bytes);
+
+  /* Since only triangles are supported, enforce that the number of indices is divisible by 3. */
+  if ((accessor.count % 3) != 0) {
+    throw GHOST_XrException("glTF: Unexpected number of indices for triangle primitive");
+  }
+
+  const TSrcIndex *index_buffer = reinterpret_cast<const TSrcIndex *>(
+      buffer.data.data() + buffer_view.byteOffset + accessor.byteOffset);
+  for (u32 i = 0; i < accessor.count; i++) {
+    primitive.indices.push_back(*(index_buffer + i));
+  }
+}
+
+/**
+ * Reads index data from a glTF primitive into a GHOST_XrPrimitive.
+ */
+private void load_index_accessor(const tinygltf::Model &gltf_model,
+                                 const tinygltf::Accessor &accessor,
+                                 GHOST_XrPrimitive &primitive)
+{
+  if (accessor.type != TINYGLTF_TYPE_SCALAR) {
+    throw GHOST_XrException("glTF: Accessor for indices specifies invalid 'type'.");
+  }
+
+  if (accessor.bufferView == -1) {
+    throw GHOST_XrException("glTF: Index accessor without bufferView is currently not supported.");
+  }
+
+  const tinygltf::BufferView &buffer_view = gltf_model.bufferViews.at(accessor.bufferView);
+  const tinygltf::Buffer &buffer = gltf_model.buffers.at(buffer_view.buffer);
+
+  if (accessor.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) {
+    read_indices<u8>(accessor, buffer_view, buffer, primitive);
+  }
+  else if (accessor.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) {
+    read_indices<u16>(accessor, buffer_view, buffer, primitive);
+  }
+  else if (accessor.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT) {
+    read_indices<u32>(accessor, buffer_view, buffer, primitive);
+  }
+  else {
+    throw GHOST_XrException("glTF: Accessor for indices specifies invalid 'componentType'.");
+  }
+}
+
+private GHOST_XrPrimitive read_primitive(const tinygltf::Model &gltf_model,
+                                         const tinygltf::Primitive &gltf_primitive)
+{
+  if (gltf_primitive.mode != TINYGLTF_MODE_TRIANGLES) {
+    throw GHOST_XrException(
+        "glTF: Unsupported primitive mode. Only TINYGLTF_MODE_TRIANGLES is supported.");
+  }
+
+  GHOST_XrPrimitive primitive;
+
+  /* glTF vertex data is stored in an attribute dictionary.Loop through each attribute and insert
+   * it into the GHOST_XrPrimitive. */
+  for (const auto &[attr_name, accessor_idx] : gltf_primitive.attributes) {
+    load_attribute_accessor(gltf_model, attr_name, accessor_idx, primitive);
+  }
+
+  if (gltf_primitive.indices != -1) {
+    /* If indices are specified for the glTF primitive, read them into the GHOST_XrPrimitive. */
+    load_index_accessor(gltf_model, gltf_model.accessors.at(gltf_primitive.indices), primitive);
+  }
+
+  return primitive;
+}
+
+/**
+ * Calculate node local and world transforms.
+ */
+private void calc_node_transforms(const tinygltf::Node &gltf_node,
+                                  const f32 parent_transform[4][4],
+                                  f32 r_local_transform[4][4],
+                                  f32 r_world_transform[4][4])
+{
+  /* A node may specify either a 4x4 matrix or TRS (Translation - Rotation - Scale) values, but not
+   * both. */
+  if (gltf_node.matrix.size() == 16) {
+    const std::Vector<f64> &dm = gltf_node.matrix;
+    f32 m[4][4] = {{f32(dm[0]), f32(dm[1]), f32(dm[2]), f32(dm[3])},
+                   {f32(dm[4]), f32(dm[5]), f32(dm[6]), f32(dm[7])},
+                   {f32(dm[8]), f32(dm[9]), f32(dm[10]), f32(dm[11])},
+                   {f32(dm[12]), f32(dm[13]), f32(dm[14]), f32(dm[15])}};
+    memcpy(r_local_transform, m, sizeof(f32[4][4]));
+  }
+  else {
+    /* No matrix is present, so construct a matrix from the TRS values (each one is optional). */
+    std::Vector<f64> translation = gltf_node.translation;
+    std::Vector<f64> rotation = gltf_node.rotation;
+    std::Vector<f64> scale = gltf_node.scale;
+    Eigen::Matrix4f &m = *(Eigen::Matrix4f *)r_local_transform;
+    Eigen::Quaternionf q;
+    Eigen::Matrix3f scalemat;
+
+    if (translation.size() != 3) {
+      translation.resize(3);
+      translation[0] = translation[1] = translation[2] = 0.0;
+    }
+    if (rotation.size() != 4) {
+      rotation.resize(4);
+      rotation[0] = rotation[1] = rotation[2] = 0.0;
+      rotation[3] = 1.0;
+    }
+    if (scale.size() != 3) {
+      scale.resize(3);
+      scale[0] = scale[1] = scale[2] = 1.0;
+    }
+
+    q.w() = f32(rotation[3]);
+    q.x() = f32(rotation[0]);
+    q.y() = f32(rotation[1]);
+    q.z() = f32(rotation[2]);
+    q.normalize();
+
+    scalemat.setIdentity();
+    scalemat(0, 0) = f32(scale[0]);
+    scalemat(1, 1) = f32(scale[1]);
+    scalemat(2, 2) = f32(scale[2]);
+
+    m.setIdentity();
+    m.block<3, 3>(0, 0) = q.toRotationMatrix() * scalemat;
+    m.block<3, 1>(0, 3) = Eigen::Vector3f(
+        f32(translation[0]), f32(translation[1]), f32(translation[2]));
+  }
+
+  *(Eigen::Matrix4f *)r_world_transform = *(Eigen::Matrix4f *)parent_transform *
+                                          *(Eigen::Matrix4f *)r_local_transform;
+}
+
+private void load_node(const tinygltf::Model &gltf_model,
+                       i32 gltf_node_id,
+                       i32 parent_idx,
+                       const f32 parent_transform[4][4],
+                       const std::String &parent_name,
+                       const std::Vector<XrControllerModelNodePropertiesMSFT> &node_properties,
+                      std::Vector<GHOST_XrControllerModelVertex> &vertices,
+                      std::Vector<u32> &indices,
+                      std::Vector<GHOST_XrControllerModelComponent> &components,
+                      std::Vector<GHOST_XrControllerModelNode> &nodes,
+                      std::Vector<i32> &node_state_indices)
+{
+  const tinygltf::Node &gltf_node = gltf_model.nodes.at(gltf_node_id);
+  f32 world_transform[4][4];
+
+  GHOST_XrControllerModelNode &node = nodes.emplace_back();
+  const i32 node_idx = i32(nodes.size() - 1);
+  node.parent_idx = parent_idx;
+  calc_node_transforms(gltf_node, parent_transform, node.local_transform, world_transform);
+
+  for (usize i = 0; i < node_properties.size(); ++i) {
+    if ((node_state_indices[i] < 0) && (parent_name == node_properties[i].parentNodeName) &&
+        (gltf_node.name == node_properties[i].nodeName))
+    {
+      node_state_indices[i] = node_idx;
+      break;
+    }
+  }
+
+  if (gltf_node.mesh != -1) {
+    const tinygltf::Mesh &gltf_mesh = gltf_model.meshes.at(gltf_node.mesh);
+
+    GHOST_XrControllerModelComponent &component = components.emplace_back();
+    node.component_idx = components.size() - 1;
+    memcpy(component.transform, world_transform, sizeof(component.transform));
+    component.vertex_offset = vertices.size();
+    component.index_offset = indices.size();
+
+    for (const tinygltf::Primitive &gltf_primitive : gltf_mesh.primitives) {
+      /* Read the primitive data from the glTF buffers. */
+      const GHOST_XrPrimitive primitive = read_primitive(gltf_model, gltf_primitive);
+
+      const usize start_vertex = vertices.size();
+      usize offset = start_vertex;
+      usize count = primitive.vertices.size();
+      vertices.resize(offset + count);
+      memcpy(vertices.data() + offset,
+             primitive.vertices.data(),
+             count * sizeof(decltype(primitive.vertices)::value_type));
+
+      offset = indices.size();
+      count = primitive.indices.size();
+      indices.resize(offset + count);
+      for (usize i = 0; i < count; i += 3) {
+        indices[offset + i + 0] = start_vertex + primitive.indices[i + 0];
+        indices[offset + i + 1] = start_vertex + primitive.indices[i + 2];
+        indices[offset + i + 2] = start_vertex + primitive.indices[i + 1];
+      }
+    }
+
+    component.vertex_count = vertices.size() - component.vertex_offset;
+    component.index_count = indices.size() - component.index_offset;
+  }
+
+  /* Recursively load all children. */
+  for (const i32 child_node_id : gltf_node.children) {
+    load_node(gltf_model,
+              child_node_id,
+              node_idx,
+              world_transform,
+              gltf_node.name,
+              node_properties,
+              vertices,
+              indices,
+              components,
+              nodes,
+              node_state_indices);
+  }
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name OpenXR Extension Functions
+ *
+ * \{ */
+
+private PFN_xrGetControllerModelKeyMSFT g_xrGetControllerModelKeyMSFT = nullptr;
+private PFN_xrLoadControllerModelMSFT g_xrLoadControllerModelMSFT = nullptr;
+private PFN_xrGetControllerModelPropertiesMSFT g_xrGetControllerModelPropertiesMSFT = nullptr;
+private PFN_xrGetControllerModelStateMSFT g_xrGetControllerModelStateMSFT = nullptr;
+private XrInstance g_instance = nullptr;
+
+private void init_controller_model_extension_functions(XrInstance instance)
+{
+  if (instance != g_instance) {
+    g_instance = instance;
+    g_xrGetControllerModelKeyMSFT = nullptr;
+    g_xrLoadControllerModelMSFT = nullptr;
+    g_xrGetControllerModelPropertiesMSFT = nullptr;
+    g_xrGetControllerModelStateMSFT = nullptr;
+  }
+
+  if (g_xrGetControllerModelKeyMSFT == nullptr) {
+    { XrResult _res = xrGetInstanceProcAddr(instance, "xrGetControllerModelKeyMSFT", reinterpret_cast<PFN_xrVoidFunction *>(&g_xrGetControllerModelKeyMSFT)); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get pointer to extension function: " "xrGetControllerModelKeyMSFT", _res); } } (void)0;;
+  }
+  if (g_xrLoadControllerModelMSFT == nullptr) {
+    { XrResult _res = xrGetInstanceProcAddr(instance, "xrLoadControllerModelMSFT", reinterpret_cast<PFN_xrVoidFunction *>(&g_xrLoadControllerModelMSFT)); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get pointer to extension function: " "xrLoadControllerModelMSFT", _res); } } (void)0;;
+  }
+  if (g_xrGetControllerModelPropertiesMSFT == nullptr) {
+    { XrResult _res = xrGetInstanceProcAddr(instance, "xrGetControllerModelPropertiesMSFT", reinterpret_cast<PFN_xrVoidFunction *>(&g_xrGetControllerModelPropertiesMSFT)); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get pointer to extension function: " "xrGetControllerModelPropertiesMSFT", _res); } } (void)0;;
+  }
+  if (g_xrGetControllerModelStateMSFT == nullptr) {
+    { XrResult _res = xrGetInstanceProcAddr(instance, "xrGetControllerModelStateMSFT", reinterpret_cast<PFN_xrVoidFunction *>(&g_xrGetControllerModelStateMSFT)); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get pointer to extension function: " "xrGetControllerModelStateMSFT", _res); } } (void)0;;
+  }
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name GHOST_XrControllerModel
+ *
+ * \{ */
+
+/** \} */

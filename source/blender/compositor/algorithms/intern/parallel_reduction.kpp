@@ -1,0 +1,576 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+namespace blender::compositor {
+/* Reduces the given texture into a single value and returns it. The return value should be freed
+ * by a call to MEM_delete. The return value is either a pointer to a float, or a pointer to an
+ * array of floats that represents a vector. This depends on the given format, which should be
+ * compatible with the reduction shader.
+ *
+ * The given reduction shader should be bound when calling the function and the shader is expected
+ * to be derived from the compositor_parallel_reduction.glsl shader, see that file for more
+ * information. Also see the compositor_parallel_reduction_info.hh file for example shader
+ * definitions. */
+private f32 *parallel_reduction_dispatch(gpu::Texture *texture,
+                                         gpu::Shader *shader,
+                                         gpu::TextureFormat format)
+{
+  GPU_shader_uniform_1b(shader, "is_initial_reduction", true);
+
+  gpu::Texture *texture_to_reduce = texture;
+  int2 size_to_reduce = int2(GPU_texture_width(texture), GPU_texture_height(texture));
+
+  /* Dispatch the reduction shader until the texture reduces to a single pixel. */
+  while (size_to_reduce != int2(1)) {
+    const int2 reduced_size = math::divide_ceil(size_to_reduce, int2(16));
+    gpu::Texture *reduced_texture = gpu::TexturePool::get().acquire_texture_2d(
+        reduced_size, 1, format, GPU_TEXTURE_USAGE_GENERAL);
+
+    GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH);
+    const i32 texture_image_unit = GPU_shader_get_sampler_binding(shader, "input_tx");
+    GPU_texture_bind(texture_to_reduce, texture_image_unit);
+
+    const i32 image_unit = GPU_shader_get_sampler_binding(shader, "output_img");
+    GPU_texture_image_bind(reduced_texture, image_unit);
+
+    GPU_compute_dispatch(shader, reduced_size.x, reduced_size.y, 1);
+
+    GPU_texture_image_unbind(reduced_texture);
+    GPU_texture_unbind(texture_to_reduce);
+
+    /* Release the input texture only if it is not the source texture, since the source texture is
+     * not acquired or owned by the function. */
+    if (texture_to_reduce != texture) {
+      gpu::TexturePool::get().release_texture(texture_to_reduce);
+    }
+
+    texture_to_reduce = reduced_texture;
+    size_to_reduce = reduced_size;
+
+    GPU_shader_uniform_1b(shader, "is_initial_reduction", false);
+  }
+
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
+  f32 *pixel = static_cast<f32 *>(GPU_texture_read(texture_to_reduce, GPU_DATA_FLOAT, 0));
+
+  /* Release the final texture only if it is not the source texture, since the source texture is
+   * not acquired or owned by the function. */
+  if (texture_to_reduce != texture) {
+    gpu::TexturePool::get().release_texture(texture_to_reduce);
+  }
+
+  return pixel;
+}
+
+/* Reduces the given function in parallel over the given 2D range, the reduction function should
+ * have the given identity value. The given function gets as arguments the texel coordinates of the
+ * element of the range as well as a reference to the value where the result should be accumulated,
+ * while the reduction function gets a reference to two values and returns their reduction. */
+private template<typename Value, typename Function, typename Reduction>
+Value parallel_reduce(const int2 range,
+                      const Value &identity,
+                      const Function &function,
+                      const Reduction &reduction)
+{
+  return threading::parallel_reduce(
+      IndexRange(range.y),
+      64,
+      identity,
+      [&](const IndexRange sub_y_range, const Value &initial_value) {
+        Value result = initial_value;
+        for (const i64 y : sub_y_range) {
+          for (const i64 x : IndexRange(range.x)) {
+            function(int2(x, y), result);
+          }
+        }
+        return result;
+      },
+      reduction);
+}
+
+/* --------------------------------------------------------------------
+ * Sum Reductions.
+ */
+
+private float4 sum_color_gpu(Context &context, const Result &input)
+{
+  gpu::Shader *shader = context.get_shader("compositor_sum_color", ResultPrecision::Full);
+  GPU_shader_bind(shader);
+
+  f32 *reduced_value = parallel_reduction_dispatch(
+      input, shader, Result::gpu_texture_format(ResultType::Color, ResultPrecision::Full));
+  const float4 sum = float4(reduced_value);
+  MEM_delete(reduced_value);
+  GPU_shader_unbind();
+
+  return sum;
+}
+
+private float4 sum_color_cpu(const Result &input)
+{
+  return float4(parallel_reduce(
+      input.domain().data_size,
+      double4(0.0),
+      [&](const int2 texel, double4 &accumulated_value) {
+        accumulated_value += double4(float4(input.load_pixel<Color>(texel)));
+      },
+      [&](const double4 &a, const double4 &b) { return a + b; }));
+}
+
+float4 sum_color(Context &context, const Result &input)
+{
+  if (context.use_gpu()) {
+    return sum_color_gpu(context, input);
+  }
+
+  return sum_color_cpu(input);
+}
+
+private f32 sum_log_luminance_gpu(Context &context,
+                                  const Result &input,
+                                  const float3 &luminance_coefficients)
+{
+  gpu::Shader *shader = context.get_shader("compositor_sum_log_luminance", ResultPrecision::Full);
+  GPU_shader_bind(shader);
+
+  GPU_shader_uniform_3fv(shader, "luminance_coefficients", luminance_coefficients);
+
+  f32 *reduced_value = parallel_reduction_dispatch(
+      input, shader, Result::gpu_texture_format(ResultType::Float, ResultPrecision::Full));
+  const f32 sum = *reduced_value;
+  MEM_delete(reduced_value);
+  GPU_shader_unbind();
+
+  return sum;
+}
+
+private f32 sum_log_luminance_cpu(const Result &input, const float3 &luminance_coefficients)
+{
+  return f32(parallel_reduce(
+      input.domain().data_size,
+      0.0,
+      [&](const int2 texel, f64 &accumulated_value) {
+        const f32 luminance = math::dot(float4(input.load_pixel<Color>(texel)).xyz(),
+                                        luminance_coefficients);
+        accumulated_value += std::log(math::max(luminance, 1e-5f));
+      },
+      [&](const f64 &a, const f64 &b) { return a + b; }));
+}
+
+f32 sum_log_luminance(Context &context,
+                      const Result &input,
+                      const float3 &luminance_coefficients)
+{
+  if (context.use_gpu()) {
+    return sum_log_luminance_gpu(context, input, luminance_coefficients);
+  }
+
+  return sum_log_luminance_cpu(input, luminance_coefficients);
+}
+
+/* --------------------------------------------------------------------
+ * Sum Of Squared Difference Reductions.
+ */
+
+private float4 sum_squared_difference_color_gpu(Context &context,
+                                                const Result &input,
+                                                const float4 subtrahend)
+{
+  gpu::Shader *shader = context.get_shader("compositor_sum_squared_difference_color",
+                                           ResultPrecision::Full);
+  GPU_shader_bind(shader);
+
+  GPU_shader_uniform_4fv(shader, "subtrahend", subtrahend);
+
+  f32 *reduced_value = parallel_reduction_dispatch(
+      input, shader, Result::gpu_texture_format(ResultType::Color, ResultPrecision::Full));
+  const float4 sum = float4(reduced_value);
+  MEM_delete(reduced_value);
+  GPU_shader_unbind();
+
+  return sum;
+}
+
+private float4 sum_squared_difference_color_cpu(const Result &input, const float4 subtrahend)
+{
+  return float4(parallel_reduce(
+      input.domain().data_size,
+      double4(0.0),
+      [&](const int2 texel, double4 &accumulated_value) {
+        accumulated_value += double4(
+            math::square(float4(input.load_pixel<Color>(texel)) - subtrahend));
+      },
+      [&](const double4 &a, const double4 &b) { return a + b; }));
+}
+
+float4 sum_squared_difference_color(Context &context, const Result &input, const float4 subtrahend)
+{
+  assert(input.type() == ResultType::Color);
+  if (context.use_gpu()) {
+    return sum_squared_difference_color_gpu(context, input, subtrahend);
+  }
+
+  return sum_squared_difference_color_cpu(input, subtrahend);
+}
+
+/* --------------------------------------------------------------------
+ * Minimum Reductions.
+ */
+
+private f32 minimum_float_gpu(Context &context, const Result &input)
+{
+  gpu::Shader *shader = context.get_shader("compositor_minimum_float", ResultPrecision::Full);
+  GPU_shader_bind(shader);
+
+  f32 *reduced_value = parallel_reduction_dispatch(
+      input, shader, Result::gpu_texture_format(ResultType::Float, ResultPrecision::Full));
+  const f32 minimum = *reduced_value;
+  MEM_delete(reduced_value);
+  GPU_shader_unbind();
+
+  return minimum;
+}
+
+private f32 minimum_float_cpu(const Result &input)
+{
+  return f32(parallel_reduce(
+      input.domain().data_size,
+      std::Limits<f32>::max(),
+      [&](const int2 texel, f32 &accumulated_value) {
+        accumulated_value = math::min(accumulated_value, input.load_pixel<f32>(texel));
+      },
+      [&](const f32 &a, const f32 &b) { return math::min(a, b); }));
+}
+
+f32 minimum_float(Context &context, const Result &input)
+{
+  if (context.use_gpu()) {
+    return minimum_float_gpu(context, input);
+  }
+
+  return minimum_float_cpu(input);
+}
+
+private Color minimum_color_cpu(const Result &input)
+{
+  return Color(parallel_reduce(
+      input.domain().data_size,
+      float4(std::Limits<f32>::max()),
+      [&](const int2 texel, float4 &accumulated_value) {
+        accumulated_value = math::min(accumulated_value, float4(input.load_pixel<Color>(texel)));
+      },
+      [&](const float4 &a, const float4 &b) { return math::min(a, b); }));
+}
+
+private Color minimum_color_gpu(Context &context, const Result &input)
+{
+  gpu::Shader *shader = context.get_shader("compositor_minimum_float4", ResultPrecision::Full);
+  GPU_shader_bind(shader);
+
+  f32 *reduced_value = parallel_reduction_dispatch(
+      input, shader, Result::gpu_texture_format(ResultType::Color, ResultPrecision::Full));
+  const Color minimum = reduced_value;
+  MEM_delete(reduced_value);
+  GPU_shader_unbind();
+
+  return minimum;
+}
+
+Color minimum_color(Context &context, const Result &input)
+{
+  if (context.use_gpu()) {
+    return minimum_color_gpu(context, input);
+  }
+
+  return minimum_color_cpu(input);
+}
+
+private f32 minimum_luminance_gpu(Context &context,
+                                  const Result &input,
+                                  const float3 &luminance_coefficients)
+{
+  gpu::Shader *shader = context.get_shader("compositor_minimum_luminance", ResultPrecision::Full);
+  GPU_shader_bind(shader);
+
+  GPU_shader_uniform_3fv(shader, "luminance_coefficients", luminance_coefficients);
+
+  f32 *reduced_value = parallel_reduction_dispatch(
+      input, shader, Result::gpu_texture_format(ResultType::Float, ResultPrecision::Full));
+  const f32 minimum = *reduced_value;
+  MEM_delete(reduced_value);
+  GPU_shader_unbind();
+
+  return minimum;
+}
+
+private f32 minimum_luminance_cpu(const Result &input, const float3 &luminance_coefficients)
+{
+  return f32(parallel_reduce(
+      input.domain().data_size,
+      std::Limits<f32>::max(),
+      [&](const int2 texel, f32 &accumulated_value) {
+        const f32 luminance = math::dot(float4(input.load_pixel<Color>(texel)).xyz(),
+                                        luminance_coefficients);
+        accumulated_value = math::min(accumulated_value, luminance);
+      },
+      [&](const f32 &a, const f32 &b) { return math::min(a, b); }));
+}
+
+f32 minimum_luminance(Context &context,
+                      const Result &input,
+                      const float3 &luminance_coefficients)
+{
+  if (context.use_gpu()) {
+    return minimum_luminance_gpu(context, input, luminance_coefficients);
+  }
+
+  return minimum_luminance_cpu(input, luminance_coefficients);
+}
+
+private f32 minimum_float_in_range_gpu(Context &context,
+                                       const Result &input,
+                                       const f32 lower_bound,
+                                       const f32 upper_bound)
+{
+  gpu::Shader *shader = context.get_shader("compositor_minimum_float_in_range",
+                                           ResultPrecision::Full);
+  GPU_shader_bind(shader);
+
+  GPU_shader_uniform_1f(shader, "lower_bound", lower_bound);
+  GPU_shader_uniform_1f(shader, "upper_bound", upper_bound);
+
+  f32 *reduced_value = parallel_reduction_dispatch(
+      input, shader, Result::gpu_texture_format(ResultType::Float, ResultPrecision::Full));
+  const f32 minimum = *reduced_value;
+  MEM_delete(reduced_value);
+  GPU_shader_unbind();
+
+  return minimum;
+}
+
+private f32 minimum_float_in_range_cpu(const Result &input,
+                                       const f32 lower_bound,
+                                       const f32 upper_bound)
+{
+  return parallel_reduce(
+      input.domain().data_size,
+      upper_bound,
+      [&](const int2 texel, f32 &accumulated_value) {
+        const f32 value = input.load_pixel<f32>(texel);
+        if ((value <= upper_bound) && (value >= lower_bound)) {
+          accumulated_value = math::min(accumulated_value, value);
+        }
+      },
+      [&](const f32 &a, const f32 &b) { return math::min(a, b); });
+}
+
+f32 minimum_float_in_range(Context &context,
+                           const Result &input,
+                           const f32 lower_bound,
+                           const f32 upper_bound)
+{
+  if (context.use_gpu()) {
+    return minimum_float_in_range_gpu(context, input, lower_bound, upper_bound);
+  }
+
+  return minimum_float_in_range_cpu(input, lower_bound, upper_bound);
+}
+
+/* --------------------------------------------------------------------
+ * Maximum Reductions.
+ */
+
+private f32 maximum_float_gpu(Context &context, const Result &input)
+{
+  gpu::Shader *shader = context.get_shader("compositor_maximum_float", ResultPrecision::Full);
+  GPU_shader_bind(shader);
+
+  f32 *reduced_value = parallel_reduction_dispatch(
+      input, shader, Result::gpu_texture_format(ResultType::Float, ResultPrecision::Full));
+  const f32 maximum = *reduced_value;
+  MEM_delete(reduced_value);
+  GPU_shader_unbind();
+
+  return maximum;
+}
+
+private f32 maximum_float_cpu(const Result &input)
+{
+  return f32(parallel_reduce(
+      input.domain().data_size,
+      std::Limits<f32>::lowest(),
+      [&](const int2 texel, f32 &accumulated_value) {
+        accumulated_value = math::max(accumulated_value, input.load_pixel<f32>(texel));
+      },
+      [&](const f32 &a, const f32 &b) { return math::max(a, b); }));
+}
+
+f32 maximum_float(Context &context, const Result &input)
+{
+  if (context.use_gpu()) {
+    return maximum_float_gpu(context, input);
+  }
+
+  return maximum_float_cpu(input);
+}
+
+private float2 maximum_float2_gpu(Context &context, const Result &input)
+{
+  gpu::Shader *shader = context.get_shader("compositor_maximum_float2", ResultPrecision::Full);
+  GPU_shader_bind(shader);
+
+  f32 *reduced_value = parallel_reduction_dispatch(
+      input, shader, Result::gpu_texture_format(ResultType::Float2, ResultPrecision::Full));
+  const float2 maximum = reduced_value;
+  MEM_delete(reduced_value);
+  GPU_shader_unbind();
+
+  return maximum;
+}
+
+private float2 maximum_float2_cpu(const Result &input)
+{
+  return parallel_reduce(
+      input.domain().data_size,
+      float2(std::Limits<f32>::lowest()),
+      [&](const int2 texel, float2 &accumulated_value) {
+        accumulated_value = math::max(accumulated_value, input.load_pixel<float2>(texel));
+      },
+      [&](const float2 &a, const float2 &b) { return math::max(a, b); });
+}
+
+float2 maximum_float2(Context &context, const Result &input)
+{
+  if (context.use_gpu()) {
+    return maximum_float2_gpu(context, input);
+  }
+
+  return maximum_float2_cpu(input);
+}
+
+private Color maximum_color_gpu(Context &context, const Result &input)
+{
+  gpu::Shader *shader = context.get_shader("compositor_maximum_float4", ResultPrecision::Full);
+  GPU_shader_bind(shader);
+
+  f32 *reduced_value = parallel_reduction_dispatch(
+      input, shader, Result::gpu_texture_format(ResultType::Color, ResultPrecision::Full));
+  const Color maximum = Color(reduced_value);
+  MEM_delete(reduced_value);
+  GPU_shader_unbind();
+
+  return maximum;
+}
+
+private Color maximum_color_cpu(const Result &input)
+{
+  return Color(parallel_reduce(
+      input.domain().data_size,
+      float4(std::Limits<f32>::lowest()),
+      [&](const int2 texel, float4 &accumulated_value) {
+        accumulated_value = math::max(accumulated_value, float4(input.load_pixel<Color>(texel)));
+      },
+      [&](const float4 &a, const float4 &b) { return math::max(a, b); }));
+}
+
+Color maximum_color(Context &context, const Result &input)
+{
+  if (context.use_gpu()) {
+    return maximum_color_gpu(context, input);
+  }
+
+  return maximum_color_cpu(input);
+}
+
+private f32 maximum_luminance_gpu(Context &context,
+                                  const Result &input,
+                                  const float3 &luminance_coefficients)
+{
+  gpu::Shader *shader = context.get_shader("compositor_maximum_luminance", ResultPrecision::Full);
+  GPU_shader_bind(shader);
+
+  GPU_shader_uniform_3fv(shader, "luminance_coefficients", luminance_coefficients);
+
+  f32 *reduced_value = parallel_reduction_dispatch(
+      input, shader, Result::gpu_texture_format(ResultType::Float, ResultPrecision::Full));
+  const f32 maximum = *reduced_value;
+  MEM_delete(reduced_value);
+  GPU_shader_unbind();
+
+  return maximum;
+}
+
+private f32 maximum_luminance_cpu(const Result &input, const float3 &luminance_coefficients)
+{
+  return f32(parallel_reduce(
+      input.domain().data_size,
+      std::Limits<f32>::lowest(),
+      [&](const int2 texel, f32 &accumulated_value) {
+        const f32 luminance = math::dot(float4(input.load_pixel<Color>(texel)).xyz(),
+                                        luminance_coefficients);
+        accumulated_value = math::max(accumulated_value, luminance);
+      },
+      [&](const f32 &a, const f32 &b) { return math::max(a, b); }));
+}
+
+f32 maximum_luminance(Context &context,
+                      const Result &input,
+                      const float3 &luminance_coefficients)
+{
+  if (context.use_gpu()) {
+    return maximum_luminance_gpu(context, input, luminance_coefficients);
+  }
+
+  return maximum_luminance_cpu(input, luminance_coefficients);
+}
+
+private f32 maximum_float_in_range_gpu(Context &context,
+                                       const Result &input,
+                                       const f32 lower_bound,
+                                       const f32 upper_bound)
+{
+  gpu::Shader *shader = context.get_shader("compositor_maximum_float_in_range",
+                                           ResultPrecision::Full);
+  GPU_shader_bind(shader);
+
+  GPU_shader_uniform_1f(shader, "lower_bound", lower_bound);
+  GPU_shader_uniform_1f(shader, "upper_bound", upper_bound);
+
+  f32 *reduced_value = parallel_reduction_dispatch(
+      input, shader, Result::gpu_texture_format(ResultType::Float, ResultPrecision::Full));
+  const f32 maximum = *reduced_value;
+  MEM_delete(reduced_value);
+  GPU_shader_unbind();
+
+  return maximum;
+}
+
+private f32 maximum_float_in_range_cpu(const Result &input,
+                                       const f32 lower_bound,
+                                       const f32 upper_bound)
+{
+  return f32(parallel_reduce(
+      input.domain().data_size,
+      lower_bound,
+      [&](const int2 texel, f32 &accumulated_value) {
+        const f32 value = input.load_pixel<f32>(texel);
+        if ((value <= upper_bound) && (value >= lower_bound)) {
+          accumulated_value = math::max(accumulated_value, value);
+        }
+      },
+      [&](const f32 &a, const f32 &b) { return math::max(a, b); }));
+}
+
+f32 maximum_float_in_range(Context &context,
+                           const Result &input,
+                           const f32 lower_bound,
+                           const f32 upper_bound)
+{
+  if (context.use_gpu()) {
+    return maximum_float_in_range_gpu(context, input, lower_bound, upper_bound);
+  }
+
+  return maximum_float_in_range_cpu(input, lower_bound, upper_bound);
+}
+}  // namespace blender::compositor

@@ -1,0 +1,342 @@
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender::gpu {
+/* The size of the memory pools shared by Blender and the compilation subprocesses. */
+constexpr usize compilation_subprocess_shared_memory_size = 1024 * 1024 * 5; /* 5 MiB */
+
+struct ShaderSourceHeader {
+  enum Type { COMPUTE, GRAPHICS, GRAPHICS_WITH_GEOMETRY_STAGE };
+  /* The type of program being compiled. */
+  Type type;
+  /* The source code for all the shader stages (Separated by a null terminator).
+   * The stages follows the execution order (eg. vert > geom > frag). */
+  char sources[compilation_subprocess_shared_memory_size - sizeof(type)];
+};
+
+static_assert(sizeof(ShaderSourceHeader) == compilation_subprocess_shared_memory_size,
+              "Size must match the shared memory size");
+
+struct ShaderBinaryHeader {
+  /* Size of the shader binary data. */
+  i32 size;
+  /* Magic number that identifies the format of this shader binary (Driver-defined).
+   * This (and size) is set to 0 when the shader has failed to compile. */
+  u32 format;
+  /* The serialized shader binary data. */
+  u8 data[compilation_subprocess_shared_memory_size - sizeof(size) - sizeof(format)];
+};
+
+static_assert(sizeof(ShaderBinaryHeader) == compilation_subprocess_shared_memory_size,
+              "Size must match the shared memory size");
+}  // namespace blender::gpu
+
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+/* Include after `BLI_winstuff.hh` to avoid APIENTRY redefinition. */
+
+namespace blender {
+namespace gpu {
+class SubprocessShader {
+  GLuint comp_ = 0;
+  GLuint vert_ = 0;
+  GLuint geom_ = 0;
+  GLuint frag_ = 0;
+  GLuint program_ = 0;
+  bool success_ = false;
+
+ public:
+  SubprocessShader() = delete;
+
+  SubprocessShader(const char *comp_src,
+                   const char *vert_src,
+                   const char *geom_src,
+                   const char *frag_src)
+  {
+    GLint status;
+    this.program_ = glCreateProgram();
+
+    auto compile_stage = [&](const char *src, GLenum stage) -> GLuint {
+      if (src == nullptr) {
+        /* We only want status errors if compilation fails. */
+        status = GL_TRUE;
+        return 0;
+      }
+
+      GLuint shader = glCreateShader(stage);
+      glShaderSource(shader, 1, &src, nullptr);
+      glCompileShader(shader);
+      glGetShaderiv(shader, GL_COMPILE_STATUS, &status);
+      glAttachShader(this.program_, shader);
+      return shader;
+    };
+
+    this.comp_ = compile_stage(comp_src, GL_COMPUTE_SHADER);
+    if (!status) {
+      return;
+    }
+
+    this.vert_ = compile_stage(vert_src, GL_VERTEX_SHADER);
+    if (!status) {
+      return;
+    }
+
+    this.geom_ = compile_stage(geom_src, GL_GEOMETRY_SHADER);
+    if (!status) {
+      return;
+    }
+
+    this.frag_ = compile_stage(frag_src, GL_FRAGMENT_SHADER);
+    if (!status) {
+      return;
+    }
+
+    glLinkProgram(this.program_);
+    glGetProgramiv(this.program_, GL_LINK_STATUS, &status);
+    if (!status) {
+      return;
+    }
+
+    this.success_ = true;
+  }
+
+  ~SubprocessShader()
+  {
+    glDeleteShader(this.comp_);
+    glDeleteShader(this.vert_);
+    glDeleteShader(this.geom_);
+    glDeleteShader(this.frag_);
+    glDeleteProgram(this.program_);
+  }
+
+  ShaderBinaryHeader *get_binary(void *memory)
+  {
+    ShaderBinaryHeader *bin = reinterpret_cast<ShaderBinaryHeader *>(memory);
+    bin->format = 0;
+    bin->size = 0;
+
+    if (this.success_) {
+      glGetProgramiv(this.program_, GL_PROGRAM_BINARY_LENGTH, &bin->size);
+      if (bin->size > sizeof(ShaderBinaryHeader::data)) {
+        bin->size = 0;
+        return nullptr;
+      }
+      glGetProgramBinary(this.program_, bin->size, nullptr, &bin->format, bin->data);
+    }
+
+    return bin;
+  }
+};
+
+/* Check if the binary is valid and can be loaded by the driver. */
+private bool validate_binary(void *binary)
+{
+  ShaderBinaryHeader *bin = reinterpret_cast<ShaderBinaryHeader *>(binary);
+  GLuint program = glCreateProgram();
+  glProgramBinary(program, bin->format, bin->data, bin->size);
+  GLint status;
+  glGetProgramiv(program, GL_LINK_STATUS, &status);
+  glDeleteProgram(program);
+  return status;
+}
+
+std::String GL_shader_cache_dir_get()
+{
+  static char tmp_dir_buffer[1024];
+  BKE_appdir_folder_caches(tmp_dir_buffer);
+
+  std::String cache_dir = std::String(tmp_dir_buffer) + "gl-shader-cache" + "/";
+  BLI_dir_create_recursive(cache_dir.c_str());
+
+  return cache_dir;
+}
+}  // namespace gpu
+
+void GPU_compilation_subprocess_run(const char *subprocess_name)
+{
+  using namespace blender::gpu;
+
+  /** NOTE: Technically, the parent process could have crashed before this. */
+  pid_t ppid = getppid();
+
+  CLG_init();
+  BLI_threadapi_init();
+
+  /* Prevent the ShaderCompiler from spawning extra threads/contexts, we don't need them. */
+  GCaps.use_main_context_workaround = true;
+
+  std::String name = subprocess_name;
+  SharedMemory shared_mem(name, compilation_subprocess_shared_memory_size, false);
+  if (!shared_mem.get_data()) {
+    std::cerr << "Compilation Subprocess: Failed to open shared memory " << subprocess_name
+              << "\n";
+    return;
+  }
+  SharedSemaphore start_semaphore(name + "_START", true);
+  SharedSemaphore end_semaphore(name + "_END", true);
+  SharedSemaphore close_semaphore(name + "_CLOSE", true);
+
+  GHOST_ISystem::createSystemBackground();
+  GHOST_ISystem *ghost_system = GHOST_ISystem::getSystem();
+  assert(ghost_system);
+  GPU_backend_ghost_system_set(ghost_system);
+  GHOST_GPUSettings gpu_settings = {0};
+  gpu_settings.context_type = GHOST_kDrawingContextTypeOpenGL;
+  GHOST_IContext *ghost_context = ghost_system->createOffscreenContext(gpu_settings);
+  if (ghost_context == nullptr) {
+    std::cerr << "Compilation Subprocess: Failed to initialize GHOST context for "
+              << subprocess_name << "\n";
+    GHOST_ISystem::disposeSystem();
+    return;
+  }
+  ghost_context->activateDrawingContext();
+  GPUContext *gpu_context = GPU_context_create(nullptr, ghost_context);
+  GPU_init();
+
+  std::String cache_dir = GL_shader_cache_dir_get();
+
+  while (true) {
+    /* Process events to avoid crashes on Wayland.
+     * See https://bugreports.qt.io/browse/QTBUG-81504 */
+    ghost_system->processEvents(false);
+
+    bool lost_parent = false;
+    while (!lost_parent && !start_semaphore.try_decrement(1000)) {
+      lost_parent = getppid() != ppid;
+    }
+    if (lost_parent) {
+      std::cerr << "Compilation Subprocess: Lost parent process\n";
+      break;
+    }
+
+    if (close_semaphore.try_decrement()) {
+      break;
+    }
+
+    ShaderSourceHeader *source = reinterpret_cast<ShaderSourceHeader *>(shared_mem.get_data());
+    const char *next_src = source->sources;
+    const char *comp_src = nullptr;
+    const char *vert_src = nullptr;
+    const char *geom_src = nullptr;
+    const char *frag_src = nullptr;
+
+    DefaultHash<StringRefNull> hasher;
+    std::String hash_str = "_";
+
+    auto get_src = [&]() {
+      const char *src = next_src;
+      next_src += strlen(src) + sizeof('\0');
+      hash_str << toStringAsStd(hasher(src)) + "_";
+      return src;
+    };
+
+    if (source->type == ShaderSourceHeader::Type::COMPUTE) {
+      comp_src = get_src();
+    }
+    else {
+      vert_src = get_src();
+      if (source->type == ShaderSourceHeader::Type::GRAPHICS_WITH_GEOMETRY_STAGE) {
+        geom_src = get_src();
+      }
+      frag_src = get_src();
+    }
+
+    std::String cache_path = cache_dir + "/" + hash_str;
+
+    /* TODO: This should lock the files? */
+    if (BLI_exists(cache_path.c_str())) {
+      {
+        /* Store the source hash in the shared memory.
+         * If the subprocess crashes, the main process will delete the cache file. */
+        std::String source_hash = "SOURCE_HASH:" + hash_str;
+        BLI_strncpy(reinterpret_cast<char *>(shared_mem.get_data()),
+                    source_hash.c_str(),
+                    source_hash.size() + 1);
+      }
+      /* Prevent old cache files from being deleted if they're still being used. */
+      BLI_file_touch(cache_path.c_str());
+      /* Read cached binary. */
+      fstream file(cache_path, std::Ios::binary | std::Ios::in | std::Ios::ate);
+      std::StreamSize size = file.tellg();
+      if (size <= compilation_subprocess_shared_memory_size) {
+        file.seekg(0, std::Ios::beg);
+        /* Use temp memory so we don't overwrite the source hash. */
+        static char tmp_mem[compilation_subprocess_shared_memory_size];
+        file.read(tmp_mem, size);
+        /* Close first in case validation hangs the driver. */
+        file.close();
+        /* Ensure it's valid. */
+        if (!validate_binary(tmp_mem)) {
+          std::cout << "Compilation Subprocess: Failed to load cached shader binary " << hash_str
+                    << "\n";
+          /* TODO: No longer true. */
+          /* We can't compile the shader anymore since we have written over the source code,
+           * but we delete the cache for the next time this shader is requested. */
+          BLI_delete(cache_path.c_str(), false, false);
+        }
+        /* Copy the temp memory to the shared memory now that we know loading the shader doesn't
+         * crash the driver. */
+        memcpy(shared_mem.get_data(), tmp_mem, size);
+        end_semaphore.increment();
+        continue;
+      }
+      else {
+        /* This should never happen, since shaders larger than the pool size should be discarded
+         * and compiled in the main Blender process. */
+        std::cerr << "Compilation Subprocess: Wrong size for cached shader binary " << hash_str
+                  << "\n";
+        { _BLI_assert_unreachable_print("gl_compilation_subprocess.cc", 294, "GPU_compilation_subprocess_run"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+      }
+    }
+
+    SubprocessShader shader(comp_src, vert_src, geom_src, frag_src);
+    ShaderBinaryHeader *binary = shader.get_binary(shared_mem.get_data());
+
+    if (binary) {
+      fstream file(cache_path, std::Ios::binary | std::Ios::out);
+      file.write(reinterpret_cast<char *>(shared_mem.get_data()),
+                 binary->size + offsetof(ShaderBinaryHeader, data));
+    }
+
+    end_semaphore.increment();
+  }
+
+  GPU_exit();
+  GPU_context_discard(gpu_context);
+  ghost_system->disposeContext(ghost_context);
+  GHOST_ISystem::disposeSystem();
+}
+
+namespace gpu {
+void GL_shader_cache_dir_clear_old()
+{
+  std::String cache_dir = GL_shader_cache_dir_get();
+
+  direntry *entries = nullptr;
+  u32 dir_len = BLI_filelist_dir_contents(cache_dir.c_str(), &entries);
+  for (i32 i : IndexRange(dir_len)) {
+    direntry entry = entries[i];
+    if (S_ISDIR(entry.s.st_mode)) {
+      continue;
+    }
+    const time_t ts_now = time(nullptr);
+    const time_t delete_threshold = 60 /*seconds*/ * 60 /*minutes*/ * 24 /*hours*/ * 30 /*days*/;
+    if (entry.s.st_mtim.tv_sec + delete_threshold < ts_now) {
+      BLI_delete(entry.path, false, false);
+    }
+  }
+  BLI_filelist_free(entries, dir_len);
+}
+}  // namespace gpu
+}  // namespace blender

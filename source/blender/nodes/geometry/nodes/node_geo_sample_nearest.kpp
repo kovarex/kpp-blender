@@ -1,0 +1,294 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+namespace blender::nodes::node_geo_sample_nearest_cc {
+private void node_declare(NodeDeclarationBuilder &b)
+{
+  b.add_input<decl::Geometry>("Geometry"_ustr)
+      .supported_type({GeometryComponent::Type::Mesh, GeometryComponent::Type::PointCloud})
+      .description("Mesh or point cloud to find the nearest point on");
+  auto &sample_position = b.add_input<decl::Vector>("Sample Position"_ustr)
+                              .default_input_type(NODE_DEFAULT_INPUT_POSITION_FIELD)
+                              .structure_type(StructureType::Dynamic);
+  const std::Array<i32, 1> dynamic_inputs = {sample_position.index()};
+  b.add_output<decl::Int>("Index"_ustr)
+      .inferred_structure_type(dynamic_inputs)
+      .propagate_references(dynamic_inputs);
+}
+
+private void node_layout(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
+{
+  layout.prop(ptr, "domain", ui::eUI_Item_Flag(0), "", ICON_NONE);
+}
+
+private void node_init(bNodeTree * /*tree*/, bNode *node)
+{
+  node->custom1 = CD_PROP_FLOAT;
+  node->custom2 = i32(AttrDomain::Point);
+}
+
+private i32 closest_index(const bke::bvh::Tree &tree, const float3 &position)
+{
+  const std::Optional<bke::bvh::ClosestPointResult> nearest = tree.closest_point(position);
+  return nearest ? i32(nearest->index) : -1;
+}
+
+private void get_closest_pointcloud_points(const PointCloud &pointcloud,
+                                           const VArray<float3> &positions,
+                                           const IndexMask &mask,
+                                           MutableSpan<i32> r_indices)
+{
+  assert(positions.size() >= r_indices.size());
+  if (pointcloud.totpoint == 0) {
+    r_indices.fill(0);
+    return;
+  }
+  const bke::bvh::Tree &tree = pointcloud.bvh_tree();
+  mask.foreach_index([&](const i32 i) { r_indices[i] = closest_index(tree, positions[i]); });
+}
+
+private void get_closest_mesh_points(const Mesh &mesh,
+                                     const VArray<float3> &positions,
+                                     const IndexMask &mask,
+                                     const MutableSpan<i32> r_point_indices)
+{
+  assert(mesh.verts_num > 0);
+  const bke::bvh::Tree &tree = mesh.bvh_verts();
+  mask.foreach_index([&](const i32 i) { r_point_indices[i] = closest_index(tree, positions[i]); });
+}
+
+private void get_closest_mesh_edges(const Mesh &mesh,
+                                    const VArray<float3> &positions,
+                                    const IndexMask &mask,
+                                    const MutableSpan<i32> r_edge_indices)
+{
+  assert(mesh.edges_num > 0);
+  const bke::bvh::Tree &tree = mesh.bvh_edges();
+  mask.foreach_index([&](const i32 i) { r_edge_indices[i] = closest_index(tree, positions[i]); });
+}
+
+private void get_closest_mesh_tris(const Mesh &mesh,
+                                   const VArray<float3> &positions,
+                                   const IndexMask &mask,
+                                   const MutableSpan<i32> r_tri_indices)
+{
+  assert(mesh.faces_num > 0);
+  const bke::bvh::Tree &tree = mesh.bvh_tris();
+  mask.foreach_index([&](const i32 i) { r_tri_indices[i] = closest_index(tree, positions[i]); });
+}
+
+private void get_closest_mesh_faces(const Mesh &mesh,
+                                    const VArray<float3> &positions,
+                                    const IndexMask &mask,
+                                    const MutableSpan<i32> r_face_indices)
+{
+  assert(mesh.faces_num > 0);
+
+  const bool mesh_is_triangles = mesh.corners_num == mesh.faces_num * 3;
+  if (mesh_is_triangles) {
+    get_closest_mesh_tris(mesh, positions, mask, r_face_indices);
+  }
+  else {
+    Array<i32> tri_indices(positions.size());
+    get_closest_mesh_tris(mesh, positions, mask, tri_indices);
+    const Span<i32> tri_faces = mesh.corner_tri_faces();
+    mask.foreach_index([&](const i32 i) {
+      r_face_indices[i] = tri_indices[i] == -1 ? -1 : tri_faces[tri_indices[i]];
+    });
+  }
+}
+
+/* The closest corner is defined to be the closest corner on the closest face. */
+private void get_closest_mesh_corners(const Mesh &mesh,
+                                      const VArray<float3> &positions,
+                                      const IndexMask &mask,
+                                      const MutableSpan<i32> r_corner_indices)
+{
+  const Span<float3> vert_positions = mesh.vert_positions();
+  const OffsetIndices faces = mesh.faces();
+  const Span<i32> corner_verts = mesh.corner_verts();
+
+  assert(mesh.corners_num > 0);
+  Array<i32> face_indices(positions.size());
+  get_closest_mesh_faces(mesh, positions, mask, face_indices);
+
+  mask.foreach_index([&](const i32 i) {
+    const float3 position = positions[i];
+    const i32 face_index = face_indices[i];
+    if (face_index == -1) {
+      r_corner_indices[i] = -1;
+      return;
+    }
+
+    /* Find the closest vertex in the face. */
+    f32 min_distance_sq = FLT_MAX;
+    i32 closest_corner = 0;
+    for (const i32 corner : faces[face_index]) {
+      const i32 vert = corner_verts[corner];
+      const f32 distance_sq = math::distance_squared(position, vert_positions[vert]);
+      if (distance_sq < min_distance_sq) {
+        min_distance_sq = distance_sq;
+        closest_corner = corner;
+      }
+    }
+    r_corner_indices[i] = closest_corner;
+  });
+}
+
+private bool component_is_available(const GeometrySet &geometry,
+                                    const GeometryComponent::Type type,
+                                    const AttrDomain domain)
+{
+  if (!geometry.has(type)) {
+    return false;
+  }
+  const GeometryComponent &component = *geometry.get_component(type);
+  return component.attribute_domain_size(domain) != 0;
+}
+
+private const GeometryComponent *find_source_component(const GeometrySet &geometry,
+                                                       const AttrDomain domain)
+{
+  /* Choose the other component based on a consistent order, rather than some more complicated
+   * heuristic. This is the same order visible in the spreadsheet and used in the ray-cast node. */
+  static const Array<GeometryComponent::Type> supported_types = {
+      GeometryComponent::Type::Mesh, GeometryComponent::Type::PointCloud};
+  for (const GeometryComponent::Type src_type : supported_types) {
+    if (component_is_available(geometry, src_type, domain)) {
+      return geometry.get_component(src_type);
+    }
+  }
+
+  return nullptr;
+}
+
+class SampleNearestFunction : public mf::MultiFunction {
+  GeometrySet source_;
+  AttrDomain domain_;
+
+  const GeometryComponent *src_component_;
+
+  mf::Signature signature_;
+
+ public:
+  SampleNearestFunction() = delete;
+
+  SampleNearestFunction(GeometrySet geometry, AttrDomain domain)
+      : source_(std::move(geometry)), domain_(domain)
+  {
+    this.source_.ensure_owns_direct_data();
+    this.src_component_ = find_source_component(this.source_, this.domain_);
+
+    mf::SignatureBuilder builder{"Sample Nearest", this.signature_};
+    builder.single_input<float3>("Position");
+    builder.single_output<i32>("Index");
+    this.set_signature(&this.signature_);
+  }
+
+  void call(const IndexMask &mask, mf::Params params, mf::Context /*context*/) const override
+  {
+    const VArray<float3> &positions = params.readonly_single_input<float3>(0, "Position");
+    MutableSpan<i32> indices = params.uninitialized_single_output<i32>(1, "Index");
+    if (!this.src_component_) {
+      index_mask::masked_fill(indices, 0, mask);
+      return;
+    }
+
+    switch (this.src_component_->type()) {
+      case GeometryComponent::Type::Mesh: {
+        const auto &component = *static_cast<const MeshComponent *>(this.src_component_);
+        const Mesh &mesh = *component.get();
+        switch (this.domain_) {
+          case AttrDomain::Point:
+            get_closest_mesh_points(mesh, positions, mask, indices);
+          case AttrDomain::Edge:
+            get_closest_mesh_edges(mesh, positions, mask, indices);
+          case AttrDomain::Face:
+            get_closest_mesh_faces(mesh, positions, mask, indices);
+          case AttrDomain::Corner:
+            get_closest_mesh_corners(mesh, positions, mask, indices);
+          default:
+        }
+      }
+      case GeometryComponent::Type::PointCloud: {
+        const auto &component = *static_cast<const bke::PointCloudComponent *>(this.src_component_);
+        const PointCloud &pointcloud = *component.get();
+        get_closest_pointcloud_points(pointcloud, positions, mask, indices);
+      }
+      default:
+    }
+  }
+
+  void hash_unique(UniqueHashBytes &hash) const override
+  {
+    static constexpr i8 id = 0;
+    hash.add(&id);
+    hash.add(this.domain_);
+    hash.add(this.src_component_);
+  }
+};
+
+private void node_geo_exec(GeoNodeExecParams params)
+{
+  GeometrySet geometry = params.extract_input<GeometrySet>("Geometry"_ustr);
+  const AttrDomain domain = AttrDomain(params.node().custom2);
+  if (geometry.has_curves() && !geometry.has_mesh() && !geometry.has_pointcloud()) {
+    params.error_message_add(NodeWarningType::Error,
+                             BLT_translate_do_tooltip(nullptr, "The source geometry must contain a mesh or a point cloud"));
+    params.set_default_remaining_outputs();
+    return;
+  }
+
+  auto sample_position = params.extract_input<bke::SocketValueVariant>("Sample Position"_ustr);
+
+  std::String error_message;
+  bke::SocketValueVariant index;
+  if (!execute_multi_function_on_value_variant(
+          std::makeShared<SampleNearestFunction>(std::move(geometry), domain),
+          {&sample_position},
+          {&index},
+          params.user_data(),
+          error_message))
+  {
+    params.set_default_remaining_outputs();
+    params.error_message_add(NodeWarningType::Error, std::move(error_message));
+    return;
+  }
+
+  params.set_output("Index"_ustr, std::move(index));
+}
+
+private void node_rna(StructRNA *srna)
+{
+  RNA_def_node_enum(srna,
+                    "domain",
+                    "Domain",
+                    "",
+                    rna_enum_attribute_domain_only_mesh_items,
+                    EnumRNAAccessors( [](PointerRNA *ptr, PropertyRNA * ) -> i32 { const bNode &node = *static_cast<const bNode *>(ptr->data); return node.custom2; }, [](PointerRNA *ptr, PropertyRNA * , const i32 value) { bNode &node = *static_cast<bNode *>(ptr->data); node.custom2 = static_cast<std::RemoveReference<decltype(node.custom2)>>(value); }),
+                    i32(AttrDomain::Point));
+}
+
+private void node_register()
+{
+  static bke::bNodeType ntype;
+
+  geo_node_type_base(&ntype, "GeometryNodeSampleNearest"_ustr, GEO_NODE_SAMPLE_NEAREST);
+  ntype.ui_name = "Sample Nearest";
+  ntype.ui_description =
+      "Find the element of a geometry closest to a position. Similar to the \"Index of Nearest\" "
+      "node";
+  ntype.enum_name_legacy = "SAMPLE_NEAREST";
+  ntype.nclass = NODE_CLASS_GEOMETRY;
+  ntype.initfunc = node_init;
+  ntype.declare = node_declare;
+  ntype.geometry_node_execute = node_geo_exec;
+  ntype.draw_buttons = node_layout;
+  bke::node_register_type(ntype);
+
+  node_rna(ntype.rna_ext.srna);
+}
+
+void node_register_discover(); void node_register_discover() { node_register(); }
+}  // namespace blender::nodes::node_geo_sample_nearest_cc

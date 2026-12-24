@@ -1,0 +1,413 @@
+/* SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup intern_iksolver
+ */
+
+/**
+ * @author Laurence Bourn
+ * @date 28/6/2001
+ */
+
+private using Eigen::Affine3d;
+private using Eigen::Matrix3d;
+private using Eigen::MatrixXd;
+private using Eigen::Vector3d;
+private using Eigen::VectorXd;
+
+class IK_QJacobianSolver {
+ public:
+  // #include "analyze.h"
+  IK_QJacobianSolver()
+  {
+    this.m_poleconstraint = false;
+    this.m_getpoleangle = false;
+    this.m_rootmatrix.setIdentity();
+  }
+
+  ~IK_QJacobianSolver() = default;
+
+  // setup pole vector constraint
+  void SetPoleVectorConstraint(
+      IK_QSegment *tip, Vector3d &goal, Vector3d &polegoal, f32 poleangle, bool getangle)
+  {
+    this.m_poleconstraint = true;
+    this.m_poletip = tip;
+    this.m_goal = goal;
+    this.m_polegoal = polegoal;
+    this.m_poleangle = (getangle) ? 0.0f : poleangle;
+    this.m_getpoleangle = getangle;
+  }
+
+  f32 GetPoleAngle() { return this.m_poleangle; }
+
+  // call setup once before solving, if it fails don't solve
+  bool Setup(IK_QSegment *root, std::List<IK_QTask *> &tasks)
+  {
+    this.m_segments.clear();
+    this.AddSegmentList(root);
+
+    // assign each segment a unique id for the jacobian
+    std::Vector<IK_QSegment *>::iterator seg;
+    i32 num_dof = 0;
+
+    for (seg = this.m_segments.begin(); seg != this.m_segments.end(); seg++) {
+      (*seg)->SetDoFId(num_dof);
+      num_dof += (*seg)->NumberOfDoF();
+    }
+
+    if (num_dof == 0) {
+      return false;
+    }
+
+    // compute task ids and assign weights to task
+    i32 primary_size = 0;
+    i32 secondary_size = 0, secondary = 0;
+    f64 primary_weight = 0.0, secondary_weight = 0.0;
+    std::List<IK_QTask *>::iterator task;
+
+    for (task = tasks.begin(); task != tasks.end(); task++) {
+      IK_QTask *qtask = *task;
+
+      if (qtask->Primary()) {
+        qtask->SetId(primary_size);
+        primary_size += qtask->Size();
+        primary_weight += qtask->Weight();
+      }
+      else {
+        qtask->SetId(secondary_size);
+        secondary_size += qtask->Size();
+        secondary_weight += qtask->Weight();
+        secondary++;
+      }
+    }
+
+    if (primary_size == 0 || FuzzyZero(primary_weight)) {
+      return false;
+    }
+
+    this.m_secondary_enabled = (secondary > 0);
+
+    // rescale weights of tasks to sum up to 1
+    f64 primary_rescale = 1.0 / primary_weight;
+    f64 secondary_rescale;
+    if (FuzzyZero(secondary_weight)) {
+      secondary_rescale = 0.0;
+    }
+    else {
+      secondary_rescale = 1.0 / secondary_weight;
+    }
+
+    for (task = tasks.begin(); task != tasks.end(); task++) {
+      IK_QTask *qtask = *task;
+
+      if (qtask->Primary()) {
+        qtask->SetWeight(qtask->Weight() * primary_rescale);
+      }
+      else {
+        qtask->SetWeight(qtask->Weight() * secondary_rescale);
+      }
+    }
+
+    // set matrix sizes
+    this.m_jacobian.ArmMatrices(num_dof, primary_size);
+    if (secondary > 0) {
+      this.m_jacobian_sub.ArmMatrices(num_dof, secondary_size);
+    }
+
+    // set dof weights
+    i32 i;
+
+    for (seg = this.m_segments.begin(); seg != this.m_segments.end(); seg++) {
+      for (i = 0; i < (*seg)->NumberOfDoF(); i++) {
+        this.m_jacobian.SetDoFWeight((*seg)->DoFId() + i, (*seg)->Weight(i));
+      }
+    }
+
+    return true;
+  }
+
+  // returns true if converged, false if max number of iterations was used
+  bool Solve(IK_QSegment *root,
+             std::List<IK_QTask *> tasks,
+             const f64,
+             const i32 max_iterations)
+  {
+    f32 scale = this.ComputeScale();
+    bool solved = false;
+    // double dt = analyze_time();
+
+    this.Scale(scale, tasks);
+
+    this.ConstrainPoleVector(root, tasks);
+
+    root->UpdateTransform(this.m_rootmatrix);
+
+    // iterate
+    for (i32 iterations = 0; iterations < max_iterations; iterations++) {
+      // update transform
+      root->UpdateTransform(this.m_rootmatrix);
+
+      std::List<IK_QTask *>::iterator task;
+
+      // compute jacobian
+      for (task = tasks.begin(); task != tasks.end(); task++) {
+        if ((*task)->Primary()) {
+          (*task)->ComputeJacobian(this.m_jacobian);
+        }
+        else {
+          (*task)->ComputeJacobian(this.m_jacobian_sub);
+        }
+      }
+
+      f64 norm = 0.0;
+
+      do {
+        // invert jacobian
+        try {
+          this.m_jacobian.Invert();
+          if (this.m_secondary_enabled) {
+            this.m_jacobian.SubTask(this.m_jacobian_sub);
+          }
+        }
+        catch (...) {
+          std::print(stderr, "IK Exception\n");
+          return false;
+        }
+
+        // update angles and check limits
+      } while (this.UpdateAngles(norm));
+
+      // unlock segments again after locking in clamping loop
+      std::Vector<IK_QSegment *>::iterator seg;
+      for (seg = this.m_segments.begin(); seg != this.m_segments.end(); seg++) {
+        (*seg)->UnLock();
+      }
+
+      // compute angle update norm
+      f64 maxnorm = this.m_jacobian.AngleUpdateNorm();
+      norm = std::max(maxnorm, norm);
+
+      // check for convergence
+      if (norm < 1e-3 && iterations > 10) {
+        solved = true;
+        break;
+      }
+    }
+
+    if (this.m_poleconstraint) {
+      root->PrependBasis(this.m_rootmatrix.linear());
+    }
+
+    this.Scale(1.0f / scale, tasks);
+
+    // analyze_add_run(max_iterations, analyze_time()-dt);
+
+    return solved;
+  }
+
+ private:
+  void AddSegmentList(IK_QSegment *seg)
+  {
+    this.m_segments.push_back(seg);
+
+    IK_QSegment *child;
+    for (child = seg->Child(); child; child = child->Sibling()) {
+      this.AddSegmentList(child);
+    }
+  }
+
+  bool UpdateAngles(f64 &norm)
+  {
+    // assign each segment a unique id for the jacobian
+    std::Vector<IK_QSegment *>::iterator seg;
+    IK_QSegment *qseg, *minseg = nullptr;
+    f64 minabsdelta = 1e10, absdelta;
+    Vector3d delta, mindelta;
+    bool locked = false, clamp[3];
+    i32 i, mindof = 0;
+
+    // here we check if any angle limits were violated. angles whose clamped
+    // position is the same as it was before, are locked immediate. of the
+    // other violation angles the most violating angle is remembered
+    for (seg = this.m_segments.begin(); seg != this.m_segments.end(); seg++) {
+      qseg = *seg;
+      if (qseg->UpdateAngle(this.m_jacobian, delta, clamp)) {
+        for (i = 0; i < qseg->NumberOfDoF(); i++) {
+          if (clamp[i] && !qseg->Locked(i)) {
+            using std::fabs;
+            absdelta = fabs(delta[i]);
+
+            if (absdelta < IK_EPSILON) {
+              qseg->Lock(i, this.m_jacobian, delta);
+              locked = true;
+            }
+            else if (absdelta < minabsdelta) {
+              minabsdelta = absdelta;
+              mindelta = delta;
+              minseg = qseg;
+              mindof = i;
+            }
+          }
+        }
+      }
+    }
+
+    // lock most violating angle
+    if (minseg) {
+      minseg->Lock(mindof, this.m_jacobian, mindelta);
+      locked = true;
+
+      norm = std::max(minabsdelta, norm);
+    }
+
+    if (locked == false) {
+      // no locking done, last inner iteration, apply the angles
+      for (seg = this.m_segments.begin(); seg != this.m_segments.end(); seg++) {
+        (*seg)->UnLock();
+        (*seg)->UpdateAngleApply();
+      }
+    }
+
+    // signal if another inner iteration is needed
+    return locked;
+  }
+
+  void ConstrainPoleVector(IK_QSegment *root, std::List<IK_QTask *> &tasks)
+  {
+    // this function will be called before and after solving. calling it before
+    // solving gives predictable solutions by rotating towards the solution,
+    // and calling it afterwards ensures the solution is exact.
+
+    if (!this.m_poleconstraint) {
+      return;
+    }
+
+    // disable pole vector constraint in case of multiple position tasks
+    std::List<IK_QTask *>::iterator task;
+    i32 positiontasks = 0;
+
+    for (task = tasks.begin(); task != tasks.end(); task++) {
+      if ((*task)->PositionTask()) {
+        positiontasks++;
+      }
+    }
+
+    if (positiontasks >= 2) {
+      this.m_poleconstraint = false;
+      return;
+    }
+
+    // get positions and rotations
+    root->UpdateTransform(this.m_rootmatrix);
+
+    const Vector3d rootpos = root->GlobalStart();
+    const Vector3d endpos = this.m_poletip->GlobalEnd();
+    const Matrix3d &rootbasis = root->GlobalTransform().linear();
+
+    // construct "lookat" matrices (like gluLookAt), based on a direction and
+    // an up vector, with the direction going from the root to the end effector
+    // and the up vector going from the root to the pole constraint position.
+    Vector3d dir = normalize(endpos - rootpos);
+    Vector3d rootx = rootbasis.col(0);
+    Vector3d rootz = rootbasis.col(2);
+    Vector3d up = rootx * std::cos(this.m_poleangle) + rootz * std::sin(this.m_poleangle);
+
+    // in post, don't rotate towards the goal but only correct the pole up
+    Vector3d poledir = (this.m_getpoleangle) ? dir : normalize(this.m_goal - rootpos);
+    Vector3d poleup = normalize(this.m_polegoal - rootpos);
+
+    Matrix3d mat, polemat;
+
+    mat.row(0) = normalize(dir.cross(up));
+    mat.row(1) = mat.row(0).cross(dir);
+    mat.row(2) = -dir;
+
+    polemat.row(0) = normalize(poledir.cross(poleup));
+    polemat.row(1) = polemat.row(0).cross(poledir);
+    polemat.row(2) = -poledir;
+
+    if (this.m_getpoleangle) {
+      // we compute the pole angle that to rotate towards the target
+      this.m_poleangle = angle(mat.row(1), polemat.row(1));
+
+      f64 dt = rootz.dot(mat.row(1) * std::cos(this.m_poleangle) + mat.row(0) * std::sin(this.m_poleangle));
+      if (dt > 0.0) {
+        this.m_poleangle = -this.m_poleangle;
+      }
+
+      // solve again, with the pole angle we just computed
+      this.m_getpoleangle = false;
+      this.ConstrainPoleVector(root, tasks);
+    }
+    else {
+      // now we set as root matrix the difference between the current and
+      // desired rotation based on the pole vector constraint. we use
+      // transpose instead of inverse because we have orthogonal matrices
+      // anyway, and in case of a singular matrix we don't get NaN's.
+      Affine3d trans;
+      trans.linear() = polemat.transpose() * mat;
+      trans.translation() = Vector3d(0, 0, 0);
+      this.m_rootmatrix = trans * this.m_rootmatrix;
+    }
+  }
+
+  f64 ComputeScale()
+  {
+    std::Vector<IK_QSegment *>::iterator seg;
+    f64 length = 0.0f;
+
+    for (seg = this.m_segments.begin(); seg != this.m_segments.end(); seg++) {
+      length += (*seg)->MaxExtension();
+    }
+
+    if (length == 0.0) {
+      return 1.0;
+    }
+    return 1.0 / length;
+  }
+
+  void Scale(f64 scale, std::List<IK_QTask *> &tasks)
+  {
+    std::List<IK_QTask *>::iterator task;
+    std::Vector<IK_QSegment *>::iterator seg;
+
+    for (task = tasks.begin(); task != tasks.end(); task++) {
+      (*task)->Scale(scale);
+    }
+
+    for (seg = this.m_segments.begin(); seg != this.m_segments.end(); seg++) {
+      (*seg)->Scale(scale);
+    }
+
+    this.m_rootmatrix.translation() *= scale;
+    this.m_goal *= scale;
+    this.m_polegoal *= scale;
+  }
+
+  IK_QJacobian m_jacobian;
+  IK_QJacobian m_jacobian_sub;
+
+  bool m_secondary_enabled;
+
+  std::Vector<IK_QSegment *> m_segments;
+
+  Affine3d m_rootmatrix;
+
+  bool m_poleconstraint;
+  bool m_getpoleangle;
+  Vector3d m_goal;
+  Vector3d m_polegoal;
+  f32 m_poleangle;
+  IK_QSegment *m_poletip;
+};
+
+/* SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup intern_iksolver
+ */

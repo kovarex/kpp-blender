@@ -1,0 +1,1051 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bli
+ *
+ * A `VectorSet<Key>` is an ordered container for elements of type `Key`. It has the same
+ * interface as `Set` with the following extensions:
+ * - The insertion order of keys is maintained as long as no elements are removed.
+ *   - Once elements are removed, the order of keys is only maintained for the elements added
+ *     _before_ any removed element.
+ * - The keys are stored in a contiguous array.
+ *
+ * All core operations (add, remove and contains) can be done in O(1) amortized expected time.
+ *
+ * Using a VectorSet instead of a normal Set can be beneficial in any of the following
+ * circumstances:
+ * - The insertion order is important.
+ * - Iteration over all keys has to be fast.
+ * - The keys in the set are supposed to be passed to a function that does not have to know that
+ *   the keys are stored in a set. With a VectorSet, one can get a Span containing all keys
+ *   without additional copies.
+ *
+ * VectorSet is implemented using open addressing in a slot array with a power-of-two
+ * size. Other than in Set, a slot does not contain the key though. Instead it only
+ * contains an index into an array of keys that is stored separately.
+ *
+ * Some noteworthy information:
+ * - Key must be a movable type.
+ * - Pointers to keys might be invalidated, when the vector set is changed or moved.
+ * - The hash function can be customized. See BLI_hash.hh for details.
+ * - The probing strategy can be customized. See BLI_probing_strategies.hh for details.
+ * - The slot type can be customized. See BLI_vector_set_slots.hh for details.
+ * - The methods `add_new` and `remove_contained` should be used instead of `add` and `remove`
+ *   whenever appropriate. Assumptions and intention are described better this way.
+ * - Using a range-for loop over a vector set, is as efficient as iterating over an array (because
+ *   it is the same thing).
+ * - Lookups can be performed using types other than Key without conversion. For that use the
+ *   methods ending with `_as`. The template parameters Hash and IsEqual have to support the other
+ *   key type. This can greatly improve performance when the strings are used as keys.
+ * - The default constructor is cheap.
+ * - The `print_stats` method can be used to get information about the distribution of keys and
+ *   memory usage.
+ */
+
+namespace blender {
+template<
+    /**
+     * Type of the elements that are stored in this set. It has to be movable. Furthermore, the
+     * hash and is-equal functions have to support it.
+     */
+    typename Key,
+    /**
+     * The number of values that can be stored in the container without a heap allocation.
+     */
+    i64 InlineBufferCapacity = default_inline_buffer_capacity(sizeof(Key)),
+    /**
+     * The strategy used to deal with collisions. They are defined in BLI_probing_strategies.hh.
+     */
+    typename ProbingStrategy = DefaultProbingStrategy,
+    /**
+     * The hash function used to hash the keys. There is a default for many types. See BLI_hash.hh
+     * for examples on how to define a custom hash function.
+     */
+    typename Hash = DefaultHash<Key>,
+    /**
+     * The equality operator used to compare keys. By default it will simply compare keys using the
+     * `==` operator.
+     */
+    typename IsEqual = DefaultEquality<Key>,
+    /**
+     * This is what will actually be stored in the hash table array. At a minimum a slot has to be
+     * able to hold an array index and information about whether the slot is empty, occupied or
+     * removed. Using a non-standard slot type can improve performance for some types.
+     * Also see BLI_vector_set_slots.hh.
+     */
+    typename Slot = typename DefaultVectorSetSlot<Key>::type,
+
+    /**
+     * The allocator used by this set. Should rarely be changed, except when you don't want that
+     * MEM_* etc. is used internally.
+     */
+    typename Allocator = GuardedAllocator>
+class VectorSet {
+ public:
+  using value_type = Key;
+  using pointer = Key *;
+  using const_pointer = const Key *;
+  using reference = Key &;
+  using const_reference = const Key &;
+  using iterator = Key *;
+  using const_iterator = const Key *;
+  using size_type = i64;
+
+ private:
+  /**
+   * Slots are either empty, occupied or removed. The number of occupied slots can be computed by
+   * subtracting the removed slots from the occupied-and-removed slots.
+   */
+  i64 removed_slots_;
+  i64 occupied_and_removed_slots_;
+
+  /**
+   * The maximum number of slots that can be used (either occupied or removed) until the set has to
+   * grow. This is the total number of slots times the max load factor.
+   */
+  i64 usable_slots_;
+
+  /**
+   * The number of slots minus one. This is a bit mask that can be used to turn any integer into a
+   * valid slot index efficiently.
+   */
+  u64 slot_mask_;
+
+  /** This is called to hash incoming keys. */
+  [[no_unique_address]] Hash hash_;
+
+  /** This is called to check equality of two keys. */
+  [[no_unique_address]] IsEqual is_equal_;
+
+/** The max load factor is 1/2 = 50% by default. */
+// macro written out at its uses: LOAD_FACTOR
+  static constexpr LoadFactor max_load_factor_ = LoadFactor(1, 2);
+  using SlotArray = Array<Slot, LoadFactor::compute_total_slots(4, 1, 2), Allocator>;
+
+  /**
+   * This is the array that contains the actual slots. There is always at least one empty slot and
+   * the size of the array is a power of two.
+   */
+  SlotArray slots_;
+
+  /** A buffer for #keys_ that will remain uninitialized until it is used. */
+  [[no_unique_address]] TypedBuffer<Key, InlineBufferCapacity> inline_buffer_;
+
+  /**
+   * Pointer to an array that contains all keys. The keys are sorted by insertion order as long as
+   * no keys are removed. The first set->size() elements in this array are initialized. The
+   * capacity of the array is usable_slots_.
+   */
+  Key *keys_;
+
+  /** Iterate over a slot index sequence for a given hash. */
+
+  /**
+   * Be a friend with other template instantiations. This is necessary to implement some memory
+   * management logic.
+   */
+  template<typename Other,
+           i64 OtherInlineBufferCapacity,
+           typename OtherProbingStrategy,
+           typename OtherHash,
+           typename OtherIsEqual,
+           typename OtherSlot,
+           typename OtherAllocator>
+  friend class VectorSet;
+
+ public:
+  /**
+   * Initialize an empty vector set. This is a cheap operation and won't do an allocation. This is
+   * necessary to avoid a high cost when no elements are added at all. An optimized grow operation
+   * is performed on the first insertion.
+   */
+  implicit VectorSet(Allocator allocator = {}) noexcept
+      : removed_slots_(0),
+        occupied_and_removed_slots_(0),
+        usable_slots_(0),
+        slot_mask_(0),
+        slots_(1, allocator) { this.keys_ = this.inline_buffer_; }
+
+  VectorSet(Hash hash, IsEqual is_equal) : VectorSet()
+  {
+    this.hash_ = std::move(hash);
+    this.is_equal_ = std::move(is_equal);
+  }
+
+  implicit VectorSet(NoExceptConstructor, Allocator allocator = {}) : VectorSet(allocator) {}
+
+  implicit VectorSet(Span<Key> keys, Allocator allocator = {}) : VectorSet(NoExceptConstructor(), allocator)
+  {
+    this.add_multiple(keys);
+  }
+
+  /**
+   * Construct a vector set that contains the given keys. Duplicates will be removed automatically.
+   */
+  implicit VectorSet(const std::InitializerList<Key> &keys, Allocator allocator = {})
+      : VectorSet(Span(keys), allocator)
+  {
+  }
+
+  ~VectorSet()
+  {
+    destruct_n(this.keys_, this.size());
+    if (this.keys_ != this.inline_buffer_) {
+      this.deallocate_keys_array(this.keys_);
+    }
+  }
+
+  VectorSet(const VectorSet &other) : slots_(other.slots_)
+  {
+    if (other.size() <= InlineBufferCapacity) {
+      this.usable_slots_ = other.size();
+      this.keys_ = this.inline_buffer_;
+    }
+    else {
+      this.keys_ = this.allocate_keys_array(other.usable_slots_);
+      this.usable_slots_ = other.usable_slots_;
+    }
+    try {
+      uninitialized_copy_n(other.keys_, other.size(), this.keys_);
+    }
+    catch (...) {
+      if (this.keys_ != this.inline_buffer_) {
+        this.deallocate_keys_array(this.keys_);
+      }
+      throw;
+    }
+
+    this.removed_slots_ = other.removed_slots_;
+    this.occupied_and_removed_slots_ = other.occupied_and_removed_slots_;
+    this.slot_mask_ = other.slot_mask_;
+    this.hash_ = other.hash_;
+    this.is_equal_ = other.is_equal_;
+  }
+
+  template<i64 OtherInlineBufferCapacity>
+  implicit VectorSet(
+      VectorSet<Key, OtherInlineBufferCapacity, ProbingStrategy, Hash, IsEqual, Slot, Allocator>
+          &&other) noexcept
+      : removed_slots_(other.removed_slots_),
+        occupied_and_removed_slots_(other.occupied_and_removed_slots_),
+        slot_mask_(other.slot_mask_),
+        slots_(std::move(other.slots_))
+  {
+    if (other.is_inline()) {
+      const i64 size = other.size();
+      this.usable_slots_ = size;
+
+      constexpr bool other_is_same_type = std::isSame<VectorSet, std::Decay<decltype(other)>>;
+      constexpr usize max_full_copy_size = 32;
+      if constexpr (other_is_same_type && std::isTrivial<Key> &&
+                    sizeof(this.inline_buffer_) <= max_full_copy_size)
+      {
+        /* Optimize by copying the full inline buffer. Similar to #Vector move constructor. */
+        this.keys_ = this.inline_buffer_;
+        if (size > 0) {
+          memcpy(this.inline_buffer_, other.inline_buffer_, sizeof(this.inline_buffer_));
+        }
+      }
+      else {
+        if (OtherInlineBufferCapacity <= InlineBufferCapacity || size <= InlineBufferCapacity) {
+          this.keys_ = this.inline_buffer_;
+        }
+        else {
+          this.keys_ = this.allocate_keys_array(size);
+        }
+        uninitialized_relocate_n(other.keys_, size, this.keys_);
+      }
+    }
+    else {
+      this.keys_ = other.keys_;
+      this.usable_slots_ = other.usable_slots_;
+    }
+    other.removed_slots_ = 0;
+    other.occupied_and_removed_slots_ = 0;
+    other.usable_slots_ = 0;
+    other.slot_mask_ = 0;
+    other.slots_ = SlotArray(1);
+    other.keys_ = other.inline_buffer_;
+  }
+
+  VectorSet &operator=(const VectorSet &other) { return copy_assign_container(this, other); }
+  VectorSet &operator=(VectorSet &&other) { return move_assign_container(this, std::move(other)); }
+
+  /**
+   * Get the key stored at the given position in the vector.
+   */
+  const Key &operator[](const i64 index) const
+  {
+    assert(index >= 0);
+    assert(index <= this.size());
+    return this.keys_[index];
+  }
+
+  implicit operator Span<Key>() const { return Span<Key>(this.keys_, this.size()); }
+  friend bool operator==(const VectorSet &a, const VectorSet &b) { return a.as_span() == b.as_span(); }
+
+  /**
+   * Get a Span referencing the keys vector. The referenced memory buffer is only valid as
+   * long as the vector set is not changed.
+   *
+   * The keys must not be changed, because this would change their hash value.
+   */
+  Span<Key> as_span() const { return this; }
+
+  /**
+   * Add a new key to the vector set. This invokes undefined behavior when the key is in the set
+   * already. When you know for certain that a key is not in the set yet, use this method for
+   * better performance. This also expresses the intent better.
+   */
+  void add_new(const Key &key) { this.add_new__impl(key, this.hash_(key)); }
+  void add_new(Key &&key) { this.add_new__impl(std::move(key), this.hash_(key)); }
+
+  /**
+   * Add a key to the vector set. If the key exists in the set already, nothing is done. The return
+   * value is true if the key was newly added.
+   *
+   * This is similar to std::HashSet::insert.
+   */
+  bool add(const Key &key) { return this.add_as(key); }
+  bool add(Key &&key) { return this.add_as(std::move(key)); }
+
+  template<typename ForwardKey> bool add_as(ForwardKey &&key)
+  {
+    return this.add__impl(std::forward<ForwardKey>(key), this.hash_(key));
+  }
+
+  /**
+   * Similar to #add but reinserts the key if it already exists. Using this only makes sense if the
+   * key contains additional data besides what affects the hash.
+   *
+   * \note This is different from first removing and then adding the key again, because
+   * #add_overwrite does not change the index where the value is stored. Removing an element can
+   * change the order of elements.
+   *
+   * \return True if the key was newly added, false if it was already present and was overwritten.
+   */
+  bool add_overwrite(const Key &key) { return this.add_overwrite_as(key); }
+  bool add_overwrite(Key &&key) { return this.add_overwrite_as(std::move(key)); }
+
+  template<typename ForwardKey> bool add_overwrite_as(ForwardKey &&key)
+  {
+    return this.add_overwrite__impl(std::forward<ForwardKey>(key), this.hash_(key));
+  }
+
+  /**
+   * Convenience function to add many keys to the vector set at once. Duplicates are removed
+   * automatically.
+   *
+   * We might be able to make this faster than sequentially adding all keys, but that is not
+   * implemented yet.
+   */
+  void add_multiple(Span<Key> keys)
+  {
+    for (const Key &key : keys) {
+      this.add(key);
+    }
+  }
+
+  /**
+   * Returns true if the key is in the vector set.
+   *
+   * This is similar to std::HashSet::find() != std::HashSet::end().
+   */
+  bool contains(const Key &key) const { return this.contains_as(key); }
+
+  template<typename ForwardKey> bool contains_as(const ForwardKey &key) const
+  {
+    return this.contains__impl(key, this.hash_(key));
+  }
+
+  /**
+   * Deletes the key from the set. Returns true when the key existed in the set and is now removed.
+   *
+   * This might change the order of elements in the vector. However, this will never affect the
+   * order of any element added _before_ the removed one.
+   *
+   * This is similar to std::HashSet::erase.
+   */
+  bool remove(const Key &key) { return this.remove_as(key); }
+  template<typename ForwardKey> bool remove_as(const ForwardKey &key) { return this.remove__impl(key, this.hash_(key)); }
+
+  /**
+   * Deletes the key from the set. This invokes undefined behavior when the key is not in the set.
+   * It might change the order of elements in the vector.
+   */
+  void remove_contained(const Key &key) { this.remove_contained_as(key); }
+
+  template<typename ForwardKey> void remove_contained_as(const ForwardKey &key)
+  {
+    this.remove_contained__impl(key, this.hash_(key));
+  }
+
+  /**
+   * Remove all values for which the given predicate is true and return the number or values
+   * removed. This may change the order of elements in the vector.
+   *
+   * This is similar to std::eraseIf.
+   */
+  template<typename Predicate> i64 remove_if(Predicate &&predicate)
+  {
+    const i64 prev_size = this.size();
+    for (Slot &slot : this.slots_) {
+      if (slot.is_occupied()) {
+        const i64 index = slot.index();
+        const Key &key = this.keys_[index];
+        if (predicate(key)) {
+          this.remove_key_internal(slot);
+        }
+      }
+    }
+    return prev_size - this.size();
+  }
+
+  /**
+   * Delete and return a key from the set. This will remove the last element in the vector. The
+   * order of the remaining elements in the set is not changed.
+   */
+  Key pop() { return this.pop__impl(); }
+
+  /**
+   * Return the location of the key in the vector. It is assumed that the key is in the vector
+   * set. If this is not necessarily the case, use `index_of_try`.
+   */
+  i64 index_of(const Key &key) const { return this.index_of_as(key); }
+
+  template<typename ForwardKey> i64 index_of_as(const ForwardKey &key) const
+  {
+    return this.index_of__impl(key, this.hash_(key));
+  }
+
+  /**
+   * Return the location of the key in the vector. If the key is not in the set, -1 is returned.
+   * If you know for sure that the key is in the set, it is better to use `index_of` instead.
+   */
+  i64 index_of_try(const Key &key) const { return this.index_of_try_as(key); }
+
+  template<typename ForwardKey> i64 index_of_try_as(const ForwardKey &key) const
+  {
+    return this.index_of_try__impl(key, this.hash_(key));
+  }
+
+  /**
+   * Return the index of the key in the vector. If the key is not in the set, add it and return its
+   * index.
+   */
+  i64 index_of_or_add(const Key &key) { return this.index_of_or_add_as(key); }
+  i64 index_of_or_add(Key &&key) { return this.index_of_or_add_as(std::move(key)); }
+
+  template<typename ForwardKey> i64 index_of_or_add_as(ForwardKey &&key)
+  {
+    return this.index_of_or_add__impl(std::forward<ForwardKey>(key), this.hash_(key));
+  }
+
+  /**
+   * Returns the key that is stored in the vector set that compares equal to the given key. This
+   * invokes undefined behavior when the key is not in the set.
+   */
+  const Key &lookup_key(const Key &key) const { return this.lookup_key_as(key); }
+
+  template<typename ForwardKey> const Key &lookup_key_as(const ForwardKey &key) const
+  {
+    const Key *key_ptr = this.lookup_key_ptr_as(key);
+    assert(key_ptr != nullptr);
+    return *key_ptr;
+  }
+
+  /**
+   * Returns the key that compares equal to the given key. If the key is not in the set, the given
+   * default value is returned instead.
+   */
+  Key lookup_key_default(const Key &key, const Key &default_value) const
+  {
+    return this.lookup_key_default_as(key, default_value);
+  }
+
+  template<typename ForwardKey, typename... ForwardDefault>
+  Key lookup_key_default_as(const ForwardKey &key, ForwardDefault &&...default_key) const
+  {
+    const Key *ptr = this.lookup_key_ptr_as(key);
+    if (ptr == nullptr) {
+      return Key(std::forward<ForwardDefault>(default_key)...);
+    }
+    return *ptr;
+  }
+
+  /**
+   * Returns a pointer to the key that is stored in the vector set that compares equal to the given
+   * key. If the key is not in the set, null is returned.
+   */
+  const Key *lookup_key_ptr(const Key &key) const { return this.lookup_key_ptr_as(key); }
+
+  template<typename ForwardKey> const Key *lookup_key_ptr_as(const ForwardKey &key) const
+  {
+    const i64 index = this.index_of_try__impl(key, this.hash_(key));
+    if (index >= 0) {
+      return this.keys_ + index;
+    }
+    return nullptr;
+  }
+
+  /**
+   * Get a pointer to the beginning of the array containing all keys.
+   */
+  const Key *data() const { return this.keys_; }
+  const Key *begin() const { return this.keys_; }
+  const Key *end() const { return this.keys_ + this.size(); }
+
+  /**
+   * Get an index range containing all valid indices for this array.
+   */
+  IndexRange index_range() const { return IndexRange(this.size()); }
+
+  /**
+   * Print common statistics like size and collision count. This is useful for debugging purposes.
+   */
+  void print_stats(const char *name) const
+  {
+    HashTableStats stats(this, this.as_span());
+    stats.print(name);
+  }
+
+  bool is_inline() const { return this.keys_ == this.inline_buffer_; }
+
+  /**
+   * Returns the number of keys stored in the vector set.
+   */
+  i64 size() const { return this.occupied_and_removed_slots_ - this.removed_slots_; }
+
+  /**
+   * Returns true if no keys are stored.
+   */
+  bool is_empty() const { return this.occupied_and_removed_slots_ == this.removed_slots_; }
+
+  /**
+   * Returns the number of available slots. This is mostly for debugging purposes.
+   */
+  i64 capacity() const { return this.slots_.size(); }
+
+  /**
+   * Returns the amount of removed slots in the set. This is mostly for debugging purposes.
+   */
+  i64 removed_amount() const { return this.removed_slots_; }
+
+  /**
+   * Returns the bytes required per element. This is mostly for debugging purposes.
+   */
+  i64 size_per_element() const { return sizeof(Slot) + sizeof(Key); }
+
+  /**
+   * Returns the approximate memory requirements of the set in bytes. This is more correct for
+   * larger sets.
+   */
+  i64 size_in_bytes() const { return i64(sizeof(Slot) * this.slots_.size() + sizeof(Key) * this.usable_slots_); }
+
+  /**
+   * Potentially resize the vector set such that it can hold n elements without doing another grow.
+   */
+  void reserve(const i64 n)
+  {
+    if (this.usable_slots_ < n) {
+      this.realloc_and_reinsert(n);
+    }
+  }
+
+  /**
+   * Remove all elements. Under some circumstances #clear_and_keep_capacity may be more efficient.
+   */
+  void clear()
+  {
+    std::destroyAt(&this);
+    new (&this) VectorSet(NoExceptConstructor{});
+  }
+
+  /**
+   * Remove all elements, but don't free the underlying memory.
+   *
+   * This can be more efficient than using #clear if approximately the same or more elements are
+   * added again afterwards. If way fewer elements are added instead, the cost of maintaining a
+   * large hash table can lead to very bad worst-case performance.
+   */
+  void clear_and_keep_capacity()
+  {
+    destruct_n(this.keys_, this.size());
+    for (Slot &slot : this.slots_) {
+      slot.~Slot();
+      new (&slot) Slot();
+    }
+
+    this.removed_slots_ = 0;
+    this.occupied_and_removed_slots_ = 0;
+  }
+
+  /**
+   * Get the number of collisions that the probing strategy has to go through to find the key or
+   * determine that it is not in the set.
+   */
+  i64 count_collisions(const Key &key) const { return this.count_collisions__impl(key, this.hash_(key)); }
+
+  using VectorT = Vector<Key, default_inline_buffer_capacity(sizeof(Key)), Allocator>;
+
+  /**
+   * Extracts all inserted values as a #Vector. The values are removed from the #VectorSet. This
+   * takes O(1) time.
+   *
+   * The caller does not need special handling for when the data is stored inline in the vector
+   * set.
+   *
+   * One can use this to create a #Vector without duplicates efficiently.
+   */
+  VectorT extract_vector()
+  {
+    const i64 size = this.size();
+    VectorData<Key, Allocator> data;
+    if (this.is_inline()) {
+      data.data = this.allocate_keys_array(size);
+      data.size = size;
+      data.capacity = size;
+      try {
+        uninitialized_relocate_n(this.keys_, size, data.data);
+      }
+      catch (...) {
+        this.deallocate_keys_array(data.data);
+        throw;
+      }
+    }
+    else {
+      data.data = this.keys_;
+      data.size = size;
+      data.capacity = this.usable_slots_;
+    }
+
+    /* Reset some values so that the destructor does not free the data that is moved to the
+     * #Vector. */
+    this.keys_ = this.inline_buffer_;
+    this.occupied_and_removed_slots_ = 0;
+    this.removed_slots_ = 0;
+    std::destroyAt(&this);
+    new (&this) VectorSet();
+
+    return VectorT(data);
+  }
+
+ private:
+  __attribute__((noinline)) void realloc_and_reinsert(i64 min_usable_slots)
+  {
+    /* Avoid rebuilding the hash table just to get rid of a few removed slots. In this case, also
+     * increase the set size to avoid a bad edge case. */
+    min_usable_slots = std::max(min_usable_slots, this.size() * 2);
+
+    i64 total_slots, usable_slots;
+    This::max_load_factor_.compute_total_and_usable_slots(
+        SlotArray::inline_buffer_capacity(), min_usable_slots, &total_slots, &usable_slots);
+    assert(total_slots >= 1);
+    const u64 new_slot_mask = u64(total_slots) - 1;
+
+    /* Optimize the case when the set was empty beforehand. We can avoid some copies here. */
+    if (this.size() == 0) {
+      try {
+        this.slots_.reinitialize(total_slots);
+
+        Key *new_keys;
+        if (usable_slots <= InlineBufferCapacity) {
+          new_keys = this.inline_buffer_;
+        }
+        else {
+          new_keys = this.allocate_keys_array(usable_slots);
+        }
+
+        if (this.keys_ != this.inline_buffer_) {
+          this.deallocate_keys_array(this.keys_);
+        }
+
+        this.keys_ = new_keys;
+      }
+      catch (...) {
+        this.noexcept_reset();
+        throw;
+      }
+      this.removed_slots_ = 0;
+      this.occupied_and_removed_slots_ = 0;
+      this.usable_slots_ = usable_slots;
+      this.slot_mask_ = new_slot_mask;
+      return;
+    }
+
+    SlotArray new_slots(total_slots);
+
+    try {
+      for (Slot &slot : this.slots_) {
+        if (slot.is_occupied()) {
+          this.add_after_grow(slot, new_slots, new_slot_mask);
+          slot.remove();
+        }
+      }
+      this.slots_ = std::move(new_slots);
+    }
+    catch (...) {
+      this.noexcept_reset();
+      throw;
+    }
+
+    /* Allocate the new keys array, or use the inline buffer if possible. */
+    Key *new_keys;
+    if (usable_slots <= InlineBufferCapacity) {
+      new_keys = this.inline_buffer_;
+    }
+    else {
+      new_keys = this.allocate_keys_array(usable_slots);
+    }
+
+    /* Copy the keys to the new array. When the inline buffer isn't used before and after the
+     * reallocation (`new_keys` also references the inline buffer), no copying is necessary. */
+    if (new_keys != this.keys_) {
+      try {
+        uninitialized_relocate_n(this.keys_, this.size(), new_keys);
+      }
+      catch (...) {
+        if (new_keys != this.inline_buffer_) {
+          this.deallocate_keys_array(new_keys);
+        }
+        this.noexcept_reset();
+        throw;
+      }
+    }
+
+    /* Free the old keys array. */
+    if (this.keys_ != this.inline_buffer_) {
+      this.deallocate_keys_array(this.keys_);
+    }
+
+    this.keys_ = new_keys;
+    this.occupied_and_removed_slots_ -= this.removed_slots_;
+    this.usable_slots_ = usable_slots;
+    this.removed_slots_ = 0;
+    this.slot_mask_ = new_slot_mask;
+  }
+
+  void add_after_grow(Slot &old_slot, SlotArray &new_slots, const u64 new_slot_mask)
+  {
+    const Key &key = this.keys_[old_slot.index()];
+    const u64 hash = old_slot.get_hash(key, Hash());
+
+    ProbingStrategy probing_strategy(hash); do { i64 linear_offset = 0; u64 current_hash = probing_strategy.get(); do { i64 slot_index = i64((current_hash + u64(linear_offset)) & new_slot_mask); {
+      Slot &slot = new_slots[slot_index];
+      if (slot.is_empty()) {
+        slot.occupy(old_slot.index(), hash);
+        return;
+      }
+    }
+    } while (++linear_offset < probing_strategy.linear_steps()); probing_strategy.next(); } while (true);
+  }
+
+  void noexcept_reset() noexcept
+  {
+    Allocator allocator = this.slots_.allocator();
+    this.~VectorSet();
+    new (&this) VectorSet(NoExceptConstructor(), allocator);
+  }
+
+  template<typename ForwardKey>
+  bool contains__impl(const ForwardKey &key, const u64 hash) const
+  {
+    ProbingStrategy probing_strategy(hash); do { i64 linear_offset = 0; u64 current_hash = probing_strategy.get(); do { i64 SLOT_INDEX = i64((current_hash + u64(linear_offset)) & this.slot_mask_); auto &slot = this.slots_[SLOT_INDEX]; {
+      if (slot.is_empty()) {
+        return false;
+      }
+      if (slot.contains(key, this.is_equal_, hash, this.keys_)) {
+        return true;
+      }
+    }
+    } while (++linear_offset < probing_strategy.linear_steps()); probing_strategy.next(); } while (true);
+  }
+
+  template<typename ForwardKey> void add_new__impl(ForwardKey &&key, const u64 hash)
+  {
+    assert(!this.contains_as(key));
+
+    this.ensure_can_add();
+
+    ProbingStrategy probing_strategy(hash); do { i64 linear_offset = 0; u64 current_hash = probing_strategy.get(); do { i64 SLOT_INDEX = i64((current_hash + u64(linear_offset)) & this.slot_mask_); auto &slot = this.slots_[SLOT_INDEX]; {
+      if (slot.is_empty()) {
+        i64 index = this.size();
+        Key *dst = this.keys_ + index;
+        new (dst) Key(std::forward<ForwardKey>(key));
+        assert(this.hash_(*dst) == hash);
+        assert(this.is_equal_(*dst, *dst));
+        slot.occupy(index, hash);
+        this.occupied_and_removed_slots_++;
+        return;
+      }
+    }
+    } while (++linear_offset < probing_strategy.linear_steps()); probing_strategy.next(); } while (true);
+  }
+
+  template<typename ForwardKey> bool add__impl(ForwardKey &&key, const u64 hash)
+  {
+    this.ensure_can_add();
+
+    ProbingStrategy probing_strategy(hash); do { i64 linear_offset = 0; u64 current_hash = probing_strategy.get(); do { i64 SLOT_INDEX = i64((current_hash + u64(linear_offset)) & this.slot_mask_); auto &slot = this.slots_[SLOT_INDEX]; {
+      if (slot.is_empty()) {
+        const i64 index = this.size();
+        Key *dst = this.keys_ + index;
+        new (dst) Key(std::forward<ForwardKey>(key));
+        assert(this.hash_(*dst) == hash);
+        assert(this.is_equal_(*dst, *dst));
+        slot.occupy(index, hash);
+        this.occupied_and_removed_slots_++;
+        return true;
+      }
+      if (slot.contains(key, this.is_equal_, hash, this.keys_)) {
+        return false;
+      }
+    }
+    } while (++linear_offset < probing_strategy.linear_steps()); probing_strategy.next(); } while (true);
+  }
+
+  template<typename ForwardKey> bool add_overwrite__impl(ForwardKey &&key, const u64 hash)
+  {
+    this.ensure_can_add();
+
+    ProbingStrategy probing_strategy(hash); do { i64 linear_offset = 0; u64 current_hash = probing_strategy.get(); do { i64 SLOT_INDEX = i64((current_hash + u64(linear_offset)) & this.slot_mask_); auto &slot = this.slots_[SLOT_INDEX]; {
+      if (slot.is_empty()) {
+        const i64 index = this.size();
+        Key *dst = this.keys_ + index;
+        new (dst) Key(std::forward<ForwardKey>(key));
+        assert(this.hash_(*dst) == hash);
+        assert(this.is_equal_(*dst, *dst));
+        slot.occupy(index, hash);
+        this.occupied_and_removed_slots_++;
+        return true;
+      }
+      if (slot.contains(key, this.is_equal_, hash, this.keys_)) {
+        const i64 index = slot.index();
+        Key &stored_key = this.keys_[index];
+        stored_key = std::forward<ForwardKey>(key);
+        assert(this.hash_(stored_key) == hash);
+        return false;
+      }
+    }
+    } while (++linear_offset < probing_strategy.linear_steps()); probing_strategy.next(); } while (true);
+  }
+
+  template<typename ForwardKey>
+  i64 index_of__impl(const ForwardKey &key, const u64 hash) const
+  {
+    assert(this.contains_as(key));
+
+    ProbingStrategy probing_strategy(hash); do { i64 linear_offset = 0; u64 current_hash = probing_strategy.get(); do { i64 SLOT_INDEX = i64((current_hash + u64(linear_offset)) & this.slot_mask_); auto &slot = this.slots_[SLOT_INDEX]; {
+      if (slot.contains(key, this.is_equal_, hash, this.keys_)) {
+        return slot.index();
+      }
+    }
+    } while (++linear_offset < probing_strategy.linear_steps()); probing_strategy.next(); } while (true);
+  }
+
+  template<typename ForwardKey>
+  i64 index_of_try__impl(const ForwardKey &key, const u64 hash) const
+  {
+    ProbingStrategy probing_strategy(hash); do { i64 linear_offset = 0; u64 current_hash = probing_strategy.get(); do { i64 SLOT_INDEX = i64((current_hash + u64(linear_offset)) & this.slot_mask_); auto &slot = this.slots_[SLOT_INDEX]; {
+      if (slot.contains(key, this.is_equal_, hash, this.keys_)) {
+        return slot.index();
+      }
+      if (slot.is_empty()) {
+        return -1;
+      }
+    }
+    } while (++linear_offset < probing_strategy.linear_steps()); probing_strategy.next(); } while (true);
+  }
+
+  template<typename ForwardKey>
+  i64 index_of_or_add__impl(ForwardKey &&key, const u64 hash)
+  {
+    this.ensure_can_add();
+
+    ProbingStrategy probing_strategy(hash); do { i64 linear_offset = 0; u64 current_hash = probing_strategy.get(); do { i64 SLOT_INDEX = i64((current_hash + u64(linear_offset)) & this.slot_mask_); auto &slot = this.slots_[SLOT_INDEX]; {
+      if (slot.contains(key, this.is_equal_, hash, this.keys_)) {
+        return slot.index();
+      }
+      if (slot.is_empty()) {
+        const i64 index = this.size();
+        Key *dst = this.keys_ + index;
+        new (dst) Key(std::forward<ForwardKey>(key));
+        assert(this.hash_(*dst) == hash);
+        assert(this.is_equal_(*dst, *dst));
+        slot.occupy(index, hash);
+        this.occupied_and_removed_slots_++;
+        return index;
+      }
+    }
+    } while (++linear_offset < probing_strategy.linear_steps()); probing_strategy.next(); } while (true);
+  }
+
+  Key pop__impl()
+  {
+    assert(this.size() > 0);
+
+    const i64 index_to_pop = this.size() - 1;
+    Key key = std::move(this.keys_[index_to_pop]);
+    this.keys_[index_to_pop].~Key();
+    const u64 hash = this.hash_(key);
+
+    this.removed_slots_++;
+
+    ProbingStrategy probing_strategy(hash); do { i64 linear_offset = 0; u64 current_hash = probing_strategy.get(); do { i64 SLOT_INDEX = i64((current_hash + u64(linear_offset)) & this.slot_mask_); auto &slot = this.slots_[SLOT_INDEX]; {
+      if (slot.has_index(index_to_pop)) {
+        slot.remove();
+        return key;
+      }
+    }
+    } while (++linear_offset < probing_strategy.linear_steps()); probing_strategy.next(); } while (true);
+  }
+
+  template<typename ForwardKey> bool remove__impl(const ForwardKey &key, const u64 hash)
+  {
+    ProbingStrategy probing_strategy(hash); do { i64 linear_offset = 0; u64 current_hash = probing_strategy.get(); do { i64 SLOT_INDEX = i64((current_hash + u64(linear_offset)) & this.slot_mask_); auto &slot = this.slots_[SLOT_INDEX]; {
+      if (slot.contains(key, this.is_equal_, hash, this.keys_)) {
+        this.remove_key_internal(slot);
+        return true;
+      }
+      if (slot.is_empty()) {
+        return false;
+      }
+    }
+    } while (++linear_offset < probing_strategy.linear_steps()); probing_strategy.next(); } while (true);
+  }
+
+  template<typename ForwardKey>
+  void remove_contained__impl(const ForwardKey &key, const u64 hash)
+  {
+    assert(this.contains_as(key));
+
+    ProbingStrategy probing_strategy(hash); do { i64 linear_offset = 0; u64 current_hash = probing_strategy.get(); do { i64 SLOT_INDEX = i64((current_hash + u64(linear_offset)) & this.slot_mask_); auto &slot = this.slots_[SLOT_INDEX]; {
+      if (slot.contains(key, this.is_equal_, hash, this.keys_)) {
+        this.remove_key_internal(slot);
+        return;
+      }
+    }
+    } while (++linear_offset < probing_strategy.linear_steps()); probing_strategy.next(); } while (true);
+  }
+
+  void remove_key_internal(Slot &slot)
+  {
+    i64 index_to_remove = slot.index();
+    i64 size = this.size();
+    i64 last_element_index = size - 1;
+
+    if (index_to_remove < last_element_index) {
+      this.keys_[index_to_remove] = std::move(this.keys_[last_element_index]);
+      this.update_slot_index(this.keys_[index_to_remove], last_element_index, index_to_remove);
+    }
+
+    this.keys_[last_element_index].~Key();
+    slot.remove();
+    this.removed_slots_++;
+  }
+
+  void update_slot_index(const Key &key, const i64 old_index, const i64 new_index)
+  {
+    u64 hash = this.hash_(key);
+    ProbingStrategy probing_strategy(hash); do { i64 linear_offset = 0; u64 current_hash = probing_strategy.get(); do { i64 SLOT_INDEX = i64((current_hash + u64(linear_offset)) & this.slot_mask_); auto &slot = this.slots_[SLOT_INDEX]; {
+      if (slot.has_index(old_index)) {
+        slot.update_index(new_index);
+        return;
+      }
+    }
+    } while (++linear_offset < probing_strategy.linear_steps()); probing_strategy.next(); } while (true);
+  }
+
+  template<typename ForwardKey>
+  i64 count_collisions__impl(const ForwardKey &key, const u64 hash) const
+  {
+    i64 collisions = 0;
+
+    ProbingStrategy probing_strategy(hash); do { i64 linear_offset = 0; u64 current_hash = probing_strategy.get(); do { i64 SLOT_INDEX = i64((current_hash + u64(linear_offset)) & this.slot_mask_); auto &slot = this.slots_[SLOT_INDEX]; {
+      if (slot.contains(key, this.is_equal_, hash, this.keys_)) {
+        return collisions;
+      }
+      if (slot.is_empty()) {
+        return collisions;
+      }
+      collisions++;
+    }
+    } while (++linear_offset < probing_strategy.linear_steps()); probing_strategy.next(); } while (true);
+  }
+
+  void ensure_can_add()
+  {
+    if (this.occupied_and_removed_slots_ >= this.usable_slots_) {
+      this.realloc_and_reinsert(this.size() + 1);
+      assert(this.occupied_and_removed_slots_ < this.usable_slots_);
+    }
+  }
+
+  Key *allocate_keys_array(const i64 size)
+  {
+    return static_cast<Key *>(
+        this.slots_.allocator().allocate(sizeof(Key) * usize(size), alignof(Key), "BLI_vector_set.hh" ":" "" "" "1102"));
+  }
+
+  void deallocate_keys_array(Key *keys) { this.slots_.allocator().deallocate(keys); }
+};
+
+/**
+ * Same as a normal VectorSet, but does not use Blender's guarded allocator. This is useful when
+ * allocating memory with static storage duration.
+ */
+template<typename Key,
+         i64 InlineBufferCapacity = 4,
+         typename ProbingStrategy = DefaultProbingStrategy,
+         typename Hash = DefaultHash<Key>,
+         typename IsEqual = DefaultEquality<Key>,
+         typename Slot = typename DefaultVectorSetSlot<Key>::type>
+using RawVectorSet =
+    VectorSet<Key, InlineBufferCapacity, ProbingStrategy, Hash, IsEqual, Slot, RawAllocator>;
+
+template<typename T, typename GetIDFn> struct CustomIDHash {
+  using CustomIDType = decltype(GetIDFn{}(std::declval<T>()));
+
+  u64 operator()(const T &value) const
+  {
+    return get_default_hash(GetIDFn{}(value));
+  }
+
+  u64 operator()(const CustomIDType &value) const { return get_default_hash(value); }
+};
+
+template<typename T, typename GetIDFn> struct CustomIDEqual {
+  using CustomIDType = decltype(GetIDFn{}(std::declval<T>()));
+
+  bool operator()(const T &a, const T &b) const
+  {
+    return GetIDFn{}(a) == GetIDFn{}(b);
+  }
+
+  bool operator()(const CustomIDType &a, const T &b) const
+  {
+    return a == GetIDFn{}(b);
+  }
+
+  bool operator()(const T &a, const CustomIDType &b) const
+  {
+    return GetIDFn{}(a) == b;
+  }
+};
+
+/**
+ * Used for a set where the key itself isn't used for the hash or equality but some part of the
+ * key instead. For example the string identifiers of node types.
+ *
+ * #GetIDFn should have an implementation that returns a hashable and equality comparable type,
+ * i.e. `StringRef operator()(const bNode *value) { return value->idname; }`.
+ */
+template<typename T, typename GetIDFn, i64 InlineBufferCapacity = 4>
+using CustomIDVectorSet = VectorSet<T,
+                                    InlineBufferCapacity,
+                                    DefaultProbingStrategy,
+                                    CustomIDHash<T, GetIDFn>,
+                                    CustomIDEqual<T, GetIDFn>>;
+}  // namespace blender

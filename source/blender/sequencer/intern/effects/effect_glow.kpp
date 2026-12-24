@@ -1,0 +1,218 @@
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup sequencer
+ */
+
+namespace blender::seq {
+private void glow_blur_bitmap(
+    const float4 *src, float4 *map, i32 width, i32 height, f32 blur, i32 quality)
+{
+  /* If we're not really blurring, bail out */
+  if (blur <= 0) {
+    return;
+  }
+
+  /* If result would be no blurring, early out. */
+  const i32 halfWidth = ((quality + 1) * blur);
+  if (halfWidth == 0) {
+    return;
+  }
+
+  Array<float4> temp(width * height);
+
+  /* Initialize the gaussian filter.
+   * TODO: use code from #filter_kernel_value. */
+  Array<f32> filter(halfWidth * 2);
+  const f32 k = -1.0f / (2.0f * f32(3.14159265358979323846) * blur * blur);
+  f32 weight = 0;
+  for (i32 ix = 0; ix < halfWidth; ix++) {
+    weight = std::exp(k * (ix * ix));
+    filter[halfWidth - ix] = weight;
+    filter[halfWidth + ix] = weight;
+  }
+  filter[0] = weight;
+  /* Normalize the array */
+  f32 fval = 0;
+  for (i32 ix = 0; ix < halfWidth * 2; ix++) {
+    fval += filter[ix];
+  }
+  for (i32 ix = 0; ix < halfWidth * 2; ix++) {
+    filter[ix] /= fval;
+  }
+
+  /* Blur the rows: read map, write temp */
+  threading::parallel_for(IndexRange(height), 32, [&](const IndexRange y_range) {
+    for (const i32 y : y_range) {
+      for (i32 x = 0; x < width; x++) {
+        float4 curColor = float4(0.0f);
+        i32 xmin = math::max(x - halfWidth, 0);
+        i32 xmax = math::min(x + halfWidth, width);
+        for (i32 nx = xmin, index = (xmin - x) + halfWidth; nx < xmax; nx++, index++) {
+          curColor += map[nx + y * width] * filter[index];
+        }
+        temp[x + y * width] = curColor;
+      }
+    }
+  });
+
+  /* Blur the columns: read temp, write map */
+  threading::parallel_for(IndexRange(width), 32, [&](const IndexRange x_range) {
+    const float4 one = float4(1.0f);
+    for (const i32 x : x_range) {
+      for (i32 y = 0; y < height; y++) {
+        float4 curColor = float4(0.0f);
+        i32 ymin = math::max(y - halfWidth, 0);
+        i32 ymax = math::min(y + halfWidth, height);
+        for (i32 ny = ymin, index = (ymin - y) + halfWidth; ny < ymax; ny++, index++) {
+          curColor += temp[x + ny * width] * filter[index];
+        }
+        if (src != nullptr) {
+          curColor = math::min(one, src[x + y * width] + curColor);
+        }
+        map[x + y * width] = curColor;
+      }
+    }
+  });
+}
+
+private void blur_isolate_highlights(const float4 *in,
+                                     float4 *out,
+                                     i32 width,
+                                     i32 height,
+                                     f32 threshold,
+                                     f32 boost,
+                                     f32 clamp)
+{
+  threading::parallel_for(IndexRange(height), 64, [&](const IndexRange y_range) {
+    const float4 clampv = float4(clamp);
+    for (const i32 y : y_range) {
+      i32 index = y * width;
+      for (i32 x = 0; x < width; x++, index++) {
+        /* Isolate the intensity */
+        f32 intensity = (in[index].x + in[index].y + in[index].z - threshold);
+        float4 val;
+        if (intensity > 0) {
+          val = math::min(clampv, in[index] * (boost * intensity));
+        }
+        else {
+          val = float4(0.0f);
+        }
+        out[index] = val;
+      }
+    }
+  });
+}
+
+private void init_glow_effect(Strip *strip) { strip->effectdata = MEM_new<GlowVars>("glowvars"); }
+
+private void free_glow_effect(Strip *strip, const bool /*do_id_user*/)
+{
+  if (strip->effectdata) {
+    GlowVars *data = static_cast<GlowVars *>(strip->effectdata);
+    MEM_delete(data);
+    strip->effectdata = nullptr;
+  }
+}
+
+private void do_glow_effect_byte(Strip *strip,
+                                 i32 render_size,
+                                 f32 fac,
+                                 i32 x,
+                                 i32 y,
+                                 const uchar *rect1,
+                                 const uchar * /*rect2*/,
+                                 uchar *out)
+{
+  GlowVars *glow = static_cast<GlowVars *>(strip->effectdata);
+
+  Array<float4> inbuf(x * y);
+  Array<float4> outbuf(x * y);
+
+  IMB_colormanagement_transform_byte_to_float(*inbuf.data(), rect1, x, y, 4, "sRGB", "sRGB");
+
+  blur_isolate_highlights(
+      inbuf.data(), outbuf.data(), x, y, glow->fMini * 3.0f, glow->fBoost * fac, glow->fClamp);
+  glow_blur_bitmap(glow->bNoComp ? nullptr : inbuf.data(),
+                   outbuf.data(),
+                   x,
+                   y,
+                   glow->dDist * (render_size / 100.0f),
+                   glow->dQuality);
+
+  threading::parallel_for(IndexRange(y), 64, [&](const IndexRange y_range) {
+    usize offset = y_range.first() * x;
+    IMB_buffer_byte_from_float(
+        out + offset * 4, *(outbuf.data() + offset), 4, 0.0f, true, x, y_range.size(), x);
+  });
+}
+
+private void do_glow_effect_float(Strip *strip,
+                                  i32 render_size,
+                                  f32 fac,
+                                  i32 x,
+                                  i32 y,
+                                  const f32 *rect1,
+                                  const f32 * /*rect2*/,
+                                  f32 *out)
+{
+  float4 *outbuf = reinterpret_cast<float4 *>(out);
+  const float4 *inbuf = reinterpret_cast<const float4 *>(rect1);
+  GlowVars *glow = static_cast<GlowVars *>(strip->effectdata);
+
+  blur_isolate_highlights(
+      inbuf, outbuf, x, y, glow->fMini * 3.0f, glow->fBoost * fac, glow->fClamp);
+  glow_blur_bitmap(glow->bNoComp ? nullptr : inbuf,
+                   outbuf,
+                   x,
+                   y,
+                   glow->dDist * (render_size / 100.0f),
+                   glow->dQuality);
+}
+
+private SeqResult do_glow_effect(const RenderData *context,
+                                 SeqRenderState * /*state*/,
+                                 Strip *strip,
+                                 f32 /*timeline_frame*/,
+                                 f32 fac,
+                                 const SeqResult &ibuf1,
+                                 const SeqResult & /*ibuf2*/)
+{
+  SeqResult out = prepare_effect_imbufs(context, ibuf1, blender::seq::SeqResult{});
+
+  i32 render_size = 100 * context->rectx / context->scene->r.xsch;
+
+  if (out.image->float_data()) {
+    do_glow_effect_float(strip,
+                         render_size,
+                         fac,
+                         context->rectx,
+                         context->recty,
+                         ibuf1.image->float_data(),
+                         nullptr,
+                         out.image->float_data_for_write());
+  }
+  else {
+    do_glow_effect_byte(strip,
+                        render_size,
+                        fac,
+                        context->rectx,
+                        context->recty,
+                        ibuf1.image->byte_data(),
+                        nullptr,
+                        out.image->byte_data_for_write());
+  }
+
+  return out;
+}
+
+void glow_effect_get_handle(EffectHandle &rval)
+{
+  rval.init = init_glow_effect;
+  rval.free = free_glow_effect;
+  rval.copy = copy_effect_data<GlowVars>;
+  rval.execute = do_glow_effect;
+}
+}  // namespace blender::seq

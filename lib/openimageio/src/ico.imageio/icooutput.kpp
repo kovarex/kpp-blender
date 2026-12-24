@@ -1,0 +1,466 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+namespace OpenImageIO { inline namespace v3_1 {
+class ICOOutput final : public ImageOutput {
+public:
+    ICOOutput() { this.init(); }
+
+    ~ICOOutput() override
+    {
+        // Close, if not already done.
+        this.close();
+    }
+
+    const char* format_name(void) const override { return "ico"; }
+
+    i32 supports(string_view feature) const override
+    {
+        // advertise our support for subimages
+        if (Strutil::iequals(feature, "multiimage"))
+            return true;
+        if (Strutil::iequals(feature, "alpha"))
+            return true;
+        return false;
+    }
+
+    bool open(const std::String& name, const ImageSpec& userspec,
+              OpenMode mode = Create) override
+    {
+        this.close();  // Close any already-opened file
+
+        if (!this.check_open(mode, userspec, OpenImageIO::v3_1::ROI{ 0, 256, 0, 256, 0, 1, 0, 4 }))
+            return false;
+
+        if (this.m_spec.format == TypeDesc::UNKNOWN)  // if unknown, default to 8 bits
+            this.m_spec.set_format(TypeDesc::UINT8);
+
+        // check if the client wants this subimage written as PNG
+        // also force PNG if image size is 256 because ico_header->width and height
+        // are 8-bit
+        const ParamValue* p = this.m_spec.find_attribute("ico:PNG", TypeInt);
+        this.m_want_png          = (p && *(i32*)p->data()) || this.m_spec.width == 256
+                     || this.m_spec.height == 256;
+
+        if (this.m_want_png) {
+            std::String s = PNG_pvt::create_write_struct(this.m_png, this.m_info,
+                                                         this.m_color_type, this.m_spec);
+            if (s.length()) {
+                this.errorfmt("{}", s);
+                return false;
+            }
+        } else {
+            // reuse PNG constants for DIBs as well
+            switch (this.m_spec.nchannels) {
+            case 1: this.m_color_type = PNG_COLOR_TYPE_GRAY;
+            case 2: this.m_color_type = PNG_COLOR_TYPE_GRAY_ALPHA;
+            case 3: this.m_color_type = PNG_COLOR_TYPE_RGB;
+            case 4: this.m_color_type = PNG_COLOR_TYPE_RGB_ALPHA;
+            default:
+                this.errorfmt("ICO only supports 1-4 channels, not {}",
+                         this.m_spec.nchannels);
+                return false;
+            }
+
+            this.m_bpp     = (this.m_color_type == PNG_COLOR_TYPE_GRAY_ALPHA
+                     || this.m_color_type == PNG_COLOR_TYPE_RGB_ALPHA)
+                            ? 32
+                            : 24;
+            this.m_xor_slb = (this.m_spec.width * this.m_bpp + 7) / 8  // real data bytes
+                        + (4 - ((this.m_spec.width * this.m_bpp + 7) / 8) % 4)
+                              % 4;              // padding
+            this.m_and_slb = (this.m_spec.width + 7) / 8  // real data bytes
+                        + (4 - ((this.m_spec.width + 7) / 8) % 4) % 4;  // padding
+
+            // Force 8 bit integers
+            if (this.m_spec.format != TypeDesc::UINT8)
+                this.m_spec.set_format(TypeDesc::UINT8);
+        }
+
+        this.m_dither = (this.m_spec.format == TypeDesc::UINT8)
+                       ? this.m_spec.get_int_attribute("oiio:dither", 0)
+                       : 0;
+
+        //std::cerr << "[ico] writing at " << m_bpp << "bpp\n";
+
+        this.m_file = Filesystem::fopen(name, mode == AppendSubimage ? "r+b" : "wb");
+        if (!this.m_file) {
+            this.errorfmt("Could not open \"{}\"", name);
+            return false;
+        }
+
+        OpenImageIO::v3_1::ICO_pvt::ico_header ico;
+        if (mode == Create) {
+            // creating new file, write ICO header
+            memset(&ico, 0, sizeof(ico));
+            ico.type  = 1;
+            ico.count = 1;
+            if (bigendian()) {
+                // ICOs are little endian
+                swap_endian(&ico.type);
+                swap_endian(&ico.count);
+            }
+            if (!this.fwrite(&ico)) {
+                return false;
+            }
+            this.m_offset = sizeof(OpenImageIO::v3_1::ICO_pvt::ico_header) + sizeof(OpenImageIO::v3_1::ICO_pvt::ico_subimage);
+        } else {
+            // we'll be appending data, so see what's already in the file
+            if (!this.fread(&ico))
+                return false;
+            if (bigendian()) {
+                // ICOs are little endian
+                swap_endian(&ico.type);
+                swap_endian(&ico.count);
+            }
+
+            /*std::cerr << "[ico] reserved = " << ico.reserved << " type = "
+                      << ico.type << " count = " << ico.count << "\n";*/
+
+            if (ico.reserved != 0 || ico.type != 1) {
+                this.errorfmt("File failed ICO header check");
+                return false;
+            }
+
+            // need to move stuff around to make room for another subimage header
+            i32 subimage = ico.count++;
+            fseek(this.m_file, 0, SEEK_END);
+            i32 len = ftell(this.m_file);
+            u8 buf[512];
+            // append null data at the end of file so that we don't seek beyond eof
+            if (!this.fwrite(buf, sizeof(OpenImageIO::v3_1::ICO_pvt::ico_subimage))) {
+                return false;
+            }
+
+            // do the actual moving, 0.5kB per iteration
+            i32 skip = sizeof(OpenImageIO::v3_1::ICO_pvt::ico_header) + sizeof(OpenImageIO::v3_1::ICO_pvt::ico_subimage) * (subimage - 1);
+            for (i32 left = len - skip; left > 0; left -= sizeof(buf)) {
+                i32 amount = std::min(left, (i32)sizeof(buf));
+                /*std::cerr << "[ico] moving " << amount << " bytes (" << left
+                          << " vs " << sizeof (buf) << ")\n";*/
+                fseek(this.m_file, skip + left - amount, SEEK_SET);
+                if (!this.fread(buf, 1, amount))
+                    return false;
+                fseek(this.m_file, skip + left - amount + sizeof(OpenImageIO::v3_1::ICO_pvt::ico_subimage),
+                           SEEK_SET);
+                if (!this.fwrite(buf, 1, amount)) {
+                    return false;
+                }
+            }
+
+            // update header
+            fseek(this.m_file, 0, SEEK_SET);
+            // swap these back to little endian, if needed
+            if (bigendian()) {
+                swap_endian(&ico.type);
+                swap_endian(&ico.count);
+            }
+
+            if (!this.fwrite(&ico)) {
+                return false;
+            }
+
+            // and finally, update the offsets in subimage headers to point to
+            // their data correctly
+            u32 temp;
+            fseek(this.m_file, offsetof(OpenImageIO::v3_1::ICO_pvt::ico_subimage, ofs), SEEK_CUR);
+            for (i32 i = 0; i < subimage; i++) {
+                if (!this.fread(&temp))
+                    return false;
+                if (bigendian())
+                    swap_endian(&temp);
+                temp += sizeof(OpenImageIO::v3_1::ICO_pvt::ico_subimage);
+                if (bigendian())
+                    swap_endian(&temp);
+                // roll back 4 bytes, we need to rewrite the value we just read
+                fseek(this.m_file, -4, SEEK_CUR);
+                if (!this.fwrite(&temp)) {
+                    return false;
+                }
+
+                // skip to the next subimage; subtract 4 bytes because that's how
+                // much we've just written
+                fseek(this.m_file, sizeof(OpenImageIO::v3_1::ICO_pvt::ico_subimage) - 4, SEEK_CUR);
+            }
+
+            // offset at which we'll be writing new image data
+            this.m_offset = len + sizeof(OpenImageIO::v3_1::ICO_pvt::ico_subimage);
+
+            // next part of code expects the file pointer to be where the new
+            // subimage header is to be written
+            fseek(this.m_file, sizeof(OpenImageIO::v3_1::ICO_pvt::ico_header) + subimage * sizeof(OpenImageIO::v3_1::ICO_pvt::ico_subimage),
+                       SEEK_SET);
+        }
+
+        // write subimage header
+        OpenImageIO::v3_1::ICO_pvt::ico_subimage subimg;
+        memset(&subimg, 0, sizeof(subimg));
+        subimg.w   = this.m_spec.width < 256 ? this.m_spec.width : 0;
+        subimg.h   = this.m_spec.height < 256 ? this.m_spec.height : 0;
+        subimg.bpp = this.m_bpp;
+        if (!this.m_want_png)
+            subimg.len = sizeof(OpenImageIO::v3_1::ICO_pvt::ico_bitmapinfo)  // for PNG images this is zero
+                         + (this.m_xor_slb + this.m_and_slb) * this.m_spec.height;
+        subimg.ofs = this.m_offset;
+        if (bigendian()) {
+            swap_endian(&subimg.w);
+            swap_endian(&subimg.h);
+            swap_endian(&subimg.planes);
+            swap_endian(&subimg.bpp);
+            swap_endian(&subimg.len);
+            swap_endian(&subimg.ofs);
+        }
+        if (!this.fwrite(&subimg)) {
+            return false;
+        }
+
+        fseek(this.m_file, this.m_offset, SEEK_SET);
+        if (this.m_want_png) {
+            // unused still, should do conversion to unassociated
+            bool convert_alpha;
+            f32 gamma;
+            bool srgb;
+
+            png_init_io(this.m_png, this.m_file);
+            png_set_compression_level(this.m_png, Z_BEST_COMPRESSION);
+
+            PNG_pvt::write_info(this.m_png, this.m_info, this.m_color_type, this.m_spec, this.m_pngtext,
+                                     convert_alpha, srgb, gamma);
+        } else {
+            // write DIB header
+            OpenImageIO::v3_1::ICO_pvt::ico_bitmapinfo bmi;
+            memset(&bmi, 0, sizeof(bmi));
+            bmi.size  = sizeof(bmi);
+            bmi.width = this.m_spec.width;
+            // this value is sum of heights of both XOR and AND masks
+            bmi.height = this.m_spec.height * 2;
+            bmi.bpp    = this.m_bpp;
+            bmi.planes = 1;
+            bmi.len    = subimg.len - sizeof(OpenImageIO::v3_1::ICO_pvt::ico_bitmapinfo);
+            if (bigendian()) {
+                // ICOs are little endian
+                swap_endian(&bmi.size);
+                swap_endian(&bmi.bpp);
+                swap_endian(&bmi.width);
+                swap_endian(&bmi.height);
+                swap_endian(&bmi.len);
+            }
+
+            if (!this.fwrite(&bmi)) {
+                return false;
+            }
+
+            // append null data so that we don't seek beyond eof in write_scanline
+            char buf[512];
+            memset(buf, 0, sizeof(buf));
+            for (i32 left = bmi.len; left > 0; left -= sizeof(buf)) {
+                if (!this.fwrite(buf, 1, std::min(left, (i32)sizeof(buf)))) {
+                    return false;
+                }
+            }
+            fseek(this.m_file, this.m_offset + sizeof(bmi), SEEK_SET);
+        }
+
+        // If user asked for tiles -- which this format doesn't support, emulate
+        // it by buffering the whole image.
+        if (this.m_spec.tile_width && this.m_spec.tile_height)
+            this.m_tilebuffer.resize(this.m_spec.image_bytes());
+
+        return true;
+    }
+
+    bool close() override
+    {
+        if (!this.m_file) {  // already closed
+            this.init();
+            return true;
+        }
+
+        bool ok = true;
+        if (this.m_spec.tile_width) {
+            // Handle tile emulation -- output the buffered pixels
+            ((__builtin_expect(bool(this.m_tilebuffer.size()), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "icooutput.cpp", 398, "close", "m_tilebuffer.size()"), (void)0));
+            ok &= this.write_scanlines(this.m_spec.y, this.m_spec.y + this.m_spec.height, 0,
+                                  this.m_spec.format, &this.m_tilebuffer[0]);
+            std::Vector<u8>().swap(this.m_tilebuffer);
+        }
+
+        if (this.m_png) {
+            PNG_pvt::write_end(this.m_png, this.m_info);
+            if (this.m_png || this.m_info)
+                PNG_pvt::destroy_write_struct(this.m_png, this.m_info);
+            this.m_png  = nullptr;
+            this.m_info = nullptr;
+        }
+        fclose(this.m_file);
+        this.m_file = nullptr;
+        this.init();  // re-initialize
+        return ok;
+    }
+
+    bool write_scanline(i32 y, i32 z, TypeDesc format, const void* data,
+                        stride_t xstride) override
+    {
+        this.m_spec.auto_stride(xstride, format, this.spec().nchannels);
+        const void* origdata = data;
+        data = this.to_native_scanline(format, data, xstride, this.m_scratch, this.m_dither, y, z);
+        if (data == origdata) {
+            this.m_scratch.assign((u8*)data,
+                                  (u8*)data + this.m_spec.scanline_bytes());
+            data = &this.m_scratch[0];
+        }
+
+        if (this.m_want_png) {
+            if (!PNG_pvt::write_row(this.m_png, (png_byte*)data)) {
+                this.errorfmt("PNG library error");
+                return false;
+            }
+        } else {
+            u8* bdata = (u8*)data;
+            u8 buf[4];
+
+            fseek(this.m_file,
+                  this.m_offset + sizeof(OpenImageIO::v3_1::ICO_pvt::ico_bitmapinfo)
+                      + (this.m_spec.height - y - 1) * this.m_xor_slb,
+                  SEEK_SET);
+            // write the XOR mask
+            usize buff_size = 0;
+            for (i32 x = 0; x < this.m_spec.width; x++) {
+                switch (this.m_color_type) {
+                    // reuse PNG constants
+                case PNG_COLOR_TYPE_GRAY:
+                    buf[0] = buf[1] = buf[2] = bdata[x];
+                    buff_size                = 3;
+                case PNG_COLOR_TYPE_GRAY_ALPHA:
+                    buf[0] = buf[1] = buf[2] = bdata[x * 2 + 0];
+                    buf[3]                   = bdata[x * 2 + 1];
+                    buff_size                = 4;
+                case PNG_COLOR_TYPE_RGB:
+                    buf[0]    = bdata[x * 3 + 2];
+                    buf[1]    = bdata[x * 3 + 1];
+                    buf[2]    = bdata[x * 3 + 0];
+                    buff_size = 3;
+                case PNG_COLOR_TYPE_RGB_ALPHA:
+                    buf[0]    = bdata[x * 4 + 2];
+                    buf[1]    = bdata[x * 4 + 1];
+                    buf[2]    = bdata[x * 4 + 0];
+                    buf[3]    = bdata[x * 4 + 3];
+                    buff_size = 4;
+                }
+
+                if (!this.fwrite(buf, 1, buff_size)) {
+                    return false;
+                }
+            }
+
+            fseek(this.m_file,
+                  this.m_offset + sizeof(OpenImageIO::v3_1::ICO_pvt::ico_bitmapinfo) + this.m_spec.height * this.m_xor_slb
+                      + (this.m_spec.height - y - 1) * this.m_and_slb,
+                  SEEK_SET);
+            // write the AND mask
+            // It's required even for 32-bit images because it can be used when
+            // drawing at colour depths lower than 24-bit. If it's not present,
+            // Windows will read out-of-bounds, treating any data that it
+            // encounters as the AND mask, resulting in ugly transparency effects.
+            // Only need to do this for images with alpha, because 0 is opaque,
+            // and we've already filled the file with zeros.
+            if (this.m_color_type != PNG_COLOR_TYPE_GRAY
+                     && this.m_color_type != PNG_COLOR_TYPE_RGB) {
+                for (i32 x = 0; x < this.m_spec.width; x += 8) {
+                    buf[0] = 0;
+                    for (i32 b = 0; b < 8 && x + b < this.m_spec.width; b++) {
+                        switch (this.m_color_type) {
+                        case PNG_COLOR_TYPE_GRAY_ALPHA:
+                            buf[0] |= bdata[(x + b) * 2 + 1] <= 127 ? (1 << (7 - b))
+                                                                    : 0;
+                        case PNG_COLOR_TYPE_RGB_ALPHA:
+                            buf[0] |= bdata[(x + b) * 4 + 3] <= 127 ? (1 << (7 - b))
+                                                                    : 0;
+                        }
+                    }
+
+                    if (!this.fwrite(&buf[0], 1, 1)) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        return true;
+    }
+
+    bool write_tile(i32 x, i32 y, i32 z, TypeDesc format, const void* data,
+                    stride_t xstride, stride_t ystride,
+                    stride_t zstride) override
+    {
+        // Emulate tiles by buffering the whole image
+        return this.copy_tile_to_image_buffer(x, y, z, format, data, xstride, ystride,
+                                              zstride, &this.m_tilebuffer[0]);
+    }
+
+private:
+    std::String m_filename;                ///< Stash the filename
+    FILE* m_file;                          ///< Open image handle
+    i32 m_color_type;                      ///< Requested colour type
+    bool m_want_png;                       ///< Whether the client requested PNG
+    std::Vector<u8> m_scratch;  ///< Scratch buffer
+    i32 m_offset;                          ///< Offset to subimage data chunk
+    i32 m_xor_slb;  ///< XOR mask scanline length in bytes
+    i32 m_and_slb;  ///< AND mask scanline length in bytes
+    i32 m_bpp;      ///< Bits per pixel
+    u32 m_dither;
+    std::Vector<u8> m_tilebuffer;
+
+    png_structp m_png;  ///< PNG read structure pointer
+    png_infop m_info;   ///< PNG image info structure pointer
+    std::Vector<png_text> m_pngtext;
+
+    /// Initialize private members to pre-opened state
+    void init(void)
+    {
+        this.m_file = nullptr;
+        this.m_png  = nullptr;
+        this.m_info = nullptr;
+        this.m_pngtext.clear();
+    }
+
+    /// Add a parameter to the output
+    bool put_parameter(const std::String& name, TypeDesc type,
+                       const void* data);
+
+    /// Finish the writing of a PNG subimage
+    void finish_png_image();
+
+    /// Helper: read, with error detection
+    ///
+    template<class T>
+    bool fwrite(const T* buf, usize itemsize = sizeof(T), usize nitems = 1)
+    {
+        usize n = ::fwrite(buf, itemsize, nitems, this.m_file);
+        if (n != nitems)
+            this.errorfmt("Write error");
+        return n == nitems;
+    }
+
+    /// Helper: read, with error detection
+    ///
+    template<class T>
+    bool fread(T* buf, usize itemsize = sizeof(T), usize nitems = 1)
+    {
+        usize n = ::fread(buf, itemsize, nitems, this.m_file);
+        if (n != nitems)
+            this.errorfmt("Read error");
+        return n == nitems;
+    }
+};
+
+// Obligatory material to make this a recognizable imageio plugin:
+
+__attribute__((visibility("default"))) ImageOutput*
+ico_output_imageio_create() { return new ICOOutput; }
+
+// OIIO_EXPORT int ico_imageio_version = OIIO_PLUGIN_VERSION;   // it's in icoinput.cpp
+
+__attribute__((visibility("default"))) const char* ico_output_extensions[] = { "ico", nullptr };
+} }

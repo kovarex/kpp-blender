@@ -1,0 +1,563 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup nodes
+ *
+ * Many geometry nodes related UI features need access to data produced during evaluation. Not only
+ * is the final output required but also the intermediate results. Those features include attribute
+ * search, node warnings, socket inspection and the viewer node.
+ *
+ * This file provides the system for logging data during evaluation and accessing the data after
+ * evaluation. At the root of the logging data is a #NodesEvalLog which is created by the code that
+ * invokes Geometry Nodes (e.g. the Geometry Nodes modifier).
+ *
+ * The system makes a distinction between "loggers" and the "log":
+ * - Logger (#NodeTreeLogger): Is used during geometry nodes evaluation. Each thread logs data
+ *   independently to avoid communication between threads. Logging should generally be fast.
+ *   Generally, the logged data is just dumped into simple containers. Any processing of the data
+ *   happens later if necessary. This is important for performance, because in practice, most of
+ *   the logged data is never used again. So any processing of the data is likely to be a waste of
+ *   resources.
+ * - Log (#NodeTreeLog, #NodeLog): Those are used when accessing logged data in UI code. They
+ *   contain and cache preprocessed data produced during logging. The log combines data from all
+ *   thread-local loggers to provide simple access. Importantly, the (preprocessed) log is only
+ *   created when it is actually used by UI code.
+ */
+
+namespace blender {
+namespace nodes::eval_log {
+using fn::GField;
+
+enum class NamedAttributeUsage {
+  None = 0,
+  Read = 1 << 0,
+  Write = 1 << 1,
+  Remove = 1 << 2,
+};
+
+[[maybe_unused]] [[nodiscard]] inline constexpr NamedAttributeUsage operator|(NamedAttributeUsage a, NamedAttributeUsage b) { return (NamedAttributeUsage)(u64(a) | u64(b)); } [[maybe_unused]] [[nodiscard]] inline constexpr NamedAttributeUsage operator&(NamedAttributeUsage a, NamedAttributeUsage b) { return (NamedAttributeUsage)(u64(a) & u64(b)); } [[maybe_unused]] [[nodiscard]] inline constexpr NamedAttributeUsage operator&( NamedAttributeUsage a, ::blender::BitwiseNotEnumValue<NamedAttributeUsage> b) { return (NamedAttributeUsage)(u64(a) & u64(b.value)); } [[maybe_unused]] [[nodiscard]] inline constexpr ::blender::BitwiseNotEnumValue<NamedAttributeUsage> operator~(NamedAttributeUsage a) { ::blender::BitwiseNotEnumValue<NamedAttributeUsage> result = {~u64(a)}; return result; } [[maybe_unused]] inline NamedAttributeUsage &operator|=(NamedAttributeUsage &a, NamedAttributeUsage b) { return a = (NamedAttributeUsage)(u64(a) | u64(b)); } [[maybe_unused]] inline NamedAttributeUsage &operator&=(NamedAttributeUsage &a, NamedAttributeUsage b) { return a = (NamedAttributeUsage)(u64(a) & u64(b)); } [[maybe_unused]] inline NamedAttributeUsage &operator&=(NamedAttributeUsage &a, ::blender::BitwiseNotEnumValue<NamedAttributeUsage> b) { return a = (NamedAttributeUsage)(u64(a) & u64(b.value)); } [[maybe_unused]] inline NamedAttributeUsage &operator^=(NamedAttributeUsage &a, NamedAttributeUsage b) { return a = (NamedAttributeUsage)(u64(a) ^ u64(b)); } [[maybe_unused]] [[nodiscard]] inline constexpr bool flag_is_set(NamedAttributeUsage flags, NamedAttributeUsage flag_to_test) { return (u64(flags) & u64(flag_to_test)) != 0; } [[maybe_unused]] inline void flag_update( NamedAttributeUsage &flags, NamedAttributeUsage flag_to_set, bool new_flag_value) { if ((new_flag_value)) { (flags) |= (flag_to_set); } else { (flags) &= ~(flag_to_set); } };
+
+/**
+ * Values of different types are logged differently. This is necessary because some types are so
+ * simple that we can log them entirely (e.g. `int`), while we don't want to log all intermediate
+ * geometries in their entirety.
+ *
+ * #ValueLog is a base class for the different ways we log values.
+ */
+class ValueLog {
+ public:
+  virtual ~ValueLog() = default;
+};
+
+/**
+ * Simplest logger. It just stores a copy of the entire value. This is used for most simple types
+ * like `int`.
+ */
+class GenericValueLog : public ValueLog {
+ public:
+  /**
+   * This is owning the value, but not the memory.
+   */
+  GMutablePointer value;
+
+  GenericValueLog() = delete;
+  implicit GenericValueLog(const GMutablePointer value) : value(value) {}
+
+  ~GenericValueLog() override;
+};
+
+/**
+ * Fields are not logged entirely, because they might contain arbitrarily large data (e.g.
+ * geometries that are sampled). Instead, only the data needed for UI features is logged.
+ */
+class FieldInfoLog : public ValueLog {
+ public:
+  const CPPType &type;
+  Vector<std::String> input_tooltips;
+
+  implicit FieldInfoLog(const GField &field);
+};
+
+class StringLog : public ValueLog {
+public:
+  StringRef value;
+  bool truncated;
+  StringLog() = delete;
+  StringLog(StringRef string, LinearAllocator<> &allocator);
+};
+
+struct GeometryAttributeInfo {
+  std::String name;
+  /** Can be empty when #name does not actually exist on a geometry yet. */
+  std::Optional<bke::AttrDomain> domain;
+  std::Optional<bke::AttrType> data_type;
+};
+
+struct VolumeGridInfo {
+  std::String name;
+  VolumeGridType grid_type;
+};
+
+/**
+ * Geometries are not logged entirely, because that would result in a lot of time and memory
+ * overhead. Instead, only the data needed for UI features is logged.
+ */
+class GeometryInfoLog : public ValueLog {
+ public:
+  std::String name;
+  Vector<GeometryAttributeInfo> attributes;
+  Vector<bke::GeometryComponent::Type> component_types;
+
+  struct MeshInfo {
+    i32 verts_num, edges_num, faces_num;
+  };
+
+  struct CurveInfo {
+    i32 points_num;
+    i32 splines_num;
+  };
+
+  struct PointCloudInfo {
+    i32 points_num;
+  };
+
+  struct GreasePencilInfo {
+    i32 layers_num;
+    Vector<std::String> layer_names;
+  };
+
+  struct InstancesInfo {
+    i32 instances_num;
+  };
+
+  struct EditDataInfo {
+    bool has_deformed_positions = false;
+    bool has_deform_matrices = false;
+    i32 gizmo_transforms_num = 0;
+  };
+
+  struct VolumeInfo {
+    Vector<VolumeGridInfo> grids;
+  };
+
+  std::Optional<MeshInfo> mesh_info;
+  std::Optional<CurveInfo> curve_info;
+  std::Optional<PointCloudInfo> pointcloud_info;
+  std::Optional<GreasePencilInfo> grease_pencil_info;
+  std::Optional<InstancesInfo> instances_info;
+  std::Optional<EditDataInfo> edit_data_info;
+  std::Optional<VolumeInfo> volume_info;
+
+  GeometryInfoLog() = delete;
+  implicit GeometryInfoLog(const bke::GeometrySet &geometry_set);
+};
+
+class GridInfoLog : public ValueLog {
+ public:
+  bool is_empty = false;
+
+  GridInfoLog() = delete;
+  implicit GridInfoLog(const bke::GVolumeGrid &grid);
+};
+
+class BundleValueLog : public ValueLog {
+ public:
+  struct Item {
+    UString key;
+
+    union enum TypeVariant
+    {
+      { {BNodeSocketType, const bke::bNodeSocketType *}, {StringRefNull, ::blender::StringRefNull} }
+
+      template<typename Other> requires (std::isSame<Other, TypeVariant>)
+      bool operator==(const Other& other) const
+      {
+        for constexpr (auto a : alternatives(TypeVariant))
+          if (this == a.tag)
+            return other == a.tag && (this)[a] == other[a];
+        return false;
+      }
+
+      template<typename T>
+      T& get() { for constexpr (auto a : alternatives(TypeVariant)) if constexpr (std::isSame<a.type, T>) return (this)[a]; }
+      template<typename T>
+      const T& get() const { for constexpr (auto a : alternatives(TypeVariant)) if constexpr (std::isSame<a.type, T>) return (this)[a]; }
+      template<typename T>
+      bool holds() const { for constexpr (auto a : alternatives(TypeVariant)) if constexpr (std::isSame<a.type, T>) return this == a.tag; return false; }
+      template<typename T>
+      T* getIf() { for constexpr (auto a : alternatives(TypeVariant)) if constexpr (std::isSame<a.type, T>) return this == a.tag ? &(this)[a] : nullptr; return nullptr; }
+      template<typename T>
+      const T* getIf() const { for constexpr (auto a : alternatives(TypeVariant)) if constexpr (std::isSame<a.type, T>) return this == a.tag ? &(this)[a] : nullptr; return nullptr; }
+      template<typename T, typename... Args>
+      T& emplace(Args&&... args) { for constexpr (auto a : alternatives(TypeVariant)) if constexpr (std::isSame<a.type, T>) { this.~TypeVariant(); new (&this) TypeVariant(a.tag, T(std::forward<Args>(args)...)); return (this)[a]; } }
+      usize index() const { return usize(this.tag()); }
+      static constexpr i32 size = 2;
+      template<i32 I>
+      std::VariantAlternative<I, TypeVariant>& get() & { for constexpr (auto a : alternatives(TypeVariant)) if constexpr (i32(a.tag) == I) return (this)[a]; }
+      template<i32 I>
+      const std::VariantAlternative<I, TypeVariant>& get() const& { for constexpr (auto a : alternatives(TypeVariant)) if constexpr (i32(a.tag) == I) return (this)[a]; }
+      template<i32 I>
+      std::VariantAlternative<I, TypeVariant>&& get() && { for constexpr (auto a : alternatives(TypeVariant)) if constexpr (i32(a.tag) == I) return std::move((this)[a]); }
+    };
+
+    TypeVariant type;
+  };
+
+  Vector<Item> items;
+
+  BundleValueLog() = delete;
+  implicit BundleValueLog(Vector<Item> items);
+};
+
+class ClosureValueLog : public ValueLog {
+ public:
+  struct Item {
+    std::String key;
+    const bke::bNodeSocketType *type;
+  };
+
+  /**
+   * Similar to #ClosureSourceLocation but does not keep pointer references to potentially
+   * temporary data.
+   */
+  struct Source {
+    u32 orig_node_tree_session_uid;
+    i32 closure_output_node_id;
+    ComputeContextHash compute_context_hash;
+  };
+
+  Vector<Item> inputs;
+  Vector<Item> outputs;
+  std::Optional<Source> source;
+  std::SharedPtr<ClosureEvalLog> eval_log;
+
+  ClosureValueLog() = delete;
+  ClosureValueLog(Vector<Item> inputs,
+                  Vector<Item> outputs,
+                  const std::Optional<ClosureSourceLocation> &source_location,
+                  std::SharedPtr<ClosureEvalLog> eval_log);
+};
+
+class ListInfoLog : public ValueLog {
+ public:
+  i64 size;
+
+  ListInfoLog() = delete;
+  implicit ListInfoLog(const GListPtr &list);
+};
+
+/**
+ * Data logged by a viewer node when it is executed.
+ */
+class ViewerNodeLog {
+  mutable CacheMutex main_geometry_cache_mutex_;
+  mutable std::Optional<bke::GeometrySet> main_geometry_cache_;
+
+ public:
+  struct Item {
+    i32 identifier;
+    std::String name;
+    bke::SocketValueVariant value;
+  };
+
+  struct ItemIdentifierGetter {
+    i32 operator()(const Item &item) const { return item.identifier; }
+  };
+
+  CustomIDVectorSet<Item, ItemIdentifierGetter> items;
+
+  const bke::GeometrySet *main_geometry() const;
+};
+
+/* Compositor image result. */
+class ImageInfoLog : public ValueLog {
+ public:
+  /* Stores compositor::Domain information. */
+  const int2 data_size;
+  const int2 display_size;
+  const int2 data_offset;
+  const float2 pixel_size;
+  const float3x3 transformation;
+
+  /* Stores compositor::RealizationOptions information in a textual representation. */
+  const StringRefNull interpolation;
+  const StringRefNull extension_x;
+  const StringRefNull extension_y;
+
+  /* Stores compositor::Result.precision in a textual representation. */
+  const StringRefNull precision;
+
+  ImageInfoLog() = delete;
+  ImageInfoLog(int2 data_size,
+               int2 display_size,
+               int2 data_offset,
+               float2 pixel_size,
+               float3x3 transformation,
+               StringRefNull interpolation,
+               StringRefNull extension_x,
+               StringRefNull extension_y,
+               StringRefNull precision);
+};
+
+using Clock = std::SteadyClock;
+using TimePoint = Clock::time_point;
+
+/**
+ * Logs all data for a specific geometry node tree in a specific context. When the same node group
+ * is used in multiple times each instantiation will have a separate logger.
+ */
+class NodeTreeLogger {
+ public:
+  std::Optional<ComputeContextHash> parent_hash;
+  std::Optional<i32> parent_node_id;
+  Vector<ComputeContextHash> children_hashes;
+  /**
+   * The #ID.session_uid of the tree that this logger is for. It's an optional value because under
+   * some circumstances it's not possible to know this exactly currently (e.g. for closures).
+   */
+  std::Optional<u32> tree_orig_session_uid;
+  /** The time spend in the compute context that this logger corresponds to. */
+  std::Nanoseconds execution_time{};
+
+  LinearAllocator<> *allocator = nullptr;
+
+  struct WarningWithNode {
+    i32 node_id;
+    NodeWarning warning;
+  };
+
+  struct SocketValueLog {
+    i32 node_id;
+    i32 socket_index;
+    destruct_ptr<ValueLog> value;
+  };
+
+  struct NodeExecutionTime {
+    i32 node_id;
+    TimePoint start;
+    TimePoint end;
+  };
+
+  struct ViewerNodeLogWithNode {
+    i32 node_id;
+    destruct_ptr<ViewerNodeLog> viewer_log;
+  };
+
+  struct AttributeUsageWithNode {
+    i32 node_id;
+    StringRefNull attribute_name;
+    NamedAttributeUsage usage;
+  };
+
+  struct DebugMessage {
+    i32 node_id;
+    StringRefNull message;
+  };
+
+  struct EvaluatedGizmoNode {
+    i32 node_id;
+  };
+
+  struct NodeImagePreview {
+    i32 node_id;
+    /** An image preview of the node. Owned by the logger and should be freed when destructed. */
+    ImBuf *image_preview = nullptr;
+  };
+
+  linear_allocator::ChunkedList<WarningWithNode> node_warnings;
+  linear_allocator::ChunkedList<SocketValueLog, 16> input_socket_values;
+  linear_allocator::ChunkedList<SocketValueLog, 16> output_socket_values;
+  linear_allocator::ChunkedList<NodeExecutionTime, 16> node_execution_times;
+  linear_allocator::ChunkedList<NodeImagePreview, 16> node_image_previews;
+  linear_allocator::ChunkedList<ViewerNodeLogWithNode> viewer_node_logs;
+  linear_allocator::ChunkedList<AttributeUsageWithNode> used_named_attributes;
+  linear_allocator::ChunkedList<DebugMessage> debug_messages;
+  /** Keeps track of which gizmo nodes have been tracked by this evaluation. */
+  linear_allocator::ChunkedList<EvaluatedGizmoNode> evaluated_gizmo_nodes;
+
+  NodeTreeLogger();
+  ~NodeTreeLogger();
+
+  void log_value(const bNode &node, const bNodeSocket &socket, GPointer value);
+};
+
+/**
+ * Contains data that has been logged for a specific node in a context. So when the node is in a
+ * node group that is used multiple times, there will be a different #NodeLog for every
+ * instance.
+ *
+ * By default, not all of the info below is valid. A #NodeTreeLog::ensure_* method has to be called
+ * first.
+ */
+class NodeLog {
+ public:
+  /** Warnings generated for that node. */
+  VectorSet<NodeWarning> warnings;
+  /** Time spent in this node. */
+  std::Nanoseconds execution_time{0};
+  /** Maps from socket indices to their values. */
+  Map<i32, ValueLog *> input_values_;
+  Map<i32, ValueLog *> output_values_;
+  /** Maps from attribute name to their usage flags. */
+  Map<StringRefNull, NamedAttributeUsage> used_named_attributes;
+  /** Messages that are used for debugging purposes during development. */
+  Vector<StringRefNull> debug_messages;
+  /** An image preview of the node. Owned by the log and should be freed when destructed. */
+  ImBuf *image_preview = nullptr;
+
+  NodeLog();
+  ~NodeLog();
+};
+
+/**
+ * Contains data that has been logged for a specific node group in a context. If the same node
+ * group is used multiple times, there will be a different #NodeTreeLog for every instance.
+ *
+ * This contains lazily evaluated data. Call the corresponding `ensure_*` methods before accessing
+ * data.
+ */
+class NodeTreeLog {
+ private:
+  LinearAllocator<> allocator_;
+  NodesEvalLog *root_log_;
+  Vector<NodeTreeLogger *> tree_loggers_;
+  VectorSet<ComputeContextHash> children_hashes_;
+  bool reduced_node_warnings_ = false;
+  bool reduced_execution_times_ = false;
+  bool reduced_socket_values_ = false;
+  bool reduced_viewer_node_logs_ = false;
+  bool reduced_existing_attributes_ = false;
+  bool reduced_used_named_attributes_ = false;
+  bool reduced_debug_messages_ = false;
+  bool reduced_evaluated_gizmo_nodes_ = false;
+  bool reduced_layer_names_ = false;
+  bool reduced_node_image_previews_ = false;
+
+ public:
+  Map<i32, destruct_ptr<NodeLog>> nodes;
+  Map<i32, ViewerNodeLog *, 0> viewer_node_logs;
+  VectorSet<NodeWarning> all_warnings;
+  std::Nanoseconds execution_time{0};
+  Vector<const GeometryAttributeInfo *> existing_attributes;
+  Map<StringRefNull, NamedAttributeUsage> used_named_attributes;
+  Set<i32> evaluated_gizmo_nodes;
+  Vector<std::String> all_layer_names;
+
+  NodeTreeLog() = delete;
+  NodeTreeLog(NodesEvalLog *root_log, Vector<NodeTreeLogger *> tree_loggers);
+  ~NodeTreeLog();
+
+  /**
+   * Propagate node warnings. This needs access to the node group pointers, because propagation
+   * settings are stored on the nodes. However, the log can only store weak pointers (in the form
+   * of e.g. session ids) to original data to avoid dangling pointers.
+   */
+  void ensure_node_warnings(const NodesModifierData &nmd);
+  void ensure_node_warnings(const Main &bmain);
+  void ensure_node_warnings(const Map<u32, const bNodeTree *> &orig_tree_by_session_uid);
+
+  void ensure_execution_times();
+  void ensure_socket_values();
+  void ensure_viewer_node_logs();
+  void ensure_existing_attributes();
+  void ensure_used_named_attributes();
+  void ensure_debug_messages();
+  void ensure_evaluated_gizmo_nodes();
+  void ensure_layer_names();
+  void ensure_node_image_previews();
+
+  NodeLog *find_node_log(i32 identifier) const;
+  NodeLog &lookup_or_add_node_log(const i32 identifier);
+
+  ValueLog *find_socket_value_log(const bNodeSocket &query_socket);
+  [[nodiscard]] bool try_convert_primitive_socket_value(const GenericValueLog &value_log,
+                                                        const CPPType &dst_type,
+                                                        void *dst);
+
+  template<typename T>
+  std::Optional<T> find_primitive_socket_value(const bNodeSocket &query_socket)
+  {
+    if (auto *value_log = dynamic_cast<GenericValueLog *>(
+            this.find_socket_value_log(query_socket)))
+    {
+      T value;
+      if (this.try_convert_primitive_socket_value(*value_log, CPPType::get<T>(), &value)) {
+        return value;
+      }
+    }
+    return std::nullopt;
+  }
+};
+
+class ContextualNodeTreeLogs {
+ private:
+  Map<const bke::bNodeTreeZone *, NodeTreeLog *> tree_logs_by_zone_;
+
+ public:
+  implicit ContextualNodeTreeLogs(Map<const bke::bNodeTreeZone *, NodeTreeLog *> tree_logs_by_zone = {});
+
+  /**
+   * Get a tree log for the given zone/node/socket if available.
+   */
+  NodeTreeLog *get_main_tree_log(const bke::bNodeTreeZone *zone) const;
+  NodeTreeLog *get_main_tree_log(const bNode &node) const;
+  NodeTreeLog *get_main_tree_log(const bNodeSocket &socket) const;
+
+  /**
+   * Runs a callback for each tree log that may be returned above.
+   */
+  void foreach_tree_log(FunctionRef<void(NodeTreeLog &)> callback) const;
+};
+
+/**
+ * This contains all the loggers that are used during evaluation as well as the preprocessed logs
+ * that are used by UI code.
+ */
+class NodesEvalLog {
+ private:
+  /** Data that is stored for each thread. */
+  struct LocalData {
+    /** Each thread has its own allocator. */
+    LinearAllocator<> allocator;
+    /**
+     * Store a separate #NodeTreeLogger for each instance of the corresponding node group (e.g.
+     * when the same node group is used multiple times).
+     */
+    Map<ComputeContextHash, destruct_ptr<NodeTreeLogger>> tree_logger_by_context;
+  };
+
+  /** Container for all thread-local data. */
+  threading::EnumerableThreadSpecific<LocalData> data_per_thread_;
+  /**
+   * A #NodeTreeLog for every compute context. Those are created lazily when requested by UI code.
+   */
+  Map<ComputeContextHash, std::UniquePtr<NodeTreeLog>> tree_logs_;
+
+ public:
+  NodesEvalLog();
+  ~NodesEvalLog();
+
+  /**
+   * Get a thread-local logger for the current node tree.
+   */
+  NodeTreeLogger &get_local_tree_logger(const ComputeContext &compute_context);
+
+  /**
+   * Get a log a specific node tree instance.
+   */
+  NodeTreeLog &get_tree_log(const ComputeContextHash &compute_context_hash);
+
+  /**
+   * Utility accessor to logged data.
+   */
+  static Map<const bke::bNodeTreeZone *, ComputeContextHash>
+  get_context_hash_by_zone_for_node_editor(const SpaceNode &snode,
+                                           bke::ComputeContextCache &compute_context_cache);
+
+  static ContextualNodeTreeLogs get_contextual_tree_logs(const bContext &C);
+  static const ViewerNodeLog *find_viewer_node_log_for_path(const ViewerPath &viewer_path);
+};
+}  // namespace nodes::eval_log
+}  // namespace blender

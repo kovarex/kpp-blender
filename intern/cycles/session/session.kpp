@@ -1,0 +1,947 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Session Parameters */
+
+class SessionParams {
+ public:
+  /* Device, which is chosen based on Blender Cycles preferences, as well as Scene settings and
+   * command line arguments. */
+  DeviceInfo device;
+  /* Device from Cycles preferences for denoising. */
+  DeviceInfo denoise_device;
+
+  bool headless;
+  bool background;
+
+  i32 samples;
+  bool use_sample_subset;
+  i32 sample_subset_offset;
+  i32 sample_subset_length;
+  i32 pixel_size;
+  i32 threads;
+
+  /* Limit in seconds for how long path tracing is allowed to happen.
+   * Zero means no limit is applied. */
+  f64 time_limit;
+
+  bool use_profiling;
+
+  bool use_auto_tile;
+  i32 tile_size;
+
+  bool use_resolution_divider;
+
+  ShadingSystem shadingsystem;
+
+  /* Session-specific temporary directory to store in-progress EXR files in. */
+  std::String temp_dir;
+
+  SessionParams()
+  {
+    this.headless = false;
+    this.background = false;
+
+    this.samples = 1024;
+    this.use_sample_subset = false;
+    this.sample_subset_offset = 0;
+    this.sample_subset_length = 1024;
+    this.pixel_size = 1;
+    this.threads = 0;
+    this.time_limit = 0.0;
+
+    this.use_profiling = false;
+
+    this.use_auto_tile = true;
+    this.tile_size = 2048;
+
+    this.use_resolution_divider = true;
+
+    this.shadingsystem = SHADINGSYSTEM_SVM;
+  }
+
+  bool modified(const SessionParams &params) const
+  {
+    /* Modified means we have to recreate the session, any parameter changes
+     * that can be handled by an existing Session are omitted. */
+    return !(this.device == params.device && this.headless == params.headless &&
+             this.background == params.background && this.pixel_size == params.pixel_size &&
+             this.threads == params.threads && this.use_profiling == params.use_profiling &&
+             this.use_auto_tile == params.use_auto_tile && this.tile_size == params.tile_size &&
+             this.use_resolution_divider == params.use_resolution_divider &&
+             this.shadingsystem == params.shadingsystem);
+  }
+};
+
+/* Session
+ *
+ * This is the class that contains the session thread, running the render
+ * control loop and dispatching tasks. */
+
+class Session {
+ public:
+  std::UniquePtr<Device> device;
+  /* Denoiser device. Could be the same as the path trace device. */
+  std::UniquePtr<Device> denoise_device_;
+  std::UniquePtr<Scene> scene;
+  Progress progress;
+  SessionParams params;
+  Stats stats;
+  Profiler profiler;
+
+  /* Callback is invoked by tile manager whenever on-dist tiles storage file is closed after
+   * writing. Allows an engine integration to keep track of those files without worry about
+   * transferring the information when it needs to re-create session during rendering. */
+  std::Function<void(string_view)> full_buffer_written_cb;
+
+  Session() = delete;
+
+  Session(const SessionParams &params_, const SceneParams &scene_params)
+      : params(params_),
+        eviction_manager_(params_.background),
+        render_scheduler_(this.tile_manager_, this.params)
+  {
+    TaskScheduler::init(this.params.threads);
+
+    this.delayed_reset_.do_reset = false;
+
+    this.pause_ = false;
+    this.new_work_added_ = false;
+
+    this.device = Device::create(this.params.device, this.stats, this.profiler, params_.headless);
+
+    if (this.device->have_error()) {
+      this.progress.set_error(this.device->error_message());
+    }
+
+    this.scene = std::makeUnique<Scene>(scene_params, this.device.get());
+
+    if (this.params.device == this.params.denoise_device) {
+      /* Reuse render device. */
+    }
+    else {
+      this.denoise_device_ = Device::create(this.params.denoise_device, this.stats, this.profiler, params_.headless);
+
+      if (this.denoise_device_->have_error()) {
+        this.progress.set_error(this.denoise_device_->error_message());
+      }
+    }
+
+    /* Configure path tracer. */
+    this.path_trace_ = std::makeUnique<PathTrace>(this.device.get(),
+                                         this.denoise_device(),
+                                         this.scene->film,
+                                         &this.scene->dscene,
+                                         this.render_scheduler_,
+                                         this.tile_manager_);
+    this.path_trace_->set_progress(&this.progress);
+    this.path_trace_->progress_update_cb = [&]() { this.update_status_time(); };
+
+    this.tile_manager_.full_buffer_written_cb = [&](string_view filename) {
+      if (!this.full_buffer_written_cb) {
+        return;
+      }
+      this.full_buffer_written_cb(filename);
+    };
+
+    /* Create session thread. */
+    this.session_thread_ = std::makeUnique<thread>([&this] { this.thread_run(); });
+  }
+
+  ~Session()
+  {
+    /* Cancel any ongoing render operation. */
+    this.cancel();
+
+    /* Signal session thread to end. */
+    {
+      const thread_scoped_lock session_thread_lock(this.session_thread_mutex_);
+      this.session_thread_state_ = SESSION_THREAD_END;
+    }
+    this.session_thread_cond_.notify_all();
+
+    /* Destroy session thread. */
+    this.session_thread_->join();
+    this.session_thread_.reset();
+
+    /* Destroy path tracer, before the device. This is needed because destruction might need to
+     * access device for device memory free.
+     * TODO(sergey): Convert device to be unique_ptr, and rely on C++ to destruct objects in the
+     * pre-defined order. */
+    this.path_trace_.reset();
+
+    /* Destroy scene and device. */
+    this.scene.reset();
+    this.denoise_device_.reset();
+    this.device.reset();
+
+    /* Stop task scheduler. */
+    TaskScheduler::exit();
+  }
+
+  void start()
+  {
+    {
+      /* Signal session thread to start rendering. */
+      const thread_scoped_lock session_thread_lock(this.session_thread_mutex_);
+      if (this.session_thread_state_ == SESSION_THREAD_RENDER) {
+        /* Already rendering, nothing to do. */
+        return;
+      }
+      this.session_thread_state_ = SESSION_THREAD_RENDER;
+    }
+
+    this.session_thread_cond_.notify_all();
+  }
+
+  /* When quick cancel is requested path tracing is cancels as soon as possible, without waiting
+   * for the buffer to be uniformly sampled. */
+  void cancel(bool quick = false)
+  {
+    /* Cancel any long running device operations (e.g. shader compilations). */
+    this.device->cancel();
+
+    /* Check if session thread is rendering. */
+    const bool rendering = this.is_session_thread_rendering();
+
+    if (rendering) {
+      /* Cancel path trace operations. */
+      if (quick && this.path_trace_) {
+        this.path_trace_->cancel();
+      }
+
+      /* Cancel other operations. */
+      this.progress.set_cancel("Exiting");
+
+      /* Signal unpause in case the render was paused. */
+      {
+        const thread_scoped_lock pause_lock(this.pause_mutex_);
+        this.pause_ = false;
+      }
+      this.pause_cond_.notify_all();
+
+      /* Wait for render thread to be cancelled or finished. */
+      this.wait();
+    }
+  }
+
+  void draw() { this.path_trace_->draw(); }
+
+  void wait()
+  {
+    /* Wait until session thread either is waiting or ending. */
+    while (true) {
+      thread_scoped_lock session_thread_lock(this.session_thread_mutex_);
+      if (this.session_thread_state_ != SESSION_THREAD_RENDER) {
+        break;
+      }
+      this.session_thread_cond_.wait(session_thread_lock);
+    }
+  }
+
+  bool ready_to_reset() { return this.path_trace_->ready_to_reset(); }
+
+  void reset(const SessionParams &session_params, const BufferParams &buffer_params)
+  {
+    {
+      const thread_scoped_lock reset_lock(this.delayed_reset_.mutex);
+      const thread_scoped_lock pause_lock(this.pause_mutex_);
+
+      this.delayed_reset_.do_reset = true;
+      this.delayed_reset_.session_params = session_params;
+      this.delayed_reset_.buffer_params = buffer_params;
+
+      this.scene->scene_updated_while_loading_kernels = true;
+
+      this.path_trace_->cancel();
+    }
+
+    this.pause_cond_.notify_all();
+  }
+
+  void set_pause(bool pause)
+  {
+    bool notify = false;
+
+    {
+      const thread_scoped_lock pause_lock(this.pause_mutex_);
+
+      if (pause != this.pause_) {
+        this.pause_ = pause;
+        notify = true;
+      }
+    }
+
+    if (this.is_session_thread_rendering()) {
+      if (notify) {
+        this.pause_cond_.notify_all();
+      }
+    }
+    else if (this.pause_) {
+      this.update_status_time(this.pause_);
+    }
+  }
+
+  void set_navigating(bool navigating) { this.eviction_manager_.set_navigating(navigating); }
+
+  void set_samples(const i32 samples)
+  {
+    if (samples == this.params.samples) {
+      return;
+    }
+
+    this.params.samples = samples;
+
+    {
+      const thread_scoped_lock pause_lock(this.pause_mutex_);
+      this.new_work_added_ = true;
+    }
+
+    this.pause_cond_.notify_all();
+  }
+
+  void set_time_limit(const f64 time_limit)
+  {
+    if (time_limit == this.params.time_limit) {
+      return;
+    }
+
+    this.params.time_limit = time_limit;
+
+    {
+      const thread_scoped_lock pause_lock(this.pause_mutex_);
+      this.new_work_added_ = true;
+    }
+
+    this.pause_cond_.notify_all();
+  }
+
+  void set_output_driver(std::UniquePtr<OutputDriver> driver) { this.path_trace_->set_output_driver(std::move(driver)); }
+  void set_display_driver(std::UniquePtr<DisplayDriver> driver) { this.path_trace_->set_display_driver(std::move(driver)); }
+
+  f64 get_estimated_remaining_time() const
+  {
+    const f64 completed = this.progress.get_progress();
+    if (completed == 0.0) {
+      return 0.0;
+    }
+
+    f64 total_time;
+    f64 render_time;
+    this.progress.get_time(total_time, render_time);
+    f64 remaining = (1.0 - (f64)completed) * (render_time / (f64)completed);
+
+    const f64 time_limit = this.render_scheduler_.get_time_limit() *
+                              ((f64)this.tile_manager_.get_num_tiles());
+    if (time_limit != 0.0) {
+      remaining = min(remaining, max(time_limit - render_time, 0.0));
+    }
+
+    return remaining;
+  }
+
+  void device_free()
+  {
+    this.scene->device_free();
+    this.path_trace_->device_free();
+  }
+
+  /* Returns the rendering progress or 0 if no progress can be determined
+   * (for example, when rendering with unlimited samples). */
+  f32 get_progress();
+
+  void collect_statistics(RenderStats *render_stats)
+  {
+    this.scene->collect_statistics(render_stats);
+    if (this.params.use_profiling && (this.params.device.type == DEVICE_CPU)) {
+      render_stats->collect_profiling(this.scene.get(), this.profiler);
+    }
+  }
+
+  /* --------------------------------------------------------------------
+   * Full-frame on-disk storage.
+   */
+
+  /* Read given full-frame file from disk, perform needed processing and write it to the software
+   * via the write callback. */
+  void process_full_buffer_from_disk(string_view filename) { this.path_trace_->process_full_buffer_from_disk(filename); }
+
+ protected:
+  struct DelayedReset {
+    thread_mutex mutex;
+    bool do_reset;
+    SessionParams session_params;
+    BufferParams buffer_params;
+  } delayed_reset_;
+
+  void thread_run()
+  {
+    while (true) {
+      {
+        thread_scoped_lock session_thread_lock(this.session_thread_mutex_);
+
+        if (this.session_thread_state_ == SESSION_THREAD_WAIT) {
+          /* Continue waiting for any signal from the main thread. */
+          this.session_thread_cond_.wait(session_thread_lock);
+          continue;
+        }
+        if (this.session_thread_state_ == SESSION_THREAD_END) {
+          /* End thread immediately. */
+          break;
+        }
+      }
+
+      /* Execute a render. */
+      this.thread_render();
+
+      /* Go back from rendering to waiting. */
+      {
+        const thread_scoped_lock session_thread_lock(this.session_thread_mutex_);
+        if (this.session_thread_state_ == SESSION_THREAD_RENDER) {
+          this.session_thread_state_ = SESSION_THREAD_WAIT;
+        }
+      }
+      this.session_thread_cond_.notify_all();
+    }
+
+    /* Flush any remaining operations and destroy display driver here. This ensure
+     * graphics API resources are created and destroyed all in the session thread,
+     * which can avoid problems contexts and multiple threads. */
+    this.path_trace_->flush_display();
+    this.path_trace_->set_display_driver(nullptr);
+  }
+
+  void thread_render()
+  {
+    if (this.params.use_profiling && (this.params.device.type == DEVICE_CPU)) {
+      this.profiler.start();
+    }
+
+    /* session thread loop */
+    this.progress.set_status("Waiting for render to start");
+
+    /* run */
+    if (!this.progress.get_cancel()) {
+      /* reset number of rendered samples */
+      this.progress.reset_sample();
+
+      this.run_main_render_loop();
+    }
+
+    this.profiler.stop();
+
+    /* progress update */
+    if (this.progress.get_cancel()) {
+      this.progress.set_status(this.progress.get_cancel_message());
+    }
+    else {
+      this.progress.set_update();
+    }
+  }
+
+  /* Check whether the session thread is in `SESSION_THREAD_RENDER` state.
+   * Returns true if it is so. */
+  bool is_session_thread_rendering()
+  {
+    const thread_scoped_lock session_thread_lock(this.session_thread_mutex_);
+    return (this.session_thread_state_ == SESSION_THREAD_RENDER);
+  }
+
+  /* Update for the new iteration of the main loop in run implementation (run_cpu and run_gpu).
+   *
+   * Will take care of the following things:
+   *  - Delayed reset
+   *  - Scene update
+   *  - Tile manager advance
+   *  - Render scheduler work request
+   *
+   * The updates are done in a proper order with proper locking around them, which guarantees
+   * that the device side of scene and render buffers are always in a consistent state.
+   *
+   * Returns render work which is to be rendered next. */
+  RenderWork run_update_for_next_iteration()
+  {
+    RenderWork render_work;
+
+    thread_scoped_lock scene_lock(this.scene->mutex);
+
+    /* Perform delayed reset if requested. */
+    const bool reset_buffers = this.delayed_reset_buffer_params();
+
+    /* Update scene */
+    const bool reset_scene = this.update_scene(this.delayed_reset_.do_reset);
+
+    /* Update buffers for new parameters. After scene update which influences the passes used. */
+    bool have_tiles = true;
+    bool switched_to_new_tile = false;
+
+    if (reset_buffers) {
+      this.update_buffers_for_params();
+
+      /* After reset make sure the tile manager is at the first big tile. */
+      have_tiles = this.tile_manager_.next();
+      switched_to_new_tile = true;
+
+      this.eviction_manager_.reset();
+    }
+
+    /* Update denoiser settings. */
+    {
+      const DenoiseParams denoise_params = this.scene->integrator->get_denoise_params();
+      this.path_trace_->set_denoiser_params(denoise_params);
+    }
+
+    /* Update adaptive sampling. */
+    {
+      const AdaptiveSampling adaptive_sampling = this.scene->integrator->get_adaptive_sampling();
+      this.path_trace_->set_adaptive_sampling(adaptive_sampling);
+    }
+
+    /* Update path guiding. */
+    {
+      const GuidingParams guiding_params = this.scene->integrator->get_guiding_params(this.device.get());
+      const bool guiding_reset = (guiding_params.use) ? reset_scene : false;
+      this.path_trace_->set_guiding_params(guiding_params, guiding_reset);
+    }
+
+    this.render_scheduler_.set_sample_params(this.params.samples,
+                                        this.params.use_sample_subset,
+                                        this.params.sample_subset_offset,
+                                        this.params.sample_subset_length);
+    this.render_scheduler_.set_time_limit(this.params.time_limit);
+
+    while (have_tiles) {
+      render_work = this.render_scheduler_.get_render_work();
+      if (render_work) {
+        break;
+      }
+
+      this.progress.add_finished_tile(false);
+
+      have_tiles = this.tile_manager_.next();
+      if (have_tiles) {
+        this.render_scheduler_.reset_for_next_tile();
+        switched_to_new_tile = true;
+      }
+    }
+
+    /* Evict unused image tiles periodically. */
+    if (this.eviction_manager_.need_eviction(!render_work, switched_to_new_tile)) {
+      this.scene->image_manager->evict_unused(this.device.get(), this.scene.get());
+    }
+
+    if (render_work) {
+      const scoped_timer update_timer;
+
+      if (switched_to_new_tile) {
+        BufferParams tile_params = this.buffer_params_;
+
+        const Tile &tile = this.tile_manager_.get_current_tile();
+
+        tile_params.width = tile.width;
+        tile_params.height = tile.height;
+
+        tile_params.window_x = tile.window_x;
+        tile_params.window_y = tile.window_y;
+        tile_params.window_width = tile.window_width;
+        tile_params.window_height = tile.window_height;
+
+        tile_params.full_x = tile.x + this.buffer_params_.full_x;
+        tile_params.full_y = tile.y + this.buffer_params_.full_y;
+        tile_params.full_width = this.buffer_params_.full_width;
+        tile_params.full_height = this.buffer_params_.full_height;
+
+        tile_params.update_offset_stride();
+
+        this.path_trace_->reset(this.buffer_params_, tile_params, reset_buffers);
+      }
+
+      /* Update camera if dimensions changed for progressive render. the camera
+       * knows nothing about progressive or cropped rendering, it just gets the
+       * image dimensions passed in. */
+      const f32 resolution = render_work.resolution_divider;
+      const i32 width = max(1, i32(this.buffer_params_.full_width / resolution));
+      const i32 height = max(1, i32(this.buffer_params_.full_height / resolution));
+
+      this.scene->update_camera_resolution(this.progress, width, height);
+
+      /* Unlock scene mutex before loading denoiser kernels, since that may attempt to activate
+       * graphics interop, which can deadlock when the scene mutex is still being held. */
+      scene_lock.unlock();
+
+      this.path_trace_->load_kernels();
+      this.path_trace_->alloc_work_memory();
+
+      /* Wait for device to be ready (e.g. finish any background compilations). */
+      std::String device_status;
+      while (!this.device->is_ready(device_status)) {
+        this.progress.set_status(device_status);
+        if (this.progress.get_cancel()) {
+          break;
+        }
+        std::thisThread::sleep_for(std::Milliseconds(200));
+      }
+
+      this.progress.add_skip_time(update_timer, this.params.background);
+    }
+
+    return render_work;
+  }
+
+  /* Wait for rendering to be unpaused, or for new tiles for render to arrive.
+   * Returns true if new main render loop iteration is required after this function call.
+   *
+   * The `render_work` is the work which was scheduled by the render scheduler right before
+   * checking the pause. */
+  bool run_wait_for_work(const RenderWork &render_work)
+  {
+    /* In an offline rendering there is no pause, and no tiles will mean the job is fully done. */
+    if (this.params.background) {
+      return false;
+    }
+
+    thread_scoped_lock pause_lock(this.pause_mutex_);
+
+    if (!this.pause_ && render_work) {
+      /* Rendering is not paused and there is work to be done. No need to wait for anything. */
+      return false;
+    }
+
+    const bool no_work = !render_work;
+    this.update_status_time(this.pause_, no_work);
+
+    /* Only leave the loop when rendering is not paused. But even if the current render is
+     * un-paused but there is nothing to render keep waiting until new work is added. */
+    while (!this.progress.get_cancel()) {
+      const scoped_timer pause_timer;
+
+      if (!this.pause_ && (render_work || this.new_work_added_ || this.delayed_reset_.do_reset)) {
+        break;
+      }
+
+      const std::Milliseconds wait_time = this.eviction_manager_.wait_time(!render_work);
+      if (wait_time == std::Milliseconds::zero()) {
+        /* Break out of the loop for cache eviction. */
+        break;
+      }
+
+      /* Wait for either pause state changed, extra samples added to render, or idle
+       * timer before performing eviction. */
+      if (wait_time == std::Milliseconds::max()) {
+        this.pause_cond_.wait(pause_lock);
+      }
+      else {
+        this.pause_cond_.wait_for(pause_lock, wait_time);
+      }
+
+      if (this.pause_) {
+        this.progress.add_skip_time(pause_timer, this.params.background);
+      }
+
+      this.update_status_time(this.pause_, no_work);
+      this.progress.set_update();
+    }
+
+    this.new_work_added_ = false;
+
+    return no_work;
+  }
+
+  void run_main_render_loop()
+  {
+    this.path_trace_->zero_display();
+
+    while (true) {
+      RenderWork render_work = this.run_update_for_next_iteration();
+
+      const bool did_cancel = this.progress.get_cancel();
+
+      if (!render_work) {
+        if (((LOG_LEVEL_INFO) <= LOG_LEVEL)) {
+          if (did_cancel) {
+            if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "session.cpp" ":" "" "" "175", "run_main_render_loop").stream() << "Rendering was canceled.";
+          }
+          else {
+            f64 total_time;
+            f64 render_time;
+            this.progress.get_time(total_time, render_time);
+            if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "session.cpp" ":" "" "" "181", "run_main_render_loop").stream() << "Rendering in main loop is done in " << render_time << " seconds.";
+            if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "session.cpp" ":" "" "" "182", "run_main_render_loop").stream() << this.path_trace_->full_report();
+          }
+        }
+
+        if (this.params.background) {
+          /* if no work left and in background mode, we can stop immediately. */
+          this.progress.set_status("Finished");
+          break;
+        }
+      }
+
+      if (did_cancel) {
+        this.render_scheduler_.render_work_reschedule_on_cancel(render_work);
+        if (!render_work) {
+          break;
+        }
+      }
+      else if (this.run_wait_for_work(render_work)) {
+        continue;
+      }
+
+      /* Stop rendering if error happened during scene update or other step of preparing scene
+       * for render. */
+      if (this.device->have_error()) {
+        this.progress.set_error(this.device->error_message());
+        break;
+      }
+
+      {
+        /* buffers mutex is locked entirely while rendering each
+         * sample, and released/reacquired on each iteration to allow
+         * reset and draw in between */
+        const thread_scoped_lock buffers_lock(this.buffers_mutex_);
+
+        /* update status and timing */
+        this.update_status_time();
+
+        /* render */
+        this.path_trace_->render(render_work);
+
+        /* update status and timing */
+        this.update_status_time();
+
+        /* Stop rendering if error happened during path tracing. */
+        if (this.device->have_error()) {
+          this.progress.set_error(this.device->error_message());
+          break;
+        }
+      }
+
+      this.progress.set_update();
+
+      if (did_cancel) {
+        break;
+      }
+    }
+  }
+
+  bool update_scene(const bool reset_samples)
+  {
+    /* Update number of samples in the integrator.
+     * Ideally this would need to happen once in `Session::set_samples()`, but the issue there is
+     * the initial configuration when Session is created where the `set_samples()` is not used.
+     *
+     * NOTE: Unless reset was requested only allow increasing number of samples. */
+    if (reset_samples || this.scene->integrator->get_aa_samples() < this.params.samples) {
+      this.scene->integrator->set_aa_samples(this.params.samples);
+    }
+
+    this.scene->integrator->set_use_sample_subset(this.params.use_sample_subset);
+    this.scene->integrator->set_sample_subset_offset(this.params.sample_subset_offset);
+    this.scene->integrator->set_sample_subset_length(this.params.sample_subset_length);
+
+    /* When multiple tiles are used SAMPLE_COUNT pass is used to keep track of possible partial
+     * tile results. */
+    this.scene->film->set_use_sample_count(this.tile_manager_.has_multiple_tiles());
+
+    const bool reset = this.scene->need_reset(false);
+
+    if (this.scene->update(this.progress)) {
+      this.profiler.reset(this.scene->shaders.size(), this.scene->objects.size());
+    }
+
+    return reset;
+  }
+
+  void update_status_time(bool show_pause = false, bool show_done = false)
+  {
+    std::String status;
+    std::String substatus;
+
+    const i32 current_tile = this.progress.get_rendered_tiles();
+    const i32 num_tiles = this.tile_manager_.get_num_tiles();
+
+    const i32 current_sample = this.progress.get_current_sample();
+    const i32 num_samples = this.render_scheduler_.get_num_samples();
+
+    /* TIle. */
+    if (this.tile_manager_.has_multiple_tiles()) {
+      substatus = status_append(substatus,
+                                string_printf("Rendered %d/%d Tiles", current_tile, num_tiles));
+    }
+
+    /* Sample. */
+    if (!this.params.background && num_samples == Integrator::MAX_SAMPLES) {
+      substatus = status_append(substatus, string_printf("Sample %d", current_sample));
+    }
+    else {
+      substatus = status_append(substatus,
+                                string_printf("Sample %d/%d", current_sample, num_samples));
+    }
+
+    /* Append any device-specific status (such as background kernel optimization) */
+    std::String device_status;
+    if (this.device->is_ready(device_status) && !device_status.empty()) {
+      substatus << string_printf(" (%s)", device_status.c_str());
+    }
+
+    /* TODO(sergey): Denoising status from the path trace. */
+
+    if (show_pause) {
+      status = "Rendering Paused";
+    }
+    else if (show_done) {
+      status = "Rendering Done";
+      this.progress.set_end_time(); /* Save end time so that further calls to get_time are accurate. */
+    }
+    else {
+      status = substatus;
+      substatus.clear();
+    }
+
+    this.progress.set_status(status, substatus);
+  }
+
+  bool delayed_reset_buffer_params()
+  {
+    /* Reset buffer parameters, delayed from when we got the reset call so we can complete
+     * rendering the sample. Otherwise e.g. viewport navigation might reset without ever
+     * finishing anything. */
+    const thread_scoped_lock reset_lock(this.delayed_reset_.mutex);
+    if (!this.delayed_reset_.do_reset) {
+      return false;
+    }
+
+    const thread_scoped_lock buffers_lock(this.buffers_mutex_);
+    this.delayed_reset_.do_reset = false;
+
+    this.params = this.delayed_reset_.session_params;
+    this.buffer_params_ = this.delayed_reset_.buffer_params;
+
+    /* Store parameters used for buffers access outside of scene graph. */
+    this.buffer_params_.samples = min(this.params.samples, Integrator::MAX_SAMPLES);
+    this.buffer_params_.exposure = this.scene->film->get_exposure();
+    this.buffer_params_.use_approximate_shadow_catcher =
+        this.scene->film->get_use_approximate_shadow_catcher();
+    this.buffer_params_.use_transparent_background = this.scene->background->get_transparent();
+
+    /* Tile and work scheduling. */
+    this.tile_manager_.reset_scheduling(this.buffer_params_, this.get_effective_tile_size());
+
+    return true;
+  }
+
+  void update_buffers_for_params()
+  {
+    this.render_scheduler_.set_sample_params(this.params.samples,
+                                        this.params.use_sample_subset,
+                                        this.params.sample_subset_offset,
+                                        this.params.sample_subset_length);
+    this.render_scheduler_.reset(this.buffer_params_);
+
+    /* Update for new state of scene and passes. */
+    this.buffer_params_.update_passes(this.scene->passes);
+    this.tile_manager_.update(this.buffer_params_, this.scene.get());
+
+    /* Update temp directory on reset.
+     * This potentially allows to finish the existing rendering with a previously configure
+     * temporary
+     * directory in the host software and switch to a new temp directory when new render starts. */
+    this.tile_manager_.set_temp_dir(this.params.temp_dir);
+
+    /* Progress. */
+    this.progress.reset_sample();
+    this.progress.set_total_pixel_samples(static_cast<u64>(this.buffer_params_.width) *
+                                     this.buffer_params_.height * this.buffer_params_.samples);
+
+    if (!this.params.background) {
+      this.progress.set_start_time();
+    }
+    const f64 time_limit = this.params.time_limit * ((f64)this.tile_manager_.get_num_tiles());
+    this.progress.set_render_start_time();
+    this.progress.set_time_limit(time_limit);
+  }
+
+  int2 get_effective_tile_size() const
+  {
+    const i32 image_width = this.buffer_params_.width;
+    const i32 image_height = this.buffer_params_.height;
+
+    if (!this.params.use_auto_tile) {
+      return make_int2(image_width, image_height);
+    }
+
+    const i64 image_area = static_cast<i64>(image_width) * image_height;
+
+    /* TODO(sergey): Take available memory into account, and if there is enough memory do not
+     * tile and prefer optimal performance. */
+
+    const i32 tile_size = this.tile_manager_.compute_render_tile_size(this.params.tile_size);
+    const i64 actual_tile_area = static_cast<i64>(tile_size) * tile_size;
+
+    if (actual_tile_area >= image_area && image_width <= TileManager::MAX_TILE_SIZE &&
+        image_height <= TileManager::MAX_TILE_SIZE) { return make_int2(image_width, image_height); }
+
+    return make_int2(tile_size, tile_size);
+  }
+
+  /* Get device used for denoising, may be the same as render device. */
+  Device *denoise_device() { return (this.denoise_device_) ? this.denoise_device_.get() : this.device.get(); }
+
+  /* Session thread that performs rendering tasks decoupled from the thread
+   * controlling the sessions. The thread is created and destroyed along with
+   * the session. */
+  std::UniquePtr<thread> session_thread_ = nullptr;
+  thread_condition_variable session_thread_cond_;
+  thread_mutex session_thread_mutex_;
+
+  enum {
+    SESSION_THREAD_WAIT,
+    SESSION_THREAD_RENDER,
+    SESSION_THREAD_END,
+  } session_thread_state_ = SESSION_THREAD_WAIT;
+
+  bool pause_ = false;
+  bool new_work_added_ = false;
+
+  thread_condition_variable pause_cond_;
+  thread_mutex pause_mutex_;
+  thread_mutex tile_mutex_;
+  thread_mutex buffers_mutex_;
+
+  TileManager tile_manager_;
+  BufferParams buffer_params_;
+
+  /* Manages when image cache eviction happens. */
+  CacheEvictionManager eviction_manager_;
+
+  /* Render scheduler is used to get work to be rendered with the current big tile. */
+  RenderScheduler render_scheduler_;
+
+  /* Path tracer object.
+   *
+   * Is a single full-frame path tracer for interactive viewport rendering.
+   * A path tracer for the current big-tile for an offline rendering. */
+  std::UniquePtr<PathTrace> path_trace_;
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+private std::String status_append(const std::String &status, const std::String &suffix)
+{
+  std::String prefix = status;
+  if (!prefix.empty()) {
+    prefix << ", ";
+  }
+  return prefix + suffix;
+}
+
+/* --------------------------------------------------------------------
+ * Full-frame on-disk storage.
+ */
+}

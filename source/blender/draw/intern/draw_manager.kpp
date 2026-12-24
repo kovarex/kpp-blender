@@ -1,0 +1,943 @@
+/* SPDX-FileCopyrightText: 2022 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup draw
+ *
+ * `draw::Manager` is the interface between scene data and viewport engines.
+ *
+ * It holds per component data (`ObjectInfo`, `ObjectMatrices`, ...) indexed per `ResourceHandle`.
+ *
+ * \note It is currently work in progress and should replace the old global draw manager.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender {
+namespace draw {
+/* Forward declarations. */
+
+  // namespace detail
+
+  // namespace command
+
+using PassSimple = detail::Pass<command::DrawCommandBuf>;
+using PassMain = detail::Pass<command::DrawMultiBuf>;
+
+class Manager {
+  using ObjectMatricesBuf = StorageArrayBuffer<ObjectMatrices, 128>;
+  using ObjectBoundsBuf = StorageArrayBuffer<ObjectBounds, 128>;
+  using ObjectInfosBuf = StorageArrayBuffer<ObjectInfos, 128>;
+  using ObjectAttributeBuf = StorageArrayBuffer<ObjectAttribute, 128>;
+  using LayerAttributeBuf = UniformArrayBuffer<LayerAttribute, 512>;
+
+ public:
+  struct SubmitDebugOutput {
+    /** Indexed by resource id. */
+    Span<u32> visibility;
+    /** Indexed by drawn instance. */
+    Span<u32> resource_id;
+  };
+
+  struct DataDebugOutput {
+    /** Indexed by resource id. */
+    Span<ObjectMatrices> matrices;
+    /** Indexed by resource id. */
+    Span<ObjectBounds> bounds;
+    /** Indexed by resource id. */
+    Span<ObjectInfos> infos;
+  };
+
+  struct DeferredTexture {
+    /* Input to load textures from. */
+    blender::Image *image = nullptr;
+    blender::ImageUser *image_user = nullptr;
+    bool use_tile_mapping = false;
+
+    /* Loaded textures. */
+    gpu::Texture *texture = nullptr;
+    gpu::Texture *tile_mapping = nullptr;
+  };
+
+  /**
+   * Buffers containing all object data. Referenced by resource index.
+   * Exposed as public members for shader access after sync.
+   */
+  SwapChain<ObjectMatricesBuf, 2> matrix_buf;
+  SwapChain<ObjectBoundsBuf, 2> bounds_buf;
+  SwapChain<ObjectInfosBuf, 2> infos_buf;
+
+  /**
+   * Object Attributes are reference by indirection data inside ObjectInfos.
+   * This is because attribute list is arbitrary.
+   */
+  ObjectAttributeBuf attributes_buf;
+
+  /**
+   * Table of all View Layer attributes required by shaders, used to populate the buffer below.
+   */
+  Map<u32, GPULayerAttr> layer_attributes;
+
+  /**
+   * Buffer of layer attribute values, indexed and sorted by the hash.
+   */
+  LayerAttributeBuf layer_attributes_buf;
+
+  /**
+   * List of textures coming from Image data-blocks.
+   * They need to be reference-counted in order to avoid being freed in another thread.
+   */
+  Vector<gpu::Texture *> acquired_textures;
+
+ private:
+  /**
+   * List of texture that will be deferred loaded in parallel.
+   * Note this uses std::UniquePtr because bind_texture uses the pointer address,
+   * so it must be at a stable memory location.
+   */
+  Vector<std::UniquePtr<DeferredTexture>> deferred_textures_;
+
+  /** Number of sync done by managers. Used for fingerprint. */
+  static std::Atomic<u32> global_sync_counter_;
+
+  /* Local sync counter. Used for fingerprint. Must never be null. */
+  u32 sync_counter_ = 1;
+
+  /** Number of resource handle recorded. */
+  uint resource_len_ = 0;
+  /** Number of object attribute recorded. */
+  uint attribute_len_ = 0;
+
+  Object *object_active = nullptr;
+
+ public:
+  Manager() {};
+
+  ~Manager()
+  {
+    for (gpu::Texture *texture : this.acquired_textures) {
+      /* Decrease refcount and free if 0. */
+      GPU_texture_free(texture);
+    }
+  }
+
+  /**
+   * Create a unique resource handle for the given object.
+   * Returns the existing handle if it exists.
+   */
+  /* WORKAROUND: Instead of breaking const correctness everywhere, we only break it for this. */
+  ResourceHandleRange unique_handle(const ObjectRef &ref)
+  {
+    if (!ref.handle_.is_valid()) {
+      /* WORKAROUND: Instead of breaking const correctness everywhere, we only break it for this. */
+      const_cast<ObjectRef &>(ref).handle_ = this.resource_handle(ref);
+    }
+    return ref.handle_;
+  }
+
+  ResourceHandleRange unique_handle_for_sculpt(const ObjectRef &ref)
+  {
+    if (ref.sculpt_handle_.is_valid()) {
+      return ref.sculpt_handle_;
+    }
+    const bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(*ref.object);
+    const Bounds<float3> bounds = bke::pbvh::bounds_get(pbvh);
+    const float3 center = math::midpoint(bounds.min, bounds.max);
+    const float3 half_extent = bounds.max - center;
+    /* WORKAROUND: Instead of breaking const correctness everywhere, we only break it for this. */
+    const_cast<ObjectRef &>(ref).sculpt_handle_ = this.resource_handle(
+        ref, nullptr, &center, &half_extent);
+    return ref.sculpt_handle_;
+  }
+
+  /**
+   * Create a new resource handle for the given object.
+   */
+  ResourceHandleRange resource_handle(const ObjectRef &ref, f32 inflate_bounds = 0.0f)
+  {
+    bool is_active_object = ref.is_active(this.object_active);
+    bool is_active_edit_mode = this.object_active &&
+                               (DRW_object_is_in_edit_mode(this.object_active) ||
+                                (((this.object_active->mode) == (OB_MODE_TEXTURE_PAINT)) || ((this.object_active->mode) == (OB_MODE_SCULPT)))) &&
+                               ref.object->mode == this.object_active->mode;
+    if (ref.duplis_) {
+      uint start = this.resource_len_;
+
+      ObjectBounds proto_bounds;
+      proto_bounds.sync(*ref.object, inflate_bounds);
+
+      ObjectInfos proto_info;
+      proto_info.sync(ref, is_active_object, is_active_edit_mode);
+
+      for (const DupliObject *dupli : *ref.duplis_) {
+        const float4x4 dupli_mat(dupli->mat);
+        this.matrix_buf.current().get_or_resize(this.resource_len_).sync(dupli_mat);
+        this.bounds_buf.current().get_or_resize(this.resource_len_) = proto_bounds;
+
+        ObjectInfos &info = this.infos_buf.current().get_or_resize(this.resource_len_);
+        info = proto_info;
+        info.random = dupli->random_id * (1.0f / f32(0xFFFFFFFF));
+        /* Normal offset is scaled by world transform, so it must be computed per instance. */
+        info.shadow_terminator_normal_offset = shadow_terminator_normal_offset_get(*ref.object,
+                                                                                   dupli_mat);
+
+        this.resource_len_++;
+      }
+      return ResourceHandleRange(ResourceHandle(start, (ref.object->transflag & OB_NEG_SCALE) != 0),
+                                 this.resource_len_ - start);
+    }
+    else {
+      this.matrix_buf.current().get_or_resize(this.resource_len_).sync(*ref.object);
+      this.bounds_buf.current().get_or_resize(this.resource_len_).sync(*ref.object, inflate_bounds);
+      this.infos_buf.current()
+          .get_or_resize(this.resource_len_)
+          .sync(ref, is_active_object, is_active_edit_mode);
+      return ResourceHandle(this.resource_len_++, (ref.object->transflag & OB_NEG_SCALE) != 0);
+    }
+  }
+
+  /**
+   * Create a new resource handle for the given object, but optionally override model matrix and
+   * bounds.
+   */
+  ResourceHandleRange resource_handle(const ObjectRef &ref,
+                                      const float4x4 *model_matrix,
+                                      const float3 *bounds_center,
+                                      const float3 *bounds_half_extent)
+  {
+    assert(!ref.duplis_);
+    bool is_active_object = ref.is_active(this.object_active);
+    bool is_active_edit_mode = this.object_active &&
+                               (DRW_object_is_in_edit_mode(this.object_active) ||
+                                (((this.object_active->mode) == (OB_MODE_TEXTURE_PAINT)) || ((this.object_active->mode) == (OB_MODE_SCULPT)))) &&
+                               ref.object->mode == this.object_active->mode;
+    if (model_matrix) {
+      this.matrix_buf.current().get_or_resize(this.resource_len_).sync(*model_matrix);
+    }
+    else {
+      this.matrix_buf.current().get_or_resize(this.resource_len_).sync(*ref.object);
+    }
+    if (bounds_center && bounds_half_extent) {
+      this.bounds_buf.current().get_or_resize(this.resource_len_).sync(*bounds_center, *bounds_half_extent);
+    }
+    else {
+      this.bounds_buf.current().get_or_resize(this.resource_len_).sync(*ref.object);
+    }
+    this.infos_buf.current()
+        .get_or_resize(this.resource_len_)
+        .sync(ref, is_active_object, is_active_edit_mode);
+    return ResourceHandle(this.resource_len_++, (ref.object->transflag & OB_NEG_SCALE) != 0);
+  }
+
+  /**
+   * Get resource id for a loose matrix. The draw-calls for this resource handle won't be culled
+   * and there won't be any associated object info / bounds. Assumes correct handedness / winding.
+   */
+  ResourceHandle resource_handle(const float4x4 &model_matrix)
+  {
+    this.matrix_buf.current().get_or_resize(this.resource_len_).sync(model_matrix);
+    this.bounds_buf.current().get_or_resize(this.resource_len_).sync();
+    this.infos_buf.current().get_or_resize(this.resource_len_).sync();
+    return ResourceHandle(this.resource_len_++, false);
+  }
+
+  /**
+   * Get resource id for a loose matrix with bounds. The draw-calls for this resource handle will
+   * be culled but there won't be any associated object info / bounds.
+   * Assumes correct handedness / winding.
+   */
+  ResourceHandle resource_handle(const float4x4 &model_matrix,
+                                 const float3 &bounds_center,
+                                 const float3 &bounds_half_extent)
+  {
+    this.matrix_buf.current().get_or_resize(this.resource_len_).sync(model_matrix);
+    this.bounds_buf.current().get_or_resize(this.resource_len_).sync(bounds_center, bounds_half_extent);
+    this.infos_buf.current().get_or_resize(this.resource_len_).sync();
+    return ResourceHandle(this.resource_len_++, false);
+  }
+
+  /**
+   * Get resource id for particle system. The draw-calls for this resource won't be culled. The
+   * associated object info will contain the info from its parent object.
+   */
+  ResourceHandle resource_handle_for_psys(const ObjectRef &ref, const float4x4 &model_matrix)
+  {
+    assert(!ref.duplis_);
+    bool is_active_object = ref.is_active(this.object_active);
+    bool is_active_edit_mode = this.object_active &&
+                               (DRW_object_is_in_edit_mode(this.object_active) ||
+                                (((this.object_active->mode) == (OB_MODE_TEXTURE_PAINT)) || ((this.object_active->mode) == (OB_MODE_SCULPT)))) &&
+                               ref.object->mode == this.object_active->mode;
+    this.matrix_buf.current().get_or_resize(this.resource_len_).sync(model_matrix);
+    this.bounds_buf.current().get_or_resize(this.resource_len_).sync();
+    this.infos_buf.current()
+        .get_or_resize(this.resource_len_)
+        .sync(ref, is_active_object, is_active_edit_mode);
+    return ResourceHandle(this.resource_len_++, (ref.object->transflag & OB_NEG_SCALE) != 0);
+  }
+
+  /** Update the bounds of an already created handle. */
+  void update_handle_bounds(ResourceHandle handle,
+                            const ObjectRef &ref,
+                            f32 inflate_bounds = 0.0f)
+  {
+    this.bounds_buf.current()[handle.index()].sync(*ref.object, inflate_bounds);
+  }
+
+  /**
+   * Populate additional per resource data on demand.
+   * IMPORTANT: Should be called only **once** per object.
+   */
+  void extract_object_attributes(ResourceHandleRange handle,
+                                 const ObjectRef &ref,
+                                 const GPUMaterial *material)
+  {
+    const GPUUniformAttrList *attr_list = GPU_material_uniform_attributes(material);
+    if (attr_list == nullptr || attr_list->count == 0) {
+      return;
+    }
+
+    i32 instance_index = 0;
+    for (ResourceID resource_id : handle.id_range()) {
+      ObjectInfos &infos = this.infos_buf.current().get_or_resize(resource_id.index());
+      infos.object_attrs_offset = this.attribute_len_;
+      for (const GPUUniformAttr &attr : attr_list->list) {
+        if (this.attributes_buf.get_or_resize(this.attribute_len_).sync(ref, *&attr, instance_index)) {
+          infos.object_attrs_len++;
+          this.attribute_len_++;
+        }
+      }
+      instance_index++;
+    }
+  }
+
+  void extract_object_attributes(ResourceHandleRange handle,
+                                 const ObjectRef &ref,
+                                 Span<GPUMaterial *> materials)
+  {
+    Map<u32, const GPUUniformAttr *, 4> attributes;
+
+    for (const GPUMaterial *mat : materials) {
+      const GPUUniformAttrList *attr_list = GPU_material_uniform_attributes(mat);
+      if (attr_list == nullptr) {
+        continue;
+      }
+      for (const GPUUniformAttr &attr : attr_list->list) {
+        attributes.add(attr.hash_code, &attr);
+      }
+    }
+
+    i32 instance_index = 0;
+    for (ResourceID resource_id : handle.id_range()) {
+      ObjectInfos &infos = this.infos_buf.current().get_or_resize(resource_id.index());
+      infos.object_attrs_offset = this.attribute_len_;
+      for (const GPUUniformAttr *attr : attributes.values()) {
+        if (this.attributes_buf.get_or_resize(this.attribute_len_).sync(ref, *attr, instance_index)) {
+          infos.object_attrs_len++;
+          this.attribute_len_++;
+        }
+      }
+      instance_index++;
+    }
+  }
+
+  void extract_all_object_attributes(ResourceHandleRange handle, const ObjectRef &ref)
+  {
+    /* TODO: Make find_property_rgba public and call it directly. */
+    Vector<const char *, 8> attrs;
+
+    PointerRNA ob_ptr = RNA_id_pointer_create(&ref.object->id);
+    if (IDProperty *group = RNA_struct_idprops(&ob_ptr, false)) {
+      assert(group->type == IDP_GROUP);
+      for (IDProperty &prop : group->data.group) {
+        attrs.append(prop.name);
+      }
+    }
+    PointerRNA data_ptr = RNA_id_pointer_create(ref.object->data);
+    if (IDProperty *group = RNA_struct_idprops(&data_ptr, false)) {
+      assert(group->type == IDP_GROUP);
+      for (IDProperty &prop : group->data.group) {
+        attrs.append(prop.name);
+      }
+    }
+
+    i32 instance_index = 0;
+    for (ResourceID resource_id : handle.id_range()) {
+      ObjectInfos &infos = this.infos_buf.current().get_or_resize(resource_id.index());
+      infos.object_attrs_offset = this.attribute_len_;
+      for (const char *name : attrs) {
+        if (this.attributes_buf.get_or_resize(this.attribute_len_).sync(ref, name, false, instance_index)) {
+          infos.object_attrs_len++;
+          this.attribute_len_++;
+        }
+      }
+      instance_index++;
+    }
+  }
+
+  /**
+   * Collect necessary View Layer attributes.
+   */
+  void register_layer_attributes(GPUMaterial *material)
+  {
+    const ListBaseT<GPULayerAttr> *attr_list = GPU_material_layer_attributes(material);
+
+    if (attr_list != nullptr) {
+      for (const GPULayerAttr &attr : *attr_list) {
+        /* Since layer attributes are global to the whole render pass,
+         * this only collects a table of their names. */
+        this.layer_attributes.add(attr.hash_code, *&attr);
+      }
+    }
+  }
+
+  /**
+   * Compute <-> Graphic queue transition is quite slow on some backend. To avoid unnecessary
+   * switching, it is better to dispatch all visibility computation as soon as possible before any
+   * graphic work.
+   *
+   * Grouping the calls to `compute_visibility()` together is also beneficial for PSO switching
+   * overhead. Same thing applies to `generate_commands()`.
+   *
+   * IMPORTANT: Generated commands are stored inside #PassMain and overrides commands generated for
+   * a previous view.
+   *
+   * Before:
+   * \code{.cpp}
+   * manager.submit(pass1, view1);
+   * manager.submit(pass2, view1);
+   * manager.submit(pass1, view2);
+   * manager.submit(pass2, view2);
+   * \endcode
+   *
+   * After:
+   * \code{.cpp}
+   * manager.compute_visibility(view1);
+   * manager.compute_visibility(view2);
+   *
+   * manager.generate_commands(pass1, view1);
+   * manager.generate_commands(pass2, view1);
+   *
+   * manager.submit(pass1, view1);
+   * manager.submit(pass2, view1);
+   *
+   * manager.generate_commands(pass1, view2);
+   * manager.generate_commands(pass2, view2);
+   *
+   * manager.submit(pass1, view2);
+   * manager.submit(pass2, view2);
+   * \endcode
+   */
+
+  /**
+   * Compute visibility of #ResourceHandle for the given #View.
+   * The commands needs to be regenerated for any change inside the #Manager or in the #View.
+   * Avoids just in time computation of visibility.
+   */
+  void compute_visibility(View &view)
+  {
+    bool freeze_culling = ((((&U)->flag & USER_DEVELOPER_UI) && ((&U)->experimental).use_viewport_debug) && drw_get().v3d &&
+                           (drw_get().v3d->debug_flag & V3D_DEBUG_FREEZE_CULLING) != 0);
+
+    assert(view.manager_fingerprint_ != this.fingerprint_get(), "Resources did not changed, no need to update");
+
+    view.manager_fingerprint_ = this.fingerprint_get();
+
+    view.bind();
+    view.compute_visibility(
+        this.bounds_buf.current(), this.infos_buf.current(), this.resource_len_, freeze_culling);
+  }
+
+  /**
+   * Same as compute_visibility but only do it if needed.
+   */
+  void ensure_visibility(View &view)
+  {
+    if (view.manager_fingerprint_ != this.fingerprint_get()) {
+      this.compute_visibility(view);
+    }
+  }
+
+  /**
+   * Generate commands for #ResourceHandle for the given #View and #PassMain.
+   * The commands needs to be regenerated for any change inside the #Manager, the #PassMain or in
+   * the #View. Avoids just in time command generation.
+   *
+   * IMPORTANT: Generated commands are stored inside #PassMain and overrides commands previously
+   * generated for a previous view.
+   */
+  void generate_commands(PassMain &pass, View &view)
+  {
+    if (pass.is_empty()) {
+      return;
+    }
+
+    assert((pass.manager_fingerprint_ != this.fingerprint_get()) ||
+                       (pass.view_fingerprint_ != view.fingerprint_get()), "Resources and view did not changed no need to update");
+    assert((view.manager_fingerprint_ == this.fingerprint_get()) &&
+                       (view.fingerprint_get() != 0), "Resources or view changed, but compute_visibility was not called");
+
+    pass.manager_fingerprint_ = this.fingerprint_get();
+    pass.view_fingerprint_ = view.fingerprint_get();
+
+    pass.draw_commands_buf_.generate_commands(pass.headers_,
+                                              pass.commands_,
+                                              view.get_visibility_buffer(),
+                                              view.visibility_word_per_draw(),
+                                              view.view_len_,
+                                              pass.use_custom_ids);
+  }
+
+  void generate_commands(PassSortable &pass, View &view)
+  {
+    if (pass.is_empty()) {
+      return;
+    }
+
+    pass.sort();
+    this.generate_commands(static_cast<PassMain &>(pass), view);
+  }
+
+  /**
+   * Generate commands on CPU. Doesn't have the GPU compute dispatch overhead.
+   */
+  void generate_commands(PassSimple &pass)
+  {
+    if (pass.is_empty()) {
+      return;
+    }
+
+    assert(pass.manager_fingerprint_ != this.fingerprint_get(), "Resources did not changed since last generate_command, no need to update");
+    pass.manager_fingerprint_ = this.fingerprint_get();
+
+    pass.draw_commands_buf_.generate_commands(pass.headers_, pass.commands_, pass.sub_passes_);
+  }
+
+  /**
+   * Make sure the shader specialization constants are already compiled.
+   * This avoid stalling the real submission call because of specialization.
+   */
+  void warm_shader_specialization(PassMain &pass)
+  {
+    if (pass.is_empty()) {
+      return;
+    }
+    command::RecordingState state;
+    pass.warm_shader_specialization(state);
+  }
+
+  void warm_shader_specialization(PassSimple &pass)
+  {
+    if (pass.is_empty()) {
+      return;
+    }
+    command::RecordingState state;
+    pass.warm_shader_specialization(state);
+  }
+
+  /**
+   * Submit a pass for drawing. All resource reference will be dereferenced and commands will be
+   * sent to GPU. Visibility and command generation **must** have already been done explicitly
+   * using `compute_visibility` and `generate_commands`.
+   */
+  void submit_only(PassMain &pass, View &view)
+  {
+    if (pass.is_empty()) {
+      return;
+    }
+
+    assert(view.manager_fingerprint_ != 0, "compute_visibility was not called on this view");
+    assert(view.manager_fingerprint_ == this.fingerprint_get(), "Resources changed since last compute_visibility");
+    assert(pass.manager_fingerprint_ != 0, "generate_command was not called on this pass");
+    assert(pass.manager_fingerprint_ == this.fingerprint_get(), "Resources changed since last generate_command");
+    /* The function generate_commands needs to be called for each view this pass is going to be
+     * submitted with. This is because the commands are stored inside the pass and not per view. */
+    assert(pass.view_fingerprint_ == view.fingerprint_get(), "View have changed since last generate_commands or "
+                   "submitting with a different view");
+
+    this.debug_bind();
+
+    command::RecordingState state;
+    state.inverted_view = view.is_inverted();
+
+    view.bind();
+    pass.draw_commands_buf_.bind(state);
+
+    this.resource_bind();
+
+    pass.submit(state);
+
+    state.cleanup();
+  }
+
+  /**
+   * Submit a pass for drawing. All resource reference will be dereferenced and commands will be
+   * sent to GPU. Visibility and command generation are run JIT if needed.
+   */
+  void submit(PassSimple &pass, View &view)
+  {
+    if (pass.is_empty()) {
+      return;
+    }
+
+    this.debug_bind();
+
+    view.bind();
+
+    this.submit(pass, view.is_inverted());
+  }
+
+  void submit(PassMain &pass, View &view)
+  {
+    if (pass.is_empty()) {
+      return;
+    }
+
+    if (view.manager_fingerprint_ != this.fingerprint_get()) {
+      this.compute_visibility(view);
+    }
+
+    if (pass.manager_fingerprint_ != this.fingerprint_get() ||
+        pass.view_fingerprint_ != view.fingerprint_get()) { this.generate_commands(pass, view); }
+
+    this.submit_only(pass, view);
+  }
+
+  void submit(PassSortable &pass, View &view)
+  {
+    if (pass.is_empty()) {
+      return;
+    }
+
+    pass.sort();
+
+    this.submit(static_cast<PassMain &>(pass), view);
+  }
+
+  /**
+   * Variant without any view. Must not contain any shader using `draw_view` create info.
+   */
+  void submit(PassSimple &pass, bool inverted_view = false)
+  {
+    if (pass.is_empty()) {
+      return;
+    }
+
+    if (!pass.has_generated_commands()) {
+      this.generate_commands(pass);
+    }
+
+    this.debug_bind();
+
+    command::RecordingState state;
+    state.inverted_view = inverted_view;
+
+    pass.draw_commands_buf_.bind(state);
+
+    this.resource_bind();
+
+    pass.submit(state);
+
+    state.cleanup();
+  }
+
+  /**
+   * Submit a pass for drawing but read back all data buffers for inspection.
+   */
+  SubmitDebugOutput submit_debug(PassSimple &pass, View &view)
+  {
+    this.submit(pass, view);
+
+    pass.draw_commands_buf_.resource_id_buf_.read();
+
+    Manager::SubmitDebugOutput output;
+    output.resource_id = {pass.draw_commands_buf_.resource_id_buf_.data(),
+                          pass.draw_commands_buf_.resource_id_count_};
+    /* There is no visibility data for PassSimple. */
+    output.visibility = {static_cast<uint *>(view.get_visibility_buffer().data()), 0};
+    return output;
+  }
+
+  SubmitDebugOutput submit_debug(PassMain &pass, View &view)
+  {
+    this.submit(pass, view);
+
+    GPU_memory_barrier(GPU_BARRIER_BUFFER_UPDATE);
+
+    pass.draw_commands_buf_.resource_id_buf_.read();
+    view.get_visibility_buffer().read();
+
+    Manager::SubmitDebugOutput output;
+    output.resource_id = {pass.draw_commands_buf_.resource_id_buf_.data(),
+                          pass.draw_commands_buf_.resource_id_count_};
+    output.visibility = {static_cast<uint *>(view.get_visibility_buffer().data()),
+                         divide_ceil_u(this.resource_len_, 32)};
+    return output;
+  }
+
+  /**
+   * Check data buffers of the draw manager. Only to be used after end_sync().
+   */
+  DataDebugOutput data_debug()
+  {
+    this.matrix_buf.current().read();
+    this.bounds_buf.current().read();
+    this.infos_buf.current().read();
+
+    Manager::DataDebugOutput output;
+    output.matrices = {this.matrix_buf.current().data(), this.resource_len_};
+    output.bounds = {this.bounds_buf.current().data(), this.resource_len_};
+    output.infos = {this.infos_buf.current().data(), this.resource_len_};
+    return output;
+  }
+
+  /**
+   * Will take a reference counted texture and release it after drawing. To be used for
+   * texture coming from blender Image.
+   */
+  void hold_texture(gpu::Texture *texture)
+  {
+    if (texture != nullptr) {
+      this.acquired_textures.append(texture);
+    }
+  }
+
+  /**
+   * Add deferred loading texture.
+   */
+  DeferredTexture &add_texture_deferred(blender::Image *image,
+                                        blender::ImageUser *image_user,
+                                        const bool use_tile_mapping)
+  {
+    this.deferred_textures_.append(std::makeUnique<DeferredTexture>());
+    DeferredTexture &deferred = *this.deferred_textures_.last();
+    deferred.image = image;
+    deferred.image_user = image_user;
+    deferred.use_tile_mapping = use_tile_mapping;
+    return deferred;
+  }
+
+  /**
+   * Return true if there are textures pending deferred loading this frame.
+   */
+  bool has_deferred_textures() const { return !this.deferred_textures_.is_empty(); }
+
+  /**
+   * Return the number of resource handles allocated.
+   */
+  uint resource_handle_count() const { return this.resource_len_; }
+
+  /** TODO(fclem): The following should become private at some point. */
+  void begin_sync(Object *object_active = nullptr)
+  {
+    /* Add 2 to always have a non-null number even in case of overflow. */
+    this.sync_counter_ = (This::global_sync_counter_ += 2);
+
+    this.matrix_buf.swap();
+    this.bounds_buf.swap();
+    this.infos_buf.swap();
+
+    this.matrix_buf.current().trim_to_next_power_of_2(this.resource_len_);
+    this.bounds_buf.current().trim_to_next_power_of_2(this.resource_len_);
+    this.infos_buf.current().trim_to_next_power_of_2(this.resource_len_);
+    this.attributes_buf.trim_to_next_power_of_2(this.attribute_len_);
+
+    /* TODO: This means the reference is kept until further redraw or manager tear-down. Instead,
+     * they should be released after each draw loop. But for now, mimics old DRW behavior. */
+    for (gpu::Texture *texture : this.acquired_textures) {
+      /* Decrease refcount and free if 0. */
+      GPU_texture_free(texture);
+    }
+
+    this.acquired_textures.clear();
+    this.deferred_textures_.clear();
+    this.layer_attributes.clear();
+
+  /* For some reason, if this uninitialized data pattern was enabled (ie release asserts enabled),
+   * The viewport just gives up rendering objects on ARM64 devices. Possibly Mesa GLOn12-related. */
+    if constexpr (config::debug)
+    {
+      /* Detect uninitialized data. */
+      memset(this.matrix_buf.current().data(),
+                  0xF0,
+             this.matrix_buf.current().size() * sizeof(*this.matrix_buf.current().data()));
+      memset(this.bounds_buf.current().data(),
+                  0xF0,
+             this.matrix_buf.current().size() * sizeof(*this.bounds_buf.current().data()));
+      memset(this.infos_buf.current().data(),
+                  0xF0,
+             this.matrix_buf.current().size() * sizeof(*this.infos_buf.current().data()));
+    }
+    this.resource_len_ = 0;
+    this.attribute_len_ = 0;
+    /* TODO(fclem): Resize buffers if too big, but with an hysteresis threshold. */
+
+    this.object_active = object_active;
+
+    /* Init the 0 resource. */
+    this.resource_handle(float4x4::identity());
+  }
+
+  void end_sync()
+  {
+    GPU_debug_group_begin("Manager.end_sync");
+
+    this.load_deferred_textures();
+
+    this.sync_layer_attributes();
+
+    this.matrix_buf.current().push_update();
+    this.bounds_buf.current().push_update();
+    this.infos_buf.current().push_update();
+    this.attributes_buf.push_update();
+    this.layer_attributes_buf.push_update();
+
+    /* Useful for debugging the following resource finalize. But will trigger the drawing of the GPU
+     * debug draw/print buffers for every frame. Not nice for performance. */
+    // debug_bind();
+
+    DRW_submission_start();
+
+    /* Dispatch compute to finalize the resources on GPU. Save a bit of CPU time. */
+    uint thread_groups = divide_ceil_u(this.resource_len_, DRW_FINALIZE_GROUP_SIZE);
+    gpu::Shader *shader = DRW_shader_draw_resource_finalize_get();
+    GPU_shader_bind(shader);
+    GPU_shader_uniform_1i(shader, "resource_len", this.resource_len_);
+    GPU_storagebuf_bind(this.matrix_buf.current(), GPU_shader_get_ssbo_binding(shader, "matrix_buf"));
+    GPU_storagebuf_bind(this.bounds_buf.current(), GPU_shader_get_ssbo_binding(shader, "bounds_buf"));
+    GPU_storagebuf_bind(this.infos_buf.current(), GPU_shader_get_ssbo_binding(shader, "infos_buf"));
+    GPU_compute_dispatch(shader, thread_groups, 1, 1);
+    GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE);
+
+    DRW_submission_end();
+
+    GPU_debug_group_end();
+  }
+
+  void load_deferred_textures()
+  {
+    if (this.deferred_textures_.is_empty()) {
+      return;
+    }
+
+    GPU_debug_group_begin("Texture Loading");
+
+    /* Load files from disk in a multithreaded manner. Allow better parallelism. */
+    threading::parallel_for(this.deferred_textures_.index_range(), 1, [&](const IndexRange range) {
+      for (const i32 i : range) {
+        DeferredTexture &deferred = *this.deferred_textures_[i];
+        BKE_image_get_tile(deferred.image, 0);
+        threading::isolate_task([&]() {
+          ImBuf *imbuf = BKE_image_acquire_ibuf(deferred.image, deferred.image_user, nullptr);
+          BKE_image_release_ibuf(deferred.image, imbuf, nullptr);
+        });
+      }
+    });
+
+    /* Avoid any leftover bind before GPU texture creation which could cause assert
+     * about missing specialization constants. */
+    GPU_shader_unbind();
+
+    /* Upload to the GPU (create gpu::Texture). This part still requires a valid GPU context and
+     * is not easily parallelized. */
+    for (std::UniquePtr<DeferredTexture> &deferred : this.deferred_textures_) {
+      const ImageGPUTextures textures = BKE_image_acquire_gpu_material_texture(
+          deferred->image, deferred->image_user, deferred->use_tile_mapping, false);
+      deferred->texture = textures.texture;
+      deferred->tile_mapping = textures.tile_mapping;
+      this.hold_texture(textures.texture);
+      this.hold_texture(textures.tile_mapping);
+    }
+
+    GPU_debug_group_end();
+  }
+
+  void debug_bind()
+  {
+    gpu::StorageBuf *gpu_buf = DebugDraw::get().gpu_draw_buf_get();
+    if (gpu_buf == nullptr) {
+      return;
+    }
+    GPU_storagebuf_bind(gpu_buf, DRW_DEBUG_DRAW_SLOT);
+    /* Add a barrier to allow multiple shader writing to the same buffer. */
+    GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE);
+  }
+
+  void resource_bind()
+  {
+    GPU_storagebuf_bind(this.matrix_buf.current(), DRW_OBJ_MAT_SLOT);
+    GPU_storagebuf_bind(this.infos_buf.current(), DRW_OBJ_INFOS_SLOT);
+    GPU_storagebuf_bind(this.attributes_buf, DRW_OBJ_ATTR_SLOT);
+    GPU_uniformbuf_bind(this.layer_attributes_buf, DRW_LAYER_ATTR_UBO_SLOT);
+  }
+
+ private:
+  void sync_layer_attributes()
+  {
+    /* Sort the attribute IDs - the shaders use binary search. */
+    Vector<u32> id_list;
+
+    id_list.reserve(this.layer_attributes.size());
+
+    for (u32 id : this.layer_attributes.keys()) {
+      id_list.append(id);
+    }
+
+    std::ranges::sort(id_list);
+
+    /* Look up the attributes. */
+    i32 count = 0, size = this.layer_attributes_buf.end() - this.layer_attributes_buf.begin();
+
+    for (u32 id : id_list) {
+      if (this.layer_attributes_buf[count].sync(
+              drw_get().scene, drw_get().view_layer, this.layer_attributes.lookup(id)))
+      {
+        /* Check if the buffer is full. */
+        if (++count == size) {
+          break;
+        }
+      }
+    }
+
+    this.layer_attributes_buf[0].buffer_length = count;
+  }
+
+  /* Fingerprint of the manager in a certain state. Assured to not be 0.
+   * Not reliable enough for general update detection. Only to be used for debugging assertion. */
+  u64 fingerprint_get()
+  {
+    /* Covers new sync cycle, added resources and different #Manager. */
+    return this.sync_counter_ | (u64(this.resource_len_) << 32);
+  }
+};
+}  // namespace draw
+
+/* TODO(@fclem): This is for testing. The manager should be passed to the engine through the
+ * callbacks. */
+}  // namespace blender
+
+/* SPDX-FileCopyrightText: 2022 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup draw
+ */
+
+namespace blender::draw {
+std::Atomic<u32> Manager::global_sync_counter_ = 1;
+}  // namespace blender::draw

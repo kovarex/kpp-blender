@@ -1,0 +1,322 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Container for device kernel arguments with type correctness ensured by API. */
+struct DeviceKernelArguments {
+  enum Type {
+    POINTER,
+    INT32,
+    FLOAT32,
+    KERNEL_FILM_CONVERT,
+    HIPRT_GLOBAL_STACK,
+  };
+
+  static const i32 MAX_ARGS = 23;
+  Type types[MAX_ARGS];
+  void *values[MAX_ARGS];
+  usize sizes[MAX_ARGS];
+  usize count = 0;
+
+  DeviceKernelArguments() = default;
+
+  template<class T> implicit DeviceKernelArguments(const T *arg) { this.add(arg); }
+
+  template<class T, class... Args> implicit DeviceKernelArguments(const T *first, Args... args)
+  {
+    this.add(first);
+    this.add(args...);
+  }
+
+  void add(const KernelFilmConvert *value) { this.add(KERNEL_FILM_CONVERT, value, sizeof(KernelFilmConvert)); }
+  void add(const device_ptr *value) { this.add(POINTER, value, sizeof(device_ptr)); }
+  void add(const i32 *value) { this.add(INT32, value, sizeof(i32)); }
+  void add(const f32 *value) { this.add(FLOAT32, value, sizeof(f32)); }
+
+  void add(const Type type, const void *value, const usize size)
+  {
+    assert(this.count < This::MAX_ARGS);
+
+    this.types[this.count] = type;
+    this.values[this.count] = (void *)value;
+    this.sizes[this.count] = size;
+    this.count++;
+  }
+
+  template<typename T, typename... Args> void add(const T *first, Args... args)
+  {
+    this.add(first);
+    this.add(args...);
+  }
+};
+
+/* Parameters for choosing the number of concurrent integrator states,
+ * to balance performance and fitting in available memory. */
+struct ConcurrentStatesParams {
+  /* Default number of states estimated from number of processors. */
+  i32 baseline = 0;
+  /* Minimum and maximum number of states. */
+  i32 min = 65536;
+  i32 max = INT_MAX;
+
+  /* Percentage of free memory (minus reserve) to use when growing beyond the baseline. */
+  i32 grow_percent = 50;
+  /* Percentage of total memory to always keep free for later allocations. */
+  i32 reserve_percent = 10;
+};
+
+/* Abstraction of a command queue for a device.
+ * Provides API to schedule kernel execution in a specific queue with minimal possible overhead
+ * from driver side.
+ *
+ * This class encapsulates all properties needed for commands execution. */
+class DeviceQueue {
+ public:
+  virtual ~DeviceQueue()
+  {
+    if (((LOG_LEVEL_TRACE) <= LOG_LEVEL)) {
+      using std::sort;
+      /* Print kernel execution times sorted by time. */
+      vector<std::Pair<DeviceKernelMask, f64>> stats_sorted;
+      for (const auto &stat : this.stats_kernel_time_) {
+        stats_sorted.push_back(stat);
+      }
+
+      sort(stats_sorted.begin(),
+           stats_sorted.end(),
+           [](const std::Pair<DeviceKernelMask, f64> &a, const std::Pair<DeviceKernelMask, f64> &b) {
+             return a.second > b.second;
+           });
+
+      if (__builtin_expect(!!(LOG_LEVEL_TRACE <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_TRACE, "queue.cpp" ":" "" "" "107", "~DeviceQueue").stream() << "GPU queue stats:";
+      f64 total_time = 0.0;
+      for (const auto &[mask, time] : stats_sorted) {
+        total_time += time;
+        if (__builtin_expect(!!(LOG_LEVEL_TRACE <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_TRACE, "queue.cpp" ":" "" "" "111", "~DeviceQueue").stream() << "  " << std::setfill(' ') << std::setw(10) << std::fixed << std::setprecision(5)
+                  << std::right << time << "s: " << device_kernel_mask_as_string(mask);
+      }
+
+      if (this.is_per_kernel_performance_) {
+        if (__builtin_expect(!!(LOG_LEVEL_TRACE <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_TRACE, "queue.cpp" ":" "" "" "116", "~DeviceQueue").stream() << "GPU queue total time: " << std::fixed << std::setprecision(5) << total_time;
+      }
+    }
+  }
+
+  /* Number of concurrent states to process for integrator,
+   * based on number of cores and/or available memory. */
+  virtual i32 num_concurrent_states(const usize state_size) const
+  {
+    ConcurrentStatesParams params = this.concurrent_states_params();
+    env_override("CYCLES_CONCURRENT_STATES_BASELINE", params.baseline);
+    env_override("CYCLES_CONCURRENT_STATES_MIN", params.min);
+    env_override("CYCLES_CONCURRENT_STATES_MAX", params.max);
+    env_override("CYCLES_CONCURRENT_STATES_GROW_PERCENT", params.grow_percent);
+    env_override("CYCLES_CONCURRENT_STATES_RESERVE_PERCENT", params.reserve_percent);
+
+    const i64 baseline = params.baseline;
+    const i64 min_num_states = params.min;
+    const i64 max_num_states = max(params.min, params.max);
+    i64 num_states = baseline;
+
+    /* Adjust to available memory, unless the number of states is fixed. */
+    if (min_num_states < max_num_states) {
+      usize total_memory = 0;
+      usize free_memory = 0;
+      this.get_memory_info(total_memory, free_memory);
+
+      const usize reserve_memory = total_memory * usize(params.reserve_percent) / 100;
+      const usize budget_memory = free_memory - std::min(reserve_memory, free_memory);
+
+      /* Round down to a multiple of 65536 so sort partitions divide evenly. */
+      usize fit_num_states = budget_memory / state_size;
+      if (fit_num_states > baseline) {
+        fit_num_states = round_down(fit_num_states * usize(params.grow_percent) / 100, 65536);
+        num_states = std::max(i64(fit_num_states), baseline);
+      }
+      else {
+        num_states = round_down(fit_num_states, 65536);
+      }
+
+      num_states = std::clamp(num_states, min_num_states, max_num_states);
+
+      if (num_states != baseline) {
+        if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "queue.cpp" ":" "" "" "68", "num_concurrent_states").stream() << "Adjusted concurrent states to available memory: " << baseline << " -> "
+                 << num_states << " (" << string_human_readable_size(num_states * state_size)
+                 << " of " << string_human_readable_size(free_memory) << " free)";
+      }
+    }
+
+    if (const char *factor_str = getenv("CYCLES_CONCURRENT_STATES_FACTOR")) {
+      const f32 factor = f32(atof(factor_str));
+      if (factor != 0.0f) {
+        num_states = std::max(i64(f64(num_states) * factor), i64(1024));
+      }
+      else {
+        if (__builtin_expect(!!(LOG_LEVEL_TRACE <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_TRACE, "queue.cpp" ":" "" "" "80", "num_concurrent_states").stream() << "CYCLES_CONCURRENT_STATES_FACTOR evaluated to 0";
+      }
+    }
+
+    num_states = std::min(num_states, i64(INT_MAX));
+
+    if (__builtin_expect(!!(LOG_LEVEL_TRACE <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_TRACE, "queue.cpp" ":" "" "" "86", "num_concurrent_states").stream() << "GPU queue concurrent states: " << num_states << ", using up to "
+              << string_human_readable_size(num_states * state_size);
+
+    return num_states;
+  }
+
+  /* Number of partitions of sorted shaders, that improves memory locality of
+   * integrator state fetch at the cost of decreased coherence for shader kernel execution. */
+  virtual i32 num_sort_partitions(i32 max_num_paths, uint max_scene_shaders) const
+  {
+    /* Sort partitioning becomes less effective when more shaders are in the wavefront. In lieu of
+     * a more sophisticated heuristic we simply disable sort partitioning if the shader count is
+     * high.
+     */
+    if (max_scene_shaders < 300) {
+      return max(max_num_paths / 65536, 1);
+    }
+    else {
+      return 1;
+    }
+  }
+
+  /* Does device support local atomic sorting kernels (INTEGRATOR_SORT_BUCKET_PASS and
+   * INTEGRATOR_SORT_WRITE_PASS)? */
+  virtual bool supports_local_atomic_sort() const { return false; }
+
+  /* Initialize execution of kernels on this queue.
+   *
+   * Will, for example, load all data required by the kernels from Device to global or path state.
+   *
+   * Use this method after device synchronization has finished before enqueueing any kernels. */
+  virtual void init_execution() = 0;
+
+  /* Update device-specific image state after allocating device_image. */
+  virtual void load_image_info() = 0;
+
+  /* Enqueue kernel execution.
+   *
+   * Execute the kernel work_size times on the device.
+   * Supported arguments types:
+   * - int: pass pointer to the int
+   * - device memory: pass pointer to device_memory.device_pointer
+   * Return false if there was an error executing this or a previous kernel. */
+  virtual bool enqueue(DeviceKernel kernel,
+                       const i32 work_size,
+                       const DeviceKernelArguments &args) = 0;
+
+  /* Wait unit all enqueued kernels have finished execution.
+   * Return false if there was an error executing any of the enqueued kernels. */
+  virtual bool synchronize() = 0;
+
+  /* Copy memory to/from device as part of the command queue, to ensure
+   * operations are done in order without having to synchronize. */
+  virtual void zero_to_device(device_memory &mem) = 0;
+  virtual void copy_to_device(device_memory &mem) = 0;
+  virtual void copy_from_device(device_memory &mem) = 0;
+  virtual void *copy_from_device_synchronized(device_memory &mem, vector<u8> &storage) = 0;
+
+  /* Graphics resources interoperability.
+   *
+   * The interoperability comes here by the meaning that the device is capable of computing result
+   * directly into an OpenGL (or other graphics library) buffer. */
+
+  /* Create graphics interoperability context which will be taking care of mapping graphics
+   * resource as a buffer writable by kernels of this device. */
+  virtual std::UniquePtr<DeviceGraphicsInterop> graphics_interop_create()
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_FATAL <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_FATAL, "queue.h" ":" "" "" "178", "graphics_interop_create").stream() << "Request of GPU interop of a device which does not support it.";
+    return nullptr;
+  }
+
+  /* Device this queue has been created for. */
+  Device *device = nullptr;
+
+  virtual void *native_queue() { return nullptr; }
+
+ protected:
+  /* Hide construction so that allocation via `Device` API is enforced. */
+  DeviceQueue() = delete;
+
+  DeviceQueue(Device *device) : device(device)
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((device)!=(nullptr)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "queue.cpp" ":" "" "" "21", "DeviceQueue").stream() << "Failed " << "" "" "device" << " (" << device << ") " << "" "" "!=" << " " << "" "" "nullptr" << " (" << nullptr << ") ";
+    this.is_per_kernel_performance_ = getenv("CYCLES_DEBUG_PER_KERNEL_PERFORMANCE");
+  }
+
+  virtual ConcurrentStatesParams concurrent_states_params() const = 0;
+  virtual void get_memory_info(usize &total, usize &free) const = 0;
+
+  /* Implementations call these from the corresponding methods to generate debugging logs. */
+  void debug_init_execution()
+  {
+    if (((LOG_LEVEL_TRACE) <= LOG_LEVEL)) {
+      this.last_sync_time_ = time_dt();
+    }
+
+    this.last_kernels_enqueued_.reset();
+  }
+
+  void debug_enqueue_begin(DeviceKernel kernel, const i32 work_size)
+  {
+    if (((LOG_LEVEL_TRACE) <= LOG_LEVEL)) {
+      if (__builtin_expect(!!(LOG_LEVEL_TRACE <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_TRACE, "queue.cpp" ":" "" "" "133", "debug_enqueue_begin").stream() << "GPU queue launch " << device_kernel_as_string(kernel) << ", work_size "
+                << work_size;
+    }
+
+    this.last_kernels_enqueued_.set(kernel, true);
+  }
+
+  void debug_enqueue_end()
+  {
+    if (((LOG_LEVEL_TRACE) <= LOG_LEVEL) && this.is_per_kernel_performance_) {
+      this.synchronize();
+    }
+  }
+
+  void debug_synchronize()
+  {
+    if (((LOG_LEVEL_TRACE) <= LOG_LEVEL)) {
+      const f64 new_time = time_dt();
+      const f64 elapsed_time = new_time - this.last_sync_time_;
+      if (__builtin_expect(!!(LOG_LEVEL_TRACE <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_TRACE, "queue.cpp" ":" "" "" "152", "debug_synchronize").stream() << "GPU queue synchronize, elapsed " << std::setw(10) << elapsed_time << "s";
+
+      /* There is no sense to have an entries in the performance data
+       * container without related kernel information. */
+      if (this.last_kernels_enqueued_.any()) {
+        this.stats_kernel_time_[this.last_kernels_enqueued_] += elapsed_time;
+      }
+
+      this.last_sync_time_ = new_time;
+    }
+
+    this.last_kernels_enqueued_.reset();
+  }
+
+  std::String debug_active_kernels() { return device_kernel_mask_as_string(this.last_kernels_enqueued_); }
+
+  /* Combination of kernels enqueued together sync last synchronize. */
+  DeviceKernelMask last_kernels_enqueued_ = {false};
+  /* Time of synchronize call. */
+  f64 last_sync_time_ = 0.0;
+  /* Accumulated execution time for combinations of kernels launched together. */
+  std::Map<DeviceKernelMask, f64> stats_kernel_time_;
+  /* If it is true, then a performance statistics in the debugging logs will have focus on kernels
+   * and an explicit queue synchronization will be added after each kernel execution. */
+  bool is_per_kernel_performance_ = false;
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+private void env_override(const char *name, i32 &value)
+{
+  if (const char *str = getenv(name)) {
+    value = max(atoi(str), 0);
+  }
+}
+}

@@ -1,0 +1,1109 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * The ray-tracing module class handles ray generation, scheduling, tracing and denoising.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::eevee {
+using RayTraceTileBuf = draw::StorageArrayBuffer<uint, 1024, true>;
+
+/* -------------------------------------------------------------------- */
+/** \name Ray-tracing Buffers
+ *
+ * Contain persistent data used for temporal denoising. Similar to \class GBuffer but only contains
+ * persistent data.
+ * \{ */
+
+/**
+ * Contain persistent buffer that need to be stored per view, per deferred layer.
+ */
+struct RayTraceBuffer {
+  /** Set of buffers that need to be allocated for each ray type. */
+  struct DenoiseBuffer {
+    /* Persistent history buffers. */
+    TextureFromPool radiance_history_tx = {"radiance_tx"};
+    TextureFromPool variance_history_tx = {"variance_tx"};
+    /* Map of tiles that were processed inside the history buffer. */
+    Texture tilemask_history_tx = {"tilemask_tx"};
+    /** Perspective matrix for which the history buffers were recorded. */
+    float4x4 history_persmat;
+    /** True if history buffer was used last frame and can be re-projected. */
+    bool valid_history = false;
+    /**
+     * Textures containing the ray hit radiance denoised (full-res). One of them is result_tx.
+     * One might become result buffer so it need instantiation by closure type to avoid reuse.
+     */
+    TextureFromPool denoised_spatial_tx = {"denoised_spatial_tx"};
+    TextureFromPool denoised_temporal_tx = {"denoised_temporal_tx"};
+    TextureFromPool denoised_bilateral_tx = {"denoised_bilateral_tx"};
+  };
+
+  /**
+   * One for each closure. Not to be mistaken with deferred layer type.
+   */
+  DenoiseBuffer closures[3];
+
+  /**
+   * Radiance feedback of the deferred layer for next sample's reflection or next layer's
+   * transmission.
+   */
+  Texture radiance_feedback_tx = {"radiance_feedback_tx"};
+  /**
+   * Perspective matrix for which the radiance feedback buffer was recorded.
+   * Can be different from de-noise buffer's history matrix.
+   */
+  float4x4 history_persmat = float4x4::zero();
+
+  gpu::Texture *feedback_ensure(bool is_dummy, int2 extent)
+  {
+    eGPUTextureUsage usage_rw = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
+    if (this.radiance_feedback_tx.ensure_2d(
+            gpu::TextureFormat::SFLOAT_16_16_16_16, is_dummy ? int2(1) : extent, usage_rw))
+    {
+      this.radiance_feedback_tx.clear(float4(0.0f));
+    }
+    return this.radiance_feedback_tx;
+  }
+};
+
+/**
+ * Contains the result texture.
+ * The result buffer is usually short lived and is kept in a TextureFromPool managed by the mode.
+ * This structure contains a reference to it so that it can be freed after use by the caller.
+ */
+class RayTraceResultTexture {
+ private:
+  /** Result is in a temporary texture that needs to be released. */
+  TextureFromPool *result_ = nullptr;
+  /** Value of `result_->tx_` that can be referenced in advance. */
+  gpu::Texture *tx_ = nullptr;
+  /** History buffer to swap the temporary texture that does not need to be released. */
+  TextureFromPool *history_ = nullptr;
+
+ public:
+  RayTraceResultTexture() = default;
+  implicit RayTraceResultTexture(TextureFromPool &result) : result_(result.ptr()), tx_(result) {};
+  RayTraceResultTexture(TextureFromPool &result, TextureFromPool &history)
+      : result_(result.ptr()), tx_(result), history_(history.ptr()) {};
+
+  implicit operator gpu::Texture *() const
+  {
+    assert(this.tx_ != nullptr);
+    return this.tx_;
+  }
+
+  gpu::Texture **operator&() { return &this.tx_; }
+
+  void release()
+  {
+    if (this.history_) {
+      /* Swap after last use, retain history until next cycle. */
+      TextureFromPool::swap(*this.result_, *this.history_);
+      this.history_->retain();
+    }
+    /* Release previous history. */
+    this.result_->release();
+  }
+};
+
+struct RayTraceResult {
+  RayTraceResultTexture closures[3];
+
+  void release()
+  {
+    for (i32 i = 0; i < 3; i++) {
+      this.closures[i].release();
+    }
+  }
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Ray-tracing
+ * \{ */
+
+class RayTraceModule {
+ private:
+  Instance &inst_;
+
+  draw::PassSimple tile_classify_ps_ = {"TileClassify"};
+  draw::PassSimple tile_compact_ps_ = {"TileCompact"};
+  draw::PassSimple generate_ps_ = {"RayGenerate"};
+  draw::PassSimple trace_planar_ps_ = {"Trace.Planar"};
+  draw::PassSimple trace_screen_ps_ = {"Trace.Screen"};
+  draw::PassSimple trace_fallback_ps_ = {"Trace.Fallback"};
+  draw::PassSimple denoise_spatial_ps_ = {"DenoiseSpatial"};
+  draw::PassSimple denoise_temporal_ps_ = {"DenoiseTemporal"};
+  draw::PassSimple denoise_bilateral_ps_ = {"DenoiseBilateral"};
+  draw::PassSimple fast_gi_schedule_ps_ = {"FastGI.Schedule"};
+  draw::PassSimple fast_gi_setup_ps_ = {"FastGI.Setup"};
+  draw::PassSimple fast_gi_scan_ps_ = {"FastGI.Trace"};
+  draw::PassSimple fast_gi_denoise_ps_ = {"FastGI.Denoise"};
+  draw::PassSimple fast_gi_resolve_ps_ = {"FastGI.Resolve"};
+
+  /** Dispatch with enough tiles for the whole screen. */
+  int3 tile_classify_dispatch_size_ = int3(1);
+  /** Dispatch with enough tiles for the tile mask. */
+  int3 tile_compact_dispatch_size_ = int3(1);
+  int3 fast_gi_schedule_dispatch_size_ = int3(1);
+  /** Dispatch with enough tiles for the tracing resolution. */
+  int3 tracing_dispatch_size_ = int3(1);
+  int3 fast_gi_tracing_dispatch_size_ = int3(1);
+  /**
+   * 2D tile mask to check which unused adjacent tile we need to clear and which tile we need to
+   * dispatch for each work type.
+   */
+  Texture tile_raytrace_denoise_tx_ = {"tile_raytrace_denoise_tx_"};
+  Texture tile_raytrace_tracing_tx_ = {"tile_raytrace_tracing_tx_"};
+  Texture tile_fast_gi_denoise_tx_ = {"tile_fast_gi_denoise_tx_"};
+  Texture tile_fast_gi_tracing_tx_ = {"tile_fast_gi_tracing_tx_"};
+  /** Indirect dispatch rays. Avoid dispatching work-groups that will not trace anything. */
+  DispatchIndirectBuf raytrace_tracing_dispatch_buf_ = {"raytrace_tracing_dispatch_buf_"};
+  /** Indirect dispatch denoise full-resolution tiles. */
+  DispatchIndirectBuf raytrace_denoise_dispatch_buf_ = {"raytrace_denoise_dispatch_buf_"};
+  /** Indirect dispatch fast GI scan. Avoid dispatching work-groups that will not scan anything. */
+  DispatchIndirectBuf fast_gi_tracing_dispatch_buf_ = {"fast_gi_tracing_dispatch_buf_"};
+  /** Indirect dispatch denoise full-resolution tiles. */
+  DispatchIndirectBuf fast_gi_denoise_dispatch_buf_ = {"fast_gi_denoise_dispatch_buf_"};
+  /** Pointer to the texture to store the result of fast GI scan in. */
+  gpu::Texture *fast_gi_scan_output_tx_[3] = {nullptr};
+  /** Tile buffer that contains tile coordinates. */
+  RayTraceTileBuf raytrace_tracing_tiles_buf_ = {"raytrace_tracing_tiles_buf_"};
+  RayTraceTileBuf raytrace_denoise_tiles_buf_ = {"raytrace_denoise_tiles_buf_"};
+  RayTraceTileBuf fast_gi_tracing_tiles_buf_ = {"fast_gi_tracing_tiles_buf_"};
+  RayTraceTileBuf fast_gi_denoise_tiles_buf_ = {"fast_gi_denoise_tiles_buf_"};
+  /** Texture containing the ray direction and PDF. */
+  TextureFromPool ray_data_tx_ = {"ray_data_tx"};
+  /** Texture containing the ray hit time. */
+  TextureFromPool ray_time_tx_ = {"ray_data_tx"};
+  /** Texture containing the ray hit radiance (tracing-res). */
+  TextureFromPool ray_radiance_tx_ = {"ray_radiance_tx"};
+  /** Texture containing the fast GI local radiance. */
+  TextureFromPool fast_gi_radiance_tx_[4] = {{"fast_gi_radiance_tx_"}};
+  TextureFromPool fast_gi_radiance_denoised_tx_[4] = {{"fast_gi_radiance_denoised_tx_"}};
+  /** Texture containing the input screen radiance but re-projected. */
+  Texture downsampled_in_radiance_tx_ = {"downsampled_in_radiance_tx_"};
+  /** Texture containing the view space normal. The BSDF normal is arbitrarily chosen. */
+  Texture downsampled_in_normal_tx_ = {"downsampled_in_normal_tx_"};
+  /** Pointers to the mip view of the above textures. Available after sync. */
+  gpu::Texture *downsampled_in_radiance_tx_ptr_[4] = {nullptr};
+  gpu::Texture *downsampled_in_normal_tx_ptr_[4] = {nullptr};
+  /** Textures containing the ray hit radiance denoised (full-res). One of them is result_tx. */
+  gpu::Texture *denoised_spatial_tx_ = nullptr;
+  gpu::Texture *denoised_temporal_tx_ = nullptr;
+  gpu::Texture *denoised_bilateral_tx_ = nullptr;
+  /** Ray hit depth for temporal denoising. Output of spatial denoise. */
+  TextureFromPool hit_depth_tx_ = {"hit_depth_tx_"};
+  /** Ray hit variance for temporal denoising. Output of spatial denoise. */
+  TextureFromPool hit_variance_tx_ = {"hit_variance_tx_"};
+  /** Temporally stable variance for temporal denoising. Output of temporal denoise. */
+  TextureFromPool denoise_variance_tx_ = {"denoise_variance_tx_"};
+  /** Persistent texture reference for temporal denoising input. */
+  gpu::Texture *radiance_history_tx_ = nullptr;
+  gpu::Texture *variance_history_tx_ = nullptr;
+  gpu::Texture *tilemask_history_tx_ = nullptr;
+  /** Radiance input for screen space tracing. */
+  gpu::Texture *screen_radiance_front_tx_ = nullptr;
+  gpu::Texture *screen_radiance_back_tx_ = nullptr;
+
+  Texture radiance_dummy_black_tx_ = {"radiance_dummy_black_tx"};
+  /** Dummy texture when the tracing is disabled. */
+  TextureFromPool dummy_result_tx_ = {"dummy_result_tx"};
+  /** Pointer to `inst_.render_buffers.depth_tx` updated before submission. */
+  gpu::Texture *renderbuf_depth_view_ = nullptr;
+
+  /** Copy of the scene options to avoid changing parameters during motion blur. */
+  RaytraceEEVEE ray_tracing_options_;
+  i32 fast_gi_ray_count_ = 0;
+  i32 fast_gi_step_count_ = 0;
+  bool fast_gi_ao_only_ = false;
+
+  bool use_raytracing_ = false;
+
+  RaytraceEEVEE_Method tracing_method_ = RAYTRACE_EEVEE_METHOD_PROBE;
+
+  RayTraceData &data_;
+
+ public:
+  RayTraceModule(Instance &inst, RayTraceData &data) : inst_(inst), data_(data) {};
+
+  void init()
+  {
+    const SceneEEVEE &sce_eevee = this.inst_.scene->eevee;
+
+    this.ray_tracing_options_ = sce_eevee.ray_tracing_options;
+    if ((sce_eevee.flag & SCE_EEVEE_FAST_GI_ENABLED) == 0) {
+      this.ray_tracing_options_.trace_max_roughness = 1.0f;
+    }
+    /* Always initialize thickness, for the ray-cast node. */
+    this.data_.thickness = this.ray_tracing_options_.screen_trace_thickness;
+
+    this.tracing_method_ = RaytraceEEVEE_Method(sce_eevee.ray_tracing_method);
+    this.fast_gi_ray_count_ = sce_eevee.fast_gi_ray_count;
+    this.fast_gi_step_count_ = sce_eevee.fast_gi_step_count;
+    this.fast_gi_ao_only_ = (sce_eevee.fast_gi_method == FAST_GI_AO_ONLY);
+
+    this.use_raytracing_ = (sce_eevee.flag & SCE_EEVEE_SSR_ENABLED) != 0;
+
+    /* TODO: Support raytracing for panoramic camera. */
+    if (this.use_raytracing_ && this.inst_.camera.is_panoramic()) {
+      this.use_raytracing_ = false;
+      this.inst_.info_append_i18n("Raytracing is not supported with panoramic camera yet");
+    }
+
+    float4 data(0.0f);
+    this.radiance_dummy_black_tx_.ensure_2d(
+        gpu::TextureFormat::UFLOAT_11_11_10, int2(1), GPU_TEXTURE_USAGE_SHADER_READ, data);
+  }
+
+  void sync()
+  {
+    Texture &depth_tx = this.inst_.render_buffers.depth_tx;
+
+    if (!this.use_raytracing_) {
+      /* Do not request raytracing shaders if not needed. */
+      return;
+    }
+
+    /* Setup. */
+    {
+      PassSimple &pass = this.tile_classify_ps_;
+      pass.init();
+      pass.shader_set(this.inst_.shaders.static_shader_get(RAY_TILE_CLASSIFY));
+      pass.bind_image("tile_raytrace_denoise_img", &this.tile_raytrace_denoise_tx_);
+      pass.bind_image("tile_raytrace_tracing_img", &this.tile_raytrace_tracing_tx_);
+      pass.bind_image("tile_fast_gi_denoise_img", &this.tile_fast_gi_denoise_tx_);
+      pass.bind_image("tile_fast_gi_tracing_img", &this.tile_fast_gi_tracing_tx_);
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.bind_resources(this.inst_.gbuffer);
+      pass.dispatch(&this.tile_classify_dispatch_size_);
+      pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_SHADER_STORAGE);
+    }
+    {
+      PassSimple &pass = this.tile_compact_ps_;
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(RAY_TILE_COMPACT);
+      pass.init();
+      pass.specialize_constant(sh, "closure_index", &this.data_.closure_index);
+      pass.specialize_constant(sh, "resolution_scale", &this.data_.trace_pixel_scale);
+      pass.shader_set(sh);
+      pass.bind_image("tile_raytrace_denoise_img", &this.tile_raytrace_denoise_tx_);
+      pass.bind_image("tile_raytrace_tracing_img", &this.tile_raytrace_tracing_tx_);
+      pass.bind_ssbo("raytrace_tracing_dispatch_buf", &this.raytrace_tracing_dispatch_buf_);
+      pass.bind_ssbo("raytrace_denoise_dispatch_buf", &this.raytrace_denoise_dispatch_buf_);
+      pass.bind_ssbo("raytrace_tracing_tiles_buf", &this.raytrace_tracing_tiles_buf_);
+      pass.bind_ssbo("raytrace_denoise_tiles_buf", &this.raytrace_denoise_tiles_buf_);
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.dispatch(&this.tile_compact_dispatch_size_);
+      pass.barrier(GPU_BARRIER_SHADER_STORAGE);
+    }
+    {
+      PassSimple &pass = this.generate_ps_;
+      pass.init();
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(RAY_GENERATE);
+      pass.specialize_constant(sh, "closure_index", &this.data_.closure_index);
+      pass.shader_set(sh);
+      pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, this.inst_.pipelines.utility_tx);
+      pass.bind_image("out_ray_data_img", &this.ray_data_tx_);
+      pass.bind_ssbo("tiles_coord_buf", &this.raytrace_tracing_tiles_buf_);
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.bind_resources(this.inst_.sampling);
+      pass.bind_resources(this.inst_.gbuffer);
+      pass.dispatch(this.raytrace_tracing_dispatch_buf_);
+      pass.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_TEXTURE_FETCH |
+                   GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    }
+    /* Tracing. */
+    {
+      PassSimple &pass = this.trace_planar_ps_;
+      pass.init();
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(RAY_TRACE_PLANAR);
+      pass.specialize_constant(sh, "closure_index", &this.data_.closure_index);
+      pass.shader_set(sh);
+      pass.bind_ssbo("tiles_coord_buf", &this.raytrace_tracing_tiles_buf_);
+      pass.bind_image("ray_data_img", &this.ray_data_tx_);
+      pass.bind_image("ray_time_img", &this.ray_time_tx_);
+      pass.bind_image("ray_radiance_img", &this.ray_radiance_tx_);
+      pass.bind_texture("depth_tx", &depth_tx);
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.bind_resources(this.inst_.sampling);
+      pass.bind_resources(this.inst_.planar_probes);
+      pass.bind_resources(this.inst_.volume_probes);
+      pass.bind_resources(this.inst_.sphere_probes);
+      pass.bind_resources(this.inst_.gbuffer);
+      /* TODO(@fclem): Use another dispatch with only tiles that touches planar captures. */
+      pass.dispatch(this.raytrace_tracing_dispatch_buf_);
+      pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    }
+    {
+      PassSimple &pass = this.trace_screen_ps_;
+      pass.init();
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(RAY_TRACE_SCREEN);
+      pass.specialize_constant(
+          sh, "trace_refraction", reinterpret_cast<bool *>(&this.data_.trace_refraction));
+      pass.specialize_constant(sh, "closure_index", &this.data_.closure_index);
+      pass.shader_set(sh);
+      pass.bind_ssbo("tiles_coord_buf", &this.raytrace_tracing_tiles_buf_);
+      pass.bind_image("ray_data_img", &this.ray_data_tx_);
+      pass.bind_image("ray_time_img", &this.ray_time_tx_);
+      pass.bind_texture("radiance_front_tx", &this.screen_radiance_front_tx_);
+      pass.bind_texture("radiance_back_tx", &this.screen_radiance_back_tx_);
+      pass.bind_texture("hiz_front_tx", &this.inst_.hiz_buffer.front.ref_tx_);
+      pass.bind_texture("hiz_back_tx", &this.inst_.hiz_buffer.back.ref_tx_);
+      /* Still bind front to hiz_tx for validation layers. */
+      pass.bind_resources(this.inst_.hiz_buffer.front);
+      pass.bind_texture("depth_tx", &depth_tx);
+      pass.bind_image("ray_radiance_img", &this.ray_radiance_tx_);
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.bind_resources(this.inst_.sampling);
+      pass.bind_resources(this.inst_.volume_probes);
+      pass.bind_resources(this.inst_.sphere_probes);
+      pass.bind_resources(this.inst_.gbuffer);
+      pass.dispatch(this.raytrace_tracing_dispatch_buf_);
+      pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    }
+    {
+      PassSimple &pass = this.trace_fallback_ps_;
+      pass.init();
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(RAY_TRACE_FALLBACK);
+      pass.specialize_constant(sh, "closure_index", &this.data_.closure_index);
+      pass.shader_set(sh);
+      pass.bind_ssbo("tiles_coord_buf", &this.raytrace_tracing_tiles_buf_);
+      pass.bind_image("ray_data_img", &this.ray_data_tx_);
+      pass.bind_image("ray_time_img", &this.ray_time_tx_);
+      pass.bind_image("ray_radiance_img", &this.ray_radiance_tx_);
+      pass.bind_texture("depth_tx", &depth_tx);
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.bind_resources(this.inst_.volume_probes);
+      pass.bind_resources(this.inst_.sphere_probes);
+      pass.bind_resources(this.inst_.sampling);
+      pass.bind_resources(this.inst_.gbuffer);
+      pass.dispatch(this.raytrace_tracing_dispatch_buf_);
+      pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    }
+    /* Denoise. */
+    {
+      PassSimple &pass = this.denoise_spatial_ps_;
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(RAY_DENOISE_SPATIAL);
+      pass.init();
+      pass.specialize_constant(sh, "closure_index", &this.data_.closure_index);
+      pass.specialize_constant(sh, "raytrace_resolution_scale", &this.data_.trace_pixel_scale);
+      pass.specialize_constant(sh, "skip_denoise", reinterpret_cast<bool *>(&this.data_.skip_denoise));
+      pass.shader_set(sh);
+      pass.bind_ssbo("tiles_coord_buf", &this.raytrace_denoise_tiles_buf_);
+      pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, this.inst_.pipelines.utility_tx);
+      pass.bind_texture("depth_tx", &depth_tx);
+      pass.bind_image("ray_data_img", &this.ray_data_tx_);
+      pass.bind_image("ray_time_img", &this.ray_time_tx_);
+      pass.bind_image("ray_radiance_img", &this.ray_radiance_tx_);
+      pass.bind_image("out_radiance_img", &this.denoised_spatial_tx_);
+      pass.bind_image("out_variance_img", &this.hit_variance_tx_);
+      pass.bind_image("out_hit_depth_img", &this.hit_depth_tx_);
+      pass.bind_image("tile_mask_img", &this.tile_raytrace_denoise_tx_);
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.bind_resources(this.inst_.sampling);
+      pass.bind_resources(this.inst_.gbuffer);
+      pass.dispatch(this.raytrace_denoise_dispatch_buf_);
+      /* Can either be loaded by next denoise pass as image or by combined pass as texture if this is
+       * the lass stage. */
+      pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+    }
+    {
+      PassSimple &pass = this.denoise_temporal_ps_;
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(RAY_DENOISE_TEMPORAL);
+      pass.init();
+      pass.specialize_constant(sh, "closure_index", &this.data_.closure_index);
+      pass.shader_set(sh);
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.bind_texture("radiance_history_tx", &this.radiance_history_tx_);
+      pass.bind_texture("variance_history_tx", &this.variance_history_tx_);
+      pass.bind_texture("tilemask_history_tx", &this.tilemask_history_tx_);
+      pass.bind_texture("depth_tx", &depth_tx);
+      pass.bind_image("hit_depth_img", &this.hit_depth_tx_);
+      pass.bind_image("in_radiance_img", &this.denoised_spatial_tx_);
+      pass.bind_image("out_radiance_img", &this.denoised_temporal_tx_);
+      pass.bind_image("in_variance_img", &this.hit_variance_tx_);
+      pass.bind_image("out_variance_img", &this.denoise_variance_tx_);
+      pass.bind_image("tile_mask_img", &this.tile_raytrace_denoise_tx_);
+      pass.bind_ssbo("tiles_coord_buf", &this.raytrace_denoise_tiles_buf_);
+      pass.bind_resources(this.inst_.sampling);
+      pass.dispatch(this.raytrace_denoise_dispatch_buf_);
+      /* Can either be loaded by next denoise pass as image or by combined pass as texture if this is
+       * the lass stage. */
+      pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+    }
+    {
+      PassSimple &pass = this.denoise_bilateral_ps_;
+      pass.init();
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(RAY_DENOISE_BILATERAL);
+      pass.specialize_constant(sh, "closure_index", &this.data_.closure_index);
+      pass.shader_set(sh);
+      pass.bind_texture("depth_tx", &depth_tx);
+      pass.bind_image("in_radiance_img", &this.denoised_temporal_tx_);
+      pass.bind_image("out_radiance_img", &this.denoised_bilateral_tx_);
+      pass.bind_image("in_variance_img", &this.denoise_variance_tx_);
+      pass.bind_image("tile_mask_img", &this.tile_raytrace_denoise_tx_);
+      pass.bind_ssbo("tiles_coord_buf", &this.raytrace_denoise_tiles_buf_);
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.bind_resources(this.inst_.sampling);
+      pass.bind_resources(this.inst_.gbuffer);
+      pass.dispatch(this.raytrace_denoise_dispatch_buf_);
+      /* Can either be loaded and written by horizon scan as image or by combined pass as texture. */
+      pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+    }
+    {
+      PassSimple &pass = this.fast_gi_schedule_ps_;
+      /* Reuse tile compaction shader but feed it with horizon scan specific buffers. */
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(RAY_TILE_COMPACT);
+      pass.init();
+      pass.specialize_constant(sh, "closure_index", 0);
+      pass.specialize_constant(sh, "resolution_scale", &this.data_.fast_gi_resolution_scale);
+      pass.shader_set(sh);
+      pass.bind_image("tile_raytrace_denoise_img", &this.tile_fast_gi_denoise_tx_);
+      pass.bind_image("tile_raytrace_tracing_img", &this.tile_fast_gi_tracing_tx_);
+      pass.bind_ssbo("raytrace_tracing_dispatch_buf", &this.fast_gi_tracing_dispatch_buf_);
+      pass.bind_ssbo("raytrace_denoise_dispatch_buf", &this.fast_gi_denoise_dispatch_buf_);
+      pass.bind_ssbo("raytrace_tracing_tiles_buf", &this.fast_gi_tracing_tiles_buf_);
+      pass.bind_ssbo("raytrace_denoise_tiles_buf", &this.fast_gi_denoise_tiles_buf_);
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.dispatch(&this.fast_gi_schedule_dispatch_size_);
+      pass.barrier(GPU_BARRIER_SHADER_STORAGE);
+    }
+    {
+      PassSimple &pass = this.fast_gi_setup_ps_;
+      pass.init();
+      pass.shader_set(this.inst_.shaders.static_shader_get(FAST_GI_SETUP));
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.bind_texture("depth_tx", &depth_tx);
+      pass.bind_texture(
+          "in_radiance_tx", &this.screen_radiance_front_tx_, GPUSamplerState::default_sampler());
+      pass.bind_image("out_radiance_mip0", &this.downsampled_in_radiance_tx_ptr_[0]);
+      pass.bind_image("out_radiance_mip1", &this.downsampled_in_radiance_tx_ptr_[1]);
+      pass.bind_image("out_radiance_mip2", &this.downsampled_in_radiance_tx_ptr_[2]);
+      pass.bind_image("out_radiance_mip3", &this.downsampled_in_radiance_tx_ptr_[3]);
+      pass.bind_image("out_normal_mip0", &this.downsampled_in_normal_tx_ptr_[0]);
+      pass.bind_image("out_normal_mip1", &this.downsampled_in_normal_tx_ptr_[1]);
+      pass.bind_image("out_normal_mip2", &this.downsampled_in_normal_tx_ptr_[2]);
+      pass.bind_image("out_normal_mip3", &this.downsampled_in_normal_tx_ptr_[3]);
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.bind_resources(this.inst_.gbuffer);
+      pass.dispatch(&this.fast_gi_tracing_dispatch_size_);
+      /* Result loaded by the next stage using samplers. */
+      pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    }
+    {
+      const GPUSamplerState mipmap_linear = {GPU_SAMPLER_FILTERING_MIPMAP |
+                                             GPU_SAMPLER_FILTERING_LINEAR};
+      PassSimple &pass = this.fast_gi_scan_ps_;
+      pass.init();
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(FAST_GI_SCAN);
+      pass.specialize_constant(sh, "slice_count", this.fast_gi_ray_count_);
+      pass.specialize_constant(sh, "step_count", this.fast_gi_step_count_);
+      pass.specialize_constant(sh, "ao_only", this.fast_gi_ao_only_);
+      pass.shader_set(sh);
+      pass.bind_texture("screen_radiance_tx", &this.downsampled_in_radiance_tx_, mipmap_linear);
+      pass.bind_texture("screen_normal_tx", &this.downsampled_in_normal_tx_, mipmap_linear);
+      pass.bind_image("sh_0_img", &this.fast_gi_radiance_tx_[0]);
+      pass.bind_image("sh_1_img", &this.fast_gi_radiance_tx_[1]);
+      pass.bind_image("sh_2_img", &this.fast_gi_radiance_tx_[2]);
+      pass.bind_image("sh_3_img", &this.fast_gi_radiance_tx_[3]);
+      pass.bind_ssbo("tiles_coord_buf", &this.fast_gi_tracing_tiles_buf_);
+      pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, this.inst_.pipelines.utility_tx);
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.bind_resources(this.inst_.hiz_buffer.front);
+      pass.bind_resources(this.inst_.sampling);
+      pass.bind_resources(this.inst_.gbuffer);
+      pass.dispatch(this.fast_gi_tracing_dispatch_buf_);
+      /* Result loaded by the next stage using samplers. */
+      pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    }
+    {
+      PassSimple &pass = this.fast_gi_denoise_ps_;
+      pass.init();
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(FAST_GI_DENOISE);
+      pass.shader_set(sh);
+      pass.bind_texture("depth_tx", &depth_tx);
+      pass.bind_texture("fast_gi_radiance_0_tx", &this.fast_gi_radiance_tx_[0]);
+      pass.bind_texture("fast_gi_radiance_1_tx", &this.fast_gi_radiance_tx_[1]);
+      pass.bind_texture("fast_gi_radiance_2_tx", &this.fast_gi_radiance_tx_[2]);
+      pass.bind_texture("fast_gi_radiance_3_tx", &this.fast_gi_radiance_tx_[3]);
+      pass.bind_texture("screen_normal_tx", &this.downsampled_in_normal_tx_);
+      pass.bind_image("sh_0_img", &this.fast_gi_radiance_denoised_tx_[0]);
+      pass.bind_image("sh_1_img", &this.fast_gi_radiance_denoised_tx_[1]);
+      pass.bind_image("sh_2_img", &this.fast_gi_radiance_denoised_tx_[2]);
+      pass.bind_image("sh_3_img", &this.fast_gi_radiance_denoised_tx_[3]);
+      pass.bind_ssbo("tiles_coord_buf", &this.fast_gi_tracing_tiles_buf_);
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.bind_resources(this.inst_.sampling);
+      pass.bind_resources(this.inst_.hiz_buffer.front);
+      pass.dispatch(this.fast_gi_tracing_dispatch_buf_);
+      /* Result loaded by the next stage using samplers. */
+      pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    }
+    {
+      PassSimple &pass = this.fast_gi_resolve_ps_;
+      pass.init();
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(FAST_GI_RESOLVE);
+      pass.shader_set(sh);
+      pass.bind_texture("depth_tx", &depth_tx);
+      pass.bind_texture("fast_gi_radiance_0_tx", &this.fast_gi_radiance_denoised_tx_[0]);
+      pass.bind_texture("fast_gi_radiance_1_tx", &this.fast_gi_radiance_denoised_tx_[1]);
+      pass.bind_texture("fast_gi_radiance_2_tx", &this.fast_gi_radiance_denoised_tx_[2]);
+      pass.bind_texture("fast_gi_radiance_3_tx", &this.fast_gi_radiance_denoised_tx_[3]);
+      pass.bind_texture("screen_normal_tx", &this.downsampled_in_normal_tx_);
+      pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, this.inst_.pipelines.utility_tx);
+      pass.bind_image("closure0_img", &this.fast_gi_scan_output_tx_[0]);
+      pass.bind_image("closure1_img", &this.fast_gi_scan_output_tx_[1]);
+      pass.bind_image("closure2_img", &this.fast_gi_scan_output_tx_[2]);
+      pass.bind_ssbo("tiles_coord_buf", &this.fast_gi_denoise_tiles_buf_);
+      pass.bind_resources(this.inst_.uniform_data);
+      pass.bind_resources(this.inst_.sampling);
+      pass.bind_resources(this.inst_.gbuffer);
+      pass.bind_resources(this.inst_.volume_probes);
+      pass.bind_resources(this.inst_.sphere_probes);
+      pass.dispatch(this.fast_gi_denoise_dispatch_buf_);
+      /* Can either be loaded by another denoising stage or by combined pass as texture. */
+      pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+    }
+
+    for (i32 i : IndexRange(3)) {
+      const bool use_denoise = (this.ray_tracing_options_.flag & RAYTRACE_EEVEE_USE_DENOISE);
+      const bool use_spatial_denoise = (this.ray_tracing_options_.denoise_stages &
+                                             RAYTRACE_EEVEE_DENOISE_SPATIAL) &&
+                                       use_denoise;
+      const bool use_temporal_denoise = (this.ray_tracing_options_.denoise_stages &
+                                              RAYTRACE_EEVEE_DENOISE_TEMPORAL) &&
+                                        use_spatial_denoise;
+      const bool use_bilateral_denoise = (this.ray_tracing_options_.denoise_stages &
+                                               RAYTRACE_EEVEE_DENOISE_BILATERAL) &&
+                                         use_temporal_denoise;
+
+      this.data_.closure_index = i;
+      this.data_.trace_pixel_scale = max_ii(1, power_of_2_max_i(this.ray_tracing_options_.resolution_scale));
+      this.data_.skip_denoise = !use_spatial_denoise;
+      this.inst_.manager->warm_shader_specialization(this.tile_classify_ps_);
+      this.inst_.manager->warm_shader_specialization(this.tile_compact_ps_);
+      this.inst_.manager->warm_shader_specialization(this.generate_ps_);
+      if (this.tracing_method_ == RAYTRACE_EEVEE_METHOD_SCREEN) {
+        if (this.inst_.planar_probes.enabled()) {
+          this.inst_.manager->warm_shader_specialization(this.trace_planar_ps_);
+        }
+        for (i32 j : IndexRange(2)) {
+          this.data_.trace_refraction = bool(j);
+          this.inst_.manager->warm_shader_specialization(this.trace_screen_ps_);
+        }
+      }
+      else {
+        this.inst_.manager->warm_shader_specialization(this.trace_fallback_ps_);
+      }
+      if (use_spatial_denoise) {
+        this.inst_.manager->warm_shader_specialization(this.denoise_spatial_ps_);
+      }
+      if (use_temporal_denoise) {
+        this.inst_.manager->warm_shader_specialization(this.denoise_temporal_ps_);
+      }
+      if (use_bilateral_denoise) {
+        this.inst_.manager->warm_shader_specialization(this.denoise_bilateral_ps_);
+      }
+      bool use_fast_gi_scan = this.ray_tracing_options_.trace_max_roughness < 1.0f;
+      if (use_fast_gi_scan) {
+        this.inst_.manager->warm_shader_specialization(this.fast_gi_schedule_ps_);
+        this.inst_.manager->warm_shader_specialization(this.fast_gi_setup_ps_);
+        this.inst_.manager->warm_shader_specialization(this.fast_gi_scan_ps_);
+        this.inst_.manager->warm_shader_specialization(this.fast_gi_denoise_ps_);
+        this.inst_.manager->warm_shader_specialization(this.fast_gi_resolve_ps_);
+      }
+    }
+  }
+
+  /**
+   * RayTrace the scene and resolve radiance buffer for the corresponding `closure_bit`.
+   *
+   * IMPORTANT: Should not be conditionally executed as it manages the RayTraceResult.
+   * IMPORTANT: The screen tracing will be using the front and back Hierarchical-Z Buffer in its
+   * current state.
+   *
+   * \arg rt_buffer is the layer's permanent storage.
+   * \arg active_closures is a mask of all active closures in a deferred layer.
+   * \arg render_view is the TAA jittered view.
+   * \arg force_no_tracing will run the pipeline without any tracing, relying only on local probes.
+   */
+  RayTraceResult render(RayTraceBuffer &rt_buffer,
+                        gpu::Texture *screen_radiance_back_tx,
+                        eClosureBits active_closures,
+                        View &render_view)
+  {
+    using namespace blender::math;
+    assert(this.use_raytracing_);
+
+    this.screen_radiance_front_tx_ = rt_buffer.radiance_feedback_tx.is_valid() ?
+                                    rt_buffer.radiance_feedback_tx :
+                                    this.radiance_dummy_black_tx_;
+    this.screen_radiance_back_tx_ = screen_radiance_back_tx ? screen_radiance_back_tx :
+                                                         this.screen_radiance_front_tx_;
+
+    RaytraceEEVEE options = this.ray_tracing_options_;
+
+    bool use_fast_gi_scan = options.trace_max_roughness < 1.0f;
+
+    const i32 resolution_scale = max_ii(1, power_of_2_max_i(options.resolution_scale));
+    const i32 fast_gi_resolution_scale = max_ii(
+        1, power_of_2_max_i(this.inst_.scene->eevee.fast_gi_resolution));
+
+    const int2 group_size(RAYTRACE_GROUP_SIZE);
+    const int2 extent = this.inst_.film.render_extent_get();
+    const int2 tracing_res = math::divide_ceil(extent, int2(resolution_scale));
+    /* Just like HiZ, the FastGI needs a multiple of its dispatch size in order to use MipMaps. */
+    const int2 tracing_res_fast_gi = math::ceil_to_multiple(
+        math::divide_ceil(extent, int2(fast_gi_resolution_scale)), group_size);
+
+    const int2 denoise_tiles = divide_ceil(extent, group_size);
+    const int2 raytrace_tiles = divide_ceil(tracing_res, group_size);
+    const int2 raytrace_tiles_fast_gi = divide_ceil(tracing_res_fast_gi, group_size);
+    const i32 denoise_tile_count = denoise_tiles.x * denoise_tiles.y;
+    const i32 raytrace_tile_count = raytrace_tiles.x * raytrace_tiles.y;
+    const i32 raytrace_tile_count_fast_gi = raytrace_tiles_fast_gi.x * raytrace_tiles_fast_gi.y;
+    this.tile_classify_dispatch_size_ = int3(denoise_tiles, 1);
+    this.fast_gi_schedule_dispatch_size_ = int3(divide_ceil(raytrace_tiles_fast_gi, group_size), 1);
+    this.tile_compact_dispatch_size_ = int3(divide_ceil(raytrace_tiles, group_size), 1);
+    this.tracing_dispatch_size_ = int3(raytrace_tiles, 1);
+    this.fast_gi_tracing_dispatch_size_ = int3(raytrace_tiles_fast_gi, 1);
+
+    /* TODO(fclem): Use real max closure count from shader. */
+    const i32 closure_count = 3;
+    gpu::TextureFormat format = gpu::TextureFormat::UINT_8;
+    eGPUTextureUsage usage_rw = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
+    this.tile_raytrace_denoise_tx_.ensure_2d_array(format, denoise_tiles, closure_count, usage_rw);
+    this.tile_raytrace_tracing_tx_.ensure_2d_array(format, raytrace_tiles, closure_count, usage_rw);
+    /* Kept as 2D array for compatibility with the tile compaction shader. */
+    this.tile_fast_gi_denoise_tx_.ensure_2d_array(format, denoise_tiles, 1, usage_rw);
+    this.tile_fast_gi_tracing_tx_.ensure_2d_array(format, raytrace_tiles_fast_gi, 1, usage_rw);
+
+    this.tile_raytrace_denoise_tx_.clear(uint4(0u));
+    this.tile_raytrace_tracing_tx_.clear(uint4(0u));
+    this.tile_fast_gi_denoise_tx_.clear(uint4(0u));
+    this.tile_fast_gi_tracing_tx_.clear(uint4(0u));
+
+    this.fast_gi_tracing_tiles_buf_.resize(ceil_to_multiple_u(raytrace_tile_count_fast_gi, 512));
+    this.fast_gi_denoise_tiles_buf_.resize(ceil_to_multiple_u(denoise_tile_count, 512));
+    this.raytrace_tracing_tiles_buf_.resize(ceil_to_multiple_u(raytrace_tile_count, 512));
+    this.raytrace_denoise_tiles_buf_.resize(ceil_to_multiple_u(denoise_tile_count, 512));
+
+    this.data_.use_backface_hit = (options.flag & RAYTRACE_EEVEE_USE_BACKFACE) != 0;
+    this.data_.backface_hit_scale = this.data_.use_backface_hit ? options.backface_radiance_scale : 0.0f;
+
+    /* Data for tile classification. */
+    f32 roughness_mask_start = options.trace_max_roughness;
+    f32 roughness_mask_fade = 0.2f;
+    this.data_.roughness_mask_scale = 1.0 / roughness_mask_fade;
+    this.data_.roughness_mask_bias = this.data_.roughness_mask_scale * roughness_mask_start;
+
+    /* Data for the radiance setup. */
+    this.data_.trace_pixel_scale = resolution_scale;
+    this.data_.trace_pixel_offset = int2(random_in_tile(this.inst_.sampling.sample_index(), resolution_scale));
+    this.data_.history_persmat = rt_buffer.history_persmat;
+    this.data_.full_resolution = extent;
+    this.data_.full_resolution_inv = 1.0f / float2(extent);
+
+    this.data_.fast_gi_uv_scale = float2(extent) / float2(tracing_res_fast_gi * fast_gi_resolution_scale);
+    this.data_.fast_gi_lod_bias = log2_floor_u(resolution_scale);
+    this.data_.fast_gi_resolution_scale = fast_gi_resolution_scale;
+    this.data_.fast_gi_resolution_bias = int2(
+        random_in_tile(this.inst_.sampling.sample_index(), fast_gi_resolution_scale));
+
+    /* TODO(fclem): Eventually all uniform data is setup here. */
+
+    this.inst_.uniform_data.raytrace.push_update();
+
+    RayTraceResult result;
+
+    GPU_debug_group_begin("Raytracing");
+
+    const bool has_active_closure = active_closures != CLOSURE_NONE;
+
+    if (has_active_closure) {
+      this.inst_.manager->submit(this.tile_classify_ps_);
+    }
+
+    this.data_.trace_refraction = screen_radiance_back_tx != nullptr;
+
+    for (i32 i = 0; i < 3; i++) {
+      result.closures[i] = this.trace(i, (closure_count > i), options, rt_buffer, render_view);
+    }
+
+    if (has_active_closure) {
+      if (use_fast_gi_scan) {
+        GPU_debug_group_begin("Fast GI");
+
+        this.downsampled_in_radiance_tx_.ensure_2d(
+            gpu::TextureFormat::UFLOAT_11_11_10, tracing_res_fast_gi, usage_rw, nullptr, 4);
+        this.downsampled_in_normal_tx_.ensure_2d(
+            gpu::TextureFormat::UNORM_10_10_10_2, tracing_res_fast_gi, usage_rw, nullptr, 4);
+
+        this.downsampled_in_radiance_tx_.ensure_mip_views();
+        this.downsampled_in_normal_tx_.ensure_mip_views();
+
+        for (i32 i : IndexRange(4)) {
+          this.downsampled_in_radiance_tx_ptr_[i] = this.downsampled_in_radiance_tx_.mip_view(i);
+          this.downsampled_in_normal_tx_ptr_[i] = this.downsampled_in_normal_tx_.mip_view(i);
+        }
+
+        this.fast_gi_radiance_tx_[0].acquire_2d(
+            tracing_res_fast_gi, gpu::TextureFormat::SFLOAT_16_16_16_16, usage_rw);
+        this.fast_gi_radiance_denoised_tx_[0].acquire_2d(
+            tracing_res_fast_gi, gpu::TextureFormat::SFLOAT_16_16_16_16, usage_rw);
+        for (i32 i : IndexRange(1, 3)) {
+          this.fast_gi_radiance_tx_[i].acquire_2d(
+              tracing_res_fast_gi, gpu::TextureFormat::UNORM_8_8_8_8, usage_rw);
+          this.fast_gi_radiance_denoised_tx_[i].acquire_2d(
+              tracing_res_fast_gi, gpu::TextureFormat::UNORM_8_8_8_8, usage_rw);
+        }
+        for (i32 i : IndexRange(3)) {
+          this.fast_gi_scan_output_tx_[i] = result.closures[i];
+        }
+
+        this.fast_gi_tracing_dispatch_buf_.clear_to_zero();
+        this.fast_gi_denoise_dispatch_buf_.clear_to_zero();
+        this.inst_.manager->submit(this.fast_gi_schedule_ps_);
+
+        this.inst_.manager->submit(this.fast_gi_setup_ps_, render_view);
+        this.inst_.manager->submit(this.fast_gi_scan_ps_, render_view);
+        this.inst_.manager->submit(this.fast_gi_denoise_ps_, render_view);
+        this.inst_.manager->submit(this.fast_gi_resolve_ps_, render_view);
+
+        for (i32 i : IndexRange(4)) {
+          this.fast_gi_radiance_tx_[i].release();
+          this.fast_gi_radiance_denoised_tx_[i].release();
+        }
+
+        GPU_debug_group_end();
+      }
+    }
+
+    GPU_debug_group_end();
+
+    rt_buffer.history_persmat = render_view.persmat();
+
+    return result;
+  }
+
+  /**
+   * Only allocate the RayTraceResult results buffers to be used by other passes.
+   */
+  RayTraceResult alloc_only(RayTraceBuffer &rt_buffer)
+  {
+    const int2 extent = this.inst_.film.render_extent_get();
+    eGPUTextureUsage usage_rw = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
+
+    RayTraceResult result;
+    for (i32 i = 0; i < 3; i++) {
+      RayTraceBuffer::DenoiseBuffer *denoise_buf = &rt_buffer.closures[i];
+      denoise_buf->denoised_bilateral_tx.acquire_2d(
+          extent, gpu::TextureFormat::UFLOAT_11_11_10, usage_rw);
+      result.closures[i] = {denoise_buf->denoised_bilateral_tx};
+    }
+    return result;
+  }
+
+  /**
+   * Only allocate the RayTraceResult results buffers as dummy texture to ensure correct bindings.
+   */
+  RayTraceResult alloc_dummy(RayTraceBuffer &rt_buffer)
+  {
+    eGPUTextureUsage usage_rw = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
+
+    RayTraceResult result;
+    for (i32 i = 0; i < 3; i++) {
+      RayTraceBuffer::DenoiseBuffer *denoise_buf = &rt_buffer.closures[i];
+      denoise_buf->denoised_bilateral_tx.acquire_2d(
+          int2(1), gpu::TextureFormat::UFLOAT_11_11_10, usage_rw);
+      result.closures[i] = {denoise_buf->denoised_bilateral_tx};
+    }
+    return result;
+  }
+
+  void debug_pass_sync() {}
+  void debug_draw(View &, gpu::FrameBuffer *) {}
+  bool use_raytracing() const { return this.use_raytracing_; }
+  bool use_fast_gi() const { return this.use_raytracing() && this.ray_tracing_options_.trace_max_roughness < 1.0f; }
+
+  /**
+   * Update screen space thickness parameters.
+   * Needs to be called early in the frame to allow ray-cast node usage.
+   * Needs uniform_data.push_update() to be called afterward to take effect.
+   */
+  void thickness_parameters_setup(const float4x4 &winmat, const int2 extent)
+  {
+    bool is_persp = winmat[3][3] == 0.0f;
+
+    f32 left, right, bottom, top, near, far;
+    projmat_dimensions(winmat.ptr(), &left, &right, &bottom, &top, &near, &far);
+
+    f32 avg_pixel_radius_far = length(abs(float2(left - right, bottom - top)) / float2(extent));
+
+    /* Average pixel radius at unit Z plane from the camera. */
+    const f32 avg_pixel_radius_unit = is_persp ? avg_pixel_radius_far / near :
+                                                   avg_pixel_radius_far;
+
+    this.data_.ray_thickness = ScreenThicknessParameters::build(
+        winmat, avg_pixel_radius_unit, 3.0f, this.data_.thickness);
+
+    this.data_.fast_gi_thickness = ScreenThicknessParameters::build(
+        winmat,
+        avg_pixel_radius_unit,
+        /* Eyeballed for 64 samples and scaled for lower step count. */
+        4.0f * sqrtf(64.0f / f32(this.fast_gi_step_count_)),
+        this.inst_.uniform_data.data.ao.thickness_near);
+  }
+
+ private:
+  RayTraceResultTexture trace(i32 closure_index,
+                              bool active_layer,
+                              RaytraceEEVEE options,
+                              RayTraceBuffer &rt_buffer,
+                              View &render_view)
+  {
+    RayTraceBuffer::DenoiseBuffer *denoise_buf = &rt_buffer.closures[closure_index];
+
+    if (!active_layer) {
+      /* Early out. Release persistent buffers. Still acquire one dummy resource for validation. */
+      denoise_buf->denoised_spatial_tx.acquire_2d(int2(1),
+                                                  gpu::TextureFormat::UFLOAT_11_11_10);
+      denoise_buf->radiance_history_tx.release();
+      denoise_buf->variance_history_tx.release();
+      denoise_buf->tilemask_history_tx.free();
+      return {denoise_buf->denoised_spatial_tx};
+    }
+
+    const i32 resolution_scale = max_ii(1, power_of_2_max_i(options.resolution_scale));
+
+    const int2 extent = this.inst_.film.render_extent_get();
+    const int2 tracing_res = math::divide_ceil(extent, int2(resolution_scale));
+
+    this.renderbuf_depth_view_ = this.inst_.render_buffers.depth_tx;
+
+    const bool use_denoise = (options.flag & RAYTRACE_EEVEE_USE_DENOISE);
+    const bool use_spatial_denoise = (options.denoise_stages & RAYTRACE_EEVEE_DENOISE_SPATIAL) &&
+                                     use_denoise;
+    const bool use_temporal_denoise = (options.denoise_stages & RAYTRACE_EEVEE_DENOISE_TEMPORAL) &&
+                                      use_spatial_denoise;
+    const bool use_bilateral_denoise = (options.denoise_stages & RAYTRACE_EEVEE_DENOISE_BILATERAL) &&
+                                       use_temporal_denoise;
+
+    eGPUTextureUsage usage_rw = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
+
+    GPU_debug_group_begin("Raytracing");
+
+    this.data_.thickness = options.screen_trace_thickness;
+    this.data_.quality = 1.0f - 0.95f * options.screen_trace_quality;
+
+    f32 roughness_mask_start = options.trace_max_roughness;
+    f32 roughness_mask_fade = 0.2f;
+    this.data_.roughness_mask_scale = 1.0 / roughness_mask_fade;
+    this.data_.roughness_mask_bias = this.data_.roughness_mask_scale * roughness_mask_start;
+
+    this.data_.trace_pixel_scale = resolution_scale;
+    this.data_.trace_pixel_offset = int2(random_in_tile(this.inst_.sampling.sample_index(), resolution_scale));
+    this.data_.denoise_history_persmat = denoise_buf->history_persmat;
+    this.data_.full_resolution = extent;
+    this.data_.full_resolution_inv = 1.0f / float2(extent);
+    this.data_.skip_denoise = !use_spatial_denoise;
+    this.data_.closure_index = closure_index;
+    this.inst_.uniform_data.raytrace.push_update();
+
+    /* Ray setup. */
+    this.raytrace_tracing_dispatch_buf_.clear_to_zero();
+    this.raytrace_denoise_dispatch_buf_.clear_to_zero();
+    this.inst_.manager->submit(this.tile_compact_ps_);
+
+    {
+      /* Tracing rays. */
+      this.ray_data_tx_.acquire_2d(tracing_res, gpu::TextureFormat::UINT_16_16_16_16);
+      this.ray_time_tx_.acquire_2d(tracing_res, gpu::TextureFormat::SFLOAT_32);
+      this.ray_radiance_tx_.acquire_2d(tracing_res, gpu::TextureFormat::UFLOAT_11_11_10);
+
+      this.inst_.manager->submit(this.generate_ps_, render_view);
+      if (this.tracing_method_ == RAYTRACE_EEVEE_METHOD_SCREEN) {
+        if (this.inst_.planar_probes.enabled()) {
+          this.inst_.manager->submit(this.trace_planar_ps_, render_view);
+        }
+        this.inst_.manager->submit(this.trace_screen_ps_, render_view);
+      }
+      else {
+        this.inst_.manager->submit(this.trace_fallback_ps_, render_view);
+      }
+    }
+
+    RayTraceResultTexture result;
+
+    /* Spatial denoise pass is required to resolve at least one ray per pixel. */
+    {
+      denoise_buf->denoised_spatial_tx.acquire_2d(extent,
+                                                  gpu::TextureFormat::UFLOAT_11_11_10);
+      this.hit_variance_tx_.acquire_2d(use_temporal_denoise ? extent : int2(1),
+                                       gpu::TextureFormat::SFLOAT_16);
+      this.hit_depth_tx_.acquire_2d(use_temporal_denoise ? extent : int2(1),
+                                    gpu::TextureFormat::SFLOAT_32);
+      this.denoised_spatial_tx_ = denoise_buf->denoised_spatial_tx;
+
+      this.inst_.manager->submit(this.denoise_spatial_ps_, render_view);
+
+      result = {denoise_buf->denoised_spatial_tx};
+    }
+
+    this.ray_data_tx_.release();
+    this.ray_time_tx_.release();
+    this.ray_radiance_tx_.release();
+
+    if (use_temporal_denoise) {
+      denoise_buf->denoised_temporal_tx.acquire_2d(
+          extent, gpu::TextureFormat::UFLOAT_11_11_10, usage_rw);
+
+      int2 variance_size = use_bilateral_denoise ? extent : int2(1);
+      gpu::TextureFormat variance_format = gpu::TextureFormat::SFLOAT_16;
+
+      this.denoise_variance_tx_.acquire_2d(variance_size, variance_format, usage_rw);
+      denoise_buf->variance_history_tx.acquire_2d(variance_size, variance_format, usage_rw);
+
+      denoise_buf->tilemask_history_tx.ensure_2d_array(gpu::TextureFormat::UINT_8,
+                                                       this.tile_raytrace_denoise_tx_.size().xy(),
+                                                       this.tile_raytrace_denoise_tx_.size().z,
+                                                       usage_rw);
+
+      if (denoise_buf->radiance_history_tx.acquire_2d(
+              extent, gpu::TextureFormat::UFLOAT_11_11_10, usage_rw) ||
+          denoise_buf->valid_history == false)
+      {
+        /* If viewport resolution changes, do not try to use history. */
+        denoise_buf->tilemask_history_tx.clear(uint4(0u));
+      }
+
+      this.radiance_history_tx_ = denoise_buf->radiance_history_tx;
+      this.variance_history_tx_ = denoise_buf->variance_history_tx;
+      this.tilemask_history_tx_ = denoise_buf->tilemask_history_tx;
+      this.denoised_temporal_tx_ = denoise_buf->denoised_temporal_tx;
+
+      this.inst_.manager->submit(this.denoise_temporal_ps_, render_view);
+
+      /* Save view-projection matrix for next reprojection. */
+      denoise_buf->history_persmat = render_view.persmat();
+      /* Radiance will be swapped with history in #RayTraceResult::release().
+       * Variance is swapped with history after bilateral denoise.
+       * It keeps data-flow easier to follow. */
+      result = {denoise_buf->denoised_temporal_tx, denoise_buf->radiance_history_tx};
+      /* Not referenced by result anymore. */
+      denoise_buf->denoised_spatial_tx.release();
+
+      GPU_texture_copy(denoise_buf->tilemask_history_tx, this.tile_raytrace_denoise_tx_);
+    }
+
+    /* Only use history buffer for the next frame if temporal denoise was used by the current one. */
+    denoise_buf->valid_history = use_temporal_denoise;
+
+    this.hit_variance_tx_.release();
+    this.hit_depth_tx_.release();
+
+    if (use_bilateral_denoise) {
+      denoise_buf->denoised_bilateral_tx.acquire_2d(
+          extent, gpu::TextureFormat::UFLOAT_11_11_10, usage_rw);
+      this.denoised_bilateral_tx_ = denoise_buf->denoised_bilateral_tx;
+
+      this.inst_.manager->submit(this.denoise_bilateral_ps_, render_view);
+
+      /* Swap after last use, retain history buffers until next cycle. */
+      TextureFromPool::swap(denoise_buf->denoised_temporal_tx, denoise_buf->radiance_history_tx);
+      TextureFromPool::swap(this.denoise_variance_tx_, denoise_buf->variance_history_tx);
+      denoise_buf->radiance_history_tx.retain();
+      denoise_buf->variance_history_tx.retain();
+
+      result = {denoise_buf->denoised_bilateral_tx};
+      /* Not referenced by result anymore. */
+      denoise_buf->denoised_temporal_tx.release();
+    }
+    else if (use_temporal_denoise) {
+      /* Not referenced by result anymore. */
+      denoise_buf->variance_history_tx.retain();
+    }
+
+    this.denoise_variance_tx_.release();
+
+    GPU_debug_group_end();
+
+    return result;
+  }
+};
+
+/** \} */
+}  // namespace blender::eevee
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * The ray-tracing module class handles ray generation, scheduling, tracing and denoising.
+ */
+
+namespace blender::eevee {
+/* -------------------------------------------------------------------- */
+/** \name Raytracing
+ *
+ * \{ */
+
+/**
+ * From Fabian Giesen's article:
+ * https://fgiesen.wordpress.com/2009/12/13/decoding-morton-codes/
+ */
+private uint compact_bits(uint x)
+{
+  x &= 0x55555555;
+  x = (x ^ (x >> 1)) & 0x33333333;
+  x = (x ^ (x >> 2)) & 0x0f0f0f0f;
+  x = (x ^ (x >> 4)) & 0x00ff00ff;
+  x = (x ^ (x >> 8)) & 0x0000ffff;
+  return x;
+}
+
+private uint2 morton2d_to_coordinate(uint code) { return uint2(compact_bits(code >> 0), compact_bits(code >> 1)); }
+
+/* Return a pseudo random sequence visiting all pixels in a tile before wrapping.
+ * `tile_size` needs to be a power of 2. */
+private uint2 random_in_tile(uint sample_id, uint tile_size)
+{
+  if (tile_size == 1) {
+    return uint2(0);
+  }
+
+  uint hash = sample_id;
+  hash = hash ^ (hash >> 16);
+  hash *= 0x85ebca6b;
+  hash = hash ^ (hash >> 13);
+  hash *= 0xc2b2ae35;
+  hash = hash ^ (hash >> 16);
+
+  return morton2d_to_coordinate(hash % square(tile_size));
+}
+
+/** \} */
+}  // namespace blender::eevee

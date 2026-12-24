@@ -1,0 +1,627 @@
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * The velocity pass outputs motion vectors to use for either
+ * temporal re-projection or motion blur.
+ *
+ * It is the module that tracks the objects data between frames updates.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::eevee {
+/* -------------------------------------------------------------------- */
+/** \name VelocityModule
+ *
+ * \{ */
+
+using CameraDataBuf = draw::UniformBuffer<CameraData>;
+using VelocityGeometryBuf = draw::StorageArrayBuffer<float4, 16, true>;
+using VelocityIndexBuf = draw::StorageArrayBuffer<VelocityIndex, 16>;
+using VelocityObjectBuf = draw::StorageArrayBuffer<float4x4, 16>;
+
+/** Container for scene velocity data. */
+class VelocityModule {
+ public:
+  struct VelocityObjectData : public VelocityIndex {
+    /** ID key to retrieve the corresponding #VelocityGeometryData after copy. */
+    u64 id;
+  };
+
+  struct VelocityGeometryData {
+    /** VertBuf not yet ready to be copied to the #VelocityGeometryBuf. */
+    union enum Pos_bufVariant
+    {
+      { {Monostate, std::Monostate}, {Batch, gpu::Batch *}, {VertBuf, gpu::VertBuf *} }
+
+      template<typename Other> requires (std::isSame<Other, Pos_bufVariant>)
+      bool operator==(const Other& other) const
+      {
+        for constexpr (auto a : alternatives(Pos_bufVariant))
+          if (this == a.tag)
+            return other == a.tag && (this)[a] == other[a];
+        return false;
+      }
+
+      template<typename T>
+      T& get() { for constexpr (auto a : alternatives(Pos_bufVariant)) if constexpr (std::isSame<a.type, T>) return (this)[a]; }
+      template<typename T>
+      const T& get() const { for constexpr (auto a : alternatives(Pos_bufVariant)) if constexpr (std::isSame<a.type, T>) return (this)[a]; }
+      template<typename T>
+      bool holds() const { for constexpr (auto a : alternatives(Pos_bufVariant)) if constexpr (std::isSame<a.type, T>) return this == a.tag; return false; }
+      template<typename T>
+      T* getIf() { for constexpr (auto a : alternatives(Pos_bufVariant)) if constexpr (std::isSame<a.type, T>) return this == a.tag ? &(this)[a] : nullptr; return nullptr; }
+      template<typename T>
+      const T* getIf() const { for constexpr (auto a : alternatives(Pos_bufVariant)) if constexpr (std::isSame<a.type, T>) return this == a.tag ? &(this)[a] : nullptr; return nullptr; }
+      template<typename T, typename... Args>
+      T& emplace(Args&&... args) { for constexpr (auto a : alternatives(Pos_bufVariant)) if constexpr (std::isSame<a.type, T>) { this.~Pos_bufVariant(); new (&this) Pos_bufVariant(a.tag, T(std::forward<Args>(args)...)); return (this)[a]; } }
+      usize index() const { return usize(this.tag()); }
+      static constexpr i32 size = 3;
+      template<i32 I>
+      std::VariantAlternative<I, Pos_bufVariant>& get() & { for constexpr (auto a : alternatives(Pos_bufVariant)) if constexpr (i32(a.tag) == I) return (this)[a]; }
+      template<i32 I>
+      const std::VariantAlternative<I, Pos_bufVariant>& get() const& { for constexpr (auto a : alternatives(Pos_bufVariant)) if constexpr (i32(a.tag) == I) return (this)[a]; }
+      template<i32 I>
+      std::VariantAlternative<I, Pos_bufVariant>&& get() && { for constexpr (auto a : alternatives(Pos_bufVariant)) if constexpr (i32(a.tag) == I) return std::move((this)[a]); }
+    };
+
+    Pos_bufVariant pos_buf;
+    /* Offset in the #VelocityGeometryBuf to the start of the data. In vertex. */
+    i32 ofs = 0;
+    /* Length of the vertex buffer. In vertex. */
+    i32 len = 0;
+
+    gpu::VertBuf *pos_buf_get() const
+    {
+      if (((this.pos_buf) == ::blender::eevee::VelocityModule::VelocityGeometryData::Pos_bufVariant::VertBuf)) {
+        return (this.pos_buf)[::blender::eevee::VelocityModule::VelocityGeometryData::Pos_bufVariant::VertBuf];
+      }
+      if (((this.pos_buf) == ::blender::eevee::VelocityModule::VelocityGeometryData::Pos_bufVariant::Batch)) {
+        gpu::VertBuf *buf = (this.pos_buf)[::blender::eevee::VelocityModule::VelocityGeometryData::Pos_bufVariant::Batch]->verts_(1);
+        if (!buf) {
+          return nullptr;
+        }
+        assert((strcmp(buf->format.names, "pos") == 0));
+        return buf;
+      }
+      return nullptr;
+    }
+
+    /* Returns true if the data is or **will** be available after the end of sync. */
+    bool has_data() const
+    {
+      if (((this.pos_buf) == ::blender::eevee::VelocityModule::VelocityGeometryData::Pos_bufVariant::VertBuf)) {
+        return true;
+      }
+      if (((this.pos_buf) == ::blender::eevee::VelocityModule::VelocityGeometryData::Pos_bufVariant::Batch)) {
+        return true;
+      }
+      return false;
+    }
+  };
+
+  /**
+   * The map contains indirection indices to the obmat and geometry in each step buffer.
+   * Note that each object component gets its own resource id so one component correspond to one
+   * geometry offset.
+   */
+  Map<ObjectKey, VelocityObjectData> velocity_map;
+  /** Geometry to be copied to VelocityGeometryBuf. Indexed by evaluated ID hash. Empty after */
+  Map<u64, VelocityGeometryData> geometry_map;
+  /** Contains all objects matrices for each time step. */
+  std::Array<VelocityObjectBuf *, 3> object_steps;
+  /** Contains all Geometry steps from deforming objects for each time step. */
+  std::Array<VelocityGeometryBuf *, 3> geometry_steps;
+  /** Number of occupied slot in each `object_steps`. */
+  int3 object_steps_usage = int3(0);
+  /** Buffer of all #VelocityIndex used in this frame. Indexed by draw manager resource id. */
+  VelocityIndexBuf indirection_buf;
+  /** Frame time at which each steps were evaluated. */
+  float3 step_time;
+
+  /**
+   * Copies of camera data. One for previous and one for next time step.
+   */
+  std::Array<CameraDataBuf *, 3> camera_steps;
+
+ private:
+  Instance &inst_;
+
+  /** Step being synced. */
+  eVelocityStep step_ = STEP_CURRENT;
+  /** Step referenced as next step. */
+  eVelocityStep next_step_ = STEP_NEXT;
+
+ public:
+  implicit VelocityModule(Instance &inst) : inst_(inst)
+  {
+    for (VelocityObjectBuf *&step_buf : this.object_steps) {
+      step_buf = new VelocityObjectBuf();
+    }
+    for (VelocityGeometryBuf *&step_buf : this.geometry_steps) {
+      step_buf = new VelocityGeometryBuf();
+    }
+    for (CameraDataBuf *&step_buf : this.camera_steps) {
+      step_buf = new CameraDataBuf();
+    }
+  };
+
+  ~VelocityModule()
+  {
+    for (VelocityObjectBuf *step_buf : this.object_steps) {
+      delete step_buf;
+    }
+    for (VelocityGeometryBuf *step_buf : this.geometry_steps) {
+      delete step_buf;
+    }
+    for (CameraDataBuf *step_buf : this.camera_steps) {
+      delete step_buf;
+    }
+  }
+
+  void init()
+  {
+    if (!this.inst_.is_viewport() && !this.inst_.is_baking() &&
+        (this.inst_.film.enabled_passes_get() & EEVEE_RENDER_PASS_VECTOR) &&
+        !this.inst_.motion_blur.postfx_enabled())
+    {
+      /* No motion blur and the vector pass was requested. Do the steps sync here. */
+      const Scene *scene = this.inst_.scene;
+      f32 initial_time = scene->r.cfra + scene->r.subframe;
+      this.step_sync(STEP_PREVIOUS, initial_time - 1.0f);
+      this.step_sync(STEP_NEXT, initial_time + 1.0f);
+      /* Let the main sync loop handle the current step. */
+      this.inst_.set_time(initial_time);
+      this.step_ = STEP_CURRENT;
+    }
+
+    /* For viewport, only previous motion is supported.
+     * Still bind previous step to avoid undefined behavior. */
+    this.next_step_ = (this.inst_.is_viewport() || this.inst_.is_baking()) ? STEP_PREVIOUS : STEP_NEXT;
+  }
+
+  void step_camera_sync()
+  {
+    this.inst_.camera.sync();
+    *this.camera_steps[this.step_] = this.inst_.camera.data_get();
+    this.step_time[this.step_] = this.inst_.scene->r.cfra + this.inst_.scene->r.subframe;
+    /* Fix undefined camera steps when rendering is starting. */
+    if ((this.step_ == STEP_CURRENT) && (this.camera_steps[STEP_PREVIOUS]->initialized == false)) {
+      *this.camera_steps[STEP_PREVIOUS] = *static_cast<CameraData *>(this.camera_steps[this.step_]);
+      this.camera_steps[STEP_PREVIOUS]->initialized = true;
+      this.step_time[STEP_PREVIOUS] = this.step_time[this.step_];
+    }
+  }
+
+  void step_sync(eVelocityStep step, f32 time)
+  {
+    this.inst_.set_time(time);
+    this.step_ = step;
+    this.object_steps_usage[this.step_] = 0;
+    this.step_camera_sync();
+
+    DRW_render_object_iter(
+        this.inst_.render, this.inst_.depsgraph, [&](draw::ObjectRef &ob_ref, RenderEngine *, Depsgraph *) {
+          step_object_sync_render(this.inst_, ob_ref);
+        });
+
+    this.geometry_steps_fill();
+  }
+
+  /* Gather motion data. Returns true if the object **can** have motion. */
+  bool step_object_sync(const ObjectHandle &ob_handle,
+                        HairParticleInfo const *hair_particle = nullptr)
+  {
+    bool has_motion = this.object_has_velocity(ob_handle.object) ||
+                      (ob_handle.recalc & ID_RECALC_TRANSFORM);
+    /* NOTE: Fragile. This will only work with 1 frame of lag since we can't record every geometry
+     * just in case there might be an update the next frame. */
+    bool has_deform = this.object_is_deform(ob_handle.object) || (ob_handle.recalc & ID_RECALC_GEOMETRY);
+
+    if (!has_motion && !has_deform) {
+      return false;
+    }
+
+    /* While VelocityObjectData is unique for each object/instance, multiple VelocityObjectDatas
+     * can point to the same offset in VelocityGeometryData, since geometry is stored local space. */
+    u64 velocity_id = hair_particle ? u64(&hair_particle->psys) :
+                                           u64(ob_handle.object->data);
+
+    /* Geometry motion. */
+    if (has_deform) {
+      auto add_cb = [&]() {
+        VelocityGeometryData data;
+        if (hair_particle) {
+          data.pos_buf = draw::hair_pos_buffer_get(
+              this.inst_.scene, ob_handle.object, &hair_particle->psys, &hair_particle->md);
+          return data;
+        }
+        switch (ob_handle.object->type) {
+          case OB_CURVES:
+            data.pos_buf = draw::curves_pos_buffer_get(ob_handle.object);
+          case OB_POINTCLOUD:
+            data.pos_buf = DRW_pointcloud_position_and_radius_buffer_get(ob_handle.object);
+          case OB_MESH:
+            data.pos_buf = DRW_cache_mesh_surface_get(ob_handle.object)->gpu_batch();
+          default:
+        }
+        return data;
+      };
+
+      const VelocityGeometryData &data = this.geometry_map.lookup_or_add_cb(velocity_id, add_cb);
+      has_deform = data.has_data();
+    }
+
+    bool any_instance_has_motion = false;
+    for (i32 i : IndexRange(ob_handle.instances_count())) {
+      /* Object motion. */
+      /* FIXME(fclem) As we are using original objects pointers, there is a chance the previous
+       * object key matches a totally different object if the scene was changed by user or python
+       * callback. In this case, we cannot correctly match objects between updates.
+       * What this means is that there will be incorrect motion vectors for these objects.
+       * We live with that until we have a correct way of identifying new objects. */
+      VelocityObjectData &vel = this.velocity_map.lookup_or_add_default(ObjectKey(ob_handle, i));
+      vel.obj.ofs[this.step_] = this.object_steps_usage[this.step_]++;
+      if (ob_handle.res_handle.is_valid()) {
+        vel.obj.resource_index = ob_handle.res_handle.sub_handle(i).index();
+      }
+      else {
+        /* Called from `step_object_sync_render`. */
+        vel.obj.resource_index = 0;
+      }
+      vel.id = velocity_id;
+      this.object_steps[this.step_]->get_or_resize(vel.obj.ofs[this.step_]) = ob_handle.object_to_world(i);
+      if (this.step_ == STEP_CURRENT) {
+        /* Replace invalid steps. Can happen if object was hidden in one of those steps. */
+        if (vel.obj.ofs[STEP_PREVIOUS] == -1) {
+          vel.obj.ofs[STEP_PREVIOUS] = this.object_steps_usage[STEP_PREVIOUS]++;
+          this.object_steps[STEP_PREVIOUS]->get_or_resize(
+              vel.obj.ofs[STEP_PREVIOUS]) = ob_handle.object_to_world(i);
+        }
+        if (vel.obj.ofs[STEP_NEXT] == -1) {
+          if (this.inst_.is_viewport()) {
+            /* Just set it to 0. motion.next is not meant to be valid in the viewport. */
+            vel.obj.ofs[STEP_NEXT] = 0;
+          }
+          else {
+            vel.obj.ofs[STEP_NEXT] = this.object_steps_usage[STEP_NEXT]++;
+            this.object_steps[STEP_NEXT]->get_or_resize(
+                vel.obj.ofs[STEP_NEXT]) = ob_handle.object_to_world(i);
+          }
+        }
+      }
+
+      /* Avoid drawing object that has no motions but were tagged as such. */
+      if (this.step_ == STEP_CURRENT && has_motion == true && has_deform == false) {
+        const float4x4 &obmat_curr = (*this.object_steps[STEP_CURRENT])[vel.obj.ofs[STEP_CURRENT]];
+        const float4x4 &obmat_prev = (*this.object_steps[STEP_PREVIOUS])[vel.obj.ofs[STEP_PREVIOUS]];
+        if (this.inst_.is_viewport()) {
+          any_instance_has_motion |= obmat_curr != obmat_prev;
+        }
+        else {
+          const float4x4 &obmat_next = (*this.object_steps[STEP_NEXT])[vel.obj.ofs[STEP_NEXT]];
+          any_instance_has_motion |= (obmat_curr != obmat_prev) || (obmat_curr != obmat_next);
+        }
+      }
+    }
+
+    return has_deform || any_instance_has_motion;
+  }
+
+  /**
+   * In Render, moves the next frame data to previous frame data. Nullify next frame data.
+   * In Viewport, the current frame data will be used as previous frame data in the next frame.
+   */
+  void step_swap()
+  {
+    auto swap_steps = [&](eVelocityStep step_a, eVelocityStep step_b) {
+      std::swap(this.object_steps[step_a], this.object_steps[step_b]);
+      std::swap(this.geometry_steps[step_a], this.geometry_steps[step_b]);
+      std::swap(this.camera_steps[step_a], this.camera_steps[step_b]);
+      std::swap(this.step_time[step_a], this.step_time[step_b]);
+      std::swap(this.object_steps_usage[step_a], this.object_steps_usage[step_b]);
+
+      for (VelocityObjectData &vel : this.velocity_map.values()) {
+        vel.obj.ofs[step_a] = vel.obj.ofs[step_b];
+        vel.obj.ofs[step_b] = uint(-1);
+        vel.geo.ofs[step_a] = vel.geo.ofs[step_b];
+        vel.geo.len[step_a] = vel.geo.len[step_b];
+        vel.geo.ofs[step_b] = uint(-1);
+        vel.geo.len[step_b] = uint(-1);
+      }
+    };
+
+    if (this.inst_.is_viewport()) {
+      this.geometry_steps_fill();
+      /* For viewport we only use the last rendered redraw as previous frame.
+       * We swap current with previous step at the end of a redraw.
+       * We do not support motion blur as it is rendered to avoid conflicting motions
+       * for temporal reprojection. */
+      swap_steps(eVelocityStep::STEP_PREVIOUS, eVelocityStep::STEP_CURRENT);
+    }
+    else {
+      /* Render case: The STEP_CURRENT is left untouched. */
+      swap_steps(eVelocityStep::STEP_PREVIOUS, eVelocityStep::STEP_NEXT);
+    }
+  }
+
+  void begin_sync()
+  {
+    this.step_ = STEP_CURRENT;
+    this.step_camera_sync();
+    this.object_steps_usage[this.step_] = 0;
+
+    /* STEP_NEXT is not used for viewport. (See #131134) */
+    assert(!this.inst_.is_viewport() || this.object_steps_usage[STEP_NEXT] == 0);
+  }
+
+  /** This is the end of the current frame sync. Not the step_sync. */
+  void end_sync()
+  {
+    Vector<ObjectKey, 0> deleted_obj;
+
+    u32 max_resource_index_ = 0u;
+
+    for (MapItem<ObjectKey, VelocityObjectData> item : this.velocity_map.items()) {
+      if (item.value.obj.resource_index == u32(-1)) {
+        deleted_obj.append(item.key);
+      }
+      else {
+        max_resource_index_ = max_uu(max_resource_index_, item.value.obj.resource_index);
+      }
+    }
+
+    for (auto &key : deleted_obj) {
+      this.velocity_map.remove(key);
+    }
+
+    this.indirection_buf.resize(ceil_to_multiple_u(max_resource_index_ + 1, 128));
+
+    /* Avoid uploading more data to the GPU as well as an extra level of
+     * indirection on the GPU by copying back offsets the to VelocityIndex. */
+    for (VelocityObjectData &vel : this.velocity_map.values()) {
+      /* Disable deform if vertex count mismatch. */
+      if (this.inst_.is_viewport()) {
+        /* Current geometry step will be copied at the end of the frame.
+         * Thus vel.geo.len[STEP_CURRENT] is not yet valid and the current length is manually
+         * retrieved. */
+        gpu::VertBuf *pos_buf =
+            this.geometry_map.lookup_default(vel.id, VelocityGeometryData()).pos_buf_get();
+        vel.geo.do_deform = pos_buf != nullptr &&
+                            (vel.geo.len[STEP_PREVIOUS] == GPU_vertbuf_get_vertex_len(pos_buf));
+      }
+      else {
+        vel.geo.do_deform = (vel.geo.len[STEP_CURRENT] != 0) &&
+                            (vel.geo.len[STEP_CURRENT] == vel.geo.len[STEP_PREVIOUS]) &&
+                            (vel.geo.len[STEP_CURRENT] == vel.geo.len[STEP_NEXT]);
+      }
+      this.indirection_buf[vel.obj.resource_index] = vel;
+      /* Reset for next sync. */
+      vel.obj.resource_index = uint(-1);
+    }
+
+    this.object_steps[STEP_PREVIOUS]->push_update();
+    this.object_steps[STEP_NEXT]->push_update();
+    this.camera_steps[STEP_PREVIOUS]->push_update();
+    this.camera_steps[STEP_CURRENT]->push_update();
+    this.camera_steps[STEP_NEXT]->push_update();
+    this.indirection_buf.push_update();
+  }
+
+  template<typename PassType> void bind_resources(PassType &pass)
+  {
+    /* Storage Buffer. */
+    pass.bind_ssbo(VELOCITY_OBJ_PREV_BUF_SLOT, &(*this.object_steps[STEP_PREVIOUS]));
+    pass.bind_ssbo(VELOCITY_OBJ_NEXT_BUF_SLOT, &(*this.object_steps[this.next_step_]));
+    pass.bind_ssbo(VELOCITY_GEO_PREV_BUF_SLOT, &(*this.geometry_steps[STEP_PREVIOUS]));
+    pass.bind_ssbo(VELOCITY_GEO_NEXT_BUF_SLOT, &(*this.geometry_steps[this.next_step_]));
+    pass.bind_ssbo(VELOCITY_INDIRECTION_BUF_SLOT, &this.indirection_buf);
+    /* Uniform Buffer. */
+    pass.bind_ubo(VELOCITY_CAMERA_PREV_BUF, &(*this.camera_steps[STEP_PREVIOUS]));
+    pass.bind_ubo(VELOCITY_CAMERA_CURR_BUF, &(*this.camera_steps[STEP_CURRENT]));
+    pass.bind_ubo(VELOCITY_CAMERA_NEXT_BUF, &(*this.camera_steps[this.next_step_]));
+  }
+
+  bool camera_has_motion() const
+  {
+    /* Only valid after sync. */
+    if (this.inst_.is_viewport()) {
+      /* Viewport has no next step. */
+      return *this.camera_steps[STEP_PREVIOUS] != *this.camera_steps[STEP_CURRENT];
+    }
+    return *this.camera_steps[STEP_PREVIOUS] != *this.camera_steps[STEP_CURRENT] &&
+           *this.camera_steps[STEP_NEXT] != *this.camera_steps[STEP_CURRENT];
+  }
+
+  bool camera_changed_projection() const
+  {
+    /* Only valid after sync. */
+    if (this.inst_.is_viewport()) {
+      return this.camera_steps[STEP_PREVIOUS]->type != this.camera_steps[STEP_CURRENT]->type;
+    }
+    /* Cannot happen in render mode since we set the type during the init phase. */
+    return false;
+  }
+
+  /* Returns frame time difference between two steps. */
+  f32 step_time_delta_get(eVelocityStep start, eVelocityStep end) const { return this.step_time[end] - this.step_time[start]; }
+
+  /* Perform VelocityGeometryData offset computation and copy into the geometry step buffer.
+   * Should be called after all the vertex buffers have been updated by batch cache extraction. */
+  void geometry_steps_fill()
+  {
+    uint dst_ofs = 0;
+    for (VelocityGeometryData &geom : this.geometry_map.values()) {
+      gpu::VertBuf *pos_buf = geom.pos_buf_get();
+      if (!pos_buf) {
+        continue;
+      }
+      uint src_len = GPU_vertbuf_get_vertex_len(pos_buf);
+      geom.len = src_len;
+      geom.ofs = dst_ofs;
+      dst_ofs += src_len;
+    }
+
+    /* Fallback when velocity buffer could not be allocated.  */
+    if (GPU_max_storage_buffer_size() < dst_ofs * sizeof(f32) * 4) {
+      this.inst_.info_append_i18n(
+          "Error: Could not allocate velocity geometry buffer. Only object and camera velocities "
+          "will be used.");
+      for (VelocityObjectData &vel : this.velocity_map.values()) {
+        vel.geo.len[this.step_] = -1;
+        vel.geo.ofs[this.step_] = -1;
+        vel.id = 0;
+      }
+      return;
+    }
+    this.geometry_steps[this.step_]->resize(max_ii(16, dst_ofs));
+
+    DRW_submission_start();
+
+    PassSimple copy_ps("Velocity Copy Pass");
+    copy_ps.init();
+    copy_ps.state_set(DRW_STATE_NO_DRAW);
+    copy_ps.shader_set(this.inst_.shaders.static_shader_get(VERTEX_COPY));
+    copy_ps.bind_ssbo("out_buf", *this.geometry_steps[this.step_]);
+
+    for (VelocityGeometryData &geom : this.geometry_map.values()) {
+      gpu::VertBuf *pos_buf = geom.pos_buf_get();
+      if (!pos_buf || geom.len == 0) {
+        continue;
+      }
+      const GPUVertFormat *format = GPU_vertbuf_get_format(pos_buf);
+      if (format->stride == 16) {
+        GPU_storagebuf_copy_sub_from_vertbuf(*this.geometry_steps[this.step_],
+                                             pos_buf,
+                                             geom.ofs * sizeof(float4),
+                                             0,
+                                             geom.len * sizeof(float4));
+      }
+      else {
+        assert(format->stride % 4 == 0);
+        copy_ps.bind_ssbo("in_buf", pos_buf);
+        copy_ps.push_constant("start_offset", geom.ofs);
+        copy_ps.push_constant("vertex_stride", i32(format->stride / 4));
+        copy_ps.push_constant("vertex_count", geom.len);
+        uint group_len_x = divide_ceil_u(geom.len, VERTEX_COPY_GROUP_SIZE);
+        uint verts_per_thread = divide_ceil_u(group_len_x, GPU_max_work_group_count(0));
+        copy_ps.dispatch(int3(group_len_x / verts_per_thread, 1, 1));
+      }
+    }
+
+    copy_ps.barrier(GPU_BARRIER_SHADER_STORAGE);
+    this.inst_.manager->submit(copy_ps);
+
+    DRW_submission_end();
+
+    /* Copy back the #VelocityGeometryIndex into #VelocityObjectData which are
+     * indexed using persistent keys (unlike geometries which are indexed by volatile ID). */
+    for (VelocityObjectData &vel : this.velocity_map.values()) {
+      const VelocityGeometryData &geom = this.geometry_map.lookup_default(vel.id, VelocityGeometryData());
+      vel.geo.len[this.step_] = geom.len;
+      vel.geo.ofs[this.step_] = geom.ofs;
+      /* Avoid reuse. */
+      vel.id = 0;
+    }
+
+    this.geometry_map.clear();
+  }
+
+ private:
+  bool object_has_velocity(const Object *ob)
+  {
+    ((void)(ob));
+    /* BKE_object_moves_in_time does not work in some cases.
+     * Better detect non moving object after evaluation. */
+    const bool object_moves = true;
+    return object_moves;
+  }
+
+  bool object_is_deform(const Object *ob)
+  {
+    RigidBodyOb *rbo = ob->rigidbody_object;
+    /* Active rigidbody objects only, as only those are affected by sim. */
+    const bool has_rigidbody = (rbo && (rbo->type == RBO_TYPE_ACTIVE));
+    const bool is_deform = BKE_object_is_deform_modified(this.inst_.scene, const_cast<Object *>(ob)) ||
+                           (has_rigidbody && (rbo->flag & RBO_FLAG_USE_DEFORM) != 0);
+
+    return is_deform;
+  }
+};
+
+/** \} */
+}  // namespace blender::eevee
+
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * The velocity pass outputs motion vectors to use for either
+ * temporal re-projection or motion blur.
+ *
+ * It is the module that tracks the objects between frames updates.
+ */
+
+// #include "eevee_renderpasses.hh"
+
+namespace blender::eevee {
+/* -------------------------------------------------------------------- */
+/** \name VelocityModule
+ *
+ * \{ */
+
+/* Similar to Instance::object_sync, but only syncs velocity. */
+private void step_object_sync_render(Instance &inst, ObjectRef &ob_ref)
+{
+  Object *ob = ob_ref.object;
+
+  const bool is_velocity_type = ((((ob->type) == (OB_CURVES)) || ((ob->type) == (OB_MESH))) || ((ob->type) == (OB_POINTCLOUD)));
+  const i32 ob_visibility = DRW_object_visibility_in_active_context(ob);
+  const bool partsys_is_visible = (ob_visibility & OB_VISIBLE_PARTICLES) != 0 &&
+                                  (ob->type == OB_MESH);
+  const bool object_is_visible = DRW_object_is_renderable(ob) &&
+                                 (ob_visibility & OB_VISIBLE_SELF) != 0;
+
+  if (!is_velocity_type || (!partsys_is_visible && !object_is_visible)) {
+    return;
+  }
+
+  /* NOTE: Dummy resource handle since this won't be used for drawing. */
+  ResourceHandleRange resource_handle = {};
+
+  if (partsys_is_visible) {
+    auto sync_hair = [&](const HairParticleInfo &info) {
+      ObjectHandle ob_handle(ob_ref, resource_handle, info.recalc_flags, info.sub_key);
+      inst.velocity.step_object_sync(ob_handle, &info);
+    };
+    foreach_hair_particle(inst, ob_ref, sync_hair);
+  };
+
+  if (object_is_visible) {
+    ObjectHandle ob_handle = inst.sync.sync_object(ob_ref, resource_handle);
+    inst.velocity.step_object_sync(ob_handle);
+  }
+}
+
+/** \} */
+}  // namespace blender::eevee

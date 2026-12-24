@@ -1,0 +1,3226 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+private const auto TEX_FAST_MATH = 1;
+
+namespace OpenImageIO { inline namespace v3_1 {
+using LevelInfoOftexturesys    = ImageCacheFile::LevelInfo;
+using SubimageInfoOftexturesys = ImageCacheFile::SubimageInfo;
+using ImageDimsOftexturesys    = ImageCacheFile::ImageDims;
+
+  // anonymous
+
+// We would like shared_texturesys to be a shared_ptr so that it is
+// automatically deleted when the app exists, but because it contains a
+// reference to an ImageCache, we get into the "destruction order fiasco."
+// The only easy way to fix this is to make shared_texturesys be an ordinary
+// pointer and just let it leak (who cares? the app is done, and it only
+// contains a few hundred bytes).
+private std::SharedPtr<TextureSystem> shared_texturesys;
+private spin_mutex shared_texturesys_mutex;
+private bool do_unit_test_texture    = false;
+private f32 unit_test_texture_blur = 0.0f;
+
+private thread_local tsl::robin_map<i64, std::String> txsys_error_messages;
+private std::Atomic<i64> txsys_next_id = std::Atomic<i64>(0);
+
+private OpenImageIO::v3_1::simd::vfloat4 u8scale{1.0f / 255.0f};
+private OpenImageIO::v3_1::simd::vfloat4 u16scale{1.0f / 65535.0f};
+
+private inline __attribute__((always_inline)) OpenImageIO::v3_1::simd::vfloat4
+uchar2float4(const u8* c) { return OpenImageIO::v3_1::simd::vfloat4(c) * u8scale; }
+
+private inline __attribute__((always_inline)) OpenImageIO::v3_1::simd::vfloat4
+ushort2float4(const u16* s) { return OpenImageIO::v3_1::simd::vfloat4(s) * u16scale; }
+
+private const __attribute__((aligned(16))) OpenImageIO::v3_1::simd::vbool4 channel_masks[5] = {
+    OpenImageIO::v3_1::simd::vbool4(false, false, false, false), OpenImageIO::v3_1::simd::vbool4(true, false, false, false),
+    OpenImageIO::v3_1::simd::vbool4(true, true, false, false),   OpenImageIO::v3_1::simd::vbool4(true, true, true, false),
+    OpenImageIO::v3_1::simd::vbool4(true, true, true, true),
+};
+
+  // end anonymous namespace
+
+void
+TextureSystem::impl_deleter(TextureSystemImpl* todel) { delete todel; }
+
+implicit TextureSystem::TextureSystem(std::SharedPtr<ImageCache> imagecache)
+    : m_impl(new TextureSystemImpl(imagecache), &This::impl_deleter)
+{
+}
+
+TextureSystem::~TextureSystem() {}
+
+std::SharedPtr<TextureSystem>
+TextureSystem::create(bool shared, std::SharedPtr<ImageCache> imagecache)
+{
+    // Because the shared_texturesys is never deleted (by design)
+    // we silence the otherwise useful compiler warning on newer GCC versions
+
+    if (shared) {
+        // They requested a shared texture system.  If a shared one already
+        // exists, just return it, otherwise record the new texture system
+        // as the shared one.
+        spin_lock guard(shared_texturesys_mutex);
+        if (!shared_texturesys)
+            shared_texturesys = std::makeShared<TextureSystem>(
+                ImageCache::create(true));
+        return shared_texturesys;
+    }
+
+    // Doesn't need a shared cache
+    bool own_ic = false;  // presume the caller owns the IC it passes
+    if (!imagecache) {    // If no IC supplied, make one and we own it
+        imagecache = ImageCache::create(false);
+        own_ic     = true;
+    }
+    auto ts = std::makeShared<TextureSystem>(imagecache);
+    ts->m_impl->m_imagecache_owner = own_ic;
+
+    return ts;
+}
+
+void
+TextureSystem::destroy(std::SharedPtr<TextureSystem>& ts,
+                       bool teardown_imagecache)
+{
+    if (!ts)
+        return;
+    if (teardown_imagecache) {
+        TextureSystemImpl* impl = ts->m_impl.get();
+        if (impl->m_imagecache_owner)
+            ImageCache::destroy(impl->m_imagecache_sp, true);
+        impl->m_imagecache = nullptr;
+        impl->m_imagecache_sp.reset();
+    }
+
+    ts.reset();
+}
+
+TextureSystem::Perthread*
+TextureSystem::get_perthread_info(Perthread* thread_info)
+{
+    return this.m_impl->get_perthread_info(
+        (TextureSystemImpl::Perthread*)thread_info);
+}
+
+TextureSystem::Perthread*
+TextureSystem::create_thread_info() { return this.m_impl->create_thread_info(); }
+
+void
+TextureSystem::destroy_thread_info(Perthread* threadinfo)
+{
+    this.m_impl->destroy_thread_info((TextureSystemImpl::Perthread*)threadinfo);
+}
+
+bool
+TextureSystem::attribute(string_view name, TypeDesc type,
+                         cspan<u8> value)
+{
+    if (value.size_bytes() != type.size()) {
+        errorfmt(
+            "TextureSystem::attribute given a {}-byte span as data for a {}-byte attribute {} {}",
+            value.size(), type.size(), type, name);
+        ((void)sizeof(value.size_bytes() == type.size()));
+        return false;
+    }
+    return this.m_impl->attribute(name, type, value.data());
+}
+
+bool
+TextureSystem::attribute(string_view name, TypeDesc type, const void* value)
+{
+    return this.m_impl->attribute(name, type, value);
+}
+
+TypeDesc
+TextureSystem::getattributetype(string_view name) const { return this.m_impl->getattributetype(name); }
+
+bool
+TextureSystem::getattribute(string_view name, TypeDesc type,
+                            span<u8> value) const
+{
+    if (value.size_bytes() != type.size()) {
+        errorfmt(
+            "TextureSystem::getattribute given a {}-byte span as data for a {}-byte attribute {} {}",
+            value.size(), type.size(), type, name);
+        ((void)sizeof(value.size_bytes() == type.size()));
+        return false;
+    }
+    return this.m_impl->getattribute(name, type, value.data());
+}
+
+bool
+TextureSystem::getattribute(string_view name, TypeDesc type, void* value) const
+{
+    return this.m_impl->getattribute(name, type, value);
+}
+
+TextureSystem::TextureHandle*
+TextureSystem::get_texture_handle(ustring filename, Perthread* thread_info,
+                                  const TextureOpt* options)
+{
+    return this.m_impl->get_texture_handle(
+        filename, (TextureSystemImpl::Perthread*)thread_info, options);
+}
+
+bool
+TextureSystem::good(TextureHandle* texture_handle) { return this.m_impl->good(texture_handle); }
+
+ustring
+TextureSystem::filename_from_handle(TextureHandle* handle) { return this.m_impl->filename_from_handle(handle); }
+
+i32
+TextureSystem::get_colortransform_id(ustring fromspace, ustring tospace) const
+{
+    return this.m_impl->get_colortransform_id(fromspace, tospace);
+}
+
+i32
+TextureSystem::get_colortransform_id(ustringhash fromspace,
+                                     ustringhash tospace) const
+{
+    return this.m_impl->get_colortransform_id(fromspace, tospace);
+}
+
+bool
+TextureSystem::texture(ustring filename, TextureOpt& options, f32 s, f32 t,
+                       f32 dsdx, f32 dtdx, f32 dsdy, f32 dtdy,
+                       i32 nchannels, f32* result, f32* dresultds,
+                       f32* dresultdt)
+{
+    return this.m_impl->texture(filename, options, s, t, dsdx, dtdx, dsdy, dtdy,
+                                nchannels, result, dresultds, dresultdt);
+}
+
+bool
+TextureSystem::texture(TextureHandle* texture_handle, Perthread* thread_info,
+                       TextureOpt& options, f32 s, f32 t, f32 dsdx,
+                       f32 dtdx, f32 dsdy, f32 dtdy, i32 nchannels,
+                       f32* result, f32* dresultds, f32* dresultdt)
+{
+    return this.m_impl->texture(texture_handle, thread_info, options, s, t, dsdx,
+                                dtdx, dsdy, dtdy, nchannels, result, dresultds,
+                                dresultdt);
+}
+
+bool
+TextureSystem::texture(ustring filename, TextureOptBatch& options,
+                       Tex::RunMask mask, const f32* s, const f32* t,
+                       const f32* dsdx, const f32* dtdx, const f32* dsdy,
+                       const f32* dtdy, i32 nchannels, f32* result,
+                       f32* dresultds, f32* dresultdt)
+{
+    return this.m_impl->texture(filename, options, mask, s, t, dsdx, dtdx, dsdy,
+                                dtdy, nchannels, result, dresultds, dresultdt);
+}
+
+bool
+TextureSystem::texture(TextureHandle* texture_handle, Perthread* thread_info,
+                       TextureOptBatch& options, Tex::RunMask mask,
+                       const f32* s, const f32* t, const f32* dsdx,
+                       const f32* dtdx, const f32* dsdy, const f32* dtdy,
+                       i32 nchannels, f32* result, f32* dresultds,
+                       f32* dresultdt)
+{
+    return this.m_impl->texture(texture_handle, thread_info, options, mask, s, t,
+                                dsdx, dtdx, dsdy, dtdy, nchannels, result, dresultds,
+                                dresultdt);
+}
+
+std::String
+TextureSystem::resolve_filename(const std::String& filename) const { return this.m_impl->resolve_filename(filename); }
+
+bool
+TextureSystem::get_texture_info(ustring filename, i32 subimage,
+                                ustring dataname, TypeDesc datatype, void* data)
+{
+    return this.m_impl->get_texture_info(filename, subimage, dataname, datatype,
+                                         data);
+}
+
+bool
+TextureSystem::get_texture_info(TextureHandle* texture_handle,
+                                Perthread* thread_info, i32 subimage,
+                                ustring dataname, TypeDesc datatype, void* data)
+{
+    return this.m_impl->get_texture_info(texture_handle, thread_info, subimage,
+                                         dataname, datatype, data);
+}
+
+bool
+TextureSystem::get_imagespec(ustring filename, ImageSpec& spec, i32 subimage)
+{
+    return this.m_impl->get_imagespec(filename, spec, subimage);
+}
+
+bool
+TextureSystem::get_imagespec(TextureHandle* texture_handle,
+                             Perthread* thread_info, ImageSpec& spec,
+                             i32 subimage) { return this.m_impl->get_imagespec(texture_handle, thread_info, spec, subimage); }
+
+const ImageSpec*
+TextureSystem::imagespec(ustring filename, i32 subimage) { return this.m_impl->imagespec(filename, subimage); }
+
+const ImageSpec*
+TextureSystem::imagespec(TextureHandle* texture_handle, Perthread* thread_info,
+                         i32 subimage) { return this.m_impl->imagespec(texture_handle, thread_info, subimage); }
+
+bool
+TextureSystem::get_texels(ustring filename, TextureOpt& options, i32 miplevel,
+                          i32 xbegin, i32 xend, i32 ybegin, i32 yend,
+                          i32 zbegin, i32 zend, i32 chbegin, i32 chend,
+                          TypeDesc format, void* result)
+{
+    return this.m_impl->get_texels(filename, options, miplevel, xbegin, xend, ybegin,
+                                   yend, zbegin, zend, chbegin, chend, format,
+                                   result);
+}
+
+bool
+TextureSystem::get_texels(TextureHandle* texture_handle, Perthread* thread_info,
+                          TextureOpt& options, i32 miplevel, i32 xbegin,
+                          i32 xend, i32 ybegin, i32 yend, i32 zbegin, i32 zend,
+                          i32 chbegin, i32 chend, TypeDesc format, void* result)
+{
+    return this.m_impl->get_texels(texture_handle, thread_info, options, miplevel,
+                                   xbegin, xend, ybegin, yend, zbegin, zend, chbegin,
+                                   chend, format, result);
+}
+
+bool
+TextureSystem::get_texels(ustring filename, TextureOpt& options, i32 miplevel,
+                          const ROI& roi, TypeDesc format,
+                          const image_span<u8>& result)
+{
+    return this.m_impl->get_texels(filename, options, miplevel, roi, format, result);
+}
+
+bool
+TextureSystem::get_texels(TextureHandle* texture_handle, Perthread* thread_info,
+                          TextureOpt& options, i32 miplevel, const ROI& roi,
+                          TypeDesc format, const image_span<u8>& result)
+{
+    return this.m_impl->get_texels(texture_handle, thread_info, options, miplevel,
+                                   roi, format, result);
+}
+
+bool
+TextureSystem::is_udim(ustring filename) { return this.m_impl->is_udim(filename); }
+
+bool
+TextureSystem::is_udim(TextureHandle* udimfile) { return this.m_impl->is_udim(udimfile); }
+
+TextureSystem::TextureHandle*
+TextureSystem::resolve_udim(ustring udimpattern, f32 s, f32 t) { return this.m_impl->resolve_udim(udimpattern, s, t); }
+
+TextureSystem::TextureHandle*
+TextureSystem::resolve_udim(TextureHandle* udimfile, Perthread* thread_info,
+                            f32 s, f32 t) { return this.m_impl->resolve_udim(udimfile, thread_info, s, t); }
+
+void
+TextureSystem::inventory_udim(ustring udimpattern,
+                              std::Vector<ustring>& filenames, i32& nutiles,
+                              i32& nvtiles) { this.m_impl->inventory_udim(udimpattern, filenames, nutiles, nvtiles); }
+
+void
+TextureSystem::inventory_udim(TextureHandle* udimfile, Perthread* thread_info,
+                              std::Vector<ustring>& filenames, i32& nutiles,
+                              i32& nvtiles) { this.m_impl->inventory_udim(udimfile, thread_info, filenames, nutiles, nvtiles); }
+
+void
+TextureSystem::invalidate(ustring filename, bool force) { this.m_impl->invalidate(filename, force); }
+
+void
+TextureSystem::invalidate_all(bool force) { this.m_impl->invalidate_all(force); }
+
+void
+TextureSystem::close(ustring filename) { this.m_impl->close(filename); }
+
+void
+TextureSystem::close_all() { this.m_impl->close_all(); }
+
+bool
+TextureSystem::has_error() const { return this.m_impl->has_error(); }
+
+std::String
+TextureSystem::geterror(bool clear) const { return this.m_impl->geterror(clear); }
+
+std::String
+TextureSystem::getstats(i32 level, bool icstats) const { return this.m_impl->getstats(level, icstats); }
+
+void
+TextureSystem::reset_stats() { this.m_impl->reset_stats(); }
+
+std::SharedPtr<ImageCache>
+TextureSystem::imagecache() const { return this.m_impl->m_imagecache_sp; }
+
+EightBitConverter<f32> TextureSystemImpl::uchar2float;
+
+// Wrap functions wrap 'coord' around 'width', and return true if the
+// result is a valid pixel coordinate, false if black should be used
+// instead.
+
+bool
+TextureSystemImpl::wrap_periodic_sharedborder(i32& coord, i32 origin, i32 width)
+{
+    // Like periodic, but knowing that the first column and last are
+    // actually the same position, so we essentially skip the last
+    // column in the next cycle.
+    width = std::max(width, 2);  // avoid %0 for width=1
+    coord -= origin;
+    coord = safe_mod(coord, width - 1);
+    if (coord < 0)  // Fix negative values
+        coord += width;
+    coord += origin;
+    return true;
+}
+
+const TextureSystemImpl::wrap_impl TextureSystemImpl::wrap_functions[] = {
+    // Must be in same order as Wrap enum
+    wrap_black,
+    wrap_black,
+    wrap_clamp,
+    wrap_periodic,
+    wrap_mirror,
+    wrap_periodic_pow2,
+    This::wrap_periodic_sharedborder
+};
+
+namespace pvt {
+simd::vbool4
+wrap_black_simd(simd::vint4& coord_, const simd::vint4& origin,
+                const simd::vint4& width)
+{
+    simd::vint4 coord(coord_);
+    return (coord >= origin) & (coord < (width + origin));
+}
+
+simd::vbool4
+wrap_clamp_simd(simd::vint4& coord_, const simd::vint4& origin,
+                const simd::vint4& width)
+{
+    simd::vint4 coord(coord_);
+    coord = simd::blend(coord, origin, coord < origin);
+    coord = simd::blend(coord, (origin + width - 1), coord >= (origin + width));
+    coord_ = coord;
+    return simd::vbool4::True();
+}
+
+simd::vbool4
+wrap_periodic_simd(simd::vint4& coord_, const simd::vint4& origin,
+                   const simd::vint4& width)
+{
+    simd::vint4 coord(coord_);
+    coord  = coord - origin;
+    coord  = coord % width;
+    coord  = simd::blend(coord, coord + width, coord < 0);
+    coord  = coord + origin;
+    coord_ = coord;
+    return simd::vbool4::True();
+}
+
+simd::vbool4
+wrap_periodic_pow2_simd(simd::vint4& coord_, const simd::vint4& origin,
+                        const simd::vint4& width)
+{
+    simd::vint4 coord(coord_);
+    // OIIO_DASSERT (ispow2(width));
+    coord = coord - origin;
+    coord = coord
+            & (width - 1);  // Shortcut periodic if we're sure it's a pow of 2
+    coord  = coord + origin;
+    coord_ = coord;
+    return simd::vbool4::True();
+}
+
+simd::vbool4
+wrap_mirror_simd(simd::vint4& coord_, const simd::vint4& origin,
+                 const simd::vint4& width)
+{
+    simd::vint4 coord(coord_);
+    coord            = coord - origin;
+    coord            = simd::blend(coord, -1 - coord, coord < 0);
+    simd::vint4 iter = coord / width;  // Which iteration of the pattern?
+    coord -= iter * width;
+    // Odd iterations -- flip the sense
+    coord = OpenImageIO::v3_1::simd::blend(coord, (width - 1) - coord, (iter & 1) != 0);
+    // OIIO_DASSERT_MSG (coord >= 0 && coord < width,
+    //              "width=%d, origin=%d, result=%d", width, origin, coord);
+    coord += origin;
+    coord_ = coord;
+    return simd::vbool4::True();
+}
+
+simd::vbool4
+wrap_periodic_sharedborder_simd(simd::vint4& coord_, const simd::vint4& origin,
+                                const simd::vint4& width)
+{
+    // Like periodic, but knowing that the first column and last are
+    // actually the same position, so we essentially skip the last
+    // column in the next cycle.
+    simd::vint4 coord(coord_);
+    coord = coord - origin;
+    coord = safe_mod(coord, (width - 1));
+    coord += OpenImageIO::v3_1::simd::blend(simd::vint4(origin), width + origin,
+                                            coord < 0);  // Fix negative values
+    coord_ = coord;
+    return true;
+}
+
+typedef simd::vbool4 (*wrap_impl_simd)(simd::vint4& coord,
+                                       const simd::vint4& origin,
+                                       const simd::vint4& width);
+
+const wrap_impl_simd wrap_functions_simd[] = {
+    // Must be in same order as Wrap enum
+    wrap_black_simd,
+    wrap_black_simd,
+    wrap_clamp_simd,
+    wrap_periodic_simd,
+    wrap_mirror_simd,
+    wrap_periodic_pow2_simd,
+    wrap_periodic_sharedborder_simd
+};
+
+const char*
+texture_format_name(TexFormat f)
+{
+    static const char* texture_format_names[] = {
+        // MUST match the order of TexFormat
+        "unknown",
+        "Plain Texture",
+        "Volume Texture",
+        "Shadow",
+        "CubeFace Shadow",
+        "Volume Shadow",
+        "LatLong Environment",
+        "CubeFace Environment",
+        ""
+    };
+    return texture_format_names[(i32)f];
+}
+
+const char*
+texture_type_name(TexFormat f)
+{
+    static const char* texture_type_names[] = {
+        // MUST match the order of TexFormat
+        "unknown", "Plain Texture", "Volume Texture", "Shadow", "Shadow",
+        "Shadow",  "Environment",   "Environment",    ""
+    };
+    return texture_type_names[(i32)f];
+}
+}  // namespace pvt
+
+implicit TextureSystemImpl::TextureSystemImpl(std::SharedPtr<ImageCache> imagecache)
+    : m_id(++txsys_next_id)
+{
+    this.m_imagecache_sp = std::move(imagecache);
+    this.m_imagecache    = (ImageCacheImpl*)this.m_imagecache_sp->m_impl.get();
+    this.init();
+}
+
+void
+TextureSystemImpl::init()
+{
+    this.m_Mw2c.makeIdentity();
+    this.m_gray_to_rgb       = false;
+    this.m_flip_t            = false;
+    this.m_max_tile_channels = 6;
+    this.m_stochastic        = StochasticStrategy_None;
+    this.hq_filter.reset(Filter1D::create("b-spline", 4));
+    this.m_statslevel = 0;
+
+    // Allow environment variable to override default options
+    const char* options = getenv("OPENIMAGEIO_TEXTURE_OPTIONS");
+    if (options)
+        this.attribute("options", TypeString, &options);
+
+    if (do_unit_test_texture)
+        this.unit_test_texture();
+}
+
+TextureSystemImpl::~TextureSystemImpl()
+{
+    this.printstats();
+    // Erase any leftover errors from this thread
+    // TODO: can we clear other threads' errors?
+    // TODO: potentially unsafe due to the static destruction order fiasco
+    // txsys_error_messages.erase(m_id);
+}
+
+std::String
+TextureSystemImpl::getstats(i32 level, bool icstats) const
+{
+    using Strutil::print;
+
+    // Merge all the threads
+    ImageCacheStatistics stats;
+    this.m_imagecache->mergestats(stats);
+
+    std::OutStringStream out;
+
+    bool anytexture = (stats.texture_queries + stats.texture3d_queries
+                       + stats.shadow_queries + stats.environment_queries
+                       + stats.imageinfo_queries);
+    if (level > 0 && anytexture) {
+        out << "OpenImageIO Texture statistics\n";
+
+        std::String opt;
+        opt << Strutil::fmt::format("gray_to_rgb" "={} ", this.m_gray_to_rgb);
+        opt << Strutil::fmt::format("flip_t" "={} ", this.m_flip_t);
+        opt << Strutil::fmt::format("max_tile_channels" "={} ", this.m_max_tile_channels);
+        opt << Strutil::fmt::format("stochastic" "={} ", this.m_stochastic);
+        OIIO::print(out, "  Options:  {}\n", Strutil::wordwrap(opt, 75, 12));
+
+        OIIO::print(out, "  Queries/batches : \n");
+        OIIO::print(out, "    texture     :  {} queries in {} batches\n",
+                    stats.texture_queries, stats.texture_batches);
+        OIIO::print(out, "    texture 3d  :  {} queries in {} batches\n",
+                    stats.texture3d_queries, stats.texture3d_batches);
+        OIIO::print(out, "    shadow      :  {} queries in {} batches\n",
+                    stats.shadow_queries, stats.shadow_batches);
+        OIIO::print(out, "    environment :  {} queries in {} batches\n",
+                    stats.environment_queries, stats.environment_batches);
+        OIIO::print(out, "    gettextureinfo :  {} queries\n",
+                    stats.imageinfo_queries);
+        OIIO::print(out, "  Interpolations :\n");
+        OIIO::print(out, "    closest  : {}\n", stats.closest_interps);
+        OIIO::print(out, "    bilinear : {}\n", stats.bilinear_interps);
+        OIIO::print(out, "    bicubic  : {}\n", stats.cubic_interps);
+        if (stats.aniso_queries)
+            OIIO::print(out, "  Average anisotropic probes : {:.3g}\n",
+                        (f64)stats.aniso_probes
+                            / (f64)stats.aniso_queries);
+        else
+            OIIO::print(out, "  Average anisotropic probes : 0\n");
+        OIIO::print(out, "  Max anisotropy in the wild : {:.3g}\n",
+                    stats.max_aniso);
+        if (icstats)
+            OIIO::print(out, "\n");
+    }
+    if (icstats)
+        out << this.m_imagecache->getstats(level);
+    return out.str();
+}
+
+void
+TextureSystemImpl::printstats() const
+{
+    if (this.m_statslevel == 0)
+        return;
+    std::cout << this.getstats(this.m_statslevel, false) << "\n\n";
+}
+
+void
+TextureSystemImpl::reset_stats()
+{
+    ((void)sizeof(this.m_imagecache));
+    this.m_imagecache->reset_stats();
+}
+
+bool
+TextureSystemImpl::attribute(string_view name, TypeDesc type, const void* val)
+{
+    if (name == "options" && type == TypeDesc::STRING) {
+        return optparser(this, *(const char**)val);
+    }
+    if (name == "worldtocommon"
+        && (type == TypeMatrix || type == TypeDesc(TypeDesc::FLOAT, 16))) {
+        this.m_Mw2c = *(const Imath::M44f*)val;
+        this.m_Mc2w = this.m_Mw2c.inverse();
+        return true;
+    }
+    if (name == "commontoworld"
+        && (type == TypeMatrix || type == TypeDesc(TypeDesc::FLOAT, 16))) {
+        this.m_Mc2w = *(const Imath::M44f*)val;
+        this.m_Mw2c = this.m_Mc2w.inverse();
+        return true;
+    }
+    if ((name == "gray_to_rgb" || name == "grey_to_rgb") && (type == TypeInt)) {
+        this.m_gray_to_rgb = *(const i32*)val;
+        return true;
+    }
+    if (name == "flip_t" && type == TypeInt) {
+        this.m_flip_t = *(const i32*)val;
+        return true;
+    }
+    if (name == "max_tile_channels" && type == TypeInt) {
+        this.m_max_tile_channels = *(const i32*)val;
+        return true;
+    }
+    if (name == "stochastic" && type == TypeInt) {
+        this.m_stochastic = *(const i32*)val;
+        return true;
+    }
+    if (name == "statistics:level" && type == TypeInt) {
+        this.m_statslevel = *(const i32*)val;
+        // DO NOT RETURN! pass the same message to the image cache
+    }
+    if (name == "unit_test" && type == TypeInt) {
+        do_unit_test_texture = *(const i32*)val;
+        return true;
+    }
+    if (name == "unit_test_blur" && type == TypeFloat) {
+        unit_test_texture_blur = *(const f32*)val;
+        return true;
+    }
+    if (name == "legacy_texture_blur" && type == TypeInt) {
+        this.m_legacy_texture_blur = (*(const i32*)val != 0);
+        return true;
+    }
+
+    // Maybe it's meant for the cache?
+    return this.m_imagecache->attribute(name, type, val);
+}
+
+TypeDesc
+TextureSystemImpl::getattributetype(string_view name) const
+{
+    // clang-format off
+    static std::HashMap<std::String, TypeDesc> attr_types {
+        { "worldtocommon", TypeMatrix },
+        { "commontoworld", TypeMatrix },
+        { "gray_to_rgb", TypeInt },
+        { "grey_to_rgb", TypeInt },
+        { "flip_t", TypeInt },
+        { "max_tile_channels", TypeInt },
+        { "stochastic", TypeInt },
+        { "legacy_texture_blur", TypeInt },
+    };
+    // clang-format on
+
+    // For all the easy cases, if the attribute is in the table and has a
+    // simple type, use that.
+    const auto found = attr_types.find(name);
+    if (found != attr_types.end())
+        return found->second;
+
+    // Maybe it's an ImageCache attribute
+    TypeDesc ict = this.m_imagecache->getattributetype(name);
+    if (ict != TypeUnknown)
+        return ict;
+
+    return TypeUnknown;
+}
+
+bool
+TextureSystemImpl::getattribute(string_view name, TypeDesc type,
+                                void* val) const
+{
+    if (name == "worldtocommon"
+        && (type == TypeMatrix || type == TypeDesc(TypeDesc::FLOAT, 16))) {
+        *(Imath::M44f*)val = this.m_Mw2c;
+        return true;
+    }
+    if (name == "commontoworld"
+        && (type == TypeMatrix || type == TypeDesc(TypeDesc::FLOAT, 16))) {
+        *(Imath::M44f*)val = this.m_Mc2w;
+        return true;
+    }
+    if ((name == "gray_to_rgb" || name == "grey_to_rgb") && (type == TypeInt)) {
+        *(i32*)val = this.m_gray_to_rgb;
+        return true;
+    }
+    if (name == "flip_t" && type == TypeInt) {
+        *(i32*)val = this.m_flip_t;
+        return true;
+    }
+    if (name == "max_tile_channels" && type == TypeInt) {
+        *(i32*)val = this.m_max_tile_channels;
+        return true;
+    }
+    if (name == "stochastic" && type == TypeInt) {
+        *(i32*)val = this.m_stochastic;
+        return true;
+    }
+    if (name == "legacy_texture_blur" && type == TypeInt) {
+        *(i32*)val = this.m_legacy_texture_blur;
+        return true;
+    }
+
+    // If not one of these, maybe it's an attribute meant for the image cache?
+    return this.m_imagecache->getattribute(name, type, val);
+
+    return false;
+}
+
+std::String
+TextureSystemImpl::resolve_filename(const std::String& filename) const { return this.m_imagecache->resolve_filename(filename); }
+
+i32
+TextureSystemImpl::get_colortransform_id(ustring fromspace,
+                                         ustring tospace) const
+{
+    const ColorConfig& cc(ColorConfig::default_colorconfig());
+    if (tospace.empty())
+        tospace = this.m_imagecache->colorspace();
+    if (fromspace.empty())
+        return 0;  // null transform
+    i32 from = cc.getColorSpaceIndex(fromspace);
+    i32 to   = cc.getColorSpaceIndex(tospace);
+    if (from < 0 || to < 0)
+        return -1;  // unknown color space
+    if (from == to || cc.equivalent(fromspace, tospace))
+        return 0;                          // null transform
+    return ((from + 1) << 16) | (to + 1);  // mash the indices together
+    // Note: we add 1 to the indices so that 0 can be the null transform
+}
+
+i32
+TextureSystemImpl::get_colortransform_id(ustringhash fromspace,
+                                         ustringhash tospace) const
+{
+    return this.get_colortransform_id(ustring(fromspace), ustring(tospace));
+}
+
+bool
+TextureSystemImpl::get_texture_info(ustring filename, i32 subimage,
+                                    ustring dataname, TypeDesc datatype,
+                                    void* data)
+{
+    bool ok = this.m_imagecache->get_image_info(filename, subimage, 0, dataname,
+                                                datatype, data);
+    if (!ok) {
+        std::String err = this.m_imagecache->geterror();
+        if (!err.empty())
+            this.error("{}", err);
+    }
+    return ok;
+}
+
+bool
+TextureSystemImpl::get_texture_info(TextureHandle* texture_handle,
+                                    Perthread* thread_info, i32 subimage,
+                                    ustring dataname, TypeDesc datatype,
+                                    void* data)
+{
+    bool ok
+        = this.m_imagecache->get_image_info((ImageCache::ImageHandle*)texture_handle,
+                                            (ImageCache::Perthread*)thread_info,
+                                            subimage, 0, dataname, datatype, data);
+    if (!ok) {
+        std::String err = this.m_imagecache->geterror();
+        if (!err.empty())
+            this.error("{}", err);
+    }
+    return ok;
+}
+
+bool
+TextureSystemImpl::get_imagespec(ustring filename, ImageSpec& spec,
+                                 i32 subimage)
+{
+    bool ok = this.m_imagecache->get_imagespec(filename, spec, subimage);
+    if (!ok) {
+        std::String err = this.m_imagecache->geterror();
+        if (!err.empty())
+            this.error("{}", err);
+    }
+    return ok;
+}
+
+bool
+TextureSystemImpl::get_imagespec(TextureHandle* texture_handle,
+                                 Perthread* thread_info, ImageSpec& spec,
+                                 i32 subimage)
+{
+    bool ok
+        = this.m_imagecache->get_imagespec((ImageCache::ImageHandle*)texture_handle,
+                                           (ImageCache::Perthread*)thread_info, spec,
+                                           subimage);
+    if (!ok) {
+        std::String err = this.m_imagecache->geterror();
+        if (!err.empty())
+            this.error("{}", err);
+    }
+    return ok;
+}
+
+const ImageSpec*
+TextureSystemImpl::imagespec(ustring filename, i32 subimage)
+{
+    const ImageSpec* spec = this.m_imagecache->imagespec(filename, subimage);
+    if (!spec)
+        this.error("{}", this.m_imagecache->geterror());
+    return spec;
+}
+
+const ImageSpec*
+TextureSystemImpl::imagespec(TextureHandle* texture_handle,
+                             Perthread* thread_info, i32 subimage)
+{
+    const ImageSpec* spec
+        = this.m_imagecache->imagespec((ImageCache::ImageHandle*)texture_handle,
+                                       (ImageCache::Perthread*)thread_info,
+                                       subimage);
+    if (!spec) {
+        std::String err = this.m_imagecache->geterror();
+        if (!err.empty())
+            this.error("{}", err);
+    }
+    return spec;
+}
+
+bool
+TextureSystemImpl::is_udim(ustring filename)
+{
+    PerThreadInfo* thread_info = this.m_imagecache->get_perthread_info();
+    TextureFile* udimfile      = this.find_texturefile(filename, thread_info);
+    return udimfile && ((ImageCache::ImageHandle*)udimfile)->is_udim();
+}
+
+bool
+TextureSystemImpl::is_udim(TextureHandle* udimfile) { return udimfile && ((ImageCache::ImageHandle*)udimfile)->is_udim(); }
+
+TextureSystem::TextureHandle*
+TextureSystemImpl::resolve_udim(ustring filename, f32 s, f32 t)
+{
+    PerThreadInfo* thread_info = this.m_imagecache->get_perthread_info();
+    TextureFile* udimfile      = this.find_texturefile(filename, thread_info);
+    return this.resolve_udim((TextureHandle*)udimfile, (Perthread*)thread_info, s,
+                             t);
+}
+
+TextureSystem::TextureHandle*
+TextureSystemImpl::resolve_udim(TextureHandle* udimfile, Perthread* thread_info,
+                                f32 s, f32 t)
+{
+    // Find the u and v tile indices
+    i32 utile = std::max(0, i32(s));
+    i32 vtile = std::max(0, i32(t));
+    return (TextureHandle*)this.m_imagecache->resolve_udim(
+        (ImageCache::ImageHandle*)udimfile, (ImageCache::Perthread*)thread_info,
+        utile, vtile);
+}
+
+void
+TextureSystemImpl::inventory_udim(ustring udimpattern,
+                                  std::Vector<ustring>& filenames, i32& nutiles,
+                                  i32& nvtiles)
+{
+    PerThreadInfo* thread_info = this.m_imagecache->get_perthread_info();
+    TextureFile* udimfile      = this.find_texturefile(udimpattern, thread_info);
+    this.inventory_udim((TextureHandle*)udimfile, (Perthread*)thread_info, filenames,
+                        nutiles, nvtiles);
+}
+
+void
+TextureSystemImpl::inventory_udim(TextureHandle* udimfile,
+                                  Perthread* thread_info,
+                                  std::Vector<ustring>& filenames, i32& nutiles,
+                                  i32& nvtiles)
+{
+    return this.m_imagecache->inventory_udim((ImageCache::ImageHandle*)udimfile,
+                                             (ImageCache::Perthread*)thread_info,
+                                             filenames, nutiles, nvtiles);
+}
+
+bool
+TextureSystemImpl::get_texels(ustring filename, TextureOpt& options,
+                              i32 miplevel, i32 xbegin, i32 xend, i32 ybegin,
+                              i32 yend, i32 zbegin, i32 zend, i32 chbegin,
+                              i32 chend, TypeDesc format, void* result)
+{
+    PerThreadInfo* thread_info = this.m_imagecache->get_perthread_info();
+    TextureFile* texfile       = this.find_texturefile(filename, thread_info);
+    if (!texfile) {
+        this.error("Texture file \"{}\" not found", filename);
+        return false;
+    }
+    return this.get_texels((TextureHandle*)texfile, (Perthread*)thread_info, options,
+                           miplevel, xbegin, xend, ybegin, yend, zbegin, zend,
+                           chbegin, chend, format, result);
+}
+
+bool
+TextureSystemImpl::get_texels(TextureHandle* texture_handle_,
+                              Perthread* thread_info_, TextureOpt& options,
+                              i32 miplevel, i32 xbegin, i32 xend, i32 ybegin,
+                              i32 yend, i32 zbegin, i32 zend, i32 chbegin,
+                              i32 chend, TypeDesc format, void* result)
+{
+    PerThreadInfo* thread_info = this.m_imagecache->get_perthread_info(
+        (PerThreadInfo*)thread_info_);
+    TextureFile* texfile = this.verify_texturefile((TextureFile*)texture_handle_,
+                                                   thread_info);
+    if (!texfile) {
+        this.error("Invalid texture handle NULL");
+        return false;
+    }
+
+    if (texfile->broken()) {
+        if (texfile->errors_should_issue())
+            this.error("Invalid texture file \"{}\"", texfile->filename());
+        return false;
+    }
+    i32 subimage = options.subimage;
+    if (subimage < 0 || subimage >= texfile->subimages()) {
+        this.error("get_texel asked for nonexistent subimage {} of \"{}\"", subimage,
+                   texfile->filename());
+        return false;
+    }
+    if (miplevel < 0 || miplevel >= texfile->miplevels(subimage)) {
+        if (texfile->errors_should_issue())
+            this.error("get_texel asked for nonexistent MIP level {} of \"{}\"",
+                       miplevel, texfile->filename());
+        return false;
+    }
+    const SubimageInfoOftexturesys& si(texfile->subimageinfo(subimage));
+    const ImageDimsOftexturesys& dims(si.leveldims(miplevel));
+
+    // FIXME -- this could be WAY more efficient than starting from
+    // scratch for each pixel within the rectangle.  Instead, we should
+    // grab a whole tile at a time and memcpy it rapidly.  But no point
+    // doing anything more complicated (not to mention bug-prone) until
+    // somebody reports this routine as being a bottleneck.
+    i32 nchannels      = chend - chbegin;
+    i32 actualchannels = OIIO::clamp(dims.nchannels - chbegin, 0, nchannels);
+    i32 tile_chbegin = 0, tile_chend = dims.nchannels;
+    if (dims.nchannels > this.m_max_tile_channels) {
+        // For files with many channels, narrow the range we cache
+        tile_chbegin = chbegin;
+        tile_chend   = chbegin + actualchannels;
+    }
+    TileID tileid(*texfile, subimage, miplevel, 0, 0, 0, tile_chbegin,
+                  tile_chend, options.colortransformid);
+    usize formatchannelsize = format.size();
+    usize formatpixelsize   = nchannels * formatchannelsize;
+    usize scanlinesize      = (xend - xbegin) * formatpixelsize;
+    usize zplanesize        = (yend - ybegin) * scanlinesize;
+    imagesize_t npixelsread  = 0;
+    bool ok                  = true;
+    for (i32 z = zbegin; z < zend; ++z) {
+        if (z < dims.z || z >= (dims.z + std::max(dims.depth, 1))) {
+            // nonexistent planes
+            memset(result, 0, zplanesize);
+            result = (void*)((char*)result + zplanesize);
+            continue;
+        }
+        tileid.z(z - ((z - dims.z) % std::max(1, dims.tile_depth)));
+        for (i32 y = ybegin; y < yend; ++y) {
+            if (y < dims.y || y >= (dims.y + dims.height)) {
+                // nonexistent scanlines
+                memset(result, 0, scanlinesize);
+                result = (void*)((char*)result + scanlinesize);
+                continue;
+            }
+            tileid.y(y - ((y - dims.y) % dims.tile_height));
+            for (i32 x = xbegin; x < xend; ++x, ++npixelsread) {
+                if (x < dims.x || x >= (dims.x + dims.width)) {
+                    // nonexistent columns
+                    memset(result, 0, formatpixelsize);
+                    result = (void*)((char*)result + formatpixelsize);
+                    continue;
+                }
+                tileid.x(x - ((x - dims.x) % dims.tile_width));
+                ok &= this.find_tile(tileid, thread_info, npixelsread == 0);
+                TileRef& tile(thread_info->tile);
+                const char* data;
+                if (tile
+                    && (data = (const char*)tile->data(x, y, z, chbegin))) {
+                    convert_pixel_values(texfile->datatype(subimage), data,
+                                         format, result, actualchannels);
+                    for (i32 c = actualchannels; c < nchannels; ++c)
+                        convert_pixel_values(TypeFloat, &options.fill, format,
+                                             (char*)result
+                                                 + c * formatchannelsize,
+                                             1);
+                } else {
+                    memset(result, 0, formatpixelsize);
+                }
+                result = (void*)((char*)result + formatpixelsize);
+            }
+        }
+    }
+    if (!ok) {
+        std::String err = this.m_imagecache->geterror();
+        if (!err.empty())
+            this.error("{}", err);
+    }
+    return ok;
+}
+
+bool
+TextureSystemImpl::get_texels(TextureHandle* texture_handle,
+                              Perthread* thread_info, TextureOpt& options,
+                              i32 miplevel, const ROI& roi, TypeDesc format,
+                              const image_span<u8>& result)
+{
+    // Default implementation (for now): call the old pointer+stride
+    return this.get_texels(texture_handle, thread_info, options, miplevel,
+                           roi.xbegin, roi.xend, roi.ybegin, roi.yend, roi.zbegin,
+                           roi.zend, roi.chbegin, roi.chend, format, result.data());
+}
+
+bool
+TextureSystemImpl::get_texels(ustring filename, TextureOpt& options,
+                              i32 miplevel, const ROI& roi, TypeDesc format,
+                              const image_span<u8>& result)
+{
+    PerThreadInfo* thread_info = this.m_imagecache->get_perthread_info();
+    TextureFile* texfile       = this.find_texturefile(filename, thread_info);
+    if (!texfile) {
+        this.error("Texture file \"{}\" not found", filename);
+        return false;
+    }
+    return this.get_texels((TextureHandle*)texfile, (Perthread*)thread_info, options,
+                           miplevel, roi, format, result);
+}
+
+bool
+TextureSystemImpl::has_error() const
+{
+    auto iter = txsys_error_messages.find(this.m_id);
+    if (iter == txsys_error_messages.end())
+        return false;
+    return iter.value().size() > 0;
+}
+
+std::String
+TextureSystemImpl::geterror(bool clear) const
+{
+    std::String e;
+    auto iter = txsys_error_messages.find(this.m_id);
+    if (iter != txsys_error_messages.end()) {
+        e = iter.value();
+        if (clear)
+            txsys_error_messages.erase(iter);
+    }
+    return e;
+}
+
+void
+TextureSystemImpl::append_error(string_view message) const
+{
+    if (message.size() && message.back() == '\n')
+        message.remove_suffix(1);
+    std::String& err_str = txsys_error_messages[this.m_id];
+    ((void)sizeof(err_str.size() < 1024 * 1024 * 16
+        && "Accumulated error messages > 16MB. Try checking return codes!"));
+    if (err_str.size() && err_str.back() != '\n')
+        err_str << '\n';
+    err_str.append(message.begin(), message.end());
+}
+
+// Implementation of invalidate -- just invalidate the image cache.
+void
+TextureSystemImpl::invalidate(ustring filename, bool force) { this.m_imagecache->invalidate(filename, force); }
+
+// Implementation of invalidate -- just invalidate the image cache.
+void
+TextureSystemImpl::invalidate_all(bool force) { this.m_imagecache->invalidate_all(force); }
+
+void
+TextureSystemImpl::close(ustring filename) { this.m_imagecache->close(filename); }
+
+void
+TextureSystemImpl::close_all() { this.m_imagecache->close_all(); }
+
+bool
+TextureSystemImpl::missing_texture(TextureOpt& options, i32 nchannels,
+                                   f32* result, f32* dresultds,
+                                   f32* dresultdt, f32* dresultdr)
+{
+    ((void)sizeof(result != nullptr));
+    for (i32 c = 0; c < nchannels; ++c) {
+        if (options.missingcolor)
+            result[c] = options.missingcolor[c];
+        else
+            result[c] = options.fill;
+        if (dresultds)
+            dresultds[c] = 0;
+        if (dresultdt)
+            dresultdt[c] = 0;
+        if (dresultdr)
+            dresultdr[c] = 0;
+    }
+    if (options.missingcolor) {
+        // don't treat it as an error if missingcolor was supplied
+        (void)this.geterror();  // eat the error
+        return true;
+    } else {
+        return false;
+    }
+}
+
+void
+TextureSystemImpl::fill_gray_channels(const ImageSpec& spec, i32 nchannels,
+                                      f32* result, f32* dresultds,
+                                      f32* dresultdt, f32* dresultdr)
+{
+    ((void)sizeof(result != nullptr));
+    i32 specchans = spec.nchannels;
+    if (specchans == 1 && nchannels >= 3) {
+        // Asked for RGB or RGBA, texture was just R...
+        // copy the one channel to G and B
+        result[1] = result[0];
+        result[2] = result[0];
+        if (dresultds) {
+            dresultds[1] = dresultds[0];
+            dresultds[2] = dresultds[0];
+            dresultdt[1] = dresultdt[0];
+            dresultdt[2] = dresultdt[0];
+            if (dresultdr) {
+                dresultdr[1] = dresultdr[0];
+                dresultdr[2] = dresultdr[0];
+            }
+        }
+    } else if (specchans == 2 && nchannels == 4 && spec.alpha_channel == 1) {
+        // Asked for RGBA, texture was RA
+        // Shuffle into RRRA
+        f32 a;
+        a         = result[1];
+        result[1] = result[0];
+        result[2] = result[0];
+        result[3] = a;
+        if (dresultds) {
+            a            = dresultds[1];
+            dresultds[1] = dresultds[0];
+            dresultds[2] = dresultds[0];
+            dresultds[3] = a;
+            a            = dresultdt[1];
+            dresultdt[1] = dresultdt[0];
+            dresultdt[2] = dresultdt[0];
+            dresultdt[3] = a;
+            if (dresultdr) {
+                a            = dresultdr[1];
+                dresultdr[1] = dresultdr[0];
+                dresultdr[2] = dresultdr[0];
+                dresultdr[3] = a;
+            }
+        }
+    }
+}
+
+bool
+TextureSystemImpl::texture(ustring filename, TextureOpt& options, f32 s,
+                           f32 t, f32 dsdx, f32 dtdx, f32 dsdy,
+                           f32 dtdy, i32 nchannels, f32* result,
+                           f32* dresultds, f32* dresultdt)
+{
+    PerThreadInfo* thread_info = this.m_imagecache->get_perthread_info();
+    TextureFile* texturefile   = this.find_texturefile(filename, thread_info);
+    return this.texture((TextureHandle*)texturefile, (Perthread*)thread_info,
+                        options, s, t, dsdx, dtdx, dsdy, dtdy, nchannels, result,
+                        dresultds, dresultdt);
+}
+
+bool
+TextureSystemImpl::texture(TextureHandle* texture_handle_,
+                           Perthread* thread_info_, TextureOpt& options,
+                           f32 s, f32 t, f32 dsdx, f32 dtdx, f32 dsdy,
+                           f32 dtdy, i32 nchannels, f32* result,
+                           f32* dresultds, f32* dresultdt)
+{
+    // Handle >4 channel lookups by recursion.
+    if (nchannels > 4) {
+        i32 save_firstchannel = options.firstchannel;
+        while (nchannels) {
+            i32 n   = std::min(nchannels, 4);
+            bool ok = this.texture(texture_handle_, thread_info_, options, s, t,
+                                   dsdx, dtdx, dsdy, dtdy, n /* chans */, result,
+                                   dresultds, dresultdt);
+            if (!ok)
+                return false;
+            result += n;
+            if (dresultds)
+                dresultds += n;
+            if (dresultdt)
+                dresultdt += n;
+            options.firstchannel += n;
+            nchannels -= n;
+        }
+        options.firstchannel = save_firstchannel;  // restore what we changed
+        return true;
+    }
+
+    static const texture_lookup_prototype lookup_functions[] = {
+        // Must be in the same order as Mipmode enum
+        &TextureSystemImpl::texture_lookup,
+        &TextureSystemImpl::texture_lookup_nomip,
+        &TextureSystemImpl::texture_lookup_trilinear_mipmap,
+        &TextureSystemImpl::texture_lookup_trilinear_mipmap,
+        &TextureSystemImpl::texture_lookup,
+        &TextureSystemImpl::texture_lookup_trilinear_mipmap,
+        &TextureSystemImpl::texture_lookup
+    };
+    texture_lookup_prototype lookup = lookup_functions[(i32)options.mipmode];
+
+    PerThreadInfo* thread_info = this.m_imagecache->get_perthread_info(
+        (PerThreadInfo*)thread_info_);
+    TextureFile* texturefile = (TextureFile*)texture_handle_;
+    if (texturefile->is_udim()) {
+        texturefile = (TextureFile*)this.resolve_udim((TextureHandle*)texture_handle_,
+                                                      (Perthread*)thread_info, s, t);
+        // Adjust s,t to be within the udim tile
+        s -= floorf(s);
+        t -= floorf(t);
+    }
+
+    texturefile = this.verify_texturefile(texturefile, thread_info);
+
+    ImageCacheStatistics& stats(thread_info->m_stats);
+    ++stats.texture_batches;
+    ++stats.texture_queries;
+
+    if (!texturefile || texturefile->broken())
+        return this.missing_texture(options, nchannels, result, dresultds,
+                                    dresultdt);
+
+    if (!options.subimagename.empty()) {
+        // If subimage was specified by name, figure out its index.
+        i32 s = this.m_imagecache->subimage_from_name(texturefile,
+                                                      options.subimagename);
+        if (s < 0) {
+            this.error("Unknown subimage \"{}\" in texture \"{}\"",
+                       options.subimagename, texturefile->filename());
+            return this.missing_texture(options, nchannels, result, dresultds,
+                                        dresultdt);
+        }
+        options.subimage = s;
+        options.subimagename.clear();
+    }
+
+    const SubimageInfoOftexturesys& si(texturefile->subimageinfo(options.subimage));
+    const ImageSpec& spec(si.spec());
+
+    i32 actualchannels = OIIO::clamp(spec.nchannels - options.firstchannel, 0,
+                                     nchannels);
+
+    // Figure out the wrap functions
+    if (options.swrap == TextureOpt::WrapDefault)
+        options.swrap = (TextureOpt::Wrap)texturefile->swrap();
+    if (options.swrap == TextureOpt::WrapPeriodic && ispow2(spec.width))
+        options.swrap = TextureOpt::WrapPeriodicPow2;
+    if (options.twrap == TextureOpt::WrapDefault)
+        options.twrap = (TextureOpt::Wrap)texturefile->twrap();
+    if (options.twrap == TextureOpt::WrapPeriodic && ispow2(spec.height))
+        options.twrap = TextureOpt::WrapPeriodicPow2;
+
+    if (si.is_constant_image && options.swrap != TextureOpt::WrapBlack
+        && options.twrap != TextureOpt::WrapBlack
+        && options.colortransformid <= 0) {
+        // Lookup of constant color texture, non-black wrap -- skip all the
+        // hard stuff.
+        for (i32 c = 0; c < actualchannels; ++c)
+            result[c] = si.average_color[c + options.firstchannel];
+        for (i32 c = actualchannels; c < nchannels; ++c)
+            result[c] = options.fill;
+        if (dresultds) {
+            // Derivs are always 0 from a constant texture lookup
+            for (i32 c = 0; c < nchannels; ++c) {
+                dresultds[c] = 0.0f;
+                dresultdt[c] = 0.0f;
+            }
+        }
+        if (actualchannels < nchannels && options.firstchannel == 0
+            && this.m_gray_to_rgb)
+            this.fill_gray_channels(spec, nchannels, result, dresultds, dresultdt);
+        return true;
+    }
+
+    if (this.m_flip_t) {
+        t = 1.0f - t;
+        dtdx *= -1.0f;
+        dtdy *= -1.0f;
+    }
+
+    if (!si.full_pixel_range) {  // remap st for overscan or crop
+        s = s * si.sscale + si.soffset;
+        dsdx *= si.sscale;
+        dsdy *= si.sscale;
+        t = t * si.tscale + si.toffset;
+        dtdx *= si.tscale;
+        dtdy *= si.tscale;
+    }
+
+    bool ok;
+    // Everything from the lookup function on down will assume that there
+    // is space for a vfloat4 in all of the result locations, so if that's
+    // not the case (or it's not properly aligned), make a local copy and
+    // then copy back when we're done.
+    // FIXME -- is this necessary at all? Can we eliminate the conditional
+    // and the duplicated code by always doing the simd copy thing? Come
+    // back here and time whether for 4-channel textures it really matters.
+    bool simd_copy = (nchannels != 4 || ((usize)result & 0x0f)
+                      || ((usize)dresultds & 0x0f) || /* FIXME -- necessary? */
+                      ((usize)dresultdt & 0x0f));
+    if (simd_copy) {
+        simd::vfloat4 result_simd, dresultds_simd, dresultdt_simd;
+        f32* __restrict saved_dresultds = dresultds;
+        f32* __restrict saved_dresultdt = dresultdt;
+        if (saved_dresultds) {
+            dresultds = (f32*)&dresultds_simd;
+            dresultdt = (f32*)&dresultdt_simd;
+        }
+        ok = (this.*lookup)(*texturefile, thread_info, options, nchannels,
+                            actualchannels, s, t, dsdx, dtdx, dsdy, dtdy,
+                            (f32*)&result_simd, dresultds, dresultdt);
+        if (actualchannels < nchannels && options.firstchannel == 0
+            && this.m_gray_to_rgb)
+            this.fill_gray_channels(spec, nchannels, (f32*)&result_simd, dresultds,
+                                    dresultdt);
+        result_simd.store(result, nchannels);
+        if (saved_dresultds) {
+            if (this.m_flip_t)
+                dresultdt_simd = -dresultdt_simd;
+            dresultds_simd.store(saved_dresultds, nchannels);
+            dresultdt_simd.store(saved_dresultdt, nchannels);
+        }
+    } else {
+        // All provided output slots are aligned 4-floats, use them directly
+        ok = (this.*lookup)(*texturefile, thread_info, options, nchannels,
+                            actualchannels, s, t, dsdx, dtdx, dsdy, dtdy,
+                            result, dresultds, dresultdt);
+        if (actualchannels < nchannels && options.firstchannel == 0
+            && this.m_gray_to_rgb)
+            this.fill_gray_channels(spec, nchannels, result, dresultds, dresultdt);
+        if (this.m_flip_t && dresultdt)
+            *(OpenImageIO::v3_1::simd::vfloat4*)dresultdt = -(*(OpenImageIO::v3_1::simd::vfloat4*)dresultdt);
+    }
+
+    return ok;
+}
+
+bool
+TextureSystemImpl::texture(ustring filename, TextureOptBatch& options,
+                           Tex::RunMask mask, const f32* s, const f32* t,
+                           const f32* dsdx, const f32* dtdx,
+                           const f32* dsdy, const f32* dtdy, i32 nchannels,
+                           f32* result, f32* dresultds, f32* dresultdt)
+{
+    Perthread* thread_info        = this.get_perthread_info();
+    TextureHandle* texture_handle = this.get_texture_handle(filename, thread_info);
+    return this.texture(texture_handle, thread_info, options, mask, s, t, dsdx, dtdx,
+                        dsdy, dtdy, nchannels, result, dresultds, dresultdt);
+}
+
+bool
+TextureSystemImpl::texture(TextureHandle* texture_handle,
+                           Perthread* thread_info, TextureOptBatch& options,
+                           Tex::RunMask mask, const f32* s, const f32* t,
+                           const f32* dsdx, const f32* dtdx,
+                           const f32* dsdy, const f32* dtdy, i32 nchannels,
+                           f32* result, f32* dresultds, f32* dresultdt)
+{
+    // (FIXME) CHEAT! Texture points individually
+    TextureOpt opt;
+    opt.firstchannel        = options.firstchannel;
+    opt.subimage            = options.subimage;
+    opt.subimagename        = options.subimagename;
+    opt.swrap               = (TextureOpt::Wrap)options.swrap;
+    opt.twrap               = (TextureOpt::Wrap)options.twrap;
+    opt.mipmode             = (TextureOpt::MipMode)options.mipmode;
+    opt.interpmode          = (TextureOpt::InterpMode)options.interpmode;
+    opt.anisotropic         = options.anisotropic;
+    opt.conservative_filter = options.conservative_filter;
+    opt.fill                = options.fill;
+    opt.missingcolor        = options.missingcolor;
+    opt.colortransformid    = options.colortransformid;
+    // rwrap not needed for 2D texture
+
+    bool ok          = true;
+    Tex::RunMask bit = 1;
+    f32* r         = (([&] { assert(3 * nchannels < (1<<20)); }()), (3 * nchannels) != 0 ? ((f32*)__builtin_alloca((3 * nchannels) * sizeof(f32))) : nullptr);
+    f32* drds      = r + nchannels;
+    f32* drdt      = drds + nchannels;
+    for (i32 i = 0; i < Tex::BatchWidth; ++i, bit <<= 1) {
+        if (mask & bit) {
+            opt.sblur  = options.sblur[i];
+            opt.tblur  = options.tblur[i];
+            opt.swidth = options.swidth[i];
+            opt.twidth = options.twidth[i];
+            opt.rnd    = options.rnd[i];
+            // rblur, rwidth not needed for 2D texture
+            if (dresultds) {
+                ok &= this.texture(texture_handle, thread_info, opt, s[i], t[i],
+                                   dsdx[i], dtdx[i], dsdy[i], dtdy[i], nchannels, r,
+                                   drds, drdt);
+                for (i32 c = 0; c < nchannels; ++c) {
+                    result[c * Tex::BatchWidth + i]    = r[c];
+                    dresultds[c * Tex::BatchWidth + i] = drds[c];
+                    dresultdt[c * Tex::BatchWidth + i] = drdt[c];
+                }
+            } else {
+                ok &= this.texture(texture_handle, thread_info, opt, s[i], t[i],
+                                   dsdx[i], dtdx[i], dsdy[i], dtdy[i], nchannels, r);
+                for (i32 c = 0; c < nchannels; ++c) {
+                    result[c * Tex::BatchWidth + i] = r[c];
+                }
+            }
+        }
+    }
+    return ok;
+}
+
+bool
+TextureSystemImpl::texture_lookup_nomip(
+    TextureFile& texturefile, PerThreadInfo* thread_info, TextureOpt& options,
+    i32 nchannels_result, i32 actualchannels, f32 s, f32 t, f32 /*dsdx*/,
+    f32 /*dtdx*/, f32 /*dsdy*/, f32 /*dtdy*/, f32* result,
+    f32* dresultds, f32* dresultdt)
+{
+    // Initialize results to 0.  We'll add from here on as we sample.
+    ((void)sizeof((dresultds == nullptr) == (dresultdt == nullptr)));
+    ((simd::vfloat4*)result)->clear();
+    if (dresultds) {
+        ((simd::vfloat4*)dresultds)->clear();
+        ((simd::vfloat4*)dresultdt)->clear();
+    }
+
+    static const sampler_prototype sample_functions[] = {
+        // Must be in the same order as InterpMode enum
+        &TextureSystemImpl::sample_closest,
+        &TextureSystemImpl::sample_bilinear,
+        &TextureSystemImpl::sample_bicubic,
+        &TextureSystemImpl::sample_bilinear,
+    };
+    sampler_prototype sampler      = sample_functions[(i32)options.interpmode];
+    __attribute__((aligned(16))) f32 sval[4] = { s, 0.0f, 0.0f, 0.0f };
+    __attribute__((aligned(16))) f32 tval[4] = { t, 0.0f, 0.0f, 0.0f };
+    static __attribute__((aligned(16))) f32 weight[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+    SubimageInfoOftexturesys& si(texturefile.subimageinfo(options.subimage));
+    i32 min_mip_level = si.min_mip_level;
+    bool ok = (this.*sampler)(1, sval, tval, min_mip_level, texturefile,
+                              thread_info, options, nchannels_result,
+                              actualchannels, weight, (OpenImageIO::v3_1::simd::vfloat4*)result,
+                              (OpenImageIO::v3_1::simd::vfloat4*)dresultds, (OpenImageIO::v3_1::simd::vfloat4*)dresultdt);
+
+    // Update stats
+    ImageCacheStatistics& stats(thread_info->m_stats);
+    ++stats.aniso_queries;
+    ++stats.aniso_probes;
+    switch (options.interpmode) {
+    case TextureOpt::InterpClosest: ++stats.closest_interps;
+    case TextureOpt::InterpBilinear: ++stats.bilinear_interps;
+    case TextureOpt::InterpBicubic: ++stats.cubic_interps;
+    case TextureOpt::InterpSmartBicubic: ++stats.bilinear_interps;
+    }
+    return ok;
+}
+
+// Scale the derivs as dictated by 'width', and also make sure
+// they are all some minimum value to make the subsequent math clean.
+inline void
+adjust_width(f32& dsdx, f32& dtdx, f32& dsdy, f32& dtdy, f32 swidth,
+             f32 twidth /*, float sblur=0, float tblur=0*/)
+{
+    // Trust user not to use nonsensical width<0
+    dsdx *= swidth;
+    dtdx *= twidth;
+    dsdy *= swidth;
+    dtdy *= twidth;
+
+    // Clamp degenerate derivatives so they don't cause mathematical problems
+    static const f32 eps = 1.0e-8f, eps2 = eps * eps;
+    f32 dxlen2 = dsdx * dsdx + dtdx * dtdx;
+    f32 dylen2 = dsdy * dsdy + dtdy * dtdy;
+    if (dxlen2 < eps2) {  // Tiny dx
+        if (dylen2 < eps2) {
+            // Tiny dx and dy: Essentially point sampling.  Substitute a
+            // tiny but finite filter.
+            dsdx   = eps;
+            dsdy   = 0;
+            dtdx   = 0;
+            dtdy   = eps;
+            dxlen2 = dylen2 = eps2;
+        } else {
+            // Tiny dx, sane dy -- pick a small dx orthogonal to dy, but
+            // of length eps.
+            f32 scale = eps / sqrtf(dylen2);
+            dsdx        = dtdy * scale;
+            dtdx        = -dsdy * scale;
+            dxlen2      = eps2;
+        }
+    } else if (dylen2 < eps2) {
+        // Tiny dy, sane dx -- pick a small dy orthogonal to dx, but of
+        // length eps.
+        f32 scale = eps / sqrtf(dxlen2);
+        dsdy        = -dtdx * scale;
+        dtdy        = dsdx * scale;
+        dylen2      = eps2;
+    }
+}
+
+// Adjust the ellipse major and minor axes based on the blur, if nonzero.
+// Trust user not to use nonsensical blur<0
+//
+// FIXME: This is not "correct," but it's probably good enough. There is
+// probably a more principled way to deal with blur (including anisotropic)
+// by figuring out how to transform/scale the ellipse or consider the blur
+// to be like a convolution of gaussians. Some day, somebody ought to come
+// back to this and solve it better.
+inline void
+adjust_blur(f32& majorlength, f32& minorlength, f32& theta, f32 sblur,
+            f32 tblur, bool legacy_textblur = false)
+{
+    if (sblur + tblur != 0.0f /* avoid the work when blur is zero */) {
+        // Carefully add blur to the right derivative components in the
+        // right proportions -- merely adding the same amount of blur
+        // to all four derivatives blurs too much at some angles.
+        ((void)sizeof(majorlength > 0.0f && minorlength > 0.0f));
+        f32 sintheta, costheta;
+        fast_sincos(theta, &sintheta, &costheta);
+        sintheta = fabsf(sintheta);
+        costheta = fabsf(costheta);
+
+        if (legacy_textblur) {
+            // The legacy blur code just adds the blur to the major and minor
+            // axes, which is a crude approximation that is wrong at some angles
+            // but is very simple and fast.  I'm leaving it here as an option
+            // for now, in case the new code causes any unforeseen problems.
+            majorlength += sblur * costheta + tblur * sintheta;
+            minorlength += sblur * sintheta + tblur * costheta;
+        } else {
+            const f32 sintheta2 = sintheta * sintheta;
+            const f32 costheta2 = costheta * costheta;
+            const f32 sblur2    = sblur * sblur;
+            const f32 tblur2    = tblur * tblur;
+            majorlength += sqrtf(sblur2 * costheta2 + tblur2 * sintheta2);
+            minorlength += sqrtf(sblur2 * sintheta2 + tblur2 * costheta2);
+        }
+        if (minorlength > majorlength) {
+            // Wildly uneven sblur and tblur values might swap which axis is
+            // thicker. For example, if the major axis is vertical (thin
+            // ellipse) but you have so much horizontal blur that it turns
+            // into a wide ellipse. My hacky solution is to notice when this
+            // happens and just swap the major and minor axes. I'm actually
+            // not convinced this is the best solution -- in the unit test
+            // visualizations, it looks great (and better than not doing it)
+            // for most ordinary situations, but when the derivs indicate
+            // extreme diagonal sheer (like when the dx and dy are almost
+            // parallel, rather than the expected almost perpendicular),
+            // it's less than fully satisfactory. But I don't know a better
+            // solution. And, I dunno, maybe it's even right; it's very hard
+            // to reason about what the right thing to do is for that case,
+            // for very stretched blur.
+            std::swap(minorlength, majorlength);
+            theta += 1.57079632679489661923;
+        }
+    }
+}
+
+// For the given texture file, options, and ellipse major and minor
+// lengths and aspect ratio, compute the two MIPmap levels and
+// respective weights to use for a texture lookup.  The general strategy
+// is that we choose the MIPmap level so that the minor axis length is
+// pixel-sized (and then we will sample several times along the major
+// axis in order to handle anisotropy), but we make adjustments in
+// corner cases where the ideal sampling is too high or too low resolution
+// given the MIPmap levels we have available.
+inline void
+compute_miplevels(TextureSystemImpl::TextureFile& texturefile,
+                  TextureOpt& options, bool stochastic, f32 majorlength,
+                  f32 minorlength, f32& aspect, i32* miplevel,
+                  f32* levelweight)
+{
+    SubimageInfoOftexturesys& si(texturefile.subimageinfo(options.subimage));
+    i32 nmiplevels    = si.n_mip_levels;
+    i32 min_mip_level = si.min_mip_level;
+    for (i32 m = min_mip_level; m < nmiplevels; ++m) {
+        // Compute the filter size (minor axis) in raster space at this
+        // MIP level.  We use the smaller of the two texture resolutions,
+        // which is better than just using one, but a more principled
+        // approach is desired but remains elusive.  FIXME.
+        f32 filtwidth_ras = minorlength * si.minwh[m];
+
+        // Once the filter width is smaller than one texel at this level,
+        // we've gone too far, so we know that we want to interpolate the
+        // previous level and the current level.  Note that filtwidth_ras
+        // is expected to be >= 0.5, or would have stopped one level ago.
+        if (filtwidth_ras <= 1.0f) {
+            miplevel[0] = m - 1;
+            miplevel[1] = m;
+            f32 blend = OIIO::clamp(2.0f * filtwidth_ras - 1.0f, 0.0f, 1.0f);
+            levelweight[0] = 1.0f - blend;
+            levelweight[1] = blend;
+            break;
+        }
+    }
+
+    if (miplevel[1] < 0) {
+        // We'd like to blur even more, but make due with the coarsest
+        // MIP level.
+        miplevel[0]    = nmiplevels - 1;
+        miplevel[1]    = nmiplevels - 1;
+        levelweight[0] = 1.0f;
+        levelweight[1] = 0.0f;
+        return;
+    }
+    if (miplevel[0] < min_mip_level
+        || options.mipmode == TextureOpt::MipModeNoMIP) {
+        // We wish we had even more resolution than the finest MIP level,
+        // but tough for us.
+        miplevel[0]    = min_mip_level;
+        miplevel[1]    = min_mip_level;
+        levelweight[0] = 1.0f;
+        levelweight[1] = 0.0f;
+        // It's possible that minorlength is degenerate, giving an aspect
+        // ratio that implies a huge nsamples, which is pointless if those
+        // samples are too close.  So if minorlength is less than 1/2 texel
+        // at the finest resolution, clamp it and recalculate aspect.
+        i32 r = std::max(si.spec().full_width, si.spec().full_height);
+        if (minorlength * r < 0.5f) {
+            aspect = OIIO::clamp(majorlength * r * 2.0f, 1.0f,
+                                 f32(options.anisotropic));
+        }
+        return;
+    }
+    if (options.mipmode == TextureOpt::MipModeOneLevel) {
+        miplevel[0]    = miplevel[1];
+        levelweight[0] = 1.0f;
+        levelweight[1] = 0.0f;
+        return;
+    }
+    if (stochastic) {
+        // If using stochastic sampling, the random deviate is a threshold
+        // versus the blend to determine which ONE of the two MIP levels to
+        // use. Then rescale options.rnd so we can use it again.
+        f32 blend = levelweight[1];
+        if (options.rnd >= blend) {
+            miplevel[1] = miplevel[0];
+            options.rnd = OIIO::clamp((options.rnd - blend) / (1.0f - blend),
+                                      0.0f, 1.0f);
+        } else {
+            miplevel[0] = miplevel[1];
+            options.rnd = OIIO::clamp(options.rnd / blend, 0.0f, 1.0f);
+        }
+        levelweight[0] = 1.0f;
+        levelweight[1] = 0.0f;
+    }
+}
+
+bool
+TextureSystemImpl::texture_lookup_trilinear_mipmap(
+    TextureFile& texturefile, PerThreadInfo* thread_info, TextureOpt& options,
+    i32 nchannels_result, i32 actualchannels, f32 s, f32 t, f32 dsdx,
+    f32 dtdx, f32 dsdy, f32 dtdy, f32* result, f32* dresultds,
+    f32* dresultdt)
+{
+    // Initialize results to 0.  We'll add from here on as we sample.
+    ((void)sizeof((dresultds == nullptr) == (dresultdt == nullptr)));
+    ((simd::vfloat4*)result)->clear();
+    if (dresultds) {
+        ((simd::vfloat4*)dresultds)->clear();
+        ((simd::vfloat4*)dresultdt)->clear();
+    }
+
+    bool stoch_mip = (options.rnd >= 0.0f
+                      && (this.m_stochastic & StochasticStrategy_MIP));
+
+    adjust_width(dsdx, dtdx, dsdy, dtdy, options.swidth, options.twidth);
+
+    // Determine the MIP-map level(s) we need: we will blend
+    //    data(miplevel[0]) * (1-levelblend) + data(miplevel[1]) * levelblend
+    i32 miplevel[2]      = { -1, -1 };
+    f32 levelweight[2] = { 0, 0 };
+    f32 sfilt          = std::max(fabsf(dsdx), fabsf(dsdy));
+    f32 tfilt          = std::max(fabsf(dtdx), fabsf(dtdy));
+    f32 filtwidth      = options.conservative_filter ? std::max(sfilt, tfilt)
+                                                       : std::min(sfilt, tfilt);
+    // account for blur
+    filtwidth += std::max(options.sblur, options.tblur);
+    f32 aspect = 1.0f;
+    compute_miplevels(texturefile, options, stoch_mip, filtwidth, filtwidth,
+                      aspect, miplevel, levelweight);
+
+    static const sampler_prototype sample_functions[] = {
+        // Must be in the same order as InterpMode enum
+        &TextureSystemImpl::sample_closest,
+        &TextureSystemImpl::sample_bilinear,
+        &TextureSystemImpl::sample_bicubic,
+        &TextureSystemImpl::sample_bilinear,
+    };
+    sampler_prototype sampler = sample_functions[(i32)options.interpmode];
+
+    // FIXME -- support for smart cubic?
+
+    __attribute__((aligned(16))) f32 sval[4]   = { s, 0.0f, 0.0f, 0.0f };
+    __attribute__((aligned(16))) f32 tval[4]   = { t, 0.0f, 0.0f, 0.0f };
+    __attribute__((aligned(16))) f32 weight[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+    bool ok                          = true;
+    i32 npointson                    = 0;
+    OpenImageIO::v3_1::simd::vfloat4 r_sum, drds_sum, drdt_sum;
+    r_sum.clear();
+    if (dresultds) {
+        drds_sum.clear();
+        drdt_sum.clear();
+    }
+    for (i32 level = 0; level < 2; ++level) {
+        if (!levelweight[level])  // No contribution from this level, skip it
+            continue;
+        OpenImageIO::v3_1::simd::vfloat4 r, drds, drdt;
+        ok &= (this.*sampler)(1, sval, tval, miplevel[level], texturefile,
+                              thread_info, options, nchannels_result,
+                              actualchannels, weight, &r,
+                              dresultds ? &drds : nullptr,
+                              dresultds ? &drdt : nullptr);
+        ++npointson;
+        OpenImageIO::v3_1::simd::vfloat4 lw = levelweight[level];
+        r_sum += lw * r;
+        if (dresultds) {
+            drds_sum += lw * drds;
+            drdt_sum += lw * drdt;
+        }
+    }
+
+    *(simd::vfloat4*)(result) = r_sum;
+    if (dresultds) {
+        *(simd::vfloat4*)(dresultds) = drds_sum;
+        *(simd::vfloat4*)(dresultdt) = drdt_sum;
+    }
+
+    // Update stats
+    ImageCacheStatistics& stats(thread_info->m_stats);
+    stats.aniso_queries += npointson;
+    stats.aniso_probes += npointson;
+    switch (options.interpmode) {
+    case TextureOpt::InterpClosest: stats.closest_interps += npointson;
+    case TextureOpt::InterpBilinear: stats.bilinear_interps += npointson;
+    case TextureOpt::InterpBicubic: stats.cubic_interps += npointson;
+    case TextureOpt::InterpSmartBicubic:
+        stats.bilinear_interps += npointson;
+    }
+    return ok;
+}
+
+// Given pixel derivatives, calculate major and minor axis lengths and
+// major axis orientation angle of the ellipse.  See Greene's EWA paper
+// or Mavridis (2011).  If ABCF is non-NULL, it should point to space
+// for 4 floats, which will be used to store the ellipse parameters A,
+// B, C, F.
+inline void
+ellipse_axes(f32 dsdx, f32 dtdx, f32 dsdy, f32 dtdy, f32& majorlength,
+             f32& minorlength, f32& theta, f32* ABCF = nullptr)
+{
+    f32 dsdx2 = dsdx * dsdx;
+    f32 dtdx2 = dtdx * dtdx;
+    f32 dsdy2 = dsdy * dsdy;
+    f32 dtdy2 = dtdy * dtdy;
+    f64 A    = dtdx2 + dtdy2;
+    f64 B    = -2.0 * (dsdx * dtdx + dsdy * dtdy);
+    f64 C    = dsdx2 + dsdy2;
+    f64 root = hypot(A - C, B);  // equivalent: sqrt (A*A - 2AC + C*C + B*B)
+    f64 Aprime = (A + C - root) * 0.5;
+    f64 Cprime = (A + C + root) * 0.5;
+    // Wolfram says that this is equivalent to:
+    majorlength = std::min(safe_sqrt(f32(Cprime)), 1000.0f);
+    minorlength = std::min(safe_sqrt(f32(Aprime)), 1000.0f);
+    theta = fast_atan2(B, A - C) * 0.5f + f32(1.57079632679489661923);
+    if (ABCF) {
+        // Optionally store the ellipse equation parameters, the ellipse
+        // is given by: A*u^2 + B*u*v + C*v^2 < 1
+        f64 F    = A * C - B * B * 0.25;
+        f64 Finv = 1.0f / F;
+        ABCF[0]     = A * Finv;
+        ABCF[1]     = B * Finv;
+        ABCF[2]     = C * Finv;
+        ABCF[3]     = F;
+    }
+
+    // N.B. If the derivs passed in are the full pixel-to-pixel
+    // derivatives, then majorlength/minorlength are the (diameter) axes
+    // of the ellipse; if the derivs are the "to edge of pixel" 1/2
+    // length derivs, then majorlength/minorlength are the major and
+    // minor radii of the ellipse.  We do the former!  So it's important
+    // to consider that factor of 2 in compute_ellipse_sampling.
+}
+
+// Given the aspect ratio, major axis orientation angle, and axis lengths,
+// calculate the smajor & tmajor values that give the orientation of the
+// line on which samples should be distributed.  If there are n samples,
+// they should be positioned as:
+//     p_i = 2*(i+0.5)/n - 1.0;
+//     sample_i = (s + p_i*smajor, t + p_i*tmajor)
+// If a weights ptr is supplied, it will be filled in [0..nsamples-1] with
+// normalized weights for each sample.
+inline i32
+compute_ellipse_sampling(f32 aspect, f32 theta, f32 majorlength,
+                         f32 minorlength, f32& smajor, f32& tmajor,
+                         f32& invsamples, f32* weights, f32* samplepos,
+                         bool stochastic, f32 rnd)
+{
+    // Compute the sin and cos of the sampling direction, given major
+    // axis angle
+    sincos(theta, &tmajor, &smajor);
+    f32 LL = 2.0f * (majorlength - minorlength);
+    smajor *= LL;
+    tmajor *= LL;
+    if (stochastic) {
+        // If we're doing stochastic anisotropy, we just need one sample.
+        weights[0] = 1.0f;
+        invsamples = 1.0f;
+        // For window half width w, standard deviation s, uniform random
+        // number r, warping to a windowed Gaussian PDF is:
+        //   M_SQRT2 * s * ierf((2 * r - 1) * erf(w / (M_SQRT2 * s)))
+        samplepos[0] = f32(1.41421356237309504880)
+                       * fast_ierf((2.0f * rnd - 1.0f)
+                                   * fast_erf(1.0f / f32(1.41421356237309504880)));
+        return 1;
+    }
+    // This is the theoretically correct number of samples.
+    i32 nsamples = std::max(1, i32(2.0f * aspect - 1.0f));
+    invsamples = 1.0f / nsamples;
+    if (nsamples == 1) {
+        weights[0]   = 1.0f;
+        samplepos[0] = 0.0f;
+    } else if (nsamples == 2) {
+        weights[0]   = 0.5f;
+        weights[1]   = 0.5f;
+        samplepos[0] = -0.5f;
+        samplepos[1] = 0.5f;
+    } else {
+        f32 scale = majorlength / LL;  // 1/(L/major)
+        f32 sumw  = 0.0f;
+        for (i32 i = 0; i < nsamples; ++i) {
+            f32 sp   = 2.0f * (i + 0.5f) * invsamples - 1.0f;
+            f32 x    = sp * scale;
+            f32 w    = fast_exp(-2.0f * x * x);
+            weights[i] = w;
+            sumw += w;
+            samplepos[i] = sp;
+        }
+        for (i32 i = 0; i < nsamples; ++i)
+            weights[i] /= sumw;
+    }
+    return nsamples;
+}
+
+bool
+TextureSystemImpl::texture_lookup(TextureFile& texturefile,
+                                  PerThreadInfo* thread_info,
+                                  TextureOpt& options, i32 nchannels_result,
+                                  i32 actualchannels, f32 s, f32 t,
+                                  f32 dsdx, f32 dtdx, f32 dsdy,
+                                  f32 dtdy, f32* result, f32* dresultds,
+                                  f32* dresultdt)
+{
+    ((void)sizeof((dresultds == nullptr) == (dresultdt == nullptr)));
+
+    // Compute the natural resolution we want for the bare derivs, this
+    // will be the threshold for knowing we're maxifying (and therefore
+    // wanting cubic interpolation).
+    f32 sfilt_noblur = std::max(std::max(fabsf(dsdx), fabsf(dsdy)), 1e-8f);
+    f32 tfilt_noblur = std::max(std::max(fabsf(dtdx), fabsf(dtdy)), 1e-8f);
+    i32 naturalsres    = (i32)(1.0f / sfilt_noblur);
+    i32 naturaltres    = (i32)(1.0f / tfilt_noblur);
+
+    bool stoch       = (options.rnd >= 0.0f);
+    bool stoch_mip   = stoch && (this.m_stochastic & StochasticStrategy_MIP);
+    bool stoch_aniso = stoch && (this.m_stochastic & StochasticStrategy_Aniso);
+    // Scale by 'width'
+    adjust_width(dsdx, dtdx, dsdy, dtdy, options.swidth, options.twidth);
+
+    // Determine the MIP-map level(s) we need: we will blend
+    //    data(miplevel[0]) * (1-levelblend) + data(miplevel[1]) * levelblend
+    f32 smajor, tmajor;
+    f32 majorlength, minorlength;
+    f32 theta;
+
+    // Do a bit more math and get the exact ellipse axis lengths, and
+    // therefore a more accurate aspect ratio as well.  Looks much MUCH
+    // better, but for scenes with lots of grazing angles, it can greatly
+    // increase the average anisotropy, therefore the number of bilinear
+    // or bicubic texture probes, and therefore runtime!
+    ellipse_axes(dsdx, dtdx, dsdy, dtdy, majorlength, minorlength, theta);
+
+    adjust_blur(majorlength, minorlength, theta, options.sblur, options.tblur,
+                this.m_legacy_texture_blur);
+
+    f32 aspect, trueaspect;
+    aspect = This::anisotropic_aspect(majorlength, minorlength, options, trueaspect);
+
+    i32 miplevel[2]      = { -1, -1 };
+    f32 levelweight[2] = { 0, 0 };
+    compute_miplevels(texturefile, options, stoch_mip, majorlength, minorlength,
+                      aspect, miplevel, levelweight);
+
+    i32 maxsamples    = round_to_multiple_of_pow2(2 * options.anisotropic, 4);
+    f32* lineweight = (([&] { assert(4 * maxsamples < (1<<20)); }()), (4 * maxsamples) != 0 ? ((f32*)__builtin_alloca((4 * maxsamples) * sizeof(f32))) : nullptr);
+    f32* samplepos  = lineweight + maxsamples;
+    f32* sval       = lineweight + 2 * maxsamples;
+    f32* tval       = lineweight + 3 * maxsamples;
+    f32 invsamples;
+    i32 nsamples = compute_ellipse_sampling(aspect, theta, majorlength,
+                                            minorlength, smajor, tmajor,
+                                            invsamples, lineweight, samplepos,
+                                            stoch_aniso, options.rnd);
+    // All the computations were done assuming full diametric axes of
+    // the ellipse, but our derivatives are pixel-to-pixel, yielding
+    // semi-major and semi-minor lengths, so we need to scale everything
+    // by 1/2.
+    smajor *= 0.5f;
+    tmajor *= 0.5f;
+
+    bool ok           = true;
+    i32 npointson     = 0;
+    i32 closestprobes = 0, bilinearprobes = 0, bicubicprobes = 0;
+
+    // Compute the s and t positions of the samples along the major axis.
+
+    // Do the computations in batches of 4, with SIMD ops.
+    for (i32 sample = 0; sample < nsamples; sample += 4) {
+        OpenImageIO::v3_1::simd::vfloat4 pos(samplepos + sample);
+        OpenImageIO::v3_1::simd::vfloat4 ss = s + pos * smajor;
+        OpenImageIO::v3_1::simd::vfloat4 tt = t + pos * tmajor;
+        ss.store(sval + sample);
+        tt.store(tval + sample);
+    }
+
+    OpenImageIO::v3_1::simd::vfloat4 r_sum, drds_sum, drdt_sum;
+    r_sum.clear();
+    if (dresultds) {
+        drds_sum.clear();
+        drdt_sum.clear();
+    }
+    for (i32 level = 0; level < 2; ++level) {
+        if (!levelweight[level])  // No contribution from this level, skip it
+            continue;
+        ++npointson;
+        OpenImageIO::v3_1::simd::vfloat4 r, drds, drdt;
+        i32 lev = miplevel[level];
+        switch (options.interpmode) {
+        case TextureOpt::InterpClosest:
+            ok &= this.sample_closest(nsamples, sval, tval, lev, texturefile,
+                                      thread_info, options, nchannels_result,
+                                      actualchannels, lineweight, &r, nullptr, nullptr);
+            ++closestprobes;
+        case TextureOpt::InterpBilinear:
+            ok &= this.sample_bilinear(nsamples, sval, tval, lev, texturefile,
+                                       thread_info, options, nchannels_result,
+                                       actualchannels, lineweight, &r,
+                                       dresultds ? &drds : nullptr,
+                                       dresultds ? &drdt : nullptr);
+            ++bilinearprobes;
+        case TextureOpt::InterpBicubic:
+            ok &= this.sample_bicubic(nsamples, sval, tval, lev, texturefile,
+                                      thread_info, options, nchannels_result,
+                                      actualchannels, lineweight, &r,
+                                      dresultds ? &drds : nullptr,
+                                      dresultds ? &drdt : nullptr);
+            ++bicubicprobes;
+        case TextureOpt::InterpSmartBicubic:
+            if (lev == 0
+                || (texturefile.subimageinfo(options.subimage).leveldims(lev).width
+                    < naturalsres / 2)
+                || (texturefile.subimageinfo(options.subimage).leveldims(lev).height
+                    < naturaltres / 2)) {
+                ok &= this.sample_bicubic(nsamples, sval, tval, lev, texturefile,
+                                          thread_info, options, nchannels_result,
+                                          actualchannels, lineweight, &r,
+                                          dresultds ? &drds : nullptr,
+                                          dresultds ? &drdt : nullptr);
+                ++bicubicprobes;
+            } else {
+                ok &= this.sample_bilinear(nsamples, sval, tval, lev, texturefile,
+                                           thread_info, options, nchannels_result,
+                                           actualchannels, lineweight, &r,
+                                           dresultds ? &drds : nullptr,
+                                           dresultds ? &drdt : nullptr);
+                ++bilinearprobes;
+            }
+        }
+
+        OpenImageIO::v3_1::simd::vfloat4 lw = levelweight[level];
+        r_sum += lw * r;
+        if (dresultds) {
+            drds_sum += lw * drds;
+            drdt_sum += lw * drdt;
+        }
+    }
+
+    *(simd::vfloat4*)(result) = r_sum;
+    if (dresultds) {
+        *(simd::vfloat4*)(dresultds) = drds_sum;
+        *(simd::vfloat4*)(dresultdt) = drdt_sum;
+    }
+
+    // Update stats
+    ImageCacheStatistics& stats(thread_info->m_stats);
+    stats.aniso_queries += npointson;
+    stats.aniso_probes += npointson * nsamples;
+    if (trueaspect > stats.max_aniso)
+        stats.max_aniso = trueaspect;  // FIXME?
+    stats.closest_interps += closestprobes * nsamples;
+    stats.bilinear_interps += bilinearprobes * nsamples;
+    stats.cubic_interps += bicubicprobes * nsamples;
+
+    return ok;
+}
+
+const f32*
+TextureSystemImpl::pole_color(TextureFile& texturefile,
+                              PerThreadInfo* /*thread_info*/, TileRef& tile,
+                              i32 subimage, i32 miplevel, i32 pole)
+{
+    SubimageInfoOftexturesys& si(texturefile.subimageinfo(subimage));
+    LevelInfoOftexturesys& lvl(si.levelinfo(miplevel));
+    const ImageDimsOftexturesys& dims(si.leveldims(miplevel));
+    if (!lvl.onetile)
+        return nullptr;  // Only compute color for one-tile MIP levels
+    if (!lvl.polecolorcomputed) {
+        static spin_mutex mutex;  // Protect everybody's polecolor
+        spin_lock lock(mutex);
+        if (!lvl.polecolorcomputed) {
+            ((void)sizeof(!lvl.polecolor));
+            lvl.polecolor.reset(new f32[2 * dims.nchannels]);
+            ((void)sizeof(tile->id().nchannels() == dims.nchannels
+                         && "pole_color doesn't work for channel subsets"));
+            i32 pixelsize                = tile->pixelsize();
+            TypeDesc::BASETYPE pixeltype = texturefile.pixeltype(subimage);
+            // We store north and south poles adjacently in polecolor
+            f32* p    = &(lvl.polecolor[0]);
+            i32 width   = dims.width;
+            f32 scale = 1.0f / width;
+            for (i32 pole = 0; pole <= 1; ++pole, p += dims.nchannels) {
+                i32 y = pole * (dims.height - 1);  // 0 or height-1
+                for (i32 c = 0; c < dims.nchannels; ++c)
+                    p[c] = 0.0f;
+                const u8* texel = tile->bytedata()
+                                             + y * dims.tile_width * pixelsize;
+                for (i32 i = 0; i < width; ++i, texel += pixelsize)
+                    for (i32 c = 0; c < dims.nchannels; ++c) {
+                        if (pixeltype == TypeDesc::UINT8)
+                            p[c] += This::uchar2float(texel[c]);
+                        else if (pixeltype == TypeDesc::UINT16)
+                            p[c] += convert_type<u16, f32>(
+                                ((const u16*)texel)[c]);
+                        else if (pixeltype == TypeDesc::HALF)
+                            p[c] += ((const half*)texel)[c];
+                        else {
+                            ((void)sizeof(pixeltype == TypeDesc::FLOAT));
+                            p[c] += ((const f32*)texel)[c];
+                        }
+                    }
+                for (i32 c = 0; c < dims.nchannels; ++c)
+                    p[c] *= scale;
+            }
+            lvl.polecolorcomputed = true;
+        }
+    }
+    return &(lvl.polecolor[pole * dims.nchannels]);
+}
+
+void
+TextureSystemImpl::fade_to_pole(f32 t, f32* accum, f32& weight,
+                                TextureFile& texturefile,
+                                PerThreadInfo* thread_info, TextureOpt& options,
+                                i32 miplevel, i32 nchannels)
+{
+    // N.B. We want to fade to pole colors right at texture
+    // boundaries t==0 and t==height, but at the very top of this
+    // function, we subtracted another 0.5 from t, so we need to
+    // undo that here.
+    f32 pole;
+    const f32* polecolor;
+    if (t < 1.0f) {
+        pole      = (1.0f - t);
+        polecolor = this.pole_color(texturefile, thread_info, thread_info->tile,
+                                    options.subimage, miplevel, 0);
+    } else {
+        pole      = t - floorf(t);
+        polecolor = this.pole_color(texturefile, thread_info, thread_info->tile,
+                                    options.subimage, miplevel, 1);
+    }
+    ((void)sizeof(polecolor != nullptr));
+    pole = OIIO::clamp(pole, 0.0f, 1.0f);
+    pole *= pole;  // squaring makes more pleasing appearance
+    polecolor += options.firstchannel;
+    for (i32 c = 0; c < nchannels; ++c)
+        accum[c] += weight * pole * polecolor[c];
+    weight *= 1.0f - pole;
+}
+
+bool
+TextureSystemImpl::sample_closest(
+    i32 nsamples, const f32* s_, const f32* t_, i32 miplevel,
+    TextureFile& texturefile, PerThreadInfo* thread_info, TextureOpt& options,
+    i32 nchannels_result, i32 actualchannels, const f32* weight_,
+    OpenImageIO::v3_1::simd::vfloat4* accum_, OpenImageIO::v3_1::simd::vfloat4* daccumds_, OpenImageIO::v3_1::simd::vfloat4* daccumdt_)
+{
+    bool allok = true;
+    const SubimageInfoOftexturesys& si(texturefile.subimageinfo(options.subimage));
+    const LevelInfoOftexturesys& lvl(si.levelinfo(miplevel));
+    const ImageDimsOftexturesys& dims(si.leveldims(miplevel));
+    TypeDesc::BASETYPE pixeltype = texturefile.pixeltype(options.subimage);
+    wrap_impl swrap_func         = This::wrap_functions[(i32)options.swrap];
+    wrap_impl twrap_func         = This::wrap_functions[(i32)options.twrap];
+    OpenImageIO::v3_1::simd::vfloat4 accum;
+    accum.clear();
+    f32 nonfill    = 0.0f;
+    i32 firstchannel = options.firstchannel;
+    i32 tile_chbegin = 0, tile_chend = dims.nchannels;
+    if (dims.nchannels > this.m_max_tile_channels) {
+        // For files with many channels, narrow the range we cache
+        tile_chbegin = options.firstchannel;
+        tile_chend   = options.firstchannel + actualchannels;
+    }
+    TileID id(texturefile, options.subimage, miplevel, 0, 0, 0, tile_chbegin,
+              tile_chend, options.colortransformid);
+    for (i32 sample = 0; sample < nsamples; ++sample) {
+        f32 s = s_[sample], t = t_[sample];
+        f32 weight = weight_[sample];
+
+        i32 stex, ttex;  // Texel coordinates
+        f32 sfrac, tfrac;
+        this.st_to_texel(s, t, texturefile, dims, stex, ttex, sfrac, tfrac);
+
+        if (sfrac > 0.5f)
+            ++stex;
+        if (tfrac > 0.5f)
+            ++ttex;
+
+        // Wrap
+        bool svalid, tvalid;  // Valid texels?  false means black border
+        svalid = swrap_func(stex, dims.x, dims.width);
+        tvalid = twrap_func(ttex, dims.y, dims.height);
+        if (!lvl.full_pixel_range) {
+            svalid &= (stex >= dims.x
+                       && stex < (dims.x + dims.width));  // data window
+            tvalid &= (ttex >= dims.y && ttex < (dims.y + dims.height));
+        }
+        if (!(svalid & tvalid)) {
+            // All texels we need were out of range and using 'black' wrap.
+            nonfill += weight;
+            continue;
+        }
+
+        i32 tile_s = (stex - dims.x) % dims.tile_width;
+        i32 tile_t = (ttex - dims.y) % dims.tile_height;
+        id.xy(stex - tile_s, ttex - tile_t);
+        bool ok = this.find_tile(id, thread_info, sample == 0);
+        if (!ok)
+            this.error("{}", this.m_imagecache->geterror());
+        TileRef& tile(thread_info->tile);
+        if (!tile || !ok) {
+            allok = false;
+            continue;
+        }
+        usize offset = id.nchannels() * tile->pixel_index(tile_s, tile_t)
+                        + (firstchannel - id.chbegin());
+        ((void)sizeof(offset < dims.nchannels * si.get_tile_pixels(miplevel)));
+        simd::vfloat4 texel_simd;
+        if (pixeltype == TypeDesc::UINT8) {
+            // special case for 8-bit tiles
+            texel_simd = uchar2float4(tile->bytedata() + offset);
+        } else if (pixeltype == TypeDesc::UINT16) {
+            texel_simd = ushort2float4(tile->ushortdata() + offset);
+        } else if (pixeltype == TypeDesc::HALF) {
+            texel_simd = OpenImageIO::v3_1::simd::vfloat4(tile->halfdata() + offset);
+        } else {
+            ((void)sizeof(pixeltype == TypeDesc::FLOAT));
+            texel_simd.load(tile->floatdata() + offset);
+        }
+
+        accum += weight * texel_simd;
+    }
+    simd::vbool4 channel_mask = channel_masks[actualchannels];
+    accum                     = OpenImageIO::v3_1::simd::blend0(accum, channel_mask);
+    if (nonfill < 1.0f && nchannels_result > actualchannels && options.fill) {
+        // Add the weighted fill color
+        accum += OpenImageIO::v3_1::simd::blend0not(OpenImageIO::v3_1::simd::vfloat4((1.0f - nonfill) * options.fill),
+                                                                             channel_mask);
+    }
+
+    *accum_ = accum;
+    if (daccumds_) {
+        daccumds_->clear();  // constant interp has 0 derivatives
+        daccumdt_->clear();
+    }
+    return allok;
+}
+
+/// Convert texture coordinates (s,t), which range on 0-1 for the "full"
+/// image boundary, to texel coordinates (i+ifrac,j+jfrac) where (i,j) is
+/// the texel to the immediate upper left of the sample position, and ifrac
+/// and jfrac are the fractional (0-1) portion of the way to the next texel
+/// to the right or down, respectively.  Do this for 4 s,t values at a time.
+inline void
+st_to_texel_simd(const OpenImageIO::v3_1::simd::vfloat4& s_, const OpenImageIO::v3_1::simd::vfloat4& t_,
+                 TextureSystemImpl::TextureFile& texturefile,
+                 const ImageDimsOftexturesys& dims, OpenImageIO::v3_1::simd::vint4& i, OpenImageIO::v3_1::simd::vint4& j,
+                 OpenImageIO::v3_1::simd::vfloat4& ifrac,
+                 OpenImageIO::v3_1::simd::vfloat4& jfrac)
+{
+    OpenImageIO::v3_1::simd::vfloat4 s, t;
+    // As passed in, (s,t) map the texture to (0,1).  Remap to texel coords.
+    // Note that we have two modes, depending on the m_sample_border.
+    if (texturefile.sample_border() == 0) {
+        // texel samples are at 0.5/res, 1.5/res, ..., (res-0.5)/res,
+        s = s_ * f32(dims.width) + (dims.x - 0.5f);
+        t = t_ * f32(dims.height) + (dims.y - 0.5f);
+    } else {
+        // first and last rows/columns are *exactly* on the boundary,
+        // so samples are at 0, 1/(res-1), ..., 1.
+        s = s_ * f32(dims.width - 1) + f32(dims.x);
+        t = t_ * f32(dims.height - 1) + f32(dims.y);
+    }
+    ifrac = floorfrac(s, &i);
+    jfrac = floorfrac(t, &j);
+    // Now (i,j) are the integer coordinates of the texel to the
+    // immediate "upper left" of the lookup point, and (ifrac,jfrac) are
+    // the amount that the lookup point is actually offset from the
+    // texel center (with (1,1) being all the way to the next texel down
+    // and to the right).
+}
+
+bool
+TextureSystemImpl::sample_bilinear(
+    i32 nsamples, const f32* s_, const f32* t_, i32 miplevel,
+    TextureFile& texturefile, PerThreadInfo* thread_info, TextureOpt& options,
+    i32 nchannels_result, i32 actualchannels, const f32* weight_,
+    OpenImageIO::v3_1::simd::vfloat4* accum_, OpenImageIO::v3_1::simd::vfloat4* daccumds_, OpenImageIO::v3_1::simd::vfloat4* daccumdt_)
+{
+    const SubimageInfoOftexturesys& si(texturefile.subimageinfo(options.subimage));
+    const LevelInfoOftexturesys& lvl(si.levelinfo(miplevel));
+    const ImageDimsOftexturesys& dims(si.leveldims(miplevel));
+    TypeDesc::BASETYPE pixeltype = texturefile.pixeltype(options.subimage);
+    wrap_impl swrap_func         = This::wrap_functions[(i32)options.swrap];
+    wrap_impl twrap_func         = This::wrap_functions[(i32)options.twrap];
+    OpenImageIO::v3_1::pvt::wrap_impl_simd wrap_func     = (swrap_func == twrap_func)
+                                       ? OpenImageIO::v3_1::pvt::wrap_functions_simd[(i32)options.swrap]
+                                       : nullptr;
+    simd::vint4 xy(dims.x, dims.y);
+    simd::vint4 widthheight(dims.width, dims.height);
+    simd::vint4 tilewh(dims.tile_width, dims.tile_height);
+    simd::vint4 tilewhmask = tilewh - 1;
+    bool use_fill      = (nchannels_result > actualchannels && options.fill);
+    bool tilepow2      = ispow2(dims.tile_width) && ispow2(dims.tile_height);
+    usize channelsize = texturefile.channelsize(options.subimage);
+    i32 firstchannel   = options.firstchannel;
+    i32 tile_chbegin = 0, tile_chend = dims.nchannels;
+    // need_pole: do we potentially need to fade to special pole color?
+    // If we do, can't restrict channel range or fade_to_pole won't work.
+    bool need_pole = (options.envlayout == OpenImageIO::v3_1::pvt::LayoutLatLong && lvl.onetile);
+    if (dims.nchannels > this.m_max_tile_channels && !need_pole) {
+        // For files with many channels, narrow the range we cache
+        tile_chbegin = options.firstchannel;
+        tile_chend   = options.firstchannel + actualchannels;
+    }
+    TileID id(texturefile, options.subimage, miplevel, 0, 0, 0, tile_chbegin,
+              tile_chend, options.colortransformid);
+    f32 nonfill = 0.0f;  // The degree to which we DON'T need fill
+    // N.B. What's up with "nofill"? We need to consider fill only when we
+    // are inside the valid texture region. Outside, i.e. in the black wrap
+    // region, black takes precedence over fill. By keeping track of when
+    // we don't need to worry about fill, which is the comparatively rare
+    // case, we do a lot less math and have fewer rounding errors.
+
+    OpenImageIO::v3_1::simd::vfloat4 accum, daccumds, daccumdt;
+    accum.clear();
+    if (daccumds_) {
+        daccumds.clear();
+        daccumdt.clear();
+    }
+    OpenImageIO::v3_1::simd::vfloat4 s_simd, t_simd;
+    OpenImageIO::v3_1::simd::vint4 sint_simd, tint_simd;
+    OpenImageIO::v3_1::simd::vfloat4 sfrac_simd, tfrac_simd;
+    for (i32 sample = 0; sample < nsamples; ++sample) {
+        // To utilize SIMD ops in an inherently scalar loop, every fourth
+        // step, we compute the st_to_texel for the next four samples.
+        i32 sample4 = sample & 3;
+        if (sample4 == 0) {
+            s_simd.load(s_ + sample);
+            t_simd.load(t_ + sample);
+            st_to_texel_simd(s_simd, t_simd, texturefile, dims, sint_simd,
+                             tint_simd, sfrac_simd, tfrac_simd);
+        }
+        i32 sint = sint_simd[sample4], tint = tint_simd[sample4];
+        f32 sfrac = sfrac_simd[sample4], tfrac = tfrac_simd[sample4];
+        f32 weight = weight_[sample];
+
+        // SIMD-ize the indices. We have four texels, fit them into one SIMD
+        // 4-vector as S0,S1,T0,T1.
+        enum { S0 = 0, S1 = 1, T0 = 2, T1 = 3 };
+
+        simd::vint4 sttex(sint, sint + 1, tint,
+                          tint + 1);  // Texel coords: s0,s1,t0,t1
+        simd::vbool4 stvalid;
+        if (wrap_func) {
+            // Both directions use the same wrap function, call in parallel.
+            stvalid = wrap_func(sttex, xy, widthheight);
+        } else {
+            stvalid.load(swrap_func(sttex[S0], dims.x, dims.width),
+                         swrap_func(sttex[S1], dims.x, dims.width),
+                         twrap_func(sttex[T0], dims.y, dims.height),
+                         twrap_func(sttex[T1], dims.y, dims.height));
+        }
+
+        // Account for crop windows
+        if (!lvl.full_pixel_range) {
+            stvalid &= (sttex >= xy) & (sttex < (xy + widthheight));
+        }
+        if (OpenImageIO::v3_1::simd::none(stvalid)) {
+            nonfill += weight;
+            continue;  // All texels we need were out of range and using 'black' wrap
+        }
+
+        simd::vfloat4 texel_simd[2][2];
+        simd::vint4 tile_st = (simd::vint4(simd::shuffle<S0, S0, T0, T0>(sttex))
+                               - xy);
+        if (tilepow2)
+            tile_st &= tilewhmask;
+        else
+            tile_st %= tilewh;
+
+        bool s_onetile = (tile_st[S0] != tilewhmask[S0])
+                         & (sttex[S0] + 1 == sttex[S1]);
+        bool t_onetile = (tile_st[T0] != tilewhmask[T0])
+                         & (sttex[T0] + 1 == sttex[T1]);
+
+        bool onetile = (s_onetile & t_onetile);
+        if (onetile && OpenImageIO::v3_1::simd::all(stvalid)) {
+            // Shortcut if all the texels we need are on the same tile
+            id.xy(sttex[S0] - tile_st[S0], sttex[T0] - tile_st[T0]);
+            bool ok = this.find_tile(id, thread_info, sample == 0);
+            if (!ok)
+                this.error("{}", this.m_imagecache->geterror());
+            TileRef& tile(thread_info->tile);
+            if (!tile->valid())
+                return false;
+            i32 pixelsize      = tile->pixelsize();
+            imagesize_t offset = tile->pixel_offset(tile_st[S0], tile_st[T0]);
+            const u8* p = tile->bytedata() + offset
+                                     + channelsize
+                                           * (firstchannel - id.chbegin());
+            if (pixeltype == TypeDesc::UINT8) {
+                texel_simd[0][0] = uchar2float4(p);
+                texel_simd[0][1] = uchar2float4(p + pixelsize);
+                p += pixelsize * dims.tile_width;
+                texel_simd[1][0] = uchar2float4(p);
+                texel_simd[1][1] = uchar2float4(p + pixelsize);
+            } else if (pixeltype == TypeDesc::UINT16) {
+                texel_simd[0][0] = ushort2float4((u16*)p);
+                texel_simd[0][1] = ushort2float4((u16*)(p + pixelsize));
+                p += pixelsize * dims.tile_width;
+                texel_simd[1][0] = ushort2float4((u16*)p);
+                texel_simd[1][1] = ushort2float4((u16*)(p + pixelsize));
+            } else if (pixeltype == TypeDesc::HALF) {
+                texel_simd[0][0] = OpenImageIO::v3_1::simd::vfloat4((half*)p);
+                texel_simd[0][1] = OpenImageIO::v3_1::simd::vfloat4((half*)(p + pixelsize));
+                p += pixelsize * dims.tile_width;
+                texel_simd[1][0] = OpenImageIO::v3_1::simd::vfloat4((half*)p);
+                texel_simd[1][1] = OpenImageIO::v3_1::simd::vfloat4((half*)(p + pixelsize));
+            } else {
+                ((void)sizeof(pixeltype == TypeDesc::FLOAT));
+                texel_simd[0][0].load((const f32*)p);
+                texel_simd[0][1].load((const f32*)(p + pixelsize));
+                p += pixelsize * dims.tile_width;
+                texel_simd[1][0].load((const f32*)p);
+                texel_simd[1][1].load((const f32*)(p + pixelsize));
+            }
+        } else {
+            bool noreusetile      = (options.swrap == TextureOpt::WrapMirror);
+            simd::vint4 tile_st   = (sttex - xy) % tilewh;
+            simd::vint4 tile_edge = sttex - tile_st;
+            for (i32 j = 0; j < 2; ++j) {
+                if (!stvalid[T0 + j]) {
+                    texel_simd[j][0].clear();
+                    texel_simd[j][1].clear();
+                    continue;
+                }
+                i32 tile_t = tile_st[T0 + j];
+                for (i32 i = 0; i < 2; ++i) {
+                    if (!stvalid[S0 + i]) {
+                        texel_simd[j][i].clear();
+                        continue;
+                    }
+                    i32 tile_s = tile_st[S0 + i];
+                    // Trick: we only need to find a tile if i == 0 or if we
+                    // just crossed a tile bouncary (if tile_s == 0).
+                    // Otherwise, we are still on the same tile as the last
+                    // iteration, as long as we aren't using mirror wrap mode!
+                    if (i == 0 || tile_s == 0 || noreusetile) {
+                        id.xy(tile_edge[S0 + i], tile_edge[T0 + j]);
+                        bool ok = this.find_tile(id, thread_info, sample == 0);
+                        if (!ok)
+                            this.error("{}", this.m_imagecache->geterror());
+                        if (!thread_info->tile->valid()) {
+                            return false;
+                        }
+                        ((void)sizeof(thread_info->tile->id() == id));
+                    }
+                    TileRef& tile(thread_info->tile);
+                    imagesize_t offset = tile->pixel_offset(tile_s, tile_t);
+                    offset += (firstchannel - id.chbegin()) * channelsize;
+                    ((void)sizeof(offset < si.get_tile_bytes(miplevel)));
+                    if (pixeltype == TypeDesc::UINT8)
+                        texel_simd[j][i] = uchar2float4(
+                            (const u8*)(tile->bytedata() + offset));
+                    else if (pixeltype == TypeDesc::UINT16)
+                        texel_simd[j][i] = ushort2float4(
+                            (const u16*)(tile->bytedata() + offset));
+                    else if (pixeltype == TypeDesc::HALF)
+                        texel_simd[j][i] = OpenImageIO::v3_1::simd::vfloat4(
+                            (const half*)(tile->bytedata() + offset));
+                    else {
+                        ((void)sizeof(pixeltype == TypeDesc::FLOAT));
+                        texel_simd[j][i].load(
+                            (const f32*)(tile->bytedata() + offset));
+                    }
+                }
+            }
+        }
+
+        // When we're on the lowest res mipmap levels, it's more pleasing if
+        // we converge to a single pole color right at the pole.  Fade to
+        // the average color over the texel height right next to the pole.
+        if (need_pole) {
+            f32 height = dims.height;
+            if (texturefile.m_sample_border)
+                height -= 1.0f;
+            f32 tt = t_[sample] * height;
+            if (tt < 1.0f || tt > (height - 1.0f))
+                this.fade_to_pole(tt, (f32*)&accum, weight, texturefile,
+                                  thread_info, options, miplevel, actualchannels);
+        }
+
+        simd::vfloat4 weight_simd = weight;
+        accum += weight_simd
+                 * bilerp(texel_simd[0][0], texel_simd[0][1], texel_simd[1][0],
+                          texel_simd[1][1], sfrac, tfrac);
+        if (daccumds_) {
+            simd::vfloat4 scalex = weight_simd * f32(dims.width);
+            simd::vfloat4 scaley = weight_simd * f32(dims.height);
+            daccumds += scalex
+                        * lerp(texel_simd[0][1] - texel_simd[0][0],
+                               texel_simd[1][1] - texel_simd[1][0], tfrac);
+            daccumdt += scaley
+                        * lerp(texel_simd[1][0] - texel_simd[0][0],
+                               texel_simd[1][1] - texel_simd[0][1], sfrac);
+        }
+        if (use_fill && !OpenImageIO::v3_1::simd::all(stvalid)) {
+            // Compute appropriate amount of "fill" color to extra channels in
+            // non-"black"-wrapped regions.
+            f32 f = bilerp(f32(stvalid[S0] * stvalid[T0]),
+                             f32(stvalid[S1] * stvalid[T0]),
+                             f32(stvalid[S0] * stvalid[T1]),
+                             f32(stvalid[S1] * stvalid[T1]), sfrac, tfrac);
+            nonfill += (1.0f - f) * weight;
+        }
+    }
+
+    simd::vbool4 channel_mask = channel_masks[actualchannels];
+    accum                     = OpenImageIO::v3_1::simd::blend0(accum, channel_mask);
+    if (use_fill) {
+        // Add the weighted fill color
+        accum += OpenImageIO::v3_1::simd::blend0not(OpenImageIO::v3_1::simd::vfloat4((1.0f - nonfill) * options.fill),
+                                                                             channel_mask);
+    }
+
+    *accum_ = accum;
+    if (daccumds_) {
+        *daccumds_ = OpenImageIO::v3_1::simd::blend0(daccumds, channel_mask);
+        *daccumdt_ = OpenImageIO::v3_1::simd::blend0(daccumdt, channel_mask);
+    }
+    return true;
+}
+
+// Evaluate Bspline weights for both value and derivatives (if dw is not
+// NULL) into w[0..3] and dw[0..3]. This is the canonical version for
+// reference, but we don't actually call it, instead favoring the much
+// harder to read SIMD versions below.
+private template<typename T>
+inline void
+evalBSplineWeights_and_derivs(T* w, T fraction, T* dw = nullptr)
+{
+    T one_frac = 1.0 - fraction;
+    w[0]       = T(1.0 / 6.0) * one_frac * one_frac * one_frac;
+    w[1] = T(2.0 / 3.0) - T(0.5) * fraction * fraction * (T(2.0) - fraction);
+    w[2] = T(2.0 / 3.0) - T(0.5) * one_frac * one_frac * (T(2.0) - one_frac);
+    w[3] = T(1.0 / 6.0) * fraction * fraction * fraction;
+    if (dw) {
+        dw[0] = T(-0.5) * one_frac * one_frac;
+        dw[1] = T(0.5) * fraction * (T(3.0) * fraction - T(4.0));
+        dw[2] = T(-0.5) * one_frac * (T(3.0) * one_frac - T(4.0));
+        dw[3] = T(0.5) * fraction * fraction;
+    }
+}
+
+// Evaluate the 4 Bspline weights (no derivs), returning them as a vfloat4.
+// The fraction also comes in as a vfloat4 (assuming the same value in all 4
+// slots).
+private inline OpenImageIO::v3_1::simd::vfloat4
+evalBSplineWeights(const OpenImageIO::v3_1::simd::vfloat4& fraction)
+{
+    // Not as clear, but fastest version I've been able to achieve:
+    static const __attribute__((aligned(16))) f32 A[4] = { (0.0f), (2.0f / 3.0f), (2.0f / 3.0f), (0.0f) };
+    static const __attribute__((aligned(16))) f32 B[4] = { (1.0f / 6.0f), (-0.5f), (-0.5f), (1.0f / 6.0f) };
+    static const __attribute__((aligned(16))) f32 om1m1o[4] = { (1.0f), (-1.0f), (-1.0f), (1.0f) };
+    static const __attribute__((aligned(16))) f32 z22z[4] = { (0.0f), (2.0f), (2.0f), (0.0f) };
+    simd::vfloat4 one_frac = OpenImageIO::v3_1::simd::vfloat4::One() - fraction;
+    simd::vfloat4 ofof     = OpenImageIO::v3_1::simd::AxBxAyBy(one_frac,
+                                                               fraction);  // 1-frac, frac, 1-frac, frac
+    simd::vfloat4 C        = (*(OpenImageIO::v3_1::simd::vfloat4*)&om1m1o) * ofof + (*(OpenImageIO::v3_1::simd::vfloat4*)&z22z);
+    return (*(OpenImageIO::v3_1::simd::vfloat4*)&A) + (*(OpenImageIO::v3_1::simd::vfloat4*)&B) * ofof * ofof * C;
+}
+
+// Evaluate Bspline weights for both value and derivatives (if dw is not
+// NULL), returning the 4 coefficients for each as vfloat4's.
+private inline void
+evalBSplineWeights_and_derivs(simd::vfloat4* w, f32 fraction,
+                              simd::vfloat4* dw = nullptr)
+{
+    // Not as clear, but fastest version I've been able to achieve:
+    static const __attribute__((aligned(16))) f32 A[4] = { (0.0f), (2.0f / 3.0f), (2.0f / 3.0f), (0.0f) };
+    static const __attribute__((aligned(16))) f32 B[4] = { (1.0f / 6.0f), (-0.5f), (-0.5f), (1.0f / 6.0f) };
+    f32 one_frac = 1.0f - fraction;
+    simd::vfloat4 ofof(one_frac, fraction, one_frac, fraction);
+    simd::vfloat4 C(one_frac, 2.0f - fraction, 2.0f - one_frac, fraction);
+    *w = (*(OpenImageIO::v3_1::simd::vfloat4*)&A) + (*(OpenImageIO::v3_1::simd::vfloat4*)&B) * ofof * ofof * C;
+    if (dw) {
+        const simd::vfloat4 D(-0.5f, 0.5f, -0.5f, 0.5f);
+        const simd::vfloat4 E(1.0f, 3.0f, 3.0f, 1.0f);
+        const simd::vfloat4 F(0.0f, 4.0f, 4.0f, 0.0f);
+        *dw = D * ofof * (E * ofof - F);
+    }
+}
+
+  // anonymous namespace
+
+bool
+TextureSystemImpl::sample_bicubic(
+    i32 nsamples, const f32* s_, const f32* t_, i32 miplevel,
+    TextureFile& texturefile, PerThreadInfo* thread_info, TextureOpt& options,
+    i32 nchannels_result, i32 actualchannels, const f32* weight_,
+    OpenImageIO::v3_1::simd::vfloat4* accum_, OpenImageIO::v3_1::simd::vfloat4* daccumds_, OpenImageIO::v3_1::simd::vfloat4* daccumdt_)
+{
+    const SubimageInfoOftexturesys& si(texturefile.subimageinfo(options.subimage));
+    const LevelInfoOftexturesys& lvl(si.levelinfo(miplevel));
+    const ImageDimsOftexturesys& dims(si.leveldims(miplevel));
+    TypeDesc::BASETYPE pixeltype   = texturefile.pixeltype(options.subimage);
+    OpenImageIO::v3_1::pvt::wrap_impl_simd swrap_func_simd = OpenImageIO::v3_1::pvt::wrap_functions_simd[(i32)options.swrap];
+    OpenImageIO::v3_1::pvt::wrap_impl_simd twrap_func_simd = OpenImageIO::v3_1::pvt::wrap_functions_simd[(i32)options.twrap];
+
+    OpenImageIO::v3_1::simd::vint4 spec_x_simd(dims.x);
+    OpenImageIO::v3_1::simd::vint4 spec_y_simd(dims.y);
+    OpenImageIO::v3_1::simd::vint4 spec_width_simd(dims.width);
+    OpenImageIO::v3_1::simd::vint4 spec_height_simd(dims.height);
+    OpenImageIO::v3_1::simd::vint4 spec_x_plus_width_simd  = spec_x_simd + spec_width_simd;
+    OpenImageIO::v3_1::simd::vint4 spec_y_plus_height_simd = spec_y_simd + spec_height_simd;
+    bool use_fill      = (nchannels_result > actualchannels && options.fill);
+    bool tilepow2      = ispow2(dims.tile_width) && ispow2(dims.tile_height);
+    i32 tilewidthmask  = dims.tile_width - 1;  // e.g. 63
+    i32 tileheightmask = dims.tile_height - 1;
+    usize channelsize = texturefile.channelsize(options.subimage);
+    i32 firstchannel   = options.firstchannel;
+    f32 nonfill      = 0.0f;  // The degree to which we DON'T need fill
+    // N.B. What's up with "nofill"? We need to consider fill only when we
+    // are inside the valid texture region. Outside, i.e. in the black wrap
+    // region, black takes precedence over fill. By keeping track of when
+    // we don't need to worry about fill, which is the comparatively rare
+    // case, we do a lot less math and have fewer rounding errors.
+
+    // need_pole: do we potentially need to fade to special pole color?
+    // If we do, can't restrict channel range or fade_to_pole won't work.
+    bool need_pole   = (options.envlayout == OpenImageIO::v3_1::pvt::LayoutLatLong && lvl.onetile);
+    i32 tile_chbegin = 0, tile_chend = dims.nchannels;
+    if (dims.nchannels > this.m_max_tile_channels) {
+        // For files with many channels, narrow the range we cache
+        tile_chbegin = options.firstchannel;
+        tile_chend   = options.firstchannel + actualchannels;
+    }
+    TileID id(texturefile, options.subimage, miplevel, 0, 0, 0, tile_chbegin,
+              tile_chend, options.colortransformid);
+    i32 pixelsize                         = channelsize * id.nchannels();
+    imagesize_t firstchannel_offset_bytes = channelsize
+                                            * (firstchannel - id.chbegin());
+    OpenImageIO::v3_1::simd::vfloat4 accum, daccumds, daccumdt;
+    accum.clear();
+    if (daccumds_) {
+        daccumds.clear();
+        daccumdt.clear();
+    }
+
+    OpenImageIO::v3_1::simd::vfloat4 s_simd, t_simd;
+    OpenImageIO::v3_1::simd::vint4 sint_simd, tint_simd;
+    OpenImageIO::v3_1::simd::vfloat4 sfrac_simd, tfrac_simd;
+    for (i32 sample = 0; sample < nsamples; ++sample) {
+        // To utilize SIMD ops in an inherently scalar loop, every fourth
+        // step, we compute the st_to_texel for the next four samples.
+        i32 sample4 = sample & 3;
+        if (sample4 == 0) {
+            s_simd.load(s_ + sample);
+            t_simd.load(t_ + sample);
+            st_to_texel_simd(s_simd, t_simd, texturefile, dims, sint_simd,
+                             tint_simd, sfrac_simd, tfrac_simd);
+        }
+        i32 sint = sint_simd[sample4], tint = tint_simd[sample4];
+        f32 sfrac = sfrac_simd[sample4], tfrac = tfrac_simd[sample4];
+        f32 weight = weight_[sample];
+
+        // We're gathering 4x4 samples and 4x weights.  Indices: texels 0,
+        // 1, 2, 3.  The sample lies between samples 1 and 2.
+
+        alignas(16) static const i32 iota[4]   = { 0, 1, 2, 3 };
+        alignas(16) static const i32 iota_1[4] = { -1, 0, 1, 2 };
+        simd::vint4 stex, ttex;  // Texel coords for each row and column
+        stex                = sint + (*(OpenImageIO::v3_1::simd::vint4*)iota_1);
+        ttex                = tint + (*(OpenImageIO::v3_1::simd::vint4*)iota_1);
+        simd::vbool4 svalid = swrap_func_simd(stex, spec_x_simd,
+                                              spec_width_simd);
+        simd::vbool4 tvalid = twrap_func_simd(ttex, spec_y_simd,
+                                              spec_height_simd);
+        bool allvalid       = OpenImageIO::v3_1::simd::reduce_and(svalid & tvalid);
+        bool anyvalid       = OpenImageIO::v3_1::simd::reduce_or(svalid | tvalid);
+        if (!lvl.full_pixel_range && anyvalid) {
+            // Handle case of crop windows or overscan
+            svalid &= (stex >= spec_x_simd) & (stex < spec_x_plus_width_simd);
+            tvalid &= (ttex >= spec_y_simd) & (ttex < spec_y_plus_height_simd);
+            allvalid = OpenImageIO::v3_1::simd::reduce_and(svalid & tvalid);
+            anyvalid = OpenImageIO::v3_1::simd::reduce_or(svalid | tvalid);
+        }
+        if (!anyvalid) {
+            // All texels we need were out of range and using 'black' wrap.
+            nonfill += weight;
+            continue;
+        }
+
+        simd::vfloat4 texel_simd[4][4];
+        // int tile_s = (stex[0] - dims.x) % dims.tile_width;
+        // int tile_t = (ttex[0] - dims.y) % dims.tile_height;
+        i32 tile_s = (stex[0] - dims.x);
+        i32 tile_t = (ttex[0] - dims.y);
+        if (tilepow2) {
+            tile_s &= tilewidthmask;
+            tile_t &= tileheightmask;
+        } else {
+            tile_s %= dims.tile_width;
+            tile_t %= dims.tile_height;
+        }
+        bool s_onetile = (tile_s <= tilewidthmask - 3);
+        bool t_onetile = (tile_t <= tileheightmask - 3);
+        if (s_onetile & t_onetile) {
+            // If we thought it was one tile, realize that it isn't unless
+            // it's ascending.
+            s_onetile &= OpenImageIO::v3_1::simd::all(
+                stex == (simd::broadcast_element<0>(stex) + (*(OpenImageIO::v3_1::simd::vint4*)iota)));
+            t_onetile &= OpenImageIO::v3_1::simd::all(
+                ttex == (simd::broadcast_element<0>(ttex) + (*(OpenImageIO::v3_1::simd::vint4*)iota)));
+        }
+        bool onetile = (s_onetile & t_onetile);
+        if (onetile & allvalid) {
+            // Shortcut if all the texels we need are on the same tile
+            id.xy(stex[0] - tile_s, ttex[0] - tile_t);
+            bool ok = this.find_tile(id, thread_info, sample == 0);
+            if (!ok) {
+                if (this.m_imagecache->has_error())
+                    this.error("{}", this.m_imagecache->geterror());
+                return false;
+            }
+            TileRef& tile(thread_info->tile);
+            if (!tile) {
+                return false;
+            }
+            // N.B. thread_info->tile will keep holding a ref-counted pointer
+            // to the tile for the duration that we're using the tile data.
+            imagesize_t offset        = tile->pixel_offset(tile_s, tile_t);
+            const u8* base = tile->bytedata() + offset
+                                        + firstchannel_offset_bytes;
+            ((void)sizeof(tile->data()));
+            if (pixeltype == TypeDesc::UINT8) {
+                for (i32 j = 0, j_offset = 0; j < 4;
+                     ++j, j_offset += pixelsize * dims.tile_width)
+                    for (i32 i = 0, i_offset = j_offset; i < 4;
+                         ++i, i_offset += pixelsize)
+                        texel_simd[j][i] = uchar2float4(base + i_offset);
+            } else if (pixeltype == TypeDesc::UINT16) {
+                for (i32 j = 0, j_offset = 0; j < 4;
+                     ++j, j_offset += pixelsize * dims.tile_width)
+                    for (i32 i = 0, i_offset = j_offset; i < 4;
+                         ++i, i_offset += pixelsize)
+                        texel_simd[j][i] = ushort2float4(
+                            (const u16*)(base + i_offset));
+            } else if (pixeltype == TypeDesc::HALF) {
+                for (i32 j = 0, j_offset = 0; j < 4;
+                     ++j, j_offset += pixelsize * dims.tile_width)
+                    for (i32 i = 0, i_offset = j_offset; i < 4;
+                         ++i, i_offset += pixelsize)
+                        texel_simd[j][i] = OpenImageIO::v3_1::simd::vfloat4(
+                            (const half*)(base + i_offset));
+            } else {
+                for (i32 j = 0, j_offset = 0; j < 4;
+                     ++j, j_offset += pixelsize * dims.tile_width)
+                    for (i32 i = 0, i_offset = j_offset; i < 4;
+                         ++i, i_offset += pixelsize)
+                        texel_simd[j][i].load((const f32*)(base + i_offset));
+            }
+        } else {
+            simd::vint4 tile_s, tile_t;  // texel offset WITHIN its tile
+            simd::vint4 tile_s_edge,
+                tile_t_edge;  // coordinate of the tile edge
+            tile_s      = (stex - spec_x_simd) % dims.tile_width;
+            tile_t      = (ttex - spec_y_simd) % dims.tile_height;
+            tile_s_edge = stex - tile_s;
+            tile_t_edge = ttex - tile_t;
+            simd::vint4 column_offset_bytes = tile_s * pixelsize
+                                              + firstchannel_offset_bytes;
+            for (i32 j = 0; j < 4; ++j) {
+                if (!tvalid[j]) {
+                    for (i32 i = 0; i < 4; ++i)
+                        texel_simd[j][i].clear();
+                    continue;
+                }
+                imagesize_t row_offset_bytes
+                    = tile_t[j] * imagesize_t(dims.tile_width * pixelsize);
+                for (i32 i = 0; i < 4; ++i) {
+                    if (!svalid[i]) {
+                        texel_simd[j][i].clear();
+                        continue;
+                    }
+                    // Trick: we only need to find a tile if i == 0 or if we
+                    // just crossed a tile boundary (if tile_s[i] == 0).
+                    // Otherwise, we are still on the same tile as the last
+                    // iteration, as long as we aren't using mirror wrap mode!
+                    if (i == 0 || tile_s[i] == 0
+                        || options.swrap == TextureOpt::WrapMirror) {
+                        id.xy(tile_s_edge[i], tile_t_edge[j]);
+                        bool ok = this.find_tile(id, thread_info, sample == 0);
+                        if (!ok)
+                            this.error("{}", this.m_imagecache->geterror());
+                        ((void)sizeof(thread_info->tile->id() == id));
+                        if (!thread_info->tile->valid())
+                            return false;
+                    }
+                    TileRef& tile(thread_info->tile);
+                    ((void)sizeof(tile->data()));
+                    imagesize_t offset = row_offset_bytes
+                                         + column_offset_bytes[i];
+                    // const unsigned char *pixelptr = tile->bytedata() + offset[i];
+                    if (pixeltype == TypeDesc::UINT8)
+                        texel_simd[j][i] = uchar2float4(tile->bytedata()
+                                                        + offset);
+                    else if (pixeltype == TypeDesc::UINT16)
+                        texel_simd[j][i] = ushort2float4(
+                            (const u16*)(tile->bytedata() + offset));
+                    else if (pixeltype == TypeDesc::HALF)
+                        texel_simd[j][i] = OpenImageIO::v3_1::simd::vfloat4(
+                            (const half*)(tile->bytedata() + offset));
+                    else
+                        texel_simd[j][i].load(
+                            (const f32*)(tile->bytedata() + offset));
+                }
+            }
+        }
+
+        // When we're on the lowest res mipmap levels, it's more pleasing if
+        // we converge to a single pole color right at the pole.  Fade to
+        // the average color over the texel height right next to the pole.
+        if (need_pole) {
+            f32 height = dims.height;
+            if (texturefile.m_sample_border)
+                height -= 1.0f;
+            f32 tt = t_[sample] * height;
+            if (tt < 1.0f || tt > (height - 1.0f))
+                this.fade_to_pole(tt, (f32*)&accum, weight, texturefile,
+                                  thread_info, options, miplevel, actualchannels);
+        }
+
+        // We use a formulation of cubic B-spline evaluation that reduces to
+        // lerps.  It's tricky to follow, but the references are:
+        //   * Ruijters, Daniel et al, "Efficient GPU-Based Texture
+        //     Interpolation using Uniform B-Splines", Journal of Graphics
+        //     Tools 13(4), pp. 61-69, 2008.
+        //     http://jgt.akpeters.com/papers/RuijtersEtAl08/
+        //   * Sigg, Christian and Markus Hadwiger, "Fast Third-Order Texture
+        //     Filtering", in GPU Gems 2 (Chapter 20), Pharr and Fernando, ed.
+        //     http://http.developer.nvidia.com/GPUGems2/gpugems2_chapter20.html
+        // We like this formulation because it's slightly faster than any of
+        // the other B-spline evaluation routines we tried, and also the lerp
+        // guarantees that the filtered results will be non-negative for
+        // non-negative texel values (which we had trouble with before due to
+        // numerical imprecision).
+        OpenImageIO::v3_1::simd::vfloat4 wx, dwx;
+        OpenImageIO::v3_1::simd::vfloat4 wy, dwy;
+        if (daccumds_) {
+            evalBSplineWeights_and_derivs(&wx, sfrac, &dwx);
+            evalBSplineWeights_and_derivs(&wy, tfrac, &dwy);
+        } else {
+            wx = evalBSplineWeights(OpenImageIO::v3_1::simd::vfloat4(sfrac));
+            wy = evalBSplineWeights(OpenImageIO::v3_1::simd::vfloat4(tfrac));
+        }
+
+        // figure out lerp weights so we can turn the filter into a sequence of lerp's
+        // Here's the obvious scalar code:
+        //   float g0x = wx[0] + wx[1]; float h0x = (wx[1] / g0x);
+        //   float g1x = wx[2] + wx[3]; float h1x = (wx[3] / g1x);
+        //   float g0y = wy[0] + wy[1]; float h0y = (wy[1] / g0y);
+        //   float g1y = wy[2] + wy[3]; float h1y = (wy[3] / g1y);
+        // But instead, we convolutedly (but quickly!) compute the four g
+        // and four h values using SIMD ops:
+        OpenImageIO::v3_1::simd::vfloat4 wx_0213        = simd::shuffle<0, 2, 1, 3>(wx);
+        OpenImageIO::v3_1::simd::vfloat4 wx_1302        = simd::shuffle<1, 3, 0, 2>(wx);
+        OpenImageIO::v3_1::simd::vfloat4 wx_01_23_01_23 = wx_0213
+                                 + wx_1302;  // wx[0]+wx[1] wx[2]+wx[3] ..
+        OpenImageIO::v3_1::simd::vfloat4 wy_0213        = simd::shuffle<0, 2, 1, 3>(wy);
+        OpenImageIO::v3_1::simd::vfloat4 wy_1302        = simd::shuffle<1, 3, 0, 2>(wy);
+        OpenImageIO::v3_1::simd::vfloat4 wy_01_23_01_23 = wy_0213
+                                 + wy_1302;  // wy[0]+wy[1] wy[2]+wy[3] ..
+        OpenImageIO::v3_1::simd::vfloat4 g = OpenImageIO::v3_1::simd::AxyBxy(
+            wx_01_23_01_23,
+            wy_01_23_01_23);  // wx[0]+wx[1] wx[2]+wx[3] wy[0]+wy[1] wy[2]+wy[3]
+        OpenImageIO::v3_1::simd::vfloat4 wx13_wy13 = OpenImageIO::v3_1::simd::AxyBxy(wx_1302, wy_1302);
+        OpenImageIO::v3_1::simd::vfloat4 h         = wx13_wy13 / g;  // [ h0x h1x h0y h1y ]
+
+        simd::vfloat4 col[4];
+        for (i32 j = 0; j < 4; ++j) {
+            simd::vfloat4 lx = lerp(texel_simd[j][0], texel_simd[j][1],
+                                    OpenImageIO::v3_1::simd::broadcast_element<0>(h) /*h0x*/);
+            simd::vfloat4 rx = lerp(texel_simd[j][2], texel_simd[j][3],
+                                    OpenImageIO::v3_1::simd::broadcast_element<1>(h) /*h1x*/);
+            col[j]           = lerp(lx, rx, OpenImageIO::v3_1::simd::broadcast_element<1>(g) /*g1x*/);
+        }
+        simd::vfloat4 ly          = lerp(col[0], col[1],
+                                         OpenImageIO::v3_1::simd::broadcast_element<2>(h) /*h0y*/);
+        simd::vfloat4 ry          = lerp(col[2], col[3],
+                                         OpenImageIO::v3_1::simd::broadcast_element<3>(h) /*h1y*/);
+        simd::vfloat4 weight_simd = weight;
+        accum += weight_simd * lerp(ly, ry, OpenImageIO::v3_1::simd::broadcast_element<3>(g) /*g1y*/);
+        if (daccumds_) {
+            simd::vfloat4 scalex = weight_simd * f32(dims.width);
+            simd::vfloat4 scaley = weight_simd * f32(dims.height);
+            daccumds += scalex
+                        * (dwx[0]
+                               * (wy[0] * texel_simd[0][0]
+                                  + wy[1] * texel_simd[1][0]
+                                  + wy[2] * texel_simd[2][0]
+                                  + wy[3] * texel_simd[3][0])
+                           + dwx[1]
+                                 * (wy[0] * texel_simd[0][1]
+                                    + wy[1] * texel_simd[1][1]
+                                    + wy[2] * texel_simd[2][1]
+                                    + wy[3] * texel_simd[3][1])
+                           + dwx[2]
+                                 * (wy[0] * texel_simd[0][2]
+                                    + wy[1] * texel_simd[1][2]
+                                    + wy[2] * texel_simd[2][2]
+                                    + wy[3] * texel_simd[3][2])
+                           + dwx[3]
+                                 * (wy[0] * texel_simd[0][3]
+                                    + wy[1] * texel_simd[1][3]
+                                    + wy[2] * texel_simd[2][3]
+                                    + wy[3] * texel_simd[3][3]));
+            daccumdt += scaley
+                        * (dwy[0]
+                               * (wx[0] * texel_simd[0][0]
+                                  + wx[1] * texel_simd[0][1]
+                                  + wx[2] * texel_simd[0][2]
+                                  + wx[3] * texel_simd[0][3])
+                           + dwy[1]
+                                 * (wx[0] * texel_simd[1][0]
+                                    + wx[1] * texel_simd[1][1]
+                                    + wx[2] * texel_simd[1][2]
+                                    + wx[3] * texel_simd[1][3])
+                           + dwy[2]
+                                 * (wx[0] * texel_simd[2][0]
+                                    + wx[1] * texel_simd[2][1]
+                                    + wx[2] * texel_simd[2][2]
+                                    + wx[3] * texel_simd[2][3])
+                           + dwy[3]
+                                 * (wx[0] * texel_simd[3][0]
+                                    + wx[1] * texel_simd[3][1]
+                                    + wx[2] * texel_simd[3][2]
+                                    + wx[3] * texel_simd[3][3]));
+        }
+
+        // Compute appropriate amount of "fill" color to extra channels in
+        // non-"black"-wrapped regions.
+        if (!allvalid && use_fill) {
+            f32 col[4];
+            for (i32 j = 0; j < 4; ++j) {
+                f32 lx = lerp(1.0f * tvalid[j] * svalid[0],
+                              1.0f * tvalid[j] * svalid[1],
+                              OpenImageIO::v3_1::simd::extract<0>(h) /*h0x*/);
+                f32 rx = lerp(1.0f * tvalid[j] * svalid[2],
+                              1.0f * tvalid[j] * svalid[3],
+                              OpenImageIO::v3_1::simd::extract<1>(h) /*h1x*/);
+                col[j]   = lerp(lx, rx, OpenImageIO::v3_1::simd::extract<1>(g) /*g1x*/);
+            }
+            f32 ly = lerp(col[0], col[1], OpenImageIO::v3_1::simd::extract<2>(h) /*h0y*/);
+            f32 ry = lerp(col[2], col[3], OpenImageIO::v3_1::simd::extract<3>(h) /*h1y*/);
+            nonfill += weight * (1.0f - lerp(ly, ry, OpenImageIO::v3_1::simd::extract<3>(g) /*g1y*/));
+        }
+    }
+
+    simd::vbool4 channel_mask = channel_masks[actualchannels];
+    accum                     = OpenImageIO::v3_1::simd::blend0(accum, channel_mask);
+    if (use_fill) {
+        // Add the weighted fill color
+        accum += OpenImageIO::v3_1::simd::blend0not(OpenImageIO::v3_1::simd::vfloat4((1.0f - nonfill) * options.fill),
+                                                                             channel_mask);
+    }
+
+    *accum_ = accum;
+    if (daccumds_) {
+        *daccumds_ = OpenImageIO::v3_1::simd::blend0(daccumds, channel_mask);
+        *daccumdt_ = OpenImageIO::v3_1::simd::blend0(daccumdt, channel_mask);
+    }
+    return true;
+}
+
+void
+TextureSystemImpl::visualize_ellipse(const std::String& name, f32 dsdx,
+                                     f32 dtdx, f32 dsdy, f32 dtdy,
+                                     f32 sblur, f32 tblur)
+{
+    std::cout << name << " derivs dx " << dsdx << ' ' << dtdx << ", dt " << dtdx
+              << ' ' << dtdy << "\n";
+    adjust_width(dsdx, dtdx, dsdy, dtdy, 1.0f, 1.0f /*, sblur, tblur */);
+    f32 majorlength, minorlength, theta;
+    f32 ABCF[4];
+    ellipse_axes(dsdx, dtdx, dsdy, dtdy, majorlength, minorlength, theta, ABCF);
+    std::cout << "  ellipse major " << majorlength << ", minor " << minorlength
+              << ", theta " << theta << "\n";
+    adjust_blur(majorlength, minorlength, theta, sblur, tblur,
+                this.m_legacy_texture_blur);
+    std::cout << "  post " << sblur << ' ' << tblur << " blur: major "
+              << majorlength << ", minor " << minorlength << "\n\n";
+
+    TextureOpt options;
+    f32 trueaspect;
+    f32 aspect      = TextureSystemImpl::anisotropic_aspect(majorlength,
+                                                            minorlength, options,
+                                                            trueaspect);
+    bool stoch_aniso  = (this.m_stochastic & StochasticStrategy_Aniso);
+    i32 maxsamples    = round_to_multiple_of_pow2(2 * options.anisotropic, 4);
+    f32* lineweight = (([&] { assert(4 * maxsamples < (1<<20)); }()), (4 * maxsamples) != 0 ? ((f32*)__builtin_alloca((4 * maxsamples) * sizeof(f32))) : nullptr);
+    f32* samplepos  = lineweight + maxsamples;
+    f32 smajor, tmajor, invsamples;
+    i32 nsamples = compute_ellipse_sampling(aspect, theta, majorlength,
+                                            minorlength, smajor, tmajor,
+                                            invsamples, lineweight, samplepos,
+                                            stoch_aniso, 0.5f);
+    // All the computations were done assuming full diametric axes of
+    // the ellipse, but our derivatives are pixel-to-pixel, yielding
+    // semi-major and semi-minor lengths, so we need to scale everything
+    // by 1/2.
+    smajor *= 0.5f;
+    tmajor *= 0.5f;
+
+    // Make an ImageBuf to hold our visualization image, set it to grey
+    f32 scale = 100;
+    i32 w = 256, h = 256;
+    ImageSpec spec(w, h, 3);
+    ImageBuf ib(spec);
+    static f32 dark[3]  = { 0.2f, 0.2f, 0.2f };
+    static f32 white[3] = { 1, 1, 1 };
+    static f32 grey[3]  = { 0.5, 0.5, 0.5 };
+    static f32 red[3]   = { 1, 0, 0 };
+    static f32 green[3] = { 0, 1, 0 };
+    ImageBufAlgo::fill(ib, cspan<f32>(grey));
+
+    // scan all the pixels, darken the ellipse interior (no blur considered)
+    for (i32 j = 0; j < h; ++j) {
+        f32 y = (j - h / 2) / scale;
+        for (i32 i = 0; i < w; ++i) {
+            f32 x  = (i - w / 2) / scale;
+            f32 d2 = ABCF[0] * x * x + ABCF[1] * x * y + ABCF[2] * y * y;
+            if (d2 < 1.0f)
+                ib.setpixel(i, h - 1 - j, make_span(dark));
+        }
+    }
+
+    // Draw red and green axes for the dx and dy derivatives, respectively
+    ImageBufAlgo::render_line(ib, w / 2, h / 2, w / 2 + i32(dsdx * scale),
+                              h / 2 - i32(dtdx * scale), make_span(red));
+    ImageBufAlgo::render_line(ib, w / 2, h / 2, w / 2 + i32(dsdy * scale),
+                              h / 2 - i32(dtdy * scale), make_span(green));
+
+    // Draw yellow and blue axes for the ellipse axes, with blur
+    ImageBufAlgo::render_line(ib, w / 2, h / 2,
+                              w / 2 + i32(scale * majorlength * cosf(theta)),
+                              h / 2 - i32(scale * majorlength * sinf(theta)),
+                              { 1.0f, 1.0f, 0.0f });
+    ImageBufAlgo::render_line(ib, w / 2, h / 2,
+                              w / 2 + i32(scale * minorlength * -sinf(theta)),
+                              h / 2 - i32(scale * minorlength * cosf(theta)),
+                              { 0.0f, 0.0f, 1.0f });
+
+    f32 bigweight = 0;
+    for (i32 i = 0; i < nsamples; ++i)
+        bigweight = std::max(lineweight[i], bigweight);
+
+    // Plop white dots at the sample positions
+    i32 rad = i32(scale * minorlength);
+    for (i32 sample = 0; sample < nsamples; ++sample) {
+        f32 pos = samplepos[sample];
+        // Strutil::print("samples:  {}\n", sample, pos);
+        f32 x = pos * smajor, y = pos * tmajor;
+        i32 xx = w / 2 + i32(x * scale), yy = h / 2 - i32(y * scale);
+        i32 size = i32(5 * lineweight[sample] / bigweight);
+        ImageBufAlgo::render_box(ib, xx - rad, yy - rad, xx + rad, yy + rad,
+                                 { 0.65f, 0.65f, 0.65f });
+        ImageBufAlgo::render_box(ib, xx - size / 2, yy - size / 2,
+                                 xx + size / 2, yy + size / 2, white, true);
+    }
+
+    ib.write(name);
+}
+
+void
+TextureSystemImpl::unit_test_texture()
+{
+    // Just blur in s, it is a harder case
+    f32 sblur = unit_test_texture_blur, tblur = 0.0f;
+    f32 dsdx, dtdx, dsdy, dtdy;
+
+    dsdx = 0.4;
+    dtdx = 0.0;
+    dsdy = 0.0;
+    dtdy = 0.2;
+    this.visualize_ellipse("0.tif", dsdx, dtdx, dsdy, dtdy, sblur, tblur);
+
+    dsdx = 0.2;
+    dtdx = 0.0;
+    dsdy = 0.0;
+    dtdy = 0.4;
+    this.visualize_ellipse("1.tif", dsdx, dtdx, dsdy, dtdy, sblur, tblur);
+
+    dsdx = 0.2;
+    dtdx = 0.2;
+    dsdy = -0.2;
+    dtdy = 0.2;
+    this.visualize_ellipse("2.tif", dsdx, dtdx, dsdy, dtdy, sblur, tblur);
+
+    dsdx = 0.35;
+    dtdx = 0.27;
+    dsdy = 0.1;
+    dtdy = 0.35;
+    this.visualize_ellipse("3.tif", dsdx, dtdx, dsdy, dtdy, sblur, tblur);
+
+    dsdx = 0.35;
+    dtdx = 0.27;
+    dsdy = 0.1;
+    dtdy = -0.35;
+    this.visualize_ellipse("4.tif", dsdx, dtdx, dsdy, dtdy, sblur, tblur);
+
+    // Major axis starts vertical, but blur make it minor?
+    dsdx = 0.2;
+    dtdx = 0.0;
+    dsdy = 0.0;
+    dtdy = 0.3;
+    this.visualize_ellipse("5.tif", dsdx, dtdx, dsdy, dtdy, 0.5, 0.0);
+    dsdx = 0.3;
+    dtdx = 0.0;
+    dsdy = 0.0;
+    dtdy = 0.2;
+    this.visualize_ellipse("6.tif", dsdx, dtdx, dsdy, dtdy, 0.0, 0.5);
+
+    std::Mt19937 gen;
+    std::UniformRealDistribution<f32> rnd(0.0f, 1.0f);
+    for (i32 i = 0; i < 100; ++i) {
+        dsdx = 1.5f * (rnd(gen) - 0.5f);
+        dtdx = 1.5f * (rnd(gen) - 0.5f);
+        dsdy = 1.5f * (rnd(gen) - 0.5f);
+        dtdy = 1.5f * (rnd(gen) - 0.5f);
+        this.visualize_ellipse(Strutil::fmt::format("{:04d}.tif", 100 + i), dsdx,
+                               dtdx, dsdy, dtdy, sblur, tblur);
+    }
+}
+
+void
+TextureSystem::unit_test_hash()
+{
+    std::Vector<usize> fourbits(1 << 4, 0);
+    std::Vector<usize> eightbits(1 << 8, 0);
+    std::Vector<usize> sixteenbits(1 << 16, 0);
+    std::Vector<usize> highereightbits(1 << 8, 0);
+
+    const usize iters = 1000000;
+    const i32 res      = 4 * 1024;  // Simulate tiles from a 4k image
+    const i32 tilesize = 64;
+    const i32 nfiles   = iters / ((res / tilesize) * (res / tilesize));
+    Strutil::print("Testing hashing with {} files of {}x{} with {}x{} tiles:",
+                   nfiles, res, res, tilesize, tilesize);
+
+    auto imagecache = ImageCache::create();
+
+    // Set up the ImageCacheFiles outside of the timing loop
+    std::Vector<ImageCacheFileRef> icf;
+    for (i32 f = 0; f < nfiles; ++f) {
+        ustring filename = ustring::fmtformat("{:06}.tif", f);
+        icf.push_back(new ImageCacheFile(*(ImageCacheImpl*)imagecache.get(),
+                                         nullptr, filename));
+    }
+
+    // First, just try to do raw timings of the hash
+    Timer timer;
+    usize i = 0, hh = 0;
+    for (i32 f = 0; f < nfiles; ++f) {
+        for (i32 y = 0; y < res; y += tilesize) {
+            for (i32 x = 0; x < res; x += tilesize, ++i) {
+                TileID id(*icf[f], 0, 0, x, y, 0, 0, 1);
+                usize h = id.hash();
+                hh += h;
+            }
+        }
+    }
+    Strutil::print("hh = {}\n", hh);
+    f64 time = timer();
+    f64 rate = (i / 1.0e6) / time;
+    Strutil::print("Hashing rate:` {:3.2f} Mhashes/sec\n", rate);
+
+    // Now, check the quality of the hash by looking at the low 4, 8, and
+    // 16 bits and making sure that they divide into hash buckets fairly
+    // evenly.
+    i = 0;
+    for (i32 f = 0; f < nfiles; ++f) {
+        for (i32 y = 0; y < res; y += tilesize) {
+            for (i32 x = 0; x < res; x += tilesize, ++i) {
+                TileID id(*icf[f], 0, 0, x, y, 0, 0, 1);
+                usize h = id.hash();
+                ++fourbits[h & 0xf];
+                ++eightbits[h & 0xff];
+                ++highereightbits[(h >> 24) & 0xff];
+                ++sixteenbits[h & 0xffff];
+                // if (i < 16) Strutil::print({:x}\n", h);
+            }
+        }
+    }
+
+    usize min, max;
+    min = std::Limits<usize>::max();
+    max = 0;
+    for (i32 i = 0; i < 16; ++i) {
+        if (fourbits[i] < min)
+            min = fourbits[i];
+        if (fourbits[i] > max)
+            max = fourbits[i];
+    }
+    Strutil::print("4-bit hash buckets range from {} to {}\n", min, max);
+
+    min = std::Limits<usize>::max();
+    max = 0;
+    for (i32 i = 0; i < 256; ++i) {
+        if (eightbits[i] < min)
+            min = eightbits[i];
+        if (eightbits[i] > max)
+            max = eightbits[i];
+    }
+    Strutil::print("8-bit hash buckets range from {} to {}\n", min, max);
+
+    min = std::Limits<usize>::max();
+    max = 0;
+    for (i32 i = 0; i < 256; ++i) {
+        if (highereightbits[i] < min)
+            min = highereightbits[i];
+        if (highereightbits[i] > max)
+            max = highereightbits[i];
+    }
+    Strutil::print("higher 8-bit hash buckets range from {} to {}\n", min, max);
+
+    min = std::Limits<usize>::max();
+    max = 0;
+    for (i32 i = 0; i < (1 << 16); ++i) {
+        if (sixteenbits[i] < min)
+            min = sixteenbits[i];
+        if (sixteenbits[i] > max)
+            max = sixteenbits[i];
+    }
+    Strutil::print("16-bit hash buckets range from {} to {}\n", min, max);
+    Strutil::print("\n");
+}
+} }

@@ -1,0 +1,342 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+namespace blender::multi_eval {
+enum class ParamCategory {
+  Input,
+  Output,
+  Mutable,
+};
+
+template<ParamCategory Category, typename T, bool UseSoa = false> struct ParamTag {
+  static constexpr ParamCategory category = Category;
+  static constexpr bool use_soa = UseSoa;
+  using base_type = T;
+
+  static_assert(!UseSoa || SoaType<T>);
+};
+
+template<typename T, bool UseSoa = false>
+using InputParamTag = ParamTag<ParamCategory::Input, T, UseSoa>;
+template<typename T, bool UseSoa = false>
+using MutableParamTag = ParamTag<ParamCategory::Mutable, T, UseSoa>;
+template<typename T, bool UseSoa = false>
+using OutputParamTag = ParamTag<ParamCategory::Output, T, UseSoa>;
+
+/**
+ * This provides a more convenient way to build a `TypeSequence<ParamTags...>` using simple
+ * strings. For example, instead of passing
+ * `TypeSequence<InputParamTag<float>, OutputParamTag<int>>`, one can just pass `<"io">` as
+ * template parameter. The type (float/int) is derived from the passed in arguments.
+ *
+ * Full string rules:
+ * - "i": Add input parameter.
+ * - "o": Add output parameter.
+ * - "m": Add mutable parameter (it's a input and output).
+ * - "#": Enable structure-of-array handling for the previous argument.
+ */
+template<usize N> struct FixedParamString : public FixedString<N> {
+  FixedParamString() = delete;
+  implicit constexpr FixedParamString(const char (&str)[N]) : FixedString<N>(str) {}
+};
+
+namespace detail {
+struct ParamStrTag {
+  ParamCategory category = ParamCategory::Input;
+  bool use_soa = false;
+};
+
+template<usize ArgsNum> struct ParamStrParseResult {
+  bool ok = false;
+  std::Array<ParamStrTag, ArgsNum> tags{};
+};
+
+template<FixedParamString Str, usize ArgsNum>
+constexpr ParamStrParseResult<ArgsNum> parse_param_str()
+{
+  ParamStrParseResult<ArgsNum> result;
+  usize arg_i = 0;
+  usize str_i = 0;
+  constexpr usize str_size = sizeof(Str.data);
+  while (arg_i < ArgsNum) {
+    if (str_i >= str_size) {
+      return result;
+    }
+    switch (Str.data[str_i]) {
+      case 'i':
+        result.tags[arg_i].category = ParamCategory::Input;
+      case 'm':
+        result.tags[arg_i].category = ParamCategory::Mutable;
+      case 'o':
+        result.tags[arg_i].category = ParamCategory::Output;
+      default:
+        return result;
+    }
+    str_i++;
+    if (str_i < str_size && Str.data[str_i] == '#') {
+      result.tags[arg_i].use_soa = true;
+      str_i++;
+    }
+    arg_i++;
+  }
+  if (str_i >= str_size || Str.data[str_i] != '\0') {
+    return result;
+  }
+  result.ok = true;
+  return result;
+}
+
+template<FixedParamString Str, typename... Args>
+constexpr std::Array<ParamStrTag, sizeof...(Args)> str_and_args_to_tags_array()
+{
+  constexpr ParamStrParseResult parsed = parse_param_str<Str, sizeof...(Args)>();
+  static_assert(parsed.ok);
+  return parsed.tags;
+}
+
+template<FixedParamString Str, typename... Args, usize... I>
+constexpr auto param_tags_from_str_and_args_impl(TypeSequence<Args...> /*args*/,
+                                                 std::IndexSequence<I...> /*indices*/)
+{
+  constexpr std::Array<ParamStrTag, sizeof...(Args)> tags =
+      str_and_args_to_tags_array<Str, Args...>();
+  return TypeSequence<ParamTag<tags[I].category,
+                               std::Decay<decltype(std::declval<std::Decay<Args>>()[0])>,
+                               tags[I].use_soa || is_SoaReadable_v<std::Decay<Args>>>...>();
+}
+
+template<FixedParamString Str, typename... Args> constexpr auto param_tags_from_str_and_args()
+{
+  return param_tags_from_str_and_args_impl<Str>(TypeSequence<Args...>(),
+                                                std::IndexSequenceFor<Args...>());
+}
+}  // namespace detail
+
+/**
+ * Depending on the use-case, it may be beneficial to explicitly instruct the compiler to flatten
+ * or unroll a loop.
+ */
+struct MultiEvalCompilerAttributes {
+  /**
+   * Indicates to the compiler that a function should be flattened as much as possible. This is
+   * important for the compiler to recognize that it can perform auto-vectorization.
+   */
+  bool flatten = false;
+  /**
+   * Manual loop unrolling factor using #unroll. Values <= 1 disable explicit unrolling.
+   */
+  i32 unroll = 0;
+};
+
+namespace detail {
+template<typename ParamTag> constexpr usize param_pointer_num()
+{
+  using T = ParamTag::base_type;
+  if constexpr (ParamTag::use_soa) {
+    return soa_type_sequence_t<T>::size();
+  }
+  else {
+    return 1;
+  }
+}
+
+template<typename... ParamTags>
+constexpr std::Array<usize, sizeof...(ParamTags)> param_pointer_offsets()
+{
+  constexpr usize param_num = sizeof...(ParamTags);
+  constexpr usize counts[] = {param_pointer_num<ParamTags>()...};
+  std::Array<usize, param_num> offsets;
+  usize offset = 0;
+  for (usize i = 0; i < param_num; i++) {
+    offsets[i] = offset;
+    offset += counts[i];
+  }
+  return offsets;
+}
+
+template<typename Arg> inline decltype(auto) array_fetch(Arg &&arg, const i64 i)
+{
+  using A = std::Decay<Arg>;
+  if constexpr (std::isSame<A, Span<bool>>) {
+    /* Casting bools to chars for loading allows GCC to auto-vectorize. */
+    return bool(reinterpret_cast<const char *>(arg.data())[i]);
+  }
+  else {
+    return std::forward<Arg>(arg)[i];
+  }
+}
+
+template<usize Offset, typename T, typename ArgsTuple, usize... ArgI>
+inline T load_soa_from_pointers(const ArgsTuple &args_tuple,
+                                const i64 i,
+                                std::IndexSequence<ArgI...> /*arg_indices*/)
+{
+  return struct_from_soa_components<T>(std::get<Offset + ArgI>(args_tuple)[i]...);
+}
+
+template<usize Offset, typename ArgsTuple, typename Components, usize... ArgI>
+inline void store_soa_to_pointers(const ArgsTuple &args_tuple,
+                                  const i64 i,
+                                  const Components &soa_components,
+                                  std::IndexSequence<ArgI...> /*arg_indices*/)
+{
+  ((std::get<Offset + ArgI>(args_tuple)[i] = std::get<ArgI>(soa_components)), ...);
+}
+
+template<i32 UnrollAmount,
+         typename ElementFn,
+         usize... ParamI,
+         typename... ParamTags,
+         typename... Args>
+inline __attribute__((always_inline)) __attribute__((__unused__)) void evaluate_element_wise_impl(const ElementFn &element_fn,
+                                                                                                         TypeSequence<ParamTags...> /*param_tags*/,
+                                           std::IndexSequence<ParamI...> /*param_indices*/,
+                                           const i64 size,
+                                           Args *__restrict... args)
+{
+  const std::Tuple args_tuple = std::Tuple(args...);
+  constexpr usize param_num = sizeof...(ParamTags);
+  static_assert(sizeof...(ParamI) == sizeof...(ParamTags));
+  static_assert(sizeof...(ParamI) <= sizeof...(Args));
+  constexpr std::Array<usize, param_num> param_offsets = param_pointer_offsets<ParamTags...>();
+
+  const auto process_index = [&](const i64 i) __attribute__((always_inline)) {
+    /* Temporary values used when data is stored as structure-of-array but passed to the element_fn
+     * as normal struct. */
+    std::Tuple<TypedBuffer<ParamTags::base_type>...> written_values;
+
+    /* GCC does not support inlining a function calls with an attribute like clang. However, it's
+     * also less necessary because it supports [[gnu::flatten]] recursively which clang doesn't. */
+    [[clang::always_inline]]
+    element_fn([&]() -> decltype(auto) {
+      using ParamTag = ParamTags;
+      using T = ParamTag::base_type;
+      if constexpr (ParamTag::use_soa) {
+        T &value = std::get<ParamI>(written_values).ref();
+        if constexpr ((((ParamTag::category) == (ParamCategory::Input)) || ((ParamTag::category) == (ParamCategory::Mutable)))) {
+          value = load_soa_from_pointers<param_offsets[ParamI], T>(
+              args_tuple, i, std::MakeIndexSequence<param_pointer_num<ParamTag>()>());
+        }
+        return value;
+      }
+      else {
+        return array_fetch(std::get<param_offsets[ParamI]>(args_tuple), i);
+      }
+    }()...);
+    /* Write output to soa buffers. */
+    (
+        [&] {
+          using ParamTag = ParamTags;
+          if constexpr (ParamTag::use_soa &&
+                        (((ParamTag::category) == (ParamCategory::Mutable)) || ((ParamTag::category) == (ParamCategory::Output))))
+          {
+            const auto soa_components = to_soa_components(std::get<ParamI>(written_values).ref());
+            store_soa_to_pointers<param_offsets[ParamI]>(
+                args_tuple,
+                i,
+                soa_components,
+                std::MakeIndexSequence<param_pointer_num<ParamTag>()>());
+          }
+        }(),
+        ...);
+  };
+
+  i64 i = 0;
+  if constexpr (UnrollAmount > 1) {
+    for (; i + UnrollAmount <= size; i += UnrollAmount) {
+      unroll<UnrollAmount>([&](const i64 j) __attribute__((always_inline)) { process_index(i + j); });
+    }
+  }
+  for (; i < size; i++) {
+    process_index(i);
+  }
+}
+
+/**
+ * Unifies various different kinds of arguments such that #evaluate_element_wise can deal with many
+ * kinds of inputs while #evaluate_element_wise_impl does not need to support them all.
+ *
+ * Also, this splits the inputs into separate pointers (e.g. a SoaPtr is split into a pointer for
+ * each component). This is important such that __restrict can apply to each pointer individually.
+ * Just putting __restrict on a SoaPtr does not work.
+ */
+template<typename ParamTag, typename T> inline auto to_eval_pointer_args(T &&v)
+{
+  using DecayT = std::Decay<T>;
+  using Base = ParamTag::base_type;
+  if constexpr (ParamTag::use_soa) {
+    static_assert(is_SoaReadable_v<DecayT>);
+    /* Create a tuple of the raw pointers. */
+    return [&]<usize... I>(std::IndexSequence<I...> /*indices*/) {
+      return std::Tuple(v.data<I>()...);
+    }(std::MakeIndexSequence<soa_component_num<Base>>());
+  }
+  else if constexpr (std::isPointer<DecayT> &&
+                     std::isSame<std::RemoveCv<std::RemovePointer<DecayT>>, Base>) { return std::Tuple(v); }
+  else if constexpr (requires {
+                       { v.size() } -> std::Integral;
+                       requires is_same_any_v<decltype(v.data()), Base *, const Base *>;
+                     }) { return std::Tuple(v.data()); }
+  else {
+    static_assert(_bli_always_false<T>, "Unreachable code path reached at compile-time!");
+    return std::Tuple(static_cast<Base *>(nullptr));
+  }
+}
+
+/**
+ * Tells the compiler to inline every call to detect optimization opportunities like
+ * auto-vectorization. #noinline helps GCC to vectorize because the function contains only one
+ * obvious loop instead of being embedded into a much larger parent function.
+ */
+template<i32 UnrollAmount, typename ElementFn, typename... ParamTags, typename... Args>
+inline void evaluate_element_wise_flattened(const ElementFn &element_fn,
+                                            TypeSequence<ParamTags...> param_tags,
+                                            const i64 size,
+                                            Args *__restrict... args)
+{
+  evaluate_element_wise_impl<UnrollAmount>(
+      element_fn, param_tags, std::IndexSequenceFor<ParamTags...>(), size, args...);
+}
+}  // namespace detail
+
+template<MultiEvalCompilerAttributes Attributes = {},
+         typename ElementFn,
+         typename... ParamTags,
+         typename... Args>
+inline void evaluate_element_wise(const ElementFn &element_fn,
+                                  TypeSequence<ParamTags...> param_tags,
+                                  const i64 size,
+                                  Args &&...args)
+{
+  auto pointers = std::tupleCat(detail::to_eval_pointer_args<ParamTags>(args)...);
+  if constexpr (Attributes.flatten) {
+    std::apply(
+        [&](auto *...ptrs) {
+          detail::evaluate_element_wise_flattened<Attributes.unroll>(
+              element_fn, param_tags, size, ptrs...);
+        },
+        pointers);
+  }
+  else {
+    std::apply(
+        [&](auto *...ptrs) {
+          detail::evaluate_element_wise_impl<Attributes.unroll>(
+              element_fn, param_tags, std::IndexSequenceFor<ParamTags...>(), size, ptrs...);
+        },
+        pointers);
+  }
+}
+
+template<FixedParamString ParamStr,
+         MultiEvalCompilerAttributes Attributes = {},
+         typename ElementFn,
+         typename... Args>
+inline void evaluate_element_wise(const ElementFn &element_fn, const i64 size, Args &&...args)
+{
+  using ParamTagsSeq = decltype(detail::param_tags_from_str_and_args<ParamStr, Args...>());
+  [&]<typename... ParamTags>(TypeSequence<ParamTags...> param_tags) {
+    evaluate_element_wise<Attributes>(element_fn, param_tags, size, std::forward<Args>(args)...);
+  }(ParamTagsSeq());
+}
+}  // namespace blender::multi_eval

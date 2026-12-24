@@ -1,0 +1,490 @@
+// Copyright 2022 The Abseil Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// macro written out at its uses: ABSL_CRC_INTERNAL_CRC_H_
+
+// This class implements CRCs (aka Rabin Fingerprints).
+// Treats the input as a polynomial with coefficients in Z(2),
+// and finds the remainder when divided by an primitive polynomial
+// of the appropriate length.
+
+// A polynomial is represented by the bit pattern formed by its coefficients,
+// but with the highest order bit not stored.
+// The highest degree coefficient is stored in the lowest numbered bit
+// in the lowest addressed byte.   Thus, in what follows, the highest degree
+// coefficient that is stored is in the low order bit of "lo" or "*lo".
+
+// Hardware acceleration is used when available.
+
+namespace absl {
+namespace crc_internal {
+class CRC {
+ public:
+  virtual ~CRC();
+
+  // If "*crc" is the CRC of bytestring A, place the CRC of
+  // the bytestring formed from the concatenation of A and the "length"
+  // bytes at "bytes" into "*crc".
+  virtual void Extend(u32* crc, const void* bytes,
+                      usize length) const = 0;
+
+  // Equivalent to Extend(crc, bytes, length) where "bytes"
+  // points to an array of "length" zero bytes.
+  virtual void ExtendByZeroes(u32* crc, usize length) const = 0;
+
+  // Inverse operation of ExtendByZeroes.  If `crc` is the CRC value of a string
+  // ending in `length` zero bytes, this returns a CRC value of that string
+  // with those zero bytes removed.
+  virtual void UnextendByZeroes(u32* crc, usize length) const = 0;
+
+  // Apply a non-linear transformation to "*crc" so that
+  // it is safe to CRC the result with the same polynomial without
+  // any reduction of error-detection ability in the outer CRC.
+  // Unscramble() performs the inverse transformation.
+  // It is strongly recommended that CRCs be scrambled before storage or
+  // transmission, and unscrambled at the other end before further manipulation.
+  virtual void Scramble(u32* crc) const = 0;
+  virtual void Unscramble(u32* crc) const = 0;
+
+  // Crc32c() returns the singleton implementation of CRC for the CRC32C
+  // polynomial.  Returns a handle that MUST NOT be destroyed with delete.
+  static CRC* Crc32c();
+
+ protected:
+  CRC();  // Clients may not call constructor; use Crc32c() instead.
+
+ private:
+  CRC(const CRC&) = delete;
+  CRC& operator=(const CRC&) = delete;
+};
+}  // namespace crc_internal
+}  // namespace absl
+
+// Copyright 2022 The Abseil Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Implementation of CRCs (aka Rabin Fingerprints).
+// Treats the input as a polynomial with coefficients in Z(2),
+// and finds the remainder when divided by an irreducible polynomial
+// of the appropriate length.
+// It handles all CRC sizes from 8 to 128 bits.
+// It's somewhat complicated by having separate implementations optimized for
+// CRC's <=32 bits, <= 64 bits, and <= 128 bits.
+// The input string is prefixed with a "1" bit, and has "degree" "0" bits
+// appended to it before the remainder is found.   This ensures that
+// short strings are scrambled somewhat and that strings consisting
+// of all nulls have a non-zero CRC.
+//
+// Uses the "interleaved word-by-word" method from
+// "Everything we know about CRC but afraid to forget" by Andrew Kadatch
+// and Bob Jenkins,
+// http://crcutil.googlecode.com/files/crc-doc.1.0.pdf
+//
+// The idea is to compute kStride CRCs simultaneously, allowing the
+// processor to more effectively use multiple execution units. Each of
+// the CRCs is calculated on one word of data followed by kStride - 1
+// words of zeroes; the CRC starting points are staggered by one word.
+// Assuming a stride of 4 with data words "ABCDABCDABCD", the first
+// CRC is over A000A000A, the second over 0B000B000B, and so on.
+// The CRC of the whole data is then calculated by properly aligning the
+// CRCs by appending zeroes until the data lengths agree then XORing
+// the CRCs.
+
+namespace absl {
+namespace crc_internal {
+// Constants
+private constexpr bool kNeedAlignedLoads = false;
+
+// We express the number of zeroes as a number in base ZEROES_BASE. By
+// pre-computing the zero extensions for all possible components of such an
+// expression (numbers in a form a*ZEROES_BASE**b), we can calculate the
+// resulting extension by multiplying the extensions for individual components
+// using log_{ZEROES_BASE}(num_zeroes) polynomial multiplications. The tables of
+// zero extensions contain (ZEROES_BASE - 1) * (log_{ZEROES_BASE}(64)) entries.
+private constexpr i32 ZEROES_BASE_LG = 4;                   // log_2(ZEROES_BASE)
+private constexpr i32 ZEROES_BASE = (1 << ZEROES_BASE_LG);  // must be a power of 2
+
+private constexpr u32 kCrc32cPoly = 0x82f63b78;
+
+private u32 ReverseBits(u32 bits) {
+  bits = (bits & 0xaaaaaaaau) >> 1 | (bits & 0x55555555u) << 1;
+  bits = (bits & 0xccccccccu) >> 2 | (bits & 0x33333333u) << 2;
+  bits = (bits & 0xf0f0f0f0u) >> 4 | (bits & 0x0f0f0f0fu) << 4;
+  return absl::gbswap_32(bits);
+}
+
+// Polynomial long multiplication mod the polynomial of degree 32.
+private void PolyMultiply(u32* val, u32 m, u32 poly) {
+  u32 l = *val;
+  u32 result = 0;
+  auto onebit = u32{0x80000000u};
+  for (u32 one = onebit; one != 0; one >>= 1) {
+    if ((l & one) != 0) {
+      result ^= m;
+    }
+    if (m & 1) {
+      m = (m >> 1) ^ poly;
+    } else {
+      m >>= 1;
+    }
+  }
+  *val = result;
+}
+  // namespace
+
+void CRCImpl::FillWordTable(u32 poly, u32 last, i32 word_size,
+                            Uint32By256* t) {
+  for (i32 j = 0; j != word_size; j++) {  // for each byte of extension....
+    t[j][0] = 0;                          // a zero has no effect
+    for (i32 i = 128; i != 0; i >>= 1) {  // fill in entries for powers of 2
+      if (j == 0 && i == 128) {
+        t[j][i] = last;  // top bit in last byte is given
+      } else {
+        // each successive power of two is derived from the previous
+        // one, either in this table, or the last table
+        u32 pred;
+        if (i == 128) {
+          pred = t[j - 1][1];
+        } else {
+          pred = t[j][i << 1];
+        }
+        // Advance the CRC by one bit (multiply by X, and take remainder
+        // through one step of polynomial long division)
+        if (pred & 1) {
+          t[j][i] = (pred >> 1) ^ poly;
+        } else {
+          t[j][i] = pred >> 1;
+        }
+      }
+    }
+    // CRCs have the property that CRC(a xor b) == CRC(a) xor CRC(b)
+    // so we can make all the tables for non-powers of two by
+    // xoring previously created entries.
+    for (i32 i = 2; i != 256; i <<= 1) {
+      for (i32 k = i + 1; k != (i << 1); k++) {
+        t[j][k] = t[j][i] ^ t[j][k - i];
+      }
+    }
+  }
+}
+
+i32 CRCImpl::FillZeroesTable(u32 poly, Uint32By256* t) {
+  u32 inc = 1;
+  inc <<= 31;
+
+  // Extend by one zero bit. We know degree > 1 so (inc & 1) == 0.
+  inc >>= 1;
+
+  // Now extend by 2, 4, and 8 bits, so now `inc` is extended by one zero byte.
+  for (i32 i = 0; i < 3; ++i) {
+    PolyMultiply(&inc, inc, poly);
+  }
+
+  i32 j = 0;
+  for (u64 inc_len = 1; inc_len != 0; inc_len <<= ZEROES_BASE_LG) {
+    // Every entry in the table adds an additional inc_len zeroes.
+    u32 v = inc;
+    for (i32 a = 1; a != ZEROES_BASE; a++) {
+      t[0][j] = v;
+      PolyMultiply(&v, inc, poly);
+      j++;
+    }
+    inc = v;
+  }
+  if ((__builtin_expect(false || (!(j <= 256)), false))) { do { constexpr const char* absl_raw_log_internal_basename = ::absl::raw_log_internal::Basename("crc.cc", sizeof("crc.cc") - 1); ::absl::raw_log_internal::RawLog(ABSL_RAW_LOG_INTERNAL_FATAL, absl_raw_log_internal_basename, 160, "Check %s failed: %s", "j <= 256", ""); do { assert(false && "ABSL_UNREACHABLE reached"); __builtin_unreachable(); } while (false); } while (0); }
+  return j;
+}
+
+// Internal version of the "constructor".
+CRCImpl* CRCImpl::NewInternal() {
+  // Find an accelearated implementation first.
+  CRCImpl* result = TryNewCRC32AcceleratedX86ARMCombined();
+
+  // Fall back to generic implementions if no acceleration is available.
+  if (result == nullptr) {
+    result = new CRC32();
+  }
+
+  result->InitTables();
+
+  return result;
+}
+
+//  The 32-bit implementation
+
+void CRC32::InitTables() {
+  // Compute the table for extending a CRC by one byte.
+  Uint32By256* t = new Uint32By256[4];
+  This::FillWordTable(kCrc32cPoly, kCrc32cPoly, 1, t);
+  for (i32 i = 0; i != 256; i++) {
+    this.table0_[i] = t[0][i];
+  }
+
+  // Construct a table for updating the CRC by 4 bytes data followed by
+  // 12 bytes of zeroes.
+  //
+  // Note: the data word size could be larger than the CRC size; it might
+  // be slightly faster to use a 64-bit data word, but doing so doubles the
+  // table size.
+  u32 last = kCrc32cPoly;
+  const usize size = 12;
+  for (usize i = 0; i < size; ++i) {
+    last = (last >> 8) ^ this.table0_[last & 0xff];
+  }
+  This::FillWordTable(kCrc32cPoly, last, 4, t);
+  for (usize b = 0; b < 4; ++b) {
+    for (i32 i = 0; i < 256; ++i) {
+      this.table_[b][i] = t[b][i];
+    }
+  }
+
+  i32 j = This::FillZeroesTable(kCrc32cPoly, t);
+  if ((__builtin_expect(false || (!(j <= static_cast<i32>((sizeof(::absl::macros_internal::ArraySizeHelper(this.zeroes_)))))), false))) { do { constexpr const char* absl_raw_log_internal_basename = ::absl::raw_log_internal::Basename("crc.cc", sizeof("crc.cc") - 1); ::absl::raw_log_internal::RawLog(ABSL_RAW_LOG_INTERNAL_FATAL, absl_raw_log_internal_basename, 208, "Check %s failed: %s", "j <= static_cast<int>(ABSL_ARRAYSIZE(this->zeroes_))", ""); do { assert(false && "ABSL_UNREACHABLE reached"); __builtin_unreachable(); } while (false); } while (0); }
+  for (i32 i = 0; i < j; i++) {
+    this.zeroes_[i] = t[0][i];
+  }
+
+  delete[] t;
+
+  // Build up tables for _reversing_ the operation of doing CRC operations on
+  // zero bytes.
+
+  // In C++, extending `crc` by a single zero bit is done by the following:
+  // (A)  bool low_bit_set = (crc & 1);
+  //      crc >>= 1;
+  //      if (low_bit_set) crc ^= kCrc32cPoly;
+  //
+  // In particular note that the high bit of `crc` after this operation will be
+  // set if and only if the low bit of `crc` was set before it.  This means that
+  // no information is lost, and the operation can be reversed, as follows:
+  // (B)  bool high_bit_set = (crc & 0x80000000u);
+  //      if (high_bit_set) crc ^= kCrc32cPoly;
+  //      crc <<= 1;
+  //      if (high_bit_set) crc ^= 1;
+  //
+  // Or, equivalently:
+  // (C)  bool high_bit_set = (crc & 0x80000000u);
+  //      crc <<= 1;
+  //      if (high_bit_set) crc ^= ((kCrc32cPoly << 1) ^ 1);
+  //
+  // The last observation is, if we store our checksums in variable `rcrc`,
+  // with order of the bits reversed, the inverse operation becomes:
+  // (D)  bool low_bit_set = (rcrc & 1);
+  //      rcrc >>= 1;
+  //      if (low_bit_set) rcrc ^= ReverseBits((kCrc32cPoly << 1) ^ 1)
+  //
+  // This is the same algorithm (A) that we started with, only with a different
+  // polynomial bit pattern.  This means that by building up our tables with
+  // this alternate polynomial, we can apply the CRC algorithms to a
+  // bit-reversed CRC checksum to perform inverse zero-extension.
+
+  const u32 kCrc32cUnextendPoly =
+      ReverseBits(static_cast<u32>((kCrc32cPoly << 1) ^ 1));
+  This::FillWordTable(kCrc32cUnextendPoly, kCrc32cUnextendPoly, 1, &this.reverse_table0_);
+
+  j = This::FillZeroesTable(kCrc32cUnextendPoly, &this.reverse_zeroes_);
+  if ((__builtin_expect(false || (!(j <= static_cast<i32>((sizeof(::absl::macros_internal::ArraySizeHelper(this.reverse_zeroes_)))))), false))) { do { constexpr const char* absl_raw_log_internal_basename = ::absl::raw_log_internal::Basename("crc.cc", sizeof("crc.cc") - 1); ::absl::raw_log_internal::RawLog(ABSL_RAW_LOG_INTERNAL_FATAL, absl_raw_log_internal_basename, 252, "Check %s failed: %s", "j <= static_cast<int>(ABSL_ARRAYSIZE(this->reverse_zeroes_))", ""); do { assert(false && "ABSL_UNREACHABLE reached"); __builtin_unreachable(); } while (false); } while (0); }
+}
+
+void CRC32::Extend(u32* crc, const void* bytes, usize length) const {
+  const u8* p = static_cast<const u8*>(bytes);
+  const u8* e = p + length;
+  u32 l = *crc;
+
+  auto step_one_byte = [&this, &p, &l]() {
+    i32 c = (l & 0xff) ^ *p++;
+    l = this.table0_[c] ^ (l >> 8);
+  };
+
+  if (kNeedAlignedLoads) {
+    // point x at first 4-byte aligned byte in string. this might be past the
+    // end of the string.
+    const u8* x = RoundUp<4>(p);
+    if (x <= e) {
+      // Process bytes until finished or p is 4-byte aligned
+      while (p != x) {
+        step_one_byte();
+      }
+    }
+  }
+
+  const usize kSwathSize = 16;
+  if (static_cast<usize>(e - p) >= kSwathSize) {
+    // Load one swath of data into the operating buffers.
+    u32 buf0 = absl::little_endian::Load32(p) ^ l;
+    u32 buf1 = absl::little_endian::Load32(p + 4);
+    u32 buf2 = absl::little_endian::Load32(p + 8);
+    u32 buf3 = absl::little_endian::Load32(p + 12);
+    p += kSwathSize;
+
+    // Increment a CRC value by a "swath"; this combines the four bytes
+    // starting at `ptr` and twelve zero bytes, so that four CRCs can be
+    // built incrementally and combined at the end.
+    const auto step_swath = [&this](u32 crc_in, const u8* ptr) {
+      return absl::little_endian::Load32(ptr) ^
+             this.table_[3][crc_in & 0xff] ^
+             this.table_[2][(crc_in >> 8) & 0xff] ^
+             this.table_[1][(crc_in >> 16) & 0xff] ^
+             this.table_[0][crc_in >> 24];
+    };
+
+    // Run one CRC calculation step over all swaths in one 16-byte stride
+    const auto step_stride = [&]() {
+      buf0 = step_swath(buf0, p);
+      buf1 = step_swath(buf1, p + 4);
+      buf2 = step_swath(buf2, p + 8);
+      buf3 = step_swath(buf3, p + 12);
+      p += 16;
+    };
+
+    // Process kStride interleaved swaths through the data in parallel.
+    while ((e - p) > kPrefetchHorizon) {
+      PrefetchToLocalCacheNta(
+          reinterpret_cast<const void*>(p + kPrefetchHorizon));
+      // Process 64 bytes at a time
+      step_stride();
+      step_stride();
+      step_stride();
+      step_stride();
+    }
+    while (static_cast<usize>(e - p) >= kSwathSize) {
+      step_stride();
+    }
+
+    // Now advance one word at a time as far as possible. This isn't worth
+    // doing if we have word-advance tables.
+    while (static_cast<usize>(e - p) >= 4) {
+      buf0 = step_swath(buf0, p);
+      u32 tmp = buf0;
+      buf0 = buf1;
+      buf1 = buf2;
+      buf2 = buf3;
+      buf3 = tmp;
+      p += 4;
+    }
+
+    // Combine the results from the different swaths. This is just a CRC
+    // on the data values in the bufX words.
+    auto combine_one_word = [&this](u32 crc_in, u32 w) {
+      w ^= crc_in;
+      for (usize i = 0; i < 4; ++i) {
+        w = (w >> 8) ^ this.table0_[w & 0xff];
+      }
+      return w;
+    };
+
+    l = combine_one_word(0, buf0);
+    l = combine_one_word(l, buf1);
+    l = combine_one_word(l, buf2);
+    l = combine_one_word(l, buf3);
+  }
+
+  // Process the last few bytes
+  while (p != e) {
+    step_one_byte();
+  }
+
+  *crc = l;
+}
+
+void CRC32::ExtendByZeroesImpl(u32* crc, usize length,
+                               const u32 zeroes_table[256],
+                               const u32 poly_table[256]) {
+  if (length != 0) {
+    u32 l = *crc;
+    // For each ZEROES_BASE_LG bits in length
+    // (after the low-order bits have been removed)
+    // we lookup the appropriate polynomial in the zeroes_ array
+    // and do a polynomial long multiplication (mod the CRC polynomial)
+    // to extend the CRC by the appropriate number of bits.
+    for (i32 i = 0; length != 0;
+         i += ZEROES_BASE - 1, length >>= ZEROES_BASE_LG) {
+      i32 c = length & (ZEROES_BASE - 1);  // pick next ZEROES_BASE_LG bits
+      if (c != 0) {                        // if they are not zero,
+                                           // multiply by entry in table
+        // Build a table to aid in multiplying 2 bits at a time.
+        // It takes too long to build tables for more bits.
+        u64 m = zeroes_table[c + i - 1];
+        m <<= 1;
+        u64 m2 = m << 1;
+        u64 mtab[4] = {0, m, m2, m2 ^ m};
+
+        // Do the multiply one byte at a time.
+        u64 result = 0;
+        for (i32 x = 0; x < 32; x += 8) {
+          // The carry-less multiply.
+          result ^= mtab[l & 3] ^ (mtab[(l >> 2) & 3] << 2) ^
+                    (mtab[(l >> 4) & 3] << 4) ^ (mtab[(l >> 6) & 3] << 6);
+          l >>= 8;
+
+          // Reduce modulo the polynomial
+          result = (result >> 8) ^ poly_table[result & 0xff];
+        }
+        l = static_cast<u32>(result);
+      }
+    }
+    *crc = l;
+  }
+}
+
+void CRC32::ExtendByZeroes(u32* crc, usize length) const {
+  return CRC32::ExtendByZeroesImpl(crc, length, this.zeroes_, this.table0_);
+}
+
+void CRC32::UnextendByZeroes(u32* crc, usize length) const {
+  // See the comment in CRC32::InitTables() for an explanation of the algorithm
+  // below.
+  *crc = ReverseBits(*crc);
+  This::ExtendByZeroesImpl(crc, length, this.reverse_zeroes_, this.reverse_table0_);
+  *crc = ReverseBits(*crc);
+}
+
+void CRC32::Scramble(u32* crc) const {
+  // Rotate by near half the word size plus 1.  See the scramble comment in
+  // crc_internal.h for an explanation.
+  constexpr i32 scramble_rotate = (32 / 2) + 1;
+  *crc = RotateRight<u32>(static_cast<u32>(*crc + kScrambleLo),
+                          32, scramble_rotate) &
+         MaskOfLength<u32>(32);
+}
+
+void CRC32::Unscramble(u32* crc) const {
+  constexpr i32 scramble_rotate = (32 / 2) + 1;
+  u64 rotated = RotateRight<u32>(static_cast<u32>(*crc), 32,
+                                 32 - scramble_rotate);
+  *crc = (rotated - kScrambleLo) & MaskOfLength<u32>(32);
+}
+
+// Constructor and destructor for base class CRC.
+CRC::~CRC() {}
+CRC::CRC() {}
+
+// The "constructor" for a CRC32C with a standard polynomial.
+CRC* CRC::Crc32c() {
+  static CRC* singleton = CRCImpl::NewInternal();
+  return singleton;
+}
+}  // namespace crc_internal
+}  // namespace absl

@@ -1,0 +1,309 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Base class for CUDA queues. */
+class CUDADeviceQueue : public DeviceQueue {
+ public:
+  CUDADeviceQueue() = delete;
+  implicit CUDADeviceQueue(CUDADevice *device);
+  ~CUDADeviceQueue() override;
+
+  i32 num_sort_partitions(i32 max_num_paths, uint max_scene_shaders) const override;
+  bool supports_local_atomic_sort() const override;
+
+  void init_execution() override;
+  void load_image_info() override;
+
+  bool enqueue(DeviceKernel kernel,
+               const i32 work_size,
+               const DeviceKernelArguments &args) override;
+
+  bool synchronize() override;
+
+  void zero_to_device(device_memory &mem) override;
+  void copy_to_device(device_memory &mem) override;
+  void copy_from_device(device_memory &mem) override;
+  void *copy_from_device_synchronized(device_memory &mem, vector<u8> &storage) override;
+
+  virtual CUstream stream() { return this.cuda_stream_; }
+
+  std::UniquePtr<DeviceGraphicsInterop> graphics_interop_create() override;
+
+ protected:
+  CUDADevice *cuda_device_;
+  CUstream cuda_stream_;
+
+  ConcurrentStatesParams concurrent_states_params() const override;
+  void get_memory_info(usize &total, usize &free) const override;
+
+  void assert_success(CUresult result, const char *operation);
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* CUDADeviceQueue */
+
+implicit CUDADeviceQueue::CUDADeviceQueue(CUDADevice *device)
+    : DeviceQueue(device), cuda_device_(device), cuda_stream_(nullptr)
+{
+  const CUDAContextScope scope(this.cuda_device_);
+  { CUresult result = cuStreamCreate(&this.cuda_stream_, CU_STREAM_NON_BLOCKING); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.cuda_device_->set_error( string_printf("%s in %s (%s:%d)", name, "cuStreamCreate(&cuda_stream_, CU_STREAM_NON_BLOCKING)", "queue.cpp", 24)); } } (void)0;
+}
+
+CUDADeviceQueue::~CUDADeviceQueue()
+{
+  const CUDAContextScope scope(this.cuda_device_);
+  cuStreamDestroy_v2(this.cuda_stream_);
+}
+
+ConcurrentStatesParams CUDADeviceQueue::concurrent_states_params() const
+{
+  const i32 max_num_threads = this.cuda_device_->get_num_multiprocessors() *
+                              this.cuda_device_->get_max_num_threads_per_multiprocessor();
+
+  /* Only shrink to fit within available memory. Growing up to 10x does show
+   * performance improvements, however it causes TDR timeouts, too much memory
+   * usage when there are multiple Blender instances, etc. */
+  ConcurrentStatesParams params;
+  params.baseline = max(max_num_threads, 65536) * 16;
+  params.min = params.baseline / 2;
+  params.max = params.baseline;
+  return params;
+}
+
+void CUDADeviceQueue::get_memory_info(usize &total, usize &free) const
+{
+  this.cuda_device_->get_device_memory_info(total, free);
+}
+
+i32 CUDADeviceQueue::num_sort_partitions(i32 max_num_paths, uint max_scene_shaders) const
+{
+  /* Sort partitioning becomes less effective when more shaders are in the wavefront. Also need to
+   * ensure the amount of shared memory required is within the limit. */
+  if (max_scene_shaders < min(300, this.cuda_device_->max_shared_mem_bytes / (i32)sizeof(i32))) {
+    return max(max_num_paths / 65536, 1);
+  }
+  else {
+    return 1;
+  }
+}
+
+bool CUDADeviceQueue::supports_local_atomic_sort() const { return DebugFlags::get().cuda.use_local_atomic_sort; }
+
+void CUDADeviceQueue::init_execution()
+{
+  /* Synchronize all textures and memory copies before executing task.
+   * Use default stream (nullptr) since that's what we will synchronize
+   * here to ensure all scene data is copied. */
+  CUDAContextScope scope(this.cuda_device_);
+  this.cuda_device_->load_image_info(nullptr);
+  { CUresult result = cuCtxSynchronize(); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.cuda_device_->set_error( string_printf("%s in %s (%s:%d)", name, "cuCtxSynchronize()", "queue.cpp", 77)); } } (void)0;
+
+  this.debug_init_execution();
+}
+
+void CUDADeviceQueue::load_image_info()
+{
+  CUDAContextScope scope(this.cuda_device_);
+  this.cuda_device_->load_image_info(&this);
+}
+
+bool CUDADeviceQueue::enqueue(DeviceKernel kernel,
+                              const i32 work_size,
+                              const DeviceKernelArguments &args)
+{
+  if (this.cuda_device_->have_error()) {
+    return false;
+  }
+
+  this.debug_enqueue_begin(kernel, work_size);
+
+  const CUDAContextScope scope(this.cuda_device_);
+
+  /* Update image info in case integrator memory alloc caused texture to move to host. */
+  if (this.cuda_device_->load_image_info(nullptr)) {
+    { CUresult result = cuCtxSynchronize(); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.cuda_device_->set_error( string_printf("%s in %s (%s:%d)", name, "cuCtxSynchronize()", "queue.cpp", 102)); } } (void)0;
+    if (this.cuda_device_->have_error()) {
+      return false;
+    }
+  }
+
+  /* Compute kernel launch parameters. */
+  const CUDADeviceKernel &cuda_kernel = this.cuda_device_->kernels.get(kernel);
+
+  i32 num_threads_per_block = cuda_kernel.num_threads_per_block;
+  i32 shared_mem_bytes = 0;
+
+  switch (kernel) {
+    case DEVICE_KERNEL_INTEGRATOR_QUEUED_PATHS_ARRAY, DEVICE_KERNEL_INTEGRATOR_QUEUED_SHADOW_PATHS_ARRAY,
+         DEVICE_KERNEL_INTEGRATOR_ACTIVE_PATHS_ARRAY, DEVICE_KERNEL_INTEGRATOR_TERMINATED_PATHS_ARRAY,
+         DEVICE_KERNEL_INTEGRATOR_SORTED_PATHS_ARRAY, DEVICE_KERNEL_INTEGRATOR_COMPACT_PATHS_ARRAY,
+         DEVICE_KERNEL_INTEGRATOR_TERMINATED_SHADOW_PATHS_ARRAY, DEVICE_KERNEL_INTEGRATOR_COMPACT_SHADOW_PATHS_ARRAY:
+      /* See parall_active_index.h for why this amount of shared memory is needed. */
+      shared_mem_bytes = (num_threads_per_block + 1) * sizeof(i32);
+
+    case DEVICE_KERNEL_INTEGRATOR_SORT_BUCKET_PASS, DEVICE_KERNEL_INTEGRATOR_SORT_WRITE_PASS:
+      num_threads_per_block = GPU_PARALLEL_SORT_BLOCK_SIZE;
+      shared_mem_bytes = this.cuda_device_->scene_max_shaders_ * sizeof(i32);
+
+    default:
+  }
+
+  const i32 num_blocks = divide_up(work_size, num_threads_per_block);
+
+  /* Launch kernel. */
+  this.assert_success(cuLaunchKernel(cuda_kernel.function,
+                                     num_blocks,
+                                     1,
+                                     1,
+                                     num_threads_per_block,
+                                     1,
+                                     1,
+                                     shared_mem_bytes,
+                                this.cuda_stream_,
+                                const_cast<void **>(args.values),
+                                nullptr),
+                      "enqueue");
+
+  this.debug_enqueue_end();
+
+  return !(this.cuda_device_->have_error());
+}
+
+bool CUDADeviceQueue::synchronize()
+{
+  if (this.cuda_device_->have_error()) {
+    return false;
+  }
+
+  const CUDAContextScope scope(this.cuda_device_);
+  this.assert_success(cuStreamSynchronize(this.cuda_stream_), "synchronize");
+
+  this.debug_synchronize();
+
+  return !(this.cuda_device_->have_error());
+}
+
+void CUDADeviceQueue::zero_to_device(device_memory &mem)
+{
+  assert(mem.type != MEM_IMAGE_TEXTURE);
+
+  if (mem.memory_size() == 0) {
+    return;
+  }
+
+  /* Allocate on demand. */
+  if (mem.device_pointer == 0) {
+    if (mem.type == MEM_GLOBAL) {
+      this.cuda_device_->global_alloc(mem);
+    }
+    else {
+      this.cuda_device_->mem_alloc(mem);
+    }
+  }
+
+  /* Zero memory on device. */
+  device_ptr d_ptr = mem.device->mem_device_ptr(mem, this.cuda_device_);
+  assert(d_ptr != 0);
+
+  const CUDAContextScope scope(this.cuda_device_);
+  this.assert_success(cuMemsetD8Async((CUdeviceptr)d_ptr, 0, mem.memory_size(), this.cuda_stream_),
+                      "zero_to_device");
+}
+
+void CUDADeviceQueue::copy_to_device(device_memory &mem)
+{
+  assert(mem.type != MEM_IMAGE_TEXTURE);
+
+  if (mem.memory_size() == 0) {
+    return;
+  }
+
+  /* Allocate on demand. */
+  if (mem.device_pointer == 0) {
+    if (mem.type == MEM_GLOBAL) {
+      this.cuda_device_->global_alloc(mem);
+    }
+    else {
+      this.cuda_device_->mem_alloc(mem);
+    }
+  }
+
+  device_ptr d_ptr = mem.device->mem_device_ptr(mem, this.cuda_device_);
+  assert(d_ptr != 0);
+  assert(mem.host_pointer != nullptr);
+
+  if (mem.is_shared(this.cuda_device_) && mem.host_pointer == mem.shared_pointer) {
+    return;
+  }
+
+  /* Copy memory to device. */
+  const CUDAContextScope scope(this.cuda_device_);
+  this.assert_success(
+      cuMemcpyHtoDAsync_v2((CUdeviceptr)d_ptr, mem.host_pointer, mem.memory_size(), this.cuda_stream_),
+      "copy_to_device");
+}
+
+void CUDADeviceQueue::copy_from_device(device_memory &mem)
+{
+  assert(mem.type != MEM_GLOBAL && mem.type != MEM_IMAGE_TEXTURE);
+
+  if (mem.memory_size() == 0) {
+    return;
+  }
+
+  assert(mem.device_pointer != 0);
+  assert(mem.host_pointer != nullptr);
+
+  if (mem.is_shared(this.cuda_device_) && mem.host_pointer == mem.shared_pointer) {
+    return;
+  }
+
+  /* Copy memory from device. */
+  const CUDAContextScope scope(this.cuda_device_);
+  this.assert_success(
+      cuMemcpyDtoHAsync_v2(
+          mem.host_pointer, (CUdeviceptr)mem.device_pointer, mem.memory_size(), this.cuda_stream_),
+      "copy_from_device");
+}
+
+void *CUDADeviceQueue::copy_from_device_synchronized(device_memory &mem, vector<u8> &storage)
+{
+  if (mem.memory_size() == 0) {
+    return nullptr;
+  }
+
+  storage.resize(mem.memory_size());
+
+  device_ptr d_ptr = mem.device->mem_device_ptr(mem, this.cuda_device_);
+  assert(d_ptr != 0);
+
+  const CUDAContextScope scope(this.cuda_device_);
+  this.assert_success(
+      cuMemcpyDtoHAsync_v2(storage.data(), (CUdeviceptr)d_ptr, mem.memory_size(), this.cuda_stream_),
+      "copy_from_device_synchronized");
+
+  this.synchronize();
+  return storage.data();
+}
+
+void CUDADeviceQueue::assert_success(CUresult result, const char *operation)
+{
+  if (result != CUDA_SUCCESS) {
+    const char *name = cuewErrorString(result);
+    this.cuda_device_->set_error(string_printf(
+        "%s in CUDA queue %s (%s)", name, operation, this.debug_active_kernels().c_str()));
+  }
+}
+
+std::UniquePtr<DeviceGraphicsInterop> CUDADeviceQueue::graphics_interop_create()
+{
+  return std::makeUnique<CUDADeviceGraphicsInterop>(&this);
+}
+}

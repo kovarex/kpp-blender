@@ -1,0 +1,1399 @@
+/*
+    Copyright (c) 2005-2025 Intel Corporation
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+*/
+
+// macro written out at its uses: _TBB_arena_H
+
+namespace tbb {
+namespace detail {
+namespace r1 {
+//! Bounded coroutines cache LIFO ring buffer
+class arena_co_cache {
+    //! Ring buffer storage
+    task_dispatcher** my_co_scheduler_cache;
+    //! Current cache index
+    u32 my_head;
+    //! Cache capacity for arena
+    u32 my_max_index;
+    //! Accessor lock for modification operations
+    tbb::spin_mutex my_co_cache_mutex;
+
+    u32 next_index() {
+        return ( this.my_head == this.my_max_index ) ? 0 : this.my_head + 1;
+    }
+
+    u32 prev_index() {
+        return ( this.my_head == 0 ) ? this.my_max_index : this.my_head - 1;
+    }
+
+    bool internal_empty() {
+        return this.my_co_scheduler_cache[this.prev_index()] == nullptr;
+    }
+
+    void internal_task_dispatcher_cleanup(task_dispatcher* to_cleanup) {
+        to_cleanup->~task_dispatcher();
+        cache_aligned_deallocate(to_cleanup);
+    }
+
+public:
+    void init(u32 cache_capacity) {
+        usize alloc_size = cache_capacity * sizeof(task_dispatcher*);
+        this.my_co_scheduler_cache = (task_dispatcher**)cache_aligned_allocate(alloc_size);
+        std::memset( this.my_co_scheduler_cache, 0, alloc_size );
+        this.my_head = 0;
+        this.my_max_index = cache_capacity - 1;
+    }
+
+    void cleanup() {
+        while (task_dispatcher* to_cleanup = this.pop()) {
+            this.internal_task_dispatcher_cleanup(to_cleanup);
+        }
+        cache_aligned_deallocate(this.my_co_scheduler_cache);
+    }
+
+    //! Insert scheduler to the current available place.
+    //! Replace an old value, if necessary.
+    void push(task_dispatcher* s) {
+        task_dispatcher* to_cleanup = nullptr;
+        {
+            tbb::spin_mutex::scoped_lock lock(this.my_co_cache_mutex);
+            // Check if we are replacing some existing buffer entrance
+            if (this.my_co_scheduler_cache[this.my_head] != nullptr) {
+                to_cleanup = this.my_co_scheduler_cache[this.my_head];
+            }
+            // Store the cached value
+            this.my_co_scheduler_cache[this.my_head] = s;
+            // Move head index to the next slot
+            this.my_head = this.next_index();
+        }
+        // Cleanup replaced buffer if any
+        if (to_cleanup) {
+            this.internal_task_dispatcher_cleanup(to_cleanup);
+        }
+    }
+
+    //! Get a cached scheduler if any
+    task_dispatcher* pop() {
+        tbb::spin_mutex::scoped_lock lock(this.my_co_cache_mutex);
+        // No cached coroutine
+        if (this.internal_empty()) {
+            return nullptr;
+        }
+        // Move head index to the currently available value
+        this.my_head = this.prev_index();
+        // Retrieve the value from the buffer
+        task_dispatcher* to_return = this.my_co_scheduler_cache[this.my_head];
+        // Clear the previous entrance value
+        this.my_co_scheduler_cache[this.my_head] = nullptr;
+        return to_return;
+    }
+};
+
+struct stack_anchor_type {
+    stack_anchor_type() = default;
+    stack_anchor_type(const stack_anchor_type&) = delete;
+};
+
+class atomic_flag {
+    static const u64 SET = 1;
+    static const u64 UNSET = 0;
+    std::Atomic<u64> my_state{This::UNSET};
+public:
+    bool test_and_set() {
+        u64 state = this.my_state.load(std::memory_order_acquire);
+        switch (state) {
+        case This::SET:
+            return false;
+        default: /* busy */
+            if (this.my_state.compare_exchange_strong(state, This::SET)) {
+                // We interrupted clear transaction
+                return false;
+            }
+            if (state != This::UNSET) {
+                // We lost our epoch
+                return false;
+            }
+            // We are too late but still in the same epoch
+            fallthrough;
+        case This::UNSET:
+            return this.my_state.compare_exchange_strong(state, This::SET);
+        }
+    }
+    template <typename Pred>
+    bool try_clear_if(Pred&& pred) {
+        u64 busy = u64(&busy);
+        u64 state = this.my_state.load(std::memory_order_acquire);
+        if (state == This::SET && this.my_state.compare_exchange_strong(state, busy)) {
+            if (pred()) {
+                return this.my_state.compare_exchange_strong(busy, This::UNSET);
+            }
+            // The result of the next operation is discarded, always false should be returned.
+            this.my_state.compare_exchange_strong(busy, This::SET);
+        }
+        return false;
+    }
+    bool test(std::memory_order order = std::memory_order_acquire) {
+        return this.my_state.load(order) != This::UNSET;
+    }
+};
+
+class thread_leave_manager {
+    static const u64 DELAYED_LEAVE       = 0;
+    static const u64 FAST_LEAVE          = 1;
+    static const u64 ONE_TIME_FAST_LEAVE = 1 << 1;
+    static const u64 PARALLEL_PHASE      = 1 << 2;
+
+    std::Atomic<u64> my_state{UINTPTR_MAX};
+public:
+    // This method is not thread-safe!
+    // Required to be called after construction to set initial state of the state machine.
+    void set_initial_state(tbb::task_arena::leave_policy lp) {
+        if (lp == tbb::task_arena::leave_policy::automatic) {
+            u64 platform_policy = governor::hybrid_cpu() ? This::FAST_LEAVE : This::DELAYED_LEAVE;
+            this.my_state.store(platform_policy, std::memory_order_relaxed);
+        } else {
+            ((void)0);
+            this.my_state.store(This::FAST_LEAVE, std::memory_order_relaxed);
+        }
+    }
+
+    void reset_if_needed() {
+        u64 curr = this.my_state.load(std::memory_order_relaxed);
+        if (curr == This::ONE_TIME_FAST_LEAVE) {
+            // Potentially can override decision of the parallel phase from future epoch
+            // but it is not a problem because it does not violate the correctness
+            this.my_state.fetch_and(~This::ONE_TIME_FAST_LEAVE);
+        }
+    }
+
+    // Indicate start of parallel phase in the state machine
+    void register_parallel_phase() {
+        ((void)0);
+
+        u64 prev = this.my_state.fetch_add(This::PARALLEL_PHASE);
+        ((void)0);
+        if (prev & This::ONE_TIME_FAST_LEAVE) {
+            // State was previously transitioned to "One-time Fast leave", thus with the start
+            // of new parallel phase, it should be reset
+            this.my_state.fetch_and(~This::ONE_TIME_FAST_LEAVE);
+        }
+    }
+
+    // Indicate the end of parallel phase in the state machine
+    void unregister_parallel_phase(bool enable_fast_leave) {
+        u64 prev = this.my_state.load(std::memory_order_relaxed);
+        ((void)0);
+
+        u64 desired{};
+        do {
+            ((void)0);
+            desired = prev - This::PARALLEL_PHASE; // Mark the end of this phase in reference counter
+            if (enable_fast_leave && /*it was the last parallel phase*/desired == This::DELAYED_LEAVE) {
+                desired = This::ONE_TIME_FAST_LEAVE;
+            }
+        } while (!this.my_state.compare_exchange_strong(prev, desired));
+    }
+
+    bool is_retention_allowed() {
+        u64 curr = this.my_state.load(std::memory_order_relaxed);
+        ((void)0);
+        return curr != This::FAST_LEAVE && curr != This::ONE_TIME_FAST_LEAVE;
+    }
+};
+
+//! The structure of an arena, except the array of slots.
+/** Separated in order to simplify padding.
+    Intrusive list node base class is used by market to form a list of arenas. **/
+// TODO: Analyze arena_base cache lines placement
+struct arena_base : padded<intrusive_list_node> {
+    //! The number of workers that have been marked out by the resource manager to service the arena.
+    std::Atomic<u32> my_num_workers_allotted;   // heavy use in stealing loop
+
+    //! Reference counter for the arena.
+    /** Worker and external thread references are counted separately: first several bits are for references
+        from external thread threads or explicit task_arenas (see arena::ref_external_bits below);
+        the rest counts the number of workers servicing the arena. */
+    std::Atomic<u32> my_references;     // heavy use in stealing loop
+
+    //! The maximal number of currently busy slots.
+    std::Atomic<u32> my_limit;          // heavy use in stealing loop
+
+    //! Task pool for the tasks scheduled via task::enqueue() method.
+    /** Such scheduling guarantees eventual execution even if
+        - new tasks are constantly coming (by extracting scheduled tasks in
+          relaxed FIFO order);
+        - the enqueuing thread does not call any of wait_for_all methods. **/
+    task_stream<front_accessor> my_fifo_task_stream; // heavy use in stealing loop
+
+    //! Task pool for the tasks scheduled via tbb::resume() function.
+    task_stream<front_accessor> my_resume_task_stream; // heavy use in stealing loop
+
+    //! Task pool for the tasks with critical property set.
+    /** Critical tasks are scheduled for execution ahead of other sources (including local task pool
+        and even bypassed tasks) unless the thread already executes a critical task in an outer
+        dispatch loop **/
+    // used on the hot path of the task dispatch loop
+    task_stream<back_nonnull_accessor> my_critical_task_stream;
+
+    //! The total number of workers that are requested from the resource manager.
+    i32 my_total_num_workers_requested;
+
+    //! The index in the array of per priority lists of arenas this object is in.
+    /*const*/ u32 my_priority_level;
+
+    //! The max priority level of arena in permit manager.
+    std::Atomic<bool> my_is_top_priority{false};
+
+    //! Current task pool state and estimate of available tasks amount.
+    atomic_flag my_pool_state;
+
+    //! The list of local observers attached to this arena.
+    observer_list my_observers;
+
+    //! Pointer to internal observer that allows to bind threads in arena to certain NUMA node.
+    numa_binding_observer* my_numa_binding_observer{nullptr};
+
+    // Below are rarely modified members
+
+    threading_control* my_threading_control;
+
+    //! Default task group context.
+    d1::task_group_context* my_default_ctx;
+
+    //! Waiting object for external threads that cannot join the arena.
+    concurrent_monitor my_exit_monitors;
+
+    //! Manages state of thread_leave state machine
+    thread_leave_manager my_thread_leave;
+
+    //! Coroutines (task_dispathers) cache buffer
+    arena_co_cache my_co_cache;
+
+    // arena needs an extra worker despite the arena limit
+    atomic_flag my_mandatory_concurrency;
+    // the number of local mandatory concurrency requests
+    i32 my_mandatory_requests;
+
+    //! The number of slots in the arena.
+    u32 my_num_slots;
+    //! The number of reserved slots (can be occupied only by external threads).
+    u32 my_num_reserved_slots;
+    //! The number of workers requested by the external thread owning the arena.
+    u32 my_max_num_workers;
+
+    threading_control_client my_tc_client;
+}; // struct arena_base
+
+class arena: public padded<arena_base>
+{
+public:
+    using base_type = padded<arena_base>;
+
+    //! Types of work advertised by advertise_new_work()
+    enum new_work_type {
+        work_spawned,
+        wakeup,
+        work_enqueued
+    };
+
+    arena() = delete;
+    //! Constructor
+    arena(threading_control* control, u32 max_num_workers, u32 num_reserved_slots, u32 priority_level
+          , tbb::task_arena::leave_policy lp
+    );
+
+    //! Allocate an instance of arena.
+    static arena& allocate_arena(threading_control* control, u32 num_slots, u32 num_reserved_slots,
+                                 u32 priority_level
+                                 , tbb::task_arena::leave_policy lp
+    );
+
+    static arena& create(threading_control* control, u32 num_slots, u32 num_reserved_slots,
+                         u32 arena_priority_level,
+                         d1::constraints constraints = d1::constraints{}
+                         , tbb::task_arena::leave_policy lp = tbb::task_arena::leave_policy::automatic
+    );
+
+    static u32 num_arena_slots ( u32 num_slots, u32 num_reserved_slots ) {
+        return num_reserved_slots == 0 ? num_slots : max(2u, num_slots);
+    }
+
+    static i32 allocation_size( u32 num_slots ) {
+        return sizeof(base_type) + num_slots * (sizeof(mail_outbox) + sizeof(arena_slot) + sizeof(task_dispatcher));
+    }
+
+    //! Get reference to mailbox corresponding to given slot_id
+    mail_outbox& mailbox( d1::slot_id slot ) {
+        ((void)0);
+
+        return reinterpret_cast<mail_outbox*>(&this)[-(i32)(slot+1)]; // cast to 'int' is redundant but left for readability
+    }
+
+    //! Completes arena shutdown, destructs and deallocates it.
+    void free_arena();
+
+    //! The number of least significant bits for external references
+    static const u32 ref_external_bits = 12; // up to 4095 external and 1M workers
+
+    //! Reference increment values for externals and workers
+    static const u32 ref_external = 1;
+    static const u32 ref_worker   = 1 << This::ref_external_bits;
+
+    //! The number of workers active in the arena.
+    u32 num_workers_active() const {
+        return this.my_references.load(std::memory_order_acquire) >> This::ref_external_bits;
+    }
+
+    //! Check if the recall is requested by the market.
+    bool is_recall_requested() const {
+        return this.num_workers_active() > this.my_num_workers_allotted.load(std::memory_order_relaxed);
+    }
+
+    void request_workers(i32 mandatory_delta, i32 workers_delta, bool wakeup_threads = false);
+
+    //! If necessary, raise a flag that there is new job in arena.
+    template<arena::new_work_type work_type> void advertise_new_work();
+
+    //! Attempts to steal a task from a randomly chosen arena slot
+    d1::task* steal_task(u32 arena_index, FastRandom& frnd, execution_data_ext& ed, isolation_type isolation);
+
+    //! Get a task from a global starvation resistant queue
+    template<task_stream_accessor_type accessor>
+    d1::task* get_stream_task(task_stream<accessor>& stream, u32& hint);
+
+    //! Tries to find a critical task in global critical task stream
+    d1::task* get_critical_task(u32& hint, isolation_type isolation);
+
+    //! Check if there is job anywhere in arena.
+    void out_of_work();
+
+    //! enqueue a task into starvation-resistance queue
+    void enqueue_task(d1::task&, d1::task_group_context&, thread_data&);
+
+    //! Registers the worker with the arena and enters TBB scheduler dispatch loop
+    void process(thread_data&);
+
+    //! Notification that the thread leaves its arena
+
+    void on_thread_leaving(u32 ref_param);
+
+    //! Check for the presence of enqueued tasks
+    bool has_enqueued_tasks();
+
+    //! Check for the presence of any tasks
+    bool has_tasks();
+
+    bool is_empty() { return this.my_pool_state.test() == /* EMPTY */ false; }
+
+    thread_control_monitor& get_waiting_threads_monitor();
+
+    static const usize out_of_arena = ~usize(0);
+    //! Tries to occupy a slot in the arena. On success, returns the slot index; if no slot is available, returns out_of_arena.
+    template <bool as_worker>
+    usize occupy_free_slot(thread_data&);
+    //! Tries to occupy a slot in the specified range.
+    usize occupy_free_slot_in_range(thread_data& tls, usize lower, usize upper);
+
+    u64 calculate_stealing_threshold();
+
+    u32 priority_level() { return this.my_priority_level; }
+    bool has_request() { return this.my_total_num_workers_requested; }
+    u32 references() const { return this.my_references.load(std::memory_order_acquire); }
+    bool is_arena_workerless() const { return this.my_max_num_workers == 0; }
+
+    void set_top_priority(bool);
+
+    bool is_top_priority() const;
+
+    bool is_joinable() const {
+        return this.num_workers_active() < this.my_num_workers_allotted.load(std::memory_order_relaxed);
+    }
+
+    bool try_join();
+
+    void set_allotment(u32 allotment);
+
+    i32 update_concurrency(u32 concurrency);
+
+    std::Pair</*min workers = */ i32, /*max workers = */ i32> update_request(i32 mandatory_delta, i32 workers_delta);
+
+    /** Must be the last data field */
+    arena_slot my_slots[1];
+}; // class arena
+
+template <arena::new_work_type work_type>
+void arena::advertise_new_work() {
+    bool is_mandatory_needed = false;
+    bool are_workers_needed = false;
+
+    if (work_type != work_spawned) {
+        // Local memory fence here and below is required to avoid missed wakeups; see the comment below.
+        // Starvation resistant tasks require concurrency, so missed wakeups are unacceptable.
+        atomic_fence_seq_cst();
+    }
+
+    if (work_type == work_enqueued && this.my_num_slots > this.my_num_reserved_slots) {
+        is_mandatory_needed = this.my_mandatory_concurrency.test_and_set();
+    }
+
+    // Double-check idiom that, in case of spawning, is deliberately sloppy about memory fences.
+    // Technically, to avoid missed wakeups, there should be a full memory fence between the point we
+    // released the task pool (i.e. spawned task) and read the arena's state.  However, adding such a
+    // fence might hurt overall performance more than it helps, because the fence would be executed
+    // on every task pool release, even when stealing does not occur.  Since TBB allows parallelism,
+    // but never promises parallelism, the missed wakeup is not a correctness problem.
+    are_workers_needed = this.my_pool_state.test_and_set();
+
+    if (is_mandatory_needed || are_workers_needed) {
+        i32 mandatory_delta = is_mandatory_needed ? 1 : 0;
+        i32 workers_delta = are_workers_needed ? this.my_max_num_workers : 0;
+
+        if (is_mandatory_needed && this.is_arena_workerless()) {
+            // Set workers_delta to 1 to keep arena invariants consistent
+            workers_delta = 1;
+        }
+
+        this.my_thread_leave.reset_if_needed();
+        this.request_workers(mandatory_delta, workers_delta, /* wakeup_threads = */ true);
+    }
+}
+
+inline d1::task* arena::steal_task(u32 arena_index, FastRandom& frnd, execution_data_ext& ed, isolation_type isolation) {
+    auto slot_num_limit = this.my_limit.load(std::memory_order_relaxed);
+    if (slot_num_limit == 1) {
+        // No slots to steal from
+        return nullptr;
+    }
+    // Try to steal a task from a random victim.
+    usize k = frnd.get() % (slot_num_limit - 1);
+    // The following condition excludes the external thread that might have
+    // already taken our previous place in the arena from the list .
+    // of potential victims. But since such a situation can take
+    // place only in case of significant oversubscription, keeping
+    // the checks simple seems to be preferable to complicating the code.
+    if (k >= arena_index) {
+        ++k; // Adjusts random distribution to exclude self
+    }
+    arena_slot* victim = &this.my_slots[k];
+    d1::task **pool = victim->task_pool.load(std::memory_order_relaxed);
+    d1::task *t = nullptr;
+    if (pool == EmptyTaskPool || !(t = victim->steal_task(this, isolation, k))) {
+        return nullptr;
+    }
+    if (task_accessor::is_proxy_task(*t)) {
+        task_proxy &tp = *(task_proxy*)t;
+        d1::slot_id slot = tp.slot;
+        t = tp.extract_task<task_proxy::pool_bit>();
+        if (!t) {
+            // Proxy was empty, so it's our responsibility to free it
+            tp.allocator.delete_object(&tp, ed);
+            return nullptr;
+        }
+        // Note affinity is called for any stolen task (proxy or general)
+        ed.affinity_slot = slot;
+    } else {
+        // Note affinity is called for any stolen task (proxy or general)
+        ed.affinity_slot = d1::any_slot;
+    }
+    // Update task owner thread id to identify stealing
+    ed.original_slot = k;
+    return t;
+}
+
+template<task_stream_accessor_type accessor>
+inline d1::task* arena::get_stream_task(task_stream<accessor>& stream, u32& hint) {
+    if (stream.empty())
+        return nullptr;
+    return stream.pop(subsequent_lane_selector(hint));
+}
+
+// Retrieves critical task respecting isolation level, if provided. The rule is:
+// 1) If no outer critical task and no isolation => take any critical task
+// 2) If working on an outer critical task and no isolation => cannot take any critical task
+// 3) If no outer critical task but isolated => respect isolation
+// 4) If working on an outer critical task and isolated => respect isolation
+// Hint is used to keep some LIFO-ness, start search with the lane that was used during push operation.
+inline d1::task* arena::get_critical_task(u32& hint, isolation_type isolation) {
+    if (this.my_critical_task_stream.empty())
+        return nullptr;
+
+    if ( isolation != no_isolation ) {
+        return this.my_critical_task_stream.pop_specific( hint, isolation );
+    } else {
+        return this.my_critical_task_stream.pop(preceding_lane_selector(hint));
+    }
+}
+} // namespace r1
+} // namespace detail
+} // namespace tbb
+
+/*
+    Copyright (c) 2005-2025 Intel Corporation
+    Copyright (c) 2025 UXL Foundation Contributors
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+*/
+
+namespace tbb {
+namespace detail {
+namespace r1 {
+class numa_binding_observer : public tbb::task_scheduler_observer {
+    binding_handler* my_binding_handler;
+public:
+    numa_binding_observer() = delete;
+    numa_binding_observer( d1::task_arena* ta, i32 num_slots, i32 numa_id, core_type_id core_type, i32 max_threads_per_core )
+        : task_scheduler_observer(*ta)
+        , my_binding_handler(construct_binding_handler(num_slots, numa_id, core_type, max_threads_per_core))
+    {}
+
+    void on_scheduler_entry( bool ) override {
+        apply_affinity_mask(this.my_binding_handler, this_task_arena::current_thread_index());
+    }
+
+    void on_scheduler_exit( bool ) override {
+        restore_affinity_mask(this.my_binding_handler, this_task_arena::current_thread_index());
+    }
+
+    ~numa_binding_observer() override{
+        destroy_binding_handler(this.my_binding_handler);
+    }
+};
+
+numa_binding_observer* construct_binding_observer( d1::task_arena* ta, i32 num_slots, i32 numa_id, core_type_id core_type, i32 max_threads_per_core ) {
+    numa_binding_observer* binding_observer = nullptr;
+    if ((core_type >= 0 && core_type_count() > 1) || (numa_id >= 0 && numa_node_count() > 1) || max_threads_per_core > 0) {
+        binding_observer = new(allocate_memory(sizeof(numa_binding_observer))) numa_binding_observer(ta, num_slots, numa_id, core_type, max_threads_per_core);
+        ((void)0);
+    }
+    return binding_observer;
+}
+
+void destroy_binding_observer( numa_binding_observer* binding_observer ) {
+    ((void)0);
+    binding_observer->observe(false);
+    binding_observer->~numa_binding_observer();
+    deallocate_memory(binding_observer);
+}
+
+void arena::on_thread_leaving(u32 ref_param) {
+    //
+    // Implementation of arena destruction synchronization logic contained various
+    // bugs/flaws at the different stages of its evolution, so below is a detailed
+    // description of the issues taken into consideration in the framework of the
+    // current design.
+    //
+    // In case of using fire-and-forget tasks (scheduled via task::enqueue())
+    // external thread is allowed to leave its arena before all its work is executed,
+    // and market may temporarily revoke all workers from this arena. Since revoked
+    // workers never attempt to reset arena state to EMPTY and cancel its request
+    // to RML for threads, the arena object is destroyed only when both the last
+    // thread is leaving it and arena's state is EMPTY (that is its external thread
+    // left and it does not contain any work).
+    // Thus resetting arena to EMPTY state (as earlier TBB versions did) should not
+    // be done here (or anywhere else in the external thread to that matter); doing so
+    // can result either in arena's premature destruction (at least without
+    // additional costly checks in workers) or in unnecessary arena state changes
+    // (and ensuing workers migration).
+    //
+    // A worker that checks for work presence and transitions arena to the EMPTY
+    // state (in snapshot taking procedure arena::out_of_work()) updates
+    // arena::my_pool_state first and only then arena::my_num_workers_requested.
+    // So the check for work absence must be done against the latter field.
+    //
+    // In a time window between decrementing the active threads count and checking
+    // if there is an outstanding request for workers. New worker thread may arrive,
+    // finish remaining work, set arena state to empty, and leave decrementing its
+    // refcount and destroying. Then the current thread will destroy the arena
+    // the second time. To preclude it a local copy of the outstanding request
+    // value can be stored before decrementing active threads count.
+    //
+    // But this technique may cause two other problem. When the stored request is
+    // zero, it is possible that arena still has threads and they can generate new
+    // tasks and thus re-establish non-zero requests. Then all the threads can be
+    // revoked (as described above) leaving this thread the last one, and causing
+    // it to destroy non-empty arena.
+    //
+    // The other problem takes place when the stored request is non-zero. Another
+    // thread may complete the work, set arena state to empty, and leave without
+    // arena destruction before this thread decrements the refcount. This thread
+    // cannot destroy the arena either. Thus the arena may be "orphaned".
+    //
+    // In both cases we cannot dereference arena pointer after the refcount is
+    // decremented, as our arena may already be destroyed.
+    //
+    // If this is the external thread, the market is protected by refcount to it.
+    // In case of workers market's liveness is ensured by the RML connection
+    // rundown protocol, according to which the client (i.e. the market) lives
+    // until RML server notifies it about connection termination, and this
+    // notification is fired only after all workers return into RML.
+    //
+    // Thus if we decremented refcount to zero we ask the market to check arena
+    // state (including the fact if it is alive) under the lock.
+    //
+
+    ((void)0);
+
+    // When there is no workers someone must free arena, as
+    // without workers, no one calls out_of_work().
+    if (ref_param == This::ref_external && !this.my_mandatory_concurrency.test()) {
+        this.out_of_work();
+    }
+
+    threading_control* tc = this.my_threading_control;
+    auto tc_client_snapshot = tc->prepare_client_destruction(this.my_tc_client);
+    // Release our reference to sync with destroy_client
+    u32 remaining_ref = this.my_references.fetch_sub(ref_param, std::memory_order_release) - ref_param;
+    // do not access `this` it might be destroyed already
+    if (remaining_ref == 0) {
+        if (tc->try_destroy_client(tc_client_snapshot)) {
+            // We are requested to destroy ourself
+            this.free_arena();
+        }
+    }
+}
+
+usize arena::occupy_free_slot_in_range( thread_data& tls, usize lower, usize upper ) {
+    if ( lower >= upper ) return This::out_of_arena;
+    // Start search for an empty slot from the one we occupied the last time
+    usize index = tls.my_arena_index;
+    if ( index < lower || index >= upper ) index = tls.my_random.get() % (upper - lower) + lower;
+    ((void)0);
+    // Find a free slot
+    for ( usize i = index; i < upper; ++i )
+        if (this.my_slots[i].try_occupy()) return i;
+    for ( usize i = lower; i < index; ++i )
+        if (this.my_slots[i].try_occupy()) return i;
+    return This::out_of_arena;
+}
+
+template <bool as_worker>
+usize arena::occupy_free_slot(thread_data& tls) {
+    // Firstly, external threads try to occupy reserved slots
+    usize index = as_worker ? This::out_of_arena : this.occupy_free_slot_in_range( tls,  0, this.my_num_reserved_slots );
+    if ( index == This::out_of_arena ) {
+        // Secondly, all threads try to occupy all non-reserved slots
+        index = this.occupy_free_slot_in_range(tls, this.my_num_reserved_slots, this.my_num_slots );
+        // Likely this arena is already saturated
+        if ( index == This::out_of_arena )
+            return This::out_of_arena;
+    }
+
+    atomic_update( this.my_limit, (u32)(index + 1), std::Less<u32>() );
+    return index;
+}
+
+u64 arena::calculate_stealing_threshold() {
+    stack_anchor_type anchor;
+    return r1::calculate_stealing_threshold(reinterpret_cast<u64>(&anchor), this.my_threading_control->worker_stack_size());
+}
+
+void arena::process(thread_data& tls) {
+    governor::set_thread_data(tls); // TODO: consider moving to create_one_job.
+    ((void)0);
+    ((void)0);
+
+    usize index = this.occupy_free_slot</*as_worker*/true>(tls);
+    if (index == This::out_of_arena) {
+        this.on_thread_leaving(This::ref_worker);
+        return;
+    }
+
+    ((void)0);
+    tls.attach_arena(this, index);
+    // worker thread enters the dispatch loop to look for a work
+    tls.my_inbox.set_is_idle(true);
+    if (tls.my_arena_slot->is_task_pool_published()) {
+        tls.my_inbox.set_is_idle(false);
+    }
+
+    task_dispatcher& task_disp = tls.my_arena_slot->default_task_dispatcher();
+    tls.enter_task_dispatcher(task_disp, this.calculate_stealing_threshold());
+    ((void)0);
+
+    ((void)0);
+    this.my_observers.notify_entry_observers(tls.my_last_observer, tls.my_is_worker);
+
+    // Waiting on special object tied to this arena
+    outermost_worker_waiter waiter(this);
+    d1::task* t = tls.my_task_dispatcher->local_wait_for_all(nullptr, waiter);
+    // For purposes of affinity support, the slot's mailbox is considered idle while no thread is
+    // attached to it.
+    tls.my_inbox.set_is_idle(true);
+
+    ((void)(1 && (t == nullptr)));
+    ((void)0);
+    ((void)0);
+
+    this.my_observers.notify_exit_observers(tls.my_last_observer, tls.my_is_worker);
+    tls.my_last_observer = nullptr;
+
+    tls.leave_task_dispatcher();
+
+    // Arena slot detach (arena may be used in market::process)
+    // TODO: Consider moving several calls below into a new method(e.g.detach_arena).
+    tls.my_arena_slot->release();
+    tls.my_arena_slot = nullptr;
+    tls.my_inbox.detach();
+    ((void)0);
+    ((void)0);
+
+    // In contrast to earlier versions of TBB (before 3.0 U5) now it is possible
+    // that arena may be temporarily left unpopulated by threads. See comments in
+    // arena::on_thread_leaving() for more details.
+    this.on_thread_leaving(This::ref_worker);
+    ((void)0);
+}
+
+arena::arena(threading_control* control, u32 num_slots, u32 num_reserved_slots, u32 priority_level
+             , tbb::task_arena::leave_policy lp 
+)
+{
+    ((void)0);
+    ((void)0);
+    ((void)0);
+    this.my_threading_control = control;
+    this.my_limit = 1;
+    // Two slots are mandatory: for the external thread, and for 1 worker (required to support starvation resistant tasks).
+    this.my_num_slots = This::num_arena_slots(num_slots, num_reserved_slots);
+    this.my_num_reserved_slots = num_reserved_slots;
+    this.my_max_num_workers = num_slots-num_reserved_slots;
+    this.my_priority_level = priority_level;
+    this.my_references = This::ref_external; // accounts for the external thread
+    this.my_observers.my_arena = &this;
+    this.my_co_cache.init(4 * num_slots);
+    ((void)0);
+    // Initialize the default context. It should be allocated before task_dispatch construction.
+    this.my_default_ctx = new (cache_aligned_allocate(sizeof(d1::task_group_context)))
+        d1::task_group_context{ d1::task_group_context::isolated, d1::task_group_context::fp_settings };
+    // Construct slots. Mark internal synchronization elements for the tools.
+    task_dispatcher* base_td_pointer = reinterpret_cast<task_dispatcher*>(this.my_slots + this.my_num_slots);
+    for( u32 i = 0; i < this.my_num_slots; ++i ) {
+        // __TBB_ASSERT( !my_slots[i].my_scheduler && !my_slots[i].task_pool, nullptr);
+        ((void)0);
+        ((void)0);
+        this.mailbox(i).construct();
+        this.my_slots[i].init_task_streams(i);
+        this.my_slots[i].my_default_task_dispatcher = new(base_td_pointer + i) task_dispatcher(&this);
+        this.my_slots[i].my_is_occupied.store(false, std::memory_order_relaxed);
+    }
+    this.my_fifo_task_stream.initialize(this.my_num_slots);
+    this.my_resume_task_stream.initialize(this.my_num_slots);
+    this.my_critical_task_stream.initialize(this.my_num_slots);
+    this.my_mandatory_requests = 0;
+
+    this.my_thread_leave.set_initial_state(lp);
+}
+
+arena& arena::allocate_arena(threading_control* control, u32 num_slots, u32 num_reserved_slots,
+                             u32 priority_level
+                             , tbb::task_arena::leave_policy lp
+)
+{
+    ((void)0);
+    ((void)0);
+    ((void)0);
+    usize n = This::allocation_size(This::num_arena_slots(num_slots, num_reserved_slots));
+    u8* storage = (u8*)cache_aligned_allocate(n);
+    // Zero all slots to indicate that they are empty
+    std::memset( storage, 0, n );
+
+    return *new( storage + This::num_arena_slots(num_slots, num_reserved_slots) * sizeof(mail_outbox) )
+        arena(control, num_slots, num_reserved_slots, priority_level
+              , lp
+        );
+}
+
+void arena::free_arena () {
+    ((void)0);
+    ((void)0);
+    ((void)0);
+    ((void)0);
+    if (this.my_numa_binding_observer != nullptr) {
+        destroy_binding_observer(this.my_numa_binding_observer);
+        this.my_numa_binding_observer = nullptr;
+    }
+    ((void)0);
+    for ( u32 i = 0; i < this.my_num_slots; ++i ) {
+        // __TBB_ASSERT( !my_slots[i].my_scheduler, "arena slot is not empty" );
+        // TODO: understand the assertion and modify
+        // __TBB_ASSERT( my_slots[i].task_pool == EmptyTaskPool, nullptr);
+        ((void)0); // TODO: replace by is_quiescent_local_task_pool_empty
+        this.my_slots[i].free_task_pool();
+        this.mailbox(i).drain();
+        this.my_slots[i].my_default_task_dispatcher->~task_dispatcher();
+    }
+    ((void)0);
+    ((void)0);
+    // Cleanup coroutines/schedulers cache
+    this.my_co_cache.cleanup();
+    this.my_default_ctx->~task_group_context();
+    cache_aligned_deallocate(this.my_default_ctx);
+    ((void)0);
+    // Clear enfources synchronization with observe(false)
+    this.my_observers.clear();
+
+    void* storage  = &this.mailbox(this.my_num_slots-1);
+    ((void)0);
+    this.~arena();
+    cache_aligned_deallocate( storage );
+}
+
+bool arena::has_enqueued_tasks() {
+    return !this.my_fifo_task_stream.empty();
+}
+
+void arena::request_workers(i32 mandatory_delta, i32 workers_delta, bool wakeup_threads) {
+    this.my_threading_control->adjust_demand(this.my_tc_client, mandatory_delta, workers_delta);
+
+    if (wakeup_threads) {
+        // Notify all sleeping threads that work has appeared in the arena.
+        this.get_waiting_threads_monitor().notify([&] (market_context context) {
+            return &this == context.my_arena_addr;
+        });
+    }
+}
+
+bool arena::has_tasks() {
+    // TODO: rework it to return at least a hint about where a task was found; better if the task itself.
+    usize n = this.my_limit.load(std::memory_order_acquire);
+    bool tasks_are_available = false;
+    for (usize k = 0; k < n && !tasks_are_available; ++k) {
+        tasks_are_available = !this.my_slots[k].is_empty();
+    }
+    tasks_are_available = tasks_are_available || this.has_enqueued_tasks() || !this.my_resume_task_stream.empty();
+    tasks_are_available = tasks_are_available || !this.my_critical_task_stream.empty();
+    return tasks_are_available;
+}
+
+void arena::out_of_work() {
+    // We should try unset my_pool_state first due to keep arena invariants in consistent state
+    // Otherwise, we might have my_pool_state = false and my_mandatory_concurrency = true that is broken invariant
+    bool disable_mandatory = this.my_mandatory_concurrency.try_clear_if([&this] { return !this.has_enqueued_tasks(); });
+    bool release_workers = this.my_pool_state.try_clear_if([&this] { return !this.has_tasks(); });
+
+    if (disable_mandatory || release_workers) {
+        i32 mandatory_delta = disable_mandatory ? -1 : 0;
+        i32 workers_delta = release_workers ? -(i32)this.my_max_num_workers : 0;
+
+        if (disable_mandatory && this.is_arena_workerless()) {
+            // We had set workers_delta to 1 when enabled mandatory concurrency, so revert it now
+            workers_delta = -1;
+        }
+        this.request_workers(mandatory_delta, workers_delta);
+    }
+}
+
+void arena::set_top_priority(bool is_top_priority) {
+    this.my_is_top_priority.store(is_top_priority, std::memory_order_relaxed);
+}
+
+bool arena::is_top_priority() const {
+    return this.my_is_top_priority.load(std::memory_order_relaxed);
+}
+
+bool arena::try_join() {
+    if (this.is_joinable()) {
+        this.my_references += arena::ref_worker;
+        return true;
+    }
+    return false;
+}
+
+void arena::set_allotment(u32 allotment) {
+    if (this.my_num_workers_allotted.load(std::memory_order_relaxed) != allotment) {
+        this.my_num_workers_allotted.store(allotment, std::memory_order_relaxed);
+    }
+}
+
+i32 arena::update_concurrency(u32 allotment) {
+    i32 delta = allotment - this.my_num_workers_allotted.load(std::memory_order_relaxed);
+    if (delta != 0) {
+        this.my_num_workers_allotted.store(allotment, std::memory_order_relaxed);
+    }
+    return delta;
+}
+
+std::Pair<i32, i32> arena::update_request(i32 mandatory_delta, i32 workers_delta) {
+    ((void)0);
+
+    i32 min_workers_request = 0;
+    i32 max_workers_request = 0;
+
+    // Calculate min request
+    this.my_mandatory_requests += mandatory_delta;
+    min_workers_request = this.my_mandatory_requests > 0 ? 1 : 0;
+
+    // Calculate max request
+    this.my_total_num_workers_requested += workers_delta;
+    // Clamp worker request into interval [0, my_max_num_workers]
+    max_workers_request = clamp(this.my_total_num_workers_requested, 0,
+        min_workers_request > 0 && this.is_arena_workerless() ? 1 : (i32)this.my_max_num_workers);
+
+    return { min_workers_request, max_workers_request };
+}
+
+thread_control_monitor& arena::get_waiting_threads_monitor() {
+    return this.my_threading_control->get_waiting_threads_monitor();
+}
+
+void arena::enqueue_task(d1::task& t, d1::task_group_context& ctx, thread_data& td) {
+    task_group_context_impl::bind_to(ctx, &td);
+    task_accessor::context(t) = &ctx;
+    task_accessor::isolation(t) = no_isolation;
+    this.my_fifo_task_stream.push( &t, random_lane_selector(td.my_random) );
+    this.advertise_new_work<work_enqueued>();
+}
+
+arena &arena::create(threading_control *control, u32 num_slots,
+                     u32 num_reserved_slots, u32 arena_priority_level,
+                     d1::constraints constraints
+                     , tbb::task_arena::leave_policy lp 
+) {
+    ((void)0);
+    ((void)0);
+    // Add public market reference for an external thread/task_arena (that adds an internal reference in exchange).
+    arena& a = arena::allocate_arena(control, num_slots, num_reserved_slots, arena_priority_level
+                                     , lp
+    );
+    a.my_tc_client = control->create_client(a);
+    // We should not publish arena until all fields are initialized
+    control->publish_client(a.my_tc_client, constraints);
+    return a;
+}
+} // namespace r1
+} // namespace detail
+} // namespace tbb
+
+// Enable task_arena.h
+
+namespace tbb {
+namespace detail {
+namespace r1 {
+void assert_arena_priority_valid( tbb::task_arena::priority ) {}
+
+private u32 arena_priority_level( tbb::task_arena::priority a_priority ) {
+    assert_arena_priority_valid( a_priority );
+    return d1::num_priority_levels - u32(i32(a_priority) / d1::priority_stride);
+}
+
+tbb::task_arena::priority arena_priority( u32 priority_level ) {
+    auto priority = tbb::task_arena::priority(
+        (d1::num_priority_levels - priority_level) * d1::priority_stride
+    );
+    assert_arena_priority_valid( priority );
+    return priority;
+}
+
+struct task_arena_impl {
+    static void initialize(d1::task_arena_base& ta) {
+        // Enforce global market initialization to properly initialize soft limit
+        (void)governor::get_thread_data();
+        d1::constraints arena_constraints;
+
+        arena_constraints = d1::constraints{}
+            .set_core_type(ta.core_type())
+            .set_max_threads_per_core(ta.max_threads_per_core())
+            .set_numa_id(ta.my_numa_id);
+
+        if (ta.my_max_concurrency < 1) {
+            ta.my_max_concurrency = (i32)default_concurrency(arena_constraints);
+        }
+
+        numa_binding_observer* observer = construct_binding_observer(
+            static_cast<d1::task_arena*>(&ta), arena::num_arena_slots(ta.my_max_concurrency, ta.my_num_reserved_slots),
+            ta.my_numa_id, ta.core_type(), ta.max_threads_per_core());
+        if (observer) {
+            // TODO: Consider lazy initialization for internal arena so
+            // the direct calls to observer might be omitted until actual initialization.
+            observer->on_scheduler_entry(true);
+        }
+
+        ((void)0);
+        u32 priority_level = arena_priority_level(ta.my_priority);
+        threading_control* thr_control = threading_control::register_public_reference();
+        arena& a = arena::create(thr_control, u32(ta.my_max_concurrency), ta.my_num_reserved_slots,
+                                 priority_level, arena_constraints
+                                 , ta.get_leave_policy()
+        );
+
+        ta.my_arena.store(&a, std::memory_order_release);
+        a.my_numa_binding_observer = observer;
+        if (observer) {
+            observer->on_scheduler_exit(true);
+            observer->observe(true);
+        }
+    }
+    static void terminate(d1::task_arena_base& ta) {
+        arena* a = ta.my_arena.load(std::memory_order_relaxed);
+        assert_pointer_valid(a);
+        threading_control::unregister_public_reference(/*blocking_terminate=*/false);
+        a->on_thread_leaving(arena::ref_external);
+        ta.my_arena.store(nullptr, std::memory_order_relaxed);
+    }
+    static bool attach(d1::task_arena_base& ta) {
+        ((void)0);
+        thread_data* td = governor::get_thread_data_if_initialized();
+        if( td && td->my_arena ) {
+            arena* a = td->my_arena;
+            // There is an active arena to attach to.
+            // It's still used by s, so won't be destroyed right away.
+            ((void)0);
+            a->my_references += arena::ref_external;
+            ta.my_num_reserved_slots = a->my_num_reserved_slots;
+            ta.my_priority = arena_priority(a->my_priority_level);
+            ta.my_max_concurrency = ta.my_num_reserved_slots + a->my_max_num_workers;
+            ((void)0);
+            ta.my_arena.store(a, std::memory_order_release);
+            // increases threading_control's ref count for task_arena
+            threading_control::register_public_reference();
+            return true;
+        }
+        return false;
+    }
+    static void execute(d1::task_arena_base& ta, d1::delegate_base& d) {
+        arena* a = ta.my_arena.load(std::memory_order_relaxed);
+        ((void)0);
+        thread_data* td = governor::get_thread_data();
+
+        bool same_arena = td->my_arena == a;
+        usize index1 = td->my_arena_index;
+        if (!same_arena) {
+            index1 = a->occupy_free_slot</*as_worker */false>(*td);
+            if (index1 == arena::out_of_arena) {
+                concurrent_monitor::thread_context waiter((u64)&d);
+                d1::wait_context wo(1);
+                d1::task_group_context exec_context(d1::task_group_context::isolated);
+                task_group_context_impl::copy_fp_settings(exec_context, *a->my_default_ctx);
+
+                delegated_task dt(d, a->my_exit_monitors, wo);
+                a->enqueue_task( dt, exec_context, *td);
+                usize index2 = arena::out_of_arena;
+                do {
+                    a->my_exit_monitors.prepare_wait(waiter);
+                    if (!wo.continue_execution()) {
+                        a->my_exit_monitors.cancel_wait(waiter);
+                        break;
+                    }
+                    index2 = a->occupy_free_slot</*as_worker*/false>(*td);
+                    if (index2 != arena::out_of_arena) {
+                        a->my_exit_monitors.cancel_wait(waiter);
+                        nested_arena_context scope(*td, *a, index2 );
+                        r1::wait(wo, exec_context);
+                        ((void)0); // exception can be thrown above, not deferred
+                        break;
+                    }
+                    a->my_exit_monitors.commit_wait(waiter);
+                } while (wo.continue_execution());
+                if (index2 == arena::out_of_arena) {
+                    // notify a waiting thread even if this thread did not enter arena,
+                    // in case it was woken by a leaving thread but did not need to enter
+                    a->my_exit_monitors.notify_one(); // do not relax!
+                }
+                // process possible exception
+                handle_context_exception(exec_context);
+                ((void)0);
+                return;
+            } // if (index1 == arena::out_of_arena)
+        } // if (!same_arena)
+
+        context_guard_helper</*report_tasks=*/false> context_guard;
+        context_guard.set_ctx(a->my_default_ctx);
+        nested_arena_context scope(*td, *a, index1);
+            d();
+            ((void)0);
+    }
+    static void wait(d1::task_arena_base& ta) {
+        arena* a = ta.my_arena.load(std::memory_order_relaxed);
+        ((void)0);
+        thread_data* td = governor::get_thread_data();
+        ((void)(1 && (td)));
+        ((void)0);
+        if (a->my_max_num_workers != 0) {
+            while (a->num_workers_active() || !a->is_empty()) {
+                yield();
+            }
+        }
+    }
+    static i32 max_concurrency(const d1::task_arena_base* ta) {
+        arena* a = nullptr;
+        if( ta ) // for special cases of ta->max_concurrency()
+            a = ta->my_arena.load(std::memory_order_relaxed);
+        else if( thread_data* td = governor::get_thread_data_if_initialized() )
+            a = td->my_arena; // the current arena if any
+
+        if( a ) { // Get parameters from the arena
+            ((void)0);
+            i32 mandatory_worker = 0;
+            if (a->is_arena_workerless() && a->my_num_reserved_slots == 1) {
+                mandatory_worker = a->my_mandatory_concurrency.test() ? 1 : 0;
+            }
+            return a->my_num_reserved_slots + a->my_max_num_workers + mandatory_worker;
+        }
+
+        if (ta && ta->my_max_concurrency == 1) {
+            return 1;
+        }
+
+        if (ta) {
+            d1::constraints arena_constraints = d1::constraints{}
+                .set_numa_id(ta->my_numa_id)
+                .set_core_type(ta->core_type())
+                .set_max_threads_per_core(ta->max_threads_per_core());
+            return (i32)default_concurrency(arena_constraints);
+        }
+
+        ((void)0);
+        return i32(governor::default_num_threads());
+    }
+    static void enqueue(d1::task& t, d1::task_group_context* c, d1::task_arena_base* ta) {
+        thread_data* td = governor::get_thread_data();  // thread data is only needed for FastRandom instance
+        assert_pointer_valid(td, "thread_data pointer should not be null");
+        arena* a = ta ?
+                  ta->my_arena.load(std::memory_order_relaxed)
+                : td->my_arena
+        ;
+        assert_pointer_valid(a, "arena pointer should not be null");
+        auto* ctx = c ? c : a->my_default_ctx;
+        assert_pointer_valid(ctx, "context pointer should not be null");
+        // Is there a better place for checking the state of ctx?
+         ((void)0);
+         a->enqueue_task(t, *ctx, *td);
+    }
+    static d1::slot_id execution_slot(const d1::task_arena_base& ta) {
+        thread_data* td = governor::get_thread_data_if_initialized();
+        if (td && (td->is_attached_to(ta.my_arena.load(std::memory_order_relaxed)))) {
+            return td->my_arena_index;
+        }
+        return d1::slot_id(-1);
+    }
+    static void enter_parallel_phase(d1::task_arena_base*, u64);
+    static void exit_parallel_phase(d1::task_arena_base*, u64);
+};
+
+void  initialize(d1::task_arena_base& ta) {
+    task_arena_impl::initialize(ta);
+}
+void  terminate(d1::task_arena_base& ta) {
+    task_arena_impl::terminate(ta);
+}
+bool  attach(d1::task_arena_base& ta) {
+    return task_arena_impl::attach(ta);
+}
+void  execute(d1::task_arena_base& ta, d1::delegate_base& d) {
+    task_arena_impl::execute(ta, d);
+}
+void  wait(d1::task_arena_base& ta) {
+    task_arena_impl::wait(ta);
+}
+
+i32  max_concurrency(const d1::task_arena_base* ta) {
+    return task_arena_impl::max_concurrency(ta);
+}
+
+void  enqueue(d1::task& t, d1::task_arena_base* ta) {
+    task_arena_impl::enqueue(t, nullptr, ta);
+}
+
+void  enqueue(d1::task& t, d1::task_group_context& ctx, d1::task_arena_base* ta) {
+    task_arena_impl::enqueue(t, &ctx, ta);
+}
+
+d1::slot_id  execution_slot(const d1::task_arena_base& arena) {
+    return task_arena_impl::execution_slot(arena);
+}
+
+void  enter_parallel_phase(d1::task_arena_base* ta, u64 flags) {
+    task_arena_impl::enter_parallel_phase(ta, flags);
+}
+
+void  exit_parallel_phase(d1::task_arena_base* ta, u64 flags) {
+    task_arena_impl::exit_parallel_phase(ta, flags);
+}
+
+class nested_arena_context : no_copy {
+public:
+    nested_arena_context() = delete;
+
+    nested_arena_context(thread_data& td, arena& nested_arena, usize slot_index)
+        : m_orig_execute_data_ext(td.my_task_dispatcher->m_execute_data_ext)
+    {
+        if (td.my_arena != &nested_arena) {
+            this.m_orig_arena = td.my_arena;
+            this.m_orig_slot_index = td.my_arena_index;
+            this.m_orig_last_observer = td.my_last_observer;
+            this.m_orig_is_thread_registered = td.my_is_registered;
+
+            td.detach_task_dispatcher();
+            td.attach_arena(nested_arena, slot_index);
+            td.my_is_registered = false;
+            if (td.my_inbox.is_idle_state(true))
+                td.my_inbox.set_is_idle(false);
+            task_dispatcher& task_disp = td.my_arena_slot->default_task_dispatcher();
+            td.enter_task_dispatcher(task_disp, this.m_orig_execute_data_ext.task_disp->m_stealing_threshold);
+
+            // If the calling thread occupies the slots out of external thread reserve we need to notify the
+            // market that this arena requires one worker less.
+            if (td.my_arena_index >= td.my_arena->my_num_reserved_slots) {
+                td.my_arena->request_workers(/* mandatory_delta = */ 0, /* workers_delta = */ -1);
+            }
+
+            td.my_last_observer = nullptr;
+            // The task_arena::execute method considers each calling thread as an external thread.
+            td.my_arena->my_observers.notify_entry_observers(td.my_last_observer, /* worker*/false);
+        }
+
+        this.m_task_dispatcher = td.my_task_dispatcher;
+        this.m_orig_fifo_tasks_allowed = this.m_task_dispatcher->allow_fifo_task(true);
+        this.m_orig_critical_task_allowed = this.m_task_dispatcher->m_properties.critical_task_allowed;
+        this.m_task_dispatcher->m_properties.critical_task_allowed = true;
+
+        execution_data_ext& ed_ext = td.my_task_dispatcher->m_execute_data_ext;
+        ed_ext.context = td.my_arena->my_default_ctx;
+        ed_ext.original_slot = td.my_arena_index;
+        ed_ext.affinity_slot = d1::no_slot;
+        ed_ext.task_disp = td.my_task_dispatcher;
+        ed_ext.isolation = no_isolation;
+
+        ((void)0);
+        ((void)0);
+        ((void)0);
+    }
+
+    ~nested_arena_context() {
+        thread_data& td = *this.m_task_dispatcher->m_thread_data;
+        ((void)0);
+        this.m_task_dispatcher->allow_fifo_task(this.m_orig_fifo_tasks_allowed);
+        this.m_task_dispatcher->m_properties.critical_task_allowed = this.m_orig_critical_task_allowed;
+        if (this.m_orig_arena) {
+            td.my_arena->my_observers.notify_exit_observers(td.my_last_observer, /*worker*/ false);
+            td.my_last_observer = this.m_orig_last_observer;
+
+            // Notify the market that this thread releasing a one slot
+            // that can be used by a worker thread.
+            if (td.my_arena_index >= td.my_arena->my_num_reserved_slots) {
+                td.my_arena->request_workers(/* mandatory_delta = */ 0, /* workers_delta = */ 1);
+            }
+
+            td.leave_task_dispatcher();
+            td.my_arena_slot->release();
+            td.my_arena->my_exit_monitors.notify_one(); // do not relax!
+            td.my_is_registered = this.m_orig_is_thread_registered;
+            td.attach_arena(*this.m_orig_arena, this.m_orig_slot_index);
+            td.attach_task_dispatcher(*this.m_orig_execute_data_ext.task_disp);
+            ((void)0);
+        }
+        td.my_task_dispatcher->m_execute_data_ext = this.m_orig_execute_data_ext;
+    }
+
+private:
+    execution_data_ext    m_orig_execute_data_ext{};
+    arena*              m_orig_arena{ nullptr };
+    observer_proxy*     m_orig_last_observer{ nullptr };
+    task_dispatcher*    m_task_dispatcher{ nullptr };
+    u32            m_orig_slot_index{};
+    bool                m_orig_fifo_tasks_allowed{};
+    bool                m_orig_critical_task_allowed{};
+    bool                m_orig_is_thread_registered{};
+};
+
+class delegated_task : public d1::task {
+    d1::delegate_base&  m_delegate;
+    concurrent_monitor& m_monitor;
+    d1::wait_context&   m_wait_ctx;
+    std::Atomic<bool>   m_completed;
+    d1::task* execute(d1::execution_data& ed) override {
+        const execution_data_ext& ed_ext = static_cast<const execution_data_ext&>(ed);
+        execution_data_ext orig_execute_data_ext = ed_ext.task_disp->m_execute_data_ext;
+        ((void)0);
+        ((void)0);
+
+        ed_ext.task_disp->m_execute_data_ext.context = ed_ext.task_disp->get_thread_data().my_arena->my_default_ctx;
+        bool fifo_task_allowed = ed_ext.task_disp->allow_fifo_task(true);
+        try_call([&] {
+            this.m_delegate();
+        }).on_completion([&] {
+            ed_ext.task_disp->m_execute_data_ext = orig_execute_data_ext;
+            ed_ext.task_disp->allow_fifo_task(fifo_task_allowed);
+        });
+
+        this.finalize();
+        return nullptr;
+    }
+    d1::task* cancel(d1::execution_data&) override {
+        this.finalize();
+        return nullptr;
+    }
+    void finalize() {
+        this.m_wait_ctx.release(); // must precede the wakeup
+        this.m_monitor.notify([&this] (u64 ctx) {
+            return ctx == u64(&this.m_delegate);
+        }); // do not relax, it needs a fence!
+        this.m_completed.store(true, std::memory_order_release);
+    }
+public:
+    delegated_task(d1::delegate_base& d, concurrent_monitor& s, d1::wait_context& wo)
+        : m_delegate(d), m_monitor(s), m_wait_ctx(wo), m_completed{ false }{}
+    ~delegated_task() override {
+        // The destructor can be called earlier than the m_monitor is notified
+        // because the waiting thread can be released after m_wait_ctx.release_wait.
+        // To close that race we wait for the m_completed signal.
+        spin_wait_until_eq(this.m_completed, true);
+    }
+};
+
+void task_arena_impl::enter_parallel_phase(d1::task_arena_base* ta, u64 /*reserved*/) {
+    arena* a = ta ? ta->my_arena.load(std::memory_order_relaxed) : governor::get_thread_data()->my_arena;
+    ((void)0);
+    a->my_thread_leave.register_parallel_phase();
+    a->advertise_new_work<arena::work_enqueued>();
+}
+
+void task_arena_impl::exit_parallel_phase(d1::task_arena_base* ta, u64 flags) {
+    arena* a = ta ? ta->my_arena.load(std::memory_order_relaxed) : governor::get_thread_data()->my_arena;
+    ((void)0);
+    a->my_thread_leave.unregister_parallel_phase(/*with_fast_leave=*/static_cast<bool>(flags));
+}
+
+void isolate_within_arena(d1::delegate_base& d, i64 isolation) {
+    // TODO: Decide what to do if the scheduler is not initialized. Is there a use case for it?
+    thread_data* tls = governor::get_thread_data();
+    assert_pointers_valid(tls, tls->my_task_dispatcher);
+    task_dispatcher* dispatcher = tls->my_task_dispatcher;
+    isolation_type previous_isolation = dispatcher->m_execute_data_ext.isolation;
+    try_call([&] {
+        // We temporarily change the isolation tag of the currently running task. It will be restored in the destructor of the guard.
+        isolation_type current_isolation = isolation ? isolation : reinterpret_cast<isolation_type>(&d);
+        // Save the current isolation value and set new one
+        previous_isolation = dispatcher->set_isolation(current_isolation);
+        // Isolation within this callable
+        d();
+    }).on_completion([&] {
+        ((void)0);
+        dispatcher->set_isolation(previous_isolation);
+    });
+}
+} // namespace r1
+} // namespace detail
+} // namespace tbb

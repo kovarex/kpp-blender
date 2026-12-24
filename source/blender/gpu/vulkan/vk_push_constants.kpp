@@ -1,0 +1,400 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ *
+ * Push constants is a way to quickly provide a small amount of uniform data to shaders. It should
+ * be much quicker than UBOs but a huge limitation is the size of data - spec requires 128 bytes to
+ * be available for a push constant range. Hardware vendors may support more, but compared to other
+ * means it is still very little (for example 256 bytes).
+ *
+ * Due to this size requirements we try to use push constants when it fits on the device. If it
+ * doesn't fit we fall back to use an uniform buffer.
+ *
+ * Shader developers are responsible to fine-tune the performance of the shader. One way to do this
+ * is to tailor what will be sent as a push constant to keep the push constants within the limits.
+ */
+
+private using namespace volk;
+
+namespace blender::gpu {
+/**
+ * Container holding the per-shader push constant data.
+ *
+ * Members that fit the device limits are stored as regular vulkan push constants (std430),
+ * the remaining members are stored in a uniform buffer (std140). Which storage a member
+ * uses is decided once, by #VKPushConstants::Layout::init.
+ *
+ * VKPushConstants::Layout only describes the storage, an instance of this
+ * class can handle setting/modifying/duplicating push constants.
+ *
+ * It should also keep track of the submissions in order to reuse the allocated
+ * data.
+ */
+class VKPushConstants {
+ public:
+  /** Where a single push constant is stored. */
+  enum class StorageType {
+    /** Store push constant as regular vulkan push constants (std430). */
+    PUSH_CONSTANTS,
+
+    /**
+     * Store push constant in a uniform buffer (std140), as it doesn't fit the device
+     * push constant budget.
+     */
+    BUFFER,
+  };
+
+  /**
+   * Describes where each push constant of a shader is stored: regular vulkan push
+   * constants (std430) and/or a uniform buffer (std140). A shader can use both at the
+   * same time; each member is placed by #Layout::init.
+   */
+  class Layout {
+  public:
+    struct PushConstant {
+      /** Index used as lookup based on ShaderInput (Layout::PUSH_CONSTANT_LOCATION_START + i). */
+      i32 location;
+      /** Offset in the push constant data of its storage section (bytes). */
+      u32 offset;
+      shader::ResourceString name;
+      shader::Type type;
+      i32 array_size;
+      uint inner_row_padding;
+      StorageType storage_type;
+    };
+
+   private:
+    Vector<PushConstant> push_constants;
+    /** Size of the std430 section (uploaded through vkCmdPushConstants). */
+    u32 size_in_bytes_push_constants_ = 0;
+    /** Size of the std140 section (stored in a uniform buffer). */
+    u32 size_in_bytes_buffer_ = 0;
+    /**
+     * Binding index in the descriptor set when the push constants use an uniform buffer.
+     */
+    VKDescriptorSet::Location descriptor_set_location_;
+
+    /** First uniform location used for push constants. */
+    static constexpr i32 PUSH_CONSTANT_LOCATION_START = 1024;
+
+   public:
+    /**
+     * Decide where each push constant of the given shader create info is stored. Members
+     * that fit (in std430) within the device's push constant budget stay regular push
+     * constants, the remaining members are stored in a uniform buffer (std140).
+     */
+    void init(const shader::ShaderCreateInfo &info, u32 max_push_constants_size)
+    {
+      assert(this.push_constants.is_empty());
+      u32 offset_pc = 0;
+      u32 offset_buffer = 0;
+      i32 location = This::PUSH_CONSTANT_LOCATION_START;
+      for (const shader::ShaderCreateInfo::PushConst &push_constant : info.push_constants_) {
+        PushConstant entry;
+        entry.location = location++;
+        entry.name = push_constant.name;
+        entry.type = push_constant.type;
+        entry.array_size = push_constant.array_size;
+        /* Try regular push constants (std430) first. */
+        u32 trial = offset_pc;
+        align<Std430>(push_constant.type, push_constant.array_size, &trial);
+        reserve<Std430>(push_constant.type, push_constant.array_size, &trial);
+        u32 trial_end = trial;
+        align_end_of_struct<Std430>(&trial_end);
+        if (trial_end <= max_push_constants_size) {
+          entry.storage_type = StorageType::PUSH_CONSTANTS;
+          align<Std430>(push_constant.type, push_constant.array_size, &offset_pc);
+          entry.offset = offset_pc;
+          entry.inner_row_padding = Std430::inner_row_padding(push_constant.type);
+          reserve<Std430>(push_constant.type, push_constant.array_size, &offset_pc);
+        }
+        else {
+          entry.storage_type = StorageType::BUFFER;
+          align<Std140>(push_constant.type, push_constant.array_size, &offset_buffer);
+          entry.offset = offset_buffer;
+          entry.inner_row_padding = Std140::inner_row_padding(push_constant.type);
+          reserve<Std140>(push_constant.type, push_constant.array_size, &offset_buffer);
+        }
+        this.push_constants.append(entry);
+      }
+      this.size_in_bytes_push_constants_ = offset_pc;
+      align_end_of_struct<Std430>(&this.size_in_bytes_push_constants_);
+      this.size_in_bytes_buffer_ = offset_buffer;
+      align_end_of_struct<Std140>(&this.size_in_bytes_buffer_);
+
+      if ((G.debug & G_DEBUG_GPU) && !info.push_constants_.is_empty()) {
+        { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "vk_push_constants.cc" ":" "" "" "69", "init", "Push constants of '%s': %u bytes in push constants (device limit: %u "
+                   "bytes), %u bytes in uniform buffer.", info.name_.c_str(), uint(this.size_in_bytes_push_constants_), uint(max_push_constants_size), uint(this.size_in_bytes_buffer_)); } } ((void)0);
+      }
+    }
+
+    /**
+     * The authoritative per-member decisions, in ShaderCreateInfo::push_constants_ order.
+     */
+    const Span<PushConstant> push_constants_get() const { return this.push_constants; }
+
+    /**
+     * Whether any member is stored as regular vulkan push constants.
+     */
+    bool has_regular_push_constants() const { return this.size_in_bytes_push_constants_ > 0; }
+
+    /**
+     * Whether any member is stored in the uniform buffer.
+     */
+    bool has_buffer() const { return this.size_in_bytes_buffer_ > 0; }
+
+    /**
+     * Get the size needed to store the regular push constants section.
+     */
+    u32 size_in_bytes_push_constants() const { return this.size_in_bytes_push_constants_; }
+
+    /**
+     * Get the size needed to store the uniform buffer section.
+     */
+    u32 size_in_bytes_buffer() const { return this.size_in_bytes_buffer_; }
+
+    /**
+     * Set the binding location in the descriptor set for the uniform buffer holding the
+     * buffer-stored members.
+     */
+    void descriptor_set_location_set(u32 binding) { this.descriptor_set_location_ = VKDescriptorSet::Location(binding); }
+
+    /**
+     * Get the binding location for the buffer.
+     *
+     * Only valid when has_buffer().
+     */
+    VKDescriptorSet::Location descriptor_set_location_get() const { return this.descriptor_set_location_; }
+
+    /**
+     * GLSL declaration of both storage sections. Empty string when nothing is stored.
+     */
+    std::String glsl_declare() const
+    {
+      std::StringStream ss;
+      if (this.has_regular_push_constants()) {
+        ss << "layout(push_constant, std430) uniform constants\n";
+        ss << "{\n";
+        for (const PushConstant &e : this.push_constants) {
+          if (e.storage_type != StorageType::PUSH_CONSTANTS) {
+            continue;
+          }
+          ss << "  " << to_string(e.type) << " " << e.name;
+          if (e.array_size > 0) {
+            ss << "[" << e.array_size << "]";
+          }
+          ss << ";\n";
+        }
+        ss << "};\n";
+      }
+      if (this.has_buffer()) {
+        ss << "layout(binding = " << this.descriptor_set_location_get()
+           << ", std140) uniform constants_buffer\n";
+        ss << "{\n";
+        for (const PushConstant &e : this.push_constants) {
+          if (e.storage_type != StorageType::BUFFER) {
+            continue;
+          }
+          ss << "  " << to_string(e.type) << " " << e.name;
+          if (e.array_size > 0) {
+            ss << "[" << e.array_size << "]";
+          }
+          ss << ";\n";
+        }
+        ss << "};\n";
+      }
+      return ss.str();
+    }
+
+    /**
+     * Find the push constant layout for the given location.
+     * Location = ShaderInput.location.
+     */
+    const PushConstant *find(i32 location) const
+    {
+      for (const PushConstant &push_constant : this.push_constants) {
+        if (push_constant.location == location) {
+          return &push_constant;
+        }
+      }
+      return nullptr;
+    }
+  };
+
+ private:
+  const Layout *layout_ = nullptr;
+  /** Data of the std430 section (regular push constants), null when unused. */
+  void *data_push_constants_ = nullptr;
+  /** Data of the std140 section (uniform buffer), null when unused. */
+  void *data_buffer_ = nullptr;
+
+ public:
+  VKPushConstants();
+
+  implicit VKPushConstants(const Layout *layout) : layout_(layout)
+  {
+    if (layout->has_regular_push_constants()) {
+      this.data_push_constants_ = MEM_new_uninitialized(layout->size_in_bytes_push_constants(), "VKPushConstants");
+      if (G.debug & G_DEBUG_GPU) {
+        memset(this.data_push_constants_, 0xFD, layout->size_in_bytes_push_constants());
+      }
+    }
+    if (layout->has_buffer()) {
+      this.data_buffer_ = MEM_new_uninitialized(layout->size_in_bytes_buffer(), "VKPushConstants");
+      if (G.debug & G_DEBUG_GPU) {
+        memset(this.data_buffer_, 0xFD, layout->size_in_bytes_buffer());
+      }
+    }
+  }
+
+  VKPushConstants(VKPushConstants &&other) : layout_(other.layout_)
+  {
+    this.data_push_constants_ = other.data_push_constants_;
+    other.data_push_constants_ = nullptr;
+    this.data_buffer_ = other.data_buffer_;
+    other.data_buffer_ = nullptr;
+  }
+
+  virtual ~VKPushConstants()
+  {
+    if (this.data_push_constants_ != nullptr) {
+      MEM_delete_void(this.data_push_constants_);
+      this.data_push_constants_ = nullptr;
+    }
+    if (this.data_buffer_ != nullptr) {
+      MEM_delete_void(this.data_buffer_);
+      this.data_buffer_ = nullptr;
+    }
+  }
+
+  VKPushConstants &operator=(VKPushConstants &&other)
+  {
+    this.layout_ = other.layout_;
+
+    this.data_push_constants_ = other.data_push_constants_;
+    other.data_push_constants_ = nullptr;
+    this.data_buffer_ = other.data_buffer_;
+    other.data_buffer_ = nullptr;
+
+    return this;
+  }
+
+  const Layout &layout_get() const { return *this.layout_; }
+
+  /**
+   * Get the reference to the active data of the regular push constants section.
+   *
+   * Data can get inactive when push constants are modified, after being added to the command
+   * queue. We still keep track of the old data for reuse and make sure we don't overwrite data
+   * that is still not on the GPU.
+   */
+  const void *data_push_constants() const { return this.data_push_constants_; }
+
+  /**
+   * Get the reference to the active data of the uniform buffer section.
+   */
+  const void *data_buffer() const { return this.data_buffer_; }
+
+  /**
+   * Modify a push constant.
+   *
+   * location: ShaderInput.location of the push constant to update.
+   * comp_len: number of components has the data type that is being updated.
+   * array_size: number of elements when an array to update. (0=no array)
+   * input_data: packed source data to use.
+   */
+  template<typename T>
+  void push_constant_set(i32 location,
+                         i32 comp_len,
+                         i32 array_size,
+                         const T *input_data)
+  {
+    const Layout::PushConstant *push_constant_layout = this.layout_->find(location);
+    if (push_constant_layout == nullptr) {
+      /* Legacy code can still try to update push constants when they don't exist. For example
+       * `immDrawPixelsTexSetup` will bind an image slot manually. This works in OpenGL, but in
+       * vulkan images aren't stored as push constants. */
+      return;
+    }
+
+    const bool in_push_constants = push_constant_layout->storage_type ==
+                                   StorageType::PUSH_CONSTANTS;
+    void *section_data = in_push_constants ? this.data_push_constants_ : this.data_buffer_;
+    u8 *bytes = static_cast<u8 *>(section_data);
+    T *dst = static_cast<T *>(static_cast<void *>(&bytes[push_constant_layout->offset]));
+    const i32 inner_row_padding = push_constant_layout->inner_row_padding;
+    const bool is_tightly_std140_packed = (comp_len % 4) == 0;
+    /* Vec3[] are not tightly packed in std430. */
+    const bool is_tightly_std430_packed = comp_len != 3 || array_size == 0;
+    if (inner_row_padding == 0 &&
+        ((in_push_constants && is_tightly_std430_packed) || array_size == 0 ||
+         push_constant_layout->array_size == 0 || is_tightly_std140_packed))
+    {
+      const usize copy_size_in_bytes = comp_len * max_ii(array_size, 1) * sizeof(T);
+      assert(push_constant_layout->offset + copy_size_in_bytes <=
+                         (in_push_constants ? this.layout_->size_in_bytes_push_constants() :
+                                              this.layout_->size_in_bytes_buffer()), "Tried to write outside the push constant allocated memory.");
+      memcpy(dst, input_data, copy_size_in_bytes);
+      return;
+    }
+
+    /* Store elements in buffer as array. In Std140 arrays have an element stride of 16
+     * bytes. */
+    assert(sizeof(T) == 4);
+    const T *src = input_data;
+    if (inner_row_padding == 0) {
+      for (const i32 i : IndexRange(array_size)) {
+        ((void)(i));
+        memcpy(dst, src, comp_len * sizeof(T));
+        src += comp_len;
+        dst += 4;
+      }
+    }
+    else {
+      assert(array_size == 1, "No support for MAT3 arrays, but can be added when needed");
+      for (const i32 component_index : IndexRange(comp_len)) {
+        *dst = *src;
+        dst += 1;
+        src += 1;
+        if ((component_index % inner_row_padding) == (inner_row_padding - 1)) {
+          dst += 1;
+        }
+      }
+    }
+  }
+
+  /**
+   * Copy the uniform buffer section (std140) into the context's push constants pool.
+   *
+   * It must be called just before adding a draw/compute command to the command queue.
+   */
+  VKBufferWithOffset update_uniform_buffer(VKContext &context)
+  {
+    assert(this.layout_->has_buffer());
+    assert(this.data_buffer_ != nullptr);
+
+    VKBufferWithOffset result =
+
+        context.push_constants_pool.append(Span<u8>(static_cast<const u8 *>(this.data_buffer_),
+                                                    this.layout_->size_in_bytes_buffer()));
+    return result;
+  }
+};
+}  // namespace blender::gpu
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender::gpu {
+private CLG_LogRef LOG = {"gpu.vulkan"};
+
+VKPushConstants::VKPushConstants() = default;
+}  // namespace blender::gpu

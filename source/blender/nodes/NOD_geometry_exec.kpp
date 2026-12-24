@@ -1,0 +1,330 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup nodes
+ */
+
+namespace blender::nodes {
+using bke::AttrDomain;
+using bke::AttributeAccessor;
+using bke::AttributeDomainAndType;
+using bke::AttributeFieldInput;
+using bke::AttributeFilter;
+using bke::AttributeIter;
+using bke::AttributeMetaData;
+using bke::AttributeReader;
+using bke::AttributeWriter;
+using bke::CurveComponent;
+using bke::GAttributeReader;
+using bke::GAttributeWriter;
+using bke::GeometryComponent;
+using bke::GeometryComponentEditData;
+using bke::GeometryNodesReferenceSet;
+using bke::GeometrySet;
+using bke::GreasePencilComponent;
+using bke::GSpanAttributeWriter;
+using bke::InstancesComponent;
+using bke::MeshComponent;
+using bke::MutableAttributeAccessor;
+using bke::PointCloudComponent;
+using bke::SocketValueVariant;
+using bke::SpanAttributeWriter;
+using bke::VolumeComponent;
+using eval_log::NamedAttributeUsage;
+using fn::Field;
+using fn::FieldContext;
+using fn::FieldEvaluator;
+using fn::FieldInput;
+using fn::FieldOperation;
+using fn::GField;
+
+class NodeAttributeFilter : public AttributeFilter {
+ private:
+  const GeometryNodesReferenceSet &set_;
+
+ public:
+  implicit NodeAttributeFilter(const GeometryNodesReferenceSet &set) : set_(set) {}
+
+  Result filter(StringRef attribute_name) const override;
+};
+
+class GeoNodeExecParams {
+ private:
+  const bNode &node_;
+  lf::Params &params_;
+  const lf::Context &lf_context_;
+  const Span<i32> lf_input_for_output_bsocket_usage_;
+  const Span<i32> lf_input_for_attribute_propagation_to_output_;
+  const FunctionRef<std::String(i32)> get_output_attribute_id_;
+
+ public:
+  GeoNodeExecParams(const bNode &node,
+                    lf::Params &params,
+                    const lf::Context &lf_context,
+                    const Span<i32> lf_input_for_output_bsocket_usage,
+                    const Span<i32> lf_input_for_attribute_propagation_to_output,
+                    const FunctionRef<std::String(i32)> get_output_attribute_id)
+      : node_(node),
+        params_(params),
+        lf_context_(lf_context),
+        lf_input_for_output_bsocket_usage_(lf_input_for_output_bsocket_usage),
+        lf_input_for_attribute_propagation_to_output_(
+            lf_input_for_attribute_propagation_to_output),
+        get_output_attribute_id_(get_output_attribute_id)
+  {
+  }
+
+  /**
+   * Get the input value for the input socket with the given identifier.
+   *
+   * This method can only be called once for each identifier.
+   */
+  template<typename T> T extract_input(const UString identifier)
+  {
+    if constexpr (config::debug)
+      this.check_input_access(identifier);
+    const i32 index = this.get_input_index(identifier);
+    SocketValueVariant value_variant = this.params_.extract_input<SocketValueVariant>(index);
+    if constexpr (std::isSame<T, SocketValueVariant>) {
+      return value_variant;
+    }
+    else if constexpr (std::isEnum<T>) {
+      return T(value_variant.ensure_type<MenuValue>().value);
+    }
+    else if constexpr (is_List_v<T>) {
+      /* Unpack ListPtr to its value so a null check isn't necessary in the caller. */
+      using ValueT = T::base_type;
+      ListPtr<ValueT> list_ptr = std::move(value_variant.ensure_type<ListPtr<ValueT>>());
+      if (!list_ptr) {
+        return {};
+      }
+      if (list_ptr.is_mutable()) {
+        return std::move(list_ptr.get_for_write());
+      }
+      return *list_ptr;
+    }
+    else {
+      T value = std::move(value_variant.ensure_type<T>());
+      if constexpr (std::isSame<T, GeometrySet>) {
+        this.check_input_geometry_set(identifier, value);
+      }
+      return value;
+    }
+  }
+
+  void check_input_geometry_set(UString identifier, const GeometrySet &geometry_set) const;
+  void check_output_geometry_set(const GeometrySet &geometry_set) const;
+
+  /**
+   * Get the input value for the input socket with the given identifier.
+   */
+  template<typename T> T get_input(const UString identifier) const
+  {
+    if constexpr (config::debug)
+      this.check_input_access(identifier);
+    const i32 index = this.get_input_index(identifier);
+    SocketValueVariant value_variant = this.params_.get_input<SocketValueVariant>(index);
+    if constexpr (std::isSame<T, SocketValueVariant>) {
+      return value_variant;
+    }
+    else if constexpr (std::isEnum<T>) {
+      return T(value_variant.ensure_type<MenuValue>().value);
+    }
+    else if constexpr (is_List_v<T>) {
+      /* Unpack ListPtr to its value so a null check isn't necessary in the caller. */
+      using ValueT = T::base_type;
+      ListPtr<ValueT> &list_ptr = value_variant.ensure_type<ListPtr<ValueT>>();
+      if (!list_ptr) {
+        return {};
+      }
+      if (list_ptr.is_mutable()) {
+        return std::move(list_ptr.get_for_write());
+      }
+      return *list_ptr;
+    }
+    else {
+      T value = value_variant.ensure_type<T>();
+      if constexpr (std::isSame<T, GeometrySet>) {
+        this.check_input_geometry_set(identifier, value);
+      }
+      return value;
+    }
+  }
+
+  /**
+   * Low level access to the parameters. Usually, it's better to use #get_input, #extract_input and
+   * #set_output instead because they are easier to use and more safe. Sometimes it can be
+   * beneficial to have more direct access to the raw values though and avoid the indirection.
+   */
+  lf::Params &low_level_lazy_function_params() { return this.params_; }
+
+  /**
+   * Store the output value for the given socket identifier.
+   */
+  template<typename T> void set_output(const UString identifier, T &&value)
+  {
+    using StoredT = std::Decay<T>;
+    if constexpr (config::debug)
+      this.check_output_access(identifier);
+    if constexpr (std::isSame<StoredT, GeometrySet>) {
+      this.check_output_geometry_set(value);
+    }
+    const i32 index = this.get_output_index(identifier);
+    if constexpr (std::isSame<StoredT, SocketValueVariant>) {
+      this.params_.set_output(index, std::forward<T>(value));
+    }
+    else {
+      this.params_.set_output(index, SocketValueVariant::from(std::forward<T>(value)));
+    }
+  }
+
+  eval_log::NodeTreeLogger *get_local_tree_logger() const
+  {
+    return this.local_user_data()->try_get_tree_logger(*this.user_data());
+  }
+
+  /**
+   * Tell the evaluator that a specific input won't be used anymore.
+   */
+  void set_input_unused(const UString identifier)
+  {
+    const i32 index = this.get_input_index(identifier);
+    this.params_.set_input_unused(index);
+  }
+
+  /**
+   * Returns true when the output has to be computed.
+   */
+  bool output_is_required(const UString identifier) const
+  {
+    const i32 index = this.get_output_index(identifier);
+    return this.params_.get_output_usage(index) != lf::ValueUsage::Unused;
+  }
+
+  /**
+   * Get the node that is currently being executed.
+   */
+  const bNode &node() const { return this.node_; }
+
+  const Object *self_object() const
+  {
+    if (const auto *data = this.user_data()) {
+      return data->call_data->self_object();
+    }
+    return nullptr;
+  }
+
+  const Depsgraph *depsgraph() const
+  {
+    if (const auto *data = this.user_data()) {
+      if (data->call_data->modifier_data) {
+        return data->call_data->modifier_data->depsgraph;
+      }
+      if (data->call_data->operator_data) {
+        return data->call_data->operator_data->depsgraphs->active;
+      }
+    }
+    return nullptr;
+  }
+
+  Main *bmain() const;
+
+  GeoNodesUserData *user_data() const { return static_cast<GeoNodesUserData *>(this.lf_context_.user_data); }
+
+  GeoNodesLocalUserData *local_user_data() const
+  {
+    return static_cast<GeoNodesLocalUserData *>(this.lf_context_.local_user_data);
+  }
+
+  /**
+   * Add an error message displayed at the top of the node when displaying the node tree,
+   * and potentially elsewhere in Blender.
+   */
+  void error_message_add(const NodeWarningType type, StringRef message) const;
+
+  void set_default_remaining_outputs();
+
+  void used_named_attribute(StringRef attribute_name, NamedAttributeUsage usage);
+
+  /**
+   * Return true when the anonymous attribute referenced by the given output should be created.
+   */
+  bool anonymous_attribute_output_is_required(const UString output_identifier)
+  {
+    const i32 lf_index =
+        this.lf_input_for_output_bsocket_usage_[this.node_.output_by_identifier(UString(output_identifier))
+                                               ->index_in_all_outputs()];
+    return this.params_.get_input<bool>(lf_index);
+  }
+
+  /**
+   * Return a new anonymous attribute id for the given output. None is returned if the anonymous
+   * attribute is not needed.
+   */
+  std::Optional<std::String> get_output_anonymous_attribute_id_if_needed(
+      const UString output_identifier, const bool force_create = false)
+  {
+    if (!this.anonymous_attribute_output_is_required(output_identifier) && !force_create) {
+      return std::nullopt;
+    }
+    const bNodeSocket &output_socket = *this.node_.output_by_identifier(UString(output_identifier));
+    return this.get_output_attribute_id_(output_socket.index());
+  }
+
+  /**
+   * Get information about which attributes should be propagated to the given output.
+   */
+  NodeAttributeFilter get_attribute_filter(const UString output_identifier) const
+  {
+    const i32 lf_index = this.lf_input_for_attribute_propagation_to_output_
+        [this.node_.output_by_identifier(UString(output_identifier))->index_in_all_outputs()];
+    const GeometryNodesReferenceSet &set = this.params_.get_input<GeometryNodesReferenceSet>(lf_index);
+    return NodeAttributeFilter(set);
+  }
+
+  /**
+   * If the path is relative, attempt to make it absolute. If the current node tree is linked,
+   * the path is relative to the linked file. Otherwise, the path is relative to the current file.
+   */
+  std::Optional<std::String> ensure_absolute_path(StringRefNull path) const;
+
+ private:
+  /* Utilities for detecting common errors at when using this class. */
+  void check_input_access(UString identifier) const;
+  void check_output_access(UString identifier) const;
+
+  i32 get_input_index(const UString identifier) const
+  {
+    i32 counter = 0;
+    for (const bNodeSocket *socket : this.node_.input_sockets()) {
+      if (!socket->is_available()) {
+        continue;
+      }
+      if (socket->identifier_ustr() == identifier) {
+        return counter;
+      }
+      counter++;
+    }
+    { _BLI_assert_unreachable_print("NOD_geometry_exec.hh", 349, "get_input_index"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+    return -1;
+  }
+
+  i32 get_output_index(const UString identifier) const
+  {
+    i32 counter = 0;
+    for (const bNodeSocket *socket : this.node_.output_sockets()) {
+      if (!socket->is_available()) {
+        continue;
+      }
+      if (socket->identifier == identifier) {
+        return counter;
+      }
+      counter++;
+    }
+    { _BLI_assert_unreachable_print("NOD_geometry_exec.hh", 365, "get_output_index"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+    return -1;
+  }
+};
+}  // namespace blender::nodes

@@ -1,0 +1,390 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bli
+ *
+ * Implementation of Section backed by TOML.
+ */
+
+namespace blender::recents {
+private constexpr toml::spec version = toml::spec::v(1, 0, 0);
+
+/* TOML storage. Protected by recents_mutex. */
+private Mutex recents_mutex;      /* protects TOML values */
+private Mutex recents_init_mutex; /* used with cv for init wait */
+private std::Atomic<bool> recents_ready{false};
+private std::ConditionVariableAny recents_init_cv;
+private std::OnceFlag recents_init_once;
+
+private std::String recents_file_path(const bool create_folder = false)
+{
+  std::Optional<std::String> datafiles_path = create_folder ?
+                                                  BKE_appdir_folder_id_create(BLENDER_USER_CONFIG,
+                                                                              nullptr) :
+                                                  BKE_appdir_folder_id(BLENDER_USER_CONFIG, "");
+  if (!datafiles_path.has_value()) {
+    return {};
+  }
+  datafiles_path->append("/");
+  datafiles_path->append("recents.toml");
+  return std::move(*datafiles_path);
+}
+
+private void recents_print_errors(const std::Vector<toml::error_info> &errors)
+{
+  for (const toml::error_info &error : errors) {
+    std::String msg = toml::format_error(error);
+    std::print(stderr, msg, "\n");
+  }
+}
+
+private const toml::value &defaults_get()
+{
+  static toml::value value = []() -> toml::value {
+    const StringRef default_str = R"_delim_(
+title = "Saved UI State Settings"
+name = "Blender"
+
+["temp.window.dimensions"]
+_default = [100.0, 900.0, 200.0, 800.0]
+PREFERENCES = [100.0, 940.0, 350.0, 900.0]
+FILE_BROWSER = [100.0, 1160.0, 350.0, 950.0]
+IMAGE_EDITOR = [50.0, 1360.0, 50.0, 830.0]
+GRAPH_EDITOR = [50.0, 950.0, 200.0, 780.0]
+INFO = [100.0, 1000.0, 300.0, 880.0]
+OUTLINER = [100.0, 550.0, 350.0, 800.0]
+PROJECT = [100.0, 800.0, 500.0, 850.0]
+
+["panel.sortorder"]
+_default = -1
+
+["panel.open"]
+_default = true
+
+)_delim_";
+    toml::result default_result = toml::try_parse_str(default_str, version);
+    if (!default_result.is_ok()) {
+      recents_print_errors(default_result.unwrap_err());
+      return toml::value();
+    }
+    return default_result.unwrap();
+  }();
+  return value;
+}
+
+private toml::value &current_get()
+{
+  static toml::value value = defaults_get();
+  return value;
+}
+
+private void recents_init_impl()
+{
+  defaults_get();
+
+  /* Load from on-disk file if found. */
+  /* In background mode avoid any file I/O or console error output. The
+   * in-memory defaults are still parsed above so API calls will work. */
+  if (!G.background) {
+    const std::String path = recents_file_path();
+    if (!path.empty() && BLI_exists(path.c_str())) {
+      /* Read with Blender file API for UTF-8 path support on Windows. */
+      const std::Optional<Vector<char>> data = BLI_file_read_text_as_mem(path.c_str());
+      std::String content = data ? std::String(data->data(), data->size()) : std::String();
+      toml::result file_result = toml::try_parse_str(std::move(content), version);
+      if (file_result.is_ok()) {
+        std::LockGuard lock(recents_mutex);
+        current_get() = file_result.unwrap();
+      }
+      else {
+        recents_print_errors(file_result.unwrap_err());
+      }
+    }
+  }
+
+  /* Mark ready and wake any waiters. Set while holding the mutex, so a waiter can't
+   * miss the notification between checking the flag and starting to wait. */
+  {
+    std::LockGuard lock(recents_init_mutex);
+    recents_ready.store(true, std::memory_order_release);
+  }
+  recents_init_cv.notify_all();
+}
+
+void init() { recents_init_impl(); }
+
+void init_async()
+{
+  std::callOnce(recents_init_once, []() { std::Thread([]() { recents_init_impl(); }).detach(); });
+}
+
+void ensure_init()
+{
+  if (recents_ready.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  /* If async init wasn't started for some reason (like background mode), start
+   * init synchronously. If async init is already scheduled then this call_once
+   * will do nothing and we will wait below for the background thread to finish. */
+  std::callOnce(recents_init_once, recents_init_impl);
+
+  if (recents_ready.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  /* Wait using BLI Mutex + condition_variable_any. */
+  std::UniqueLock<Mutex> lock(recents_init_mutex);
+  recents_init_cv.wait(lock, [] { return recents_ready.load(std::memory_order_acquire); });
+}
+
+bool save()
+{
+  ensure_init();
+
+  std::LockGuard lock(recents_mutex);
+  toml::value &current = current_get();
+  if (current.is_empty()) {
+    return false;
+  }
+
+  /* Stamp the Blender version that wrote this file, so a future version can tell
+   * how old the on-disk data is and adjust how it's read if the format changes. */
+  current["blender_version"] = BLENDER_VERSION;
+
+  /* Don't write files when running in background/headless mode. */
+  if (G.background) {
+    return false;
+  }
+
+  std::String toml_as_string = toml::format(current, version);
+  const std::String path = recents_file_path(true);
+  if (path.empty()) {
+    return false;
+  }
+  FILE *file_handle = BLI_fopen(path.c_str(), "w");
+  if (file_handle == nullptr) {
+    return false;
+  }
+  fputs(toml_as_string.c_str(), file_handle);
+  fclose(file_handle);
+  return true;
+}
+
+private const toml::value *recents_find_in(const toml::value &root,
+                                           const std::String &section_name,
+                                           const std::String &item_key)
+{
+  if (!root.is_table()) {
+    /* Only tables can contain key/value pairs. */
+    return nullptr;
+  }
+
+  const toml::table &root_table = root.as_table();
+
+  if (section_name.empty()) {
+    /* No section name, so look in the root of the document. */
+    toml::table::const_iterator root_iter = root_table.find(item_key);
+    if (root_iter != root_table.end()) {
+      /* std::Pair. first is key, second is value. */
+      return &root_iter->second;
+    }
+    return nullptr;
+  }
+
+  toml::table::const_iterator section_iter = root_table.find(section_name);
+  if (section_iter == root_table.end()) {
+    /* The named section does not exist. */
+    return nullptr;
+  }
+  const toml::value &section_value = section_iter->second;
+  if (!section_value.is_table()) {
+    /* The named section is not a table. */
+    return nullptr;
+  }
+
+  /* Search the named section table for the item key value. */
+  const toml::table &section_table = section_value.as_table();
+  toml::table::const_iterator result = section_table.find(item_key);
+  if (result != section_table.end()) {
+    return &result->second;
+  }
+
+  return nullptr;
+}
+
+template<typename T> T Section::get(const std::String &item_key) const
+{
+  ensure_init();
+
+  std::LockGuard lock(recents_mutex);
+
+  const T default_value{};
+  const toml::value &current = current_get();
+
+  /* Try user value first. */
+  if (const toml::value *v = recents_find_in(current, this.section_, item_key)) {
+    return toml::get_or(*v, default_value);
+  }
+
+  const toml::value &defaults = defaults_get();
+
+  /* Per-key default value. */
+  if (const toml::value *v = recents_find_in(defaults, this.section_, item_key)) {
+    return toml::get_or(*v, default_value);
+  }
+
+  /* User's section-level "_default" (user override of section default). */
+  if (!this.section_.empty()) {
+    if (const toml::value *v = recents_find_in(current, this.section_, "_default")) {
+      return toml::get_or(*v, default_value);
+    }
+  }
+
+  /* Builtin section-level "_default". */
+  if (!this.section_.empty()) {
+    if (const toml::value *v = recents_find_in(defaults, this.section_, "_default")) {
+      return toml::get_or(*v, default_value);
+    }
+  }
+
+  /* Final fallback. False, 0, 0,0f, {}, etc. */
+  return default_value;
+}
+
+/**
+ * Write arrays of tables as one inline table per line, instead of `[[section.key]]` blocks:
+ * `key = [\n  { a = 1, b = 2 },\n]`.
+ */
+private void recents_format_inline_tables(toml::value &value)
+{
+  if (!value.is_array()) {
+    return;
+  }
+
+  bool has_tables = false;
+  for (toml::value &item : value.as_array()) {
+    if (item.is_table()) {
+      item.as_table_fmt().fmt = toml::table_format::oneline;
+      has_tables = true;
+    }
+  }
+  if (has_tables) {
+    value.as_array_fmt().fmt = toml::array_format::multiline;
+  }
+}
+
+template<typename T> void Section::set(const std::String &item_key, const T &value)
+{
+  ensure_init();
+  toml::value &current = current_get();
+
+  std::LockGuard lock(recents_mutex);
+  toml::value *table = &current;
+  if (!this.section_.empty()) {
+    table = &current[this.section_];
+    /* Replace with empty table if it's a different data type, to avoid exception. */
+    if (!table->is_table()) {
+      *table = toml::table{};
+    }
+    /* Ensure there is an explicit header like `[project]` in case there
+     * was only implicit `[project.recent]`. Otherwise adding other entries
+     * under `[project]` throws an exception. */
+    else if (table->as_table_fmt().fmt == toml::table_format::implicit) {
+      table->as_table_fmt().fmt = toml::table_format::multiline;
+    }
+  }
+
+  toml::value &item = (*table)[item_key];
+  item = value;
+  recents_format_inline_tables(item);
+}
+
+void Section::remove(const std::String &item_key)
+{
+  ensure_init();
+  std::LockGuard lock(recents_mutex);
+  toml::value &current = current_get();
+  if (!current.is_table()) {
+    return;
+  }
+  toml::table &root_table = current.as_table();
+  if (this.section_.empty()) {
+    root_table.erase(item_key);
+    return;
+  }
+  toml::table::iterator section_iter = root_table.find(this.section_);
+  if (section_iter == root_table.end()) {
+    return;
+  }
+  toml::value &section_value = section_iter->second;
+  if (!section_value.is_table()) {
+    return;
+  }
+  toml::table &section_table = section_value.as_table();
+  section_table.erase(item_key);
+}
+
+void Section::remove_section()
+{
+  ensure_init();
+  std::LockGuard lock(recents_mutex);
+  toml::value &current = current_get();
+  if (this.section_.empty() || !current.is_table()) {
+    return;
+  }
+  toml::table &root_table = current.as_table();
+  root_table.erase(this.section_);
+}
+
+template std::String Section::get<std::String>(const std::String &item_key) const;
+template void Section::set<std::String>(const std::String &item_key, const std::String &value);
+
+template char Section::get<char>(const std::String &item_key) const;
+template void Section::set<char>(const std::String &item_key, const char &value);
+template bool Section::get<bool>(const std::String &item_key) const;
+template void Section::set<bool>(const std::String &item_key, const bool &value);
+
+template i16 Section::get<i16>(const std::String &item_key) const;
+template void Section::set<i16>(const std::String &item_key, const i16 &value);
+
+template u16 Section::get<u16>(const std::String &item_key) const;
+template void Section::set<u16>(const std::String &item_key, const u16 &value);
+
+template i32 Section::get<i32>(const std::String &item_key) const;
+template void Section::set<i32>(const std::String &item_key, const i32 &value);
+
+template u32 Section::get<u32>(const std::String &item_key) const;
+template void Section::set<u32>(const std::String &item_key, const u32 &value);
+
+template i64 Section::get<i64>(const std::String &item_key) const;
+template void Section::set<i64>(const std::String &item_key, const i64 &value);
+
+template u64 Section::get<u64>(const std::String &item_key) const;
+template void Section::set<u64>(const std::String &item_key, const u64 &value);
+
+template f32 Section::get<f32>(const std::String &item_key) const;
+template void Section::set<f32>(const std::String &item_key, const f32 &value);
+
+template f64 Section::get<f64>(const std::String &item_key) const;
+template void Section::set<f64>(const std::String &item_key, const f64 &value);
+
+template std::Vector<i32> Section::get<std::Vector<i32>>(const std::String &item_key) const;
+template void Section::set<std::Vector<i32>>(const std::String &item_key,
+                                             const std::Vector<i32> &value);
+
+template std::Vector<f64> Section::get<std::Vector<f64>>(const std::String &item_key) const;
+template void Section::set<std::Vector<f64>>(const std::String &item_key,
+                                             const std::Vector<f64> &value);
+
+template std::Vector<f32> Section::get<std::Vector<f32>>(const std::String &item_key) const;
+template void Section::set<std::Vector<f32>>(const std::String &item_key,
+                                             const std::Vector<f32> &value);
+
+template std::Vector<std::Map<std::String, std::String>> Section::get<
+    std::Vector<std::Map<std::String, std::String>>>(const std::String &item_key) const;
+template void Section::set<std::Vector<std::Map<std::String, std::String>>>(
+    const std::String &item_key, const std::Vector<std::Map<std::String, std::String>> &value);
+}  // namespace blender::recents

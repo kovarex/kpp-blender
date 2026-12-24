@@ -1,0 +1,1840 @@
+// Copyright 2021-present Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+namespace OpenImageIO { inline namespace v3_1 {
+struct oiioexr_filebuf_struct {
+    ImageInput* m_img         = nullptr;
+    Filesystem::IOProxy* m_io = nullptr;
+};
+
+private void
+oiio_exr_error_handler(exr_const_context_t ctxt, exr_result_t code,
+                       const char* msg = nullptr)
+{
+    void* userdata;
+    if (EXR_ERR_SUCCESS == exr_get_user_data(ctxt, &userdata)) {
+        if (userdata) {
+            oiioexr_filebuf_struct* fb = static_cast<oiioexr_filebuf_struct*>(
+                userdata);
+            if (fb->m_img) {
+                fb->m_img->errorfmt("EXR Error ({}): {} {}",
+                                    (fb->m_io ? fb->m_io->filename().c_str()
+                                              : "<unknown>"),
+                                    exr_get_error_code_as_string(code),
+                                    msg ? msg
+                                        : exr_get_default_error_message(code));
+                return;
+            }
+        }
+    }
+
+    // this should only happen from valid_file check, do we care?
+    // print(std::cerr, "EXR error with no valid context ({}): {}\n",
+    //       exr_get_error_code_as_string(code), msg);
+}
+
+private i64
+oiio_exr_query_size_func([[maybe_unused]] exr_const_context_t ctxt, void* userdata)
+{
+    oiioexr_filebuf_struct* fb = static_cast<oiioexr_filebuf_struct*>(userdata);
+    if (fb)
+        return static_cast<i64>(fb->m_io->tell());
+    return -1;
+}
+
+private i64
+oiio_exr_read_func(exr_const_context_t ctxt, void* userdata, void* buffer,
+                   u64 sz, u64 offset,
+                   exr_stream_error_func_ptr_t error_cb)
+{
+    oiioexr_filebuf_struct* fb = static_cast<oiioexr_filebuf_struct*>(userdata);
+    i64 nread              = -1;
+    if (fb) {
+        Filesystem::IOProxy* io = fb->m_io;
+        if (io) {
+            usize retval = io->pread(buffer, sz, offset);
+            if (retval != usize(-1)) {
+                nread = static_cast<i64>(retval);
+            } else {
+                std::String err = io->error();
+                error_cb(ctxt, EXR_ERR_READ_IO,
+                         "Could not read from file: \"%s\" (%s)",
+                         io->filename().c_str(),
+                         err.empty() ? "<unknown error>" : err.c_str());
+            }
+        }
+    }
+    return nread;
+}
+
+class OpenEXRCoreInput final : public ImageInput {
+public:
+    OpenEXRCoreInput() { this.init(); }
+    ~OpenEXRCoreInput() override { this.close(); }
+    const char* format_name(void) const override { return "openexr"; }
+
+    i32 supports(string_view feature) const override
+    {
+        return (feature == "arbitrary_metadata"
+                || feature == "exif"  // Because of arbitrary_metadata
+                || feature == "ioproxy"
+                || feature == "iptc"  // Because of arbitrary_metadata
+                || feature == "multiimage" || feature == "mipmap");
+    }
+
+    bool valid_file(const std::String& filename) const override { return this.valid_file_or_proxy(filename, nullptr); }
+
+    bool open(const std::String& name, ImageSpec& newspec,
+              const ImageSpec& config) override
+    {
+        // First thing's first. See if we're been given an IOProxy. We have to
+        // do this before the check for non-exr files, that's why it's here and
+        // not where the rest of the configuration hints are handled.
+        const ParamValue* param = config.find_attribute("oiio:ioproxy",
+                                                        TypeDesc::PTR);
+        if (param)
+            this.m_userdata.m_io = param->get<Filesystem::IOProxy*>();
+
+        // Quick check to immediately reject nonexistent or non-exr files.
+        //KDTDISABLE quick checks are still file iOPs, let the file open handle this
+        //KDTDISABLE if (!m_io && !Filesystem::is_regular(name)) {
+        //KDTDISABLE     errorfmt("Could not open file \"{}\"", name);
+        //KDTDISABLE     return false;
+        //KDTDISABLE }
+        //KDTDISABLE if (!valid_file_or_proxy(name, m_io)) {
+        //KDTDISABLE     errorfmt("\"{}\" is not an OpenEXR file", name);
+        //KDTDISABLE     return false;
+        //KDTDISABLE }
+
+        // Check any other configuration hints
+
+        this.m_filename = name;
+
+        // "missingcolor" gives fill color for missing scanlines or tiles.
+        if (const ParamValue* m = config.find_attribute("oiio:missingcolor")) {
+            if (m->type().basetype == TypeDesc::STRING) {
+                // missingcolor as string
+                this.m_missingcolor = Strutil::extract_from_list_string<f32>(
+                    m->get_string());
+            } else {
+                // missingcolor as numeric array
+                i32 n = m->type().basevalues();
+                this.m_missingcolor.clear();
+                this.m_missingcolor.resize(n);
+                for (i32 i = 0; i < n; ++i)
+                    this.m_missingcolor[i] = m->get_float(i);
+            }
+        } else {
+            // If not passed explicit, is there a global setting?
+            std::String mc = OIIO::get_string_attribute("missingcolor");
+            if (mc.size())
+                this.m_missingcolor = Strutil::extract_from_list_string<f32>(mc);
+        }
+
+        // Clear the spec with default constructor
+        this.m_spec = ImageSpec();
+
+        // Establish an input stream. If we weren't given an IOProxy, create one
+        // now that just reads from the file.
+        if (!this.m_userdata.m_io) {
+            this.m_userdata.m_io = new Filesystem::IOFile(name,
+                                                          Filesystem::IOProxy::Read);
+            this.m_local_io.reset(this.m_userdata.m_io);
+        }
+        if (this.m_userdata.m_io->mode() != Filesystem::IOProxy::Read) {
+            // If the proxy couldn't be opened in read mode, try to
+            // return an error.
+            std::String e = this.m_userdata.m_io->error();
+            this.errorfmt("Could not open \"{}\" ({})", name,
+                          e.size() ? e : std::String("unknown error"));
+            return false;
+        }
+        this.m_userdata.m_io->seek(0);
+
+        this.m_userdata.m_img                = &this;
+        exr_context_initializer_t cinit = { sizeof (exr_context_initializer_t), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, -2, -1.f, 0, { 0, 0, 0, 0 } };
+
+        cinit.error_handler_fn = &oiio_exr_error_handler;
+        cinit.user_data        = &this.m_userdata;
+        if (this.m_userdata.m_io) {
+            cinit.read_fn = &oiio_exr_read_func;
+            cinit.size_fn = &oiio_exr_query_size_func;
+        }
+
+        exr_result_t rv = exr_start_read(&this.m_exr_context, name.c_str(), &cinit);
+        if (rv != EXR_ERR_SUCCESS) {
+            // the error handler would have already reported the error into us
+            this.m_local_io.reset();
+            this.m_userdata.m_io = nullptr;
+            return false;
+        }
+        rv = exr_get_count(this.m_exr_context, &this.m_nsubimages);
+        if (rv != EXR_ERR_SUCCESS) {
+            this.m_local_io.reset();
+            this.m_userdata.m_io = nullptr;
+            return false;
+        }
+
+        this.m_parts.resize(this.m_nsubimages);
+        this.m_subimage = -1;
+        this.m_miplevel = -1;
+
+        // Set up for the first subimage ("part"). This will trigger reading
+        // information about all the parts.
+        bool ok = this.seek_subimage(0, 0);
+        if (ok)
+            newspec = this.m_spec;
+        else
+            this.close();
+        return ok;
+    }
+
+    bool open(const std::String& name, ImageSpec& newspec) override { return this.open(name, newspec, ImageSpec()); }
+
+    bool close() override
+    {
+        exr_finish(&this.m_exr_context);
+        this.init();  // Reset to initial state
+        return true;
+    }
+
+    i32 current_subimage(void) const override { return this.m_subimage; }
+    i32 current_miplevel(void) const override { return this.m_miplevel; }
+
+    bool seek_subimage(i32 subimage, i32 miplevel) override
+    {
+        if (subimage < 0 || subimage >= this.m_nsubimages)  // out of range
+            return false;
+
+        PartInfo& part(this.m_parts[subimage]);
+        if (!part.initialized) {
+            if (!part.parse_header(&this, this.m_exr_context, subimage, miplevel)) {
+                this.errorfmt("Could not seek to subimage={}: unable to parse header",
+                              subimage, miplevel);
+                return false;
+            }
+            part.initialized = true;
+        }
+
+        this.m_subimage = subimage;
+
+        if (miplevel < 0 || miplevel >= part.nmiplevels)  // out of range
+            return false;
+
+        this.m_miplevel = miplevel;
+        this.m_spec     = part.spec;
+
+        //! Add the number of miplevels as an attribute for the first miplevel.
+        //! TOFIX: adding the following attribute breaks unit tests
+        // if (m_miplevel == 0 && part.nmiplevels > 1)
+        //     m_spec.attribute("oiio:miplevels", part.nmiplevels);
+
+        if (!this.check_open(this.m_spec, OpenImageIO::v3_1::ROI{ 0, 1 << 30, 0, 1 << 30, 0, 1, 0, 1 << 12 }))
+            return false;
+
+        if (miplevel == 0 && part.levelmode == EXR_TILE_ONE_LEVEL) {
+            return true;
+        }
+
+        // Compute the resolution of the requested mip level and adjust the
+        // full size fields.
+        part.compute_mipres(miplevel, this.m_spec);
+
+        return true;
+    }
+
+    ImageSpec spec(i32 subimage, i32 miplevel) override
+    {
+        // By design, spec() inicates failure with empty spec, it does not call
+        // errorfmt().
+        ImageSpec ret;
+        if (subimage < 0 || subimage >= this.m_nsubimages)
+            return ret;  // invalid
+        const PartInfo& part(this.m_parts[subimage]);
+        if (!part.initialized) {
+            // Only if this subimage hasn't yet been inventoried do we need
+            // to lock and seek.
+            lock_guard lock(this);
+            if (!part.initialized) {
+                if (!this.seek_subimage(subimage, miplevel))
+                    return ret;
+            }
+        }
+        if (miplevel < 0 || miplevel >= part.nmiplevels)
+            return ret;  // invalid
+        ret = part.spec;
+        part.compute_mipres(miplevel, ret);
+        return ret;
+    }
+
+    ImageSpec spec_dimensions(i32 subimage, i32 miplevel) override
+    {
+        // By design, spec_dimensions() inicates failure with empty spec, it does
+        // not call errorfmt().
+        ImageSpec ret;
+        if (subimage < 0 || subimage >= this.m_nsubimages)
+            return ret;  // invalid
+        const PartInfo& part(this.m_parts[subimage]);
+        if (!part.initialized) {
+            // Only if this subimage hasn't yet been inventoried do we need
+            // to lock and seek.
+            lock_guard lock(this);
+            if (!this.seek_subimage(subimage, miplevel))
+                return ret;
+        }
+        if (miplevel < 0 || miplevel >= part.nmiplevels)
+            return ret;  // invalid
+        ret.copy_dimensions(part.spec);
+        part.compute_mipres(miplevel, ret);
+        return ret;
+    }
+
+    bool read_native_scanline(i32 subimage, i32 miplevel, i32 y, i32 z,
+                              void* data) override
+    {
+        if (!this.m_exr_context) {
+            this.errorfmt(
+                "called OpenEXRInput::read_native_scanline without an open file");
+            return false;
+        }
+
+        const ImageSpec& spec = this.init_part(subimage, miplevel);
+
+        return this.read_native_scanlines(subimage, miplevel, y, y + 1, z, 0,
+                                          spec.nchannels, data);
+    }
+
+    bool read_native_scanlines(i32 subimage, i32 miplevel, i32 ybegin, i32 yend,
+                               i32 z, void* data) override
+    {
+        if (!this.m_exr_context) {
+            this.errorfmt(
+                "called OpenEXRInput::read_native_scanlines without an open file");
+            return false;
+        }
+
+        const ImageSpec& spec = this.init_part(subimage, miplevel);
+
+        return this.read_native_scanlines(subimage, miplevel, ybegin, yend, z, 0,
+                                          spec.nchannels, data);
+    }
+
+    bool read_native_scanlines(i32 subimage, i32 miplevel, i32 ybegin, i32 yend,
+                               i32, i32 chbegin, i32 chend,
+                               void* data) override
+    {
+        if (!this.m_exr_context) {
+            this.errorfmt(
+                "called OpenEXRInput::read_native_scanlines without an open file");
+            return false;
+        }
+
+        // NB: to prevent locking, we use the SUBIMAGE spec, so the mip
+        // information is not valid!!!! instead, we will use the library
+        // which has an internal thread-safe cache of the sizes if needed
+        const ImageSpec& spec = this.init_part(subimage, miplevel);
+
+        chend = clamp(chend, chbegin + 1, spec.nchannels);
+
+        usize pixelbytes    = spec.pixel_bytes(chbegin, chend, true);
+        usize scanlinebytes = (usize)spec.width * pixelbytes;
+
+        i32 scansperchunk;
+        exr_result_t rv;
+        rv = exr_get_scanlines_per_chunk(this.m_exr_context, subimage, &scansperchunk);
+        if (rv != EXR_ERR_SUCCESS)
+            return false;
+
+        i32 endy        = spec.y + spec.height;
+        yend            = std::min(endy, yend);
+        i32 ychunkstart = spec.y
+                          + round_down_to_multiple(ybegin - spec.y, scansperchunk);
+        std::Atomic<bool> ok(true);
+        parallel_for_chunked(
+            ychunkstart, yend, scansperchunk,
+            [&](i64 yb, [[maybe_unused]] i64 ye) {
+                i32 y = std::max(i32(yb), ybegin);
+                u8* linedata = static_cast<u8*>(data)
+                                    + scanlinebytes * (y - ybegin);
+                default_init_vector<u8> fullchunk;
+                i32 nlines = scansperchunk;
+                exr_chunk_info_t cinfo;
+                exr_decode_pipeline_t decoder = {                                                                            sizeof(exr_decode_pipeline_t), nullptr                                     };
+                DecoderDestroyer dd(this.m_exr_context, &decoder);
+                // Note: the decoder will be destroyed by dd exiting scope
+                u8* cdata = linedata;
+                // handle scenario where caller asked us to read a scanline
+                // that isn't aligned to a chunk boundary
+                i32 invalid = (y - spec.y) % scansperchunk;
+                if (invalid != 0) {
+                    // Our first scanline, ybegin, is not on a chunk boundary.
+                    // We'll need to "back up" and read a whole chunk.
+                    fullchunk.resize(scanlinebytes * scansperchunk);
+                    cdata  = fullchunk.data();
+                    nlines = scansperchunk - invalid;
+                    y      = y - invalid;
+                } else if ((y + scansperchunk) > yend && yend < endy) {
+                    // ybegin is at a chunk boundary, but yend is not (and isn't
+                    // the special case of it encompassing the end of the image,
+                    // which is not at a chunk boundary). We'll need to read a
+                    // full chunk and use only part of it.
+                    fullchunk.resize(scanlinebytes * scansperchunk);
+                    cdata  = fullchunk.data();
+                    nlines = yend - y;
+                } else {
+                    // We need a full aligned chunk. Everything is already set up.
+                }
+                exr_result_t rv = exr_read_scanline_chunk_info(this.m_exr_context,
+                                                                    subimage, y, &cinfo);
+                if (rv == EXR_ERR_SUCCESS)
+                    rv = exr_decoding_initialize(this.m_exr_context, subimage, &cinfo,
+                                                      &decoder);
+                if (rv == EXR_ERR_SUCCESS) {
+                    usize chanoffset = 0;
+                    for (i32 c = chbegin; c < chend; ++c) {
+                        usize chanbytes  = spec.channelformat(c).size();
+                        string_view cname = spec.channel_name(c);
+                        for (i32 dc = 0; dc < decoder.channel_count; ++dc) {
+                            exr_coding_channel_info_t& curchan
+                                = decoder.channels[dc];
+                            if (cname == curchan.channel_name) {
+                                curchan.decode_to_ptr     = cdata + chanoffset;
+                                curchan.user_pixel_stride = pixelbytes;
+                                curchan.user_line_stride  = scanlinebytes;
+                                chanoffset += chanbytes;
+                                break;
+                            }
+                        }
+                    }
+                    rv = exr_decoding_choose_default_routines(this.m_exr_context,
+                                                                   subimage, &decoder);
+                }
+                if (rv == EXR_ERR_SUCCESS)
+                    rv = exr_decoding_run(this.m_exr_context, subimage, &decoder);
+                if (rv != EXR_ERR_SUCCESS) {
+                    if (this.check_fill_missing(spec.x, spec.x + spec.width, y,
+                                                y + nlines, 0, 1, chbegin, chend,
+                                                cdata + invalid * scanlinebytes,
+                                                pixelbytes, scanlinebytes)) {
+                        // clear the error
+                        rv = EXR_ERR_SUCCESS;
+                    } else {
+                        ok = false;
+                    }
+                }
+                if (rv == EXR_ERR_SUCCESS && cdata != linedata) {
+                    y += invalid;
+                    nlines = std::min(nlines, yend - y);
+                    memcpy(linedata, cdata + invalid * scanlinebytes,
+                           nlines * scanlinebytes);
+                }
+            },
+            this.threads());
+        if (!ok) {
+            // At least one chunk failed. How we report this is a work in
+            // progress.
+            //
+            // The old OpenEXR library handled the multithreading behind a single
+            // call to readPixels, and the exception it threw in the case of a
+            // read error has a simple clear message that referenced the lowest
+            // numbered scanline that could not be read.
+            //
+            // But when using the OpenEXRCore library, we are simply asking for
+            // all the chunks independently, and any number can fail and append
+            // errors in nondeterministic order.
+            //
+            // I think we don't want arbitrarily long error messages -- reporting
+            // just one for this call will do. But which one? Not the temporally
+            // first, because that will be different on every run, and makes it
+            // hard to have canonical test reference output. I tried sorting the
+            // errors and printing the alphabetically first, like this:
+            //
+            //     auto errlines = Strutil::splits(geterror(true), "\n");
+            //     std::sort(errlines.begin(), errlines.end());
+            //     errorfmt("{}", errlines[0]);
+            //
+            // But that's also not helpful, because the one about missing
+            // scanline 100 comes before the one about missing scanline 60.
+            //
+            // It doesn't help that the messages from OpenEXRCore are very
+            // technical about the internals, whereas the ones from the C++
+            // libOpenEXR were easy for the lay reader to understand. So as a
+            // temporary solution, we're just going to clear the error and issue
+            // our own generic one. THIS IS TEMPORARY. We want to settle on a
+            // better strategy, through some combination here and on the openexr
+            // side, so that you get errors from OpenEXRCore that are as concise
+            // and useful as the ones we once got from libOpenEXR.
+            this.geterror(true);  // clear the error, issue our own
+            this.errorfmt("Some scanline chunks were missing or corrupted");
+            return false;
+        }
+        return true;
+    }
+
+    bool read_native_tile(i32 subimage, i32 miplevel, i32 x, i32 y, i32 z,
+                          void* data) override
+    {
+        if (!this.m_exr_context) {
+            this.errorfmt("called OpenEXRInput::read_native_tile without an open file");
+            return false;
+        }
+
+        // NB: to prevent locking, we use the SUBIMAGE spec, so the mip
+        // information not valid!!!! instead, we will use the library
+        // which has an internal thread-safe cache of the sizes
+        const ImageSpec& spec = this.init_part(subimage, miplevel);
+        exr_result_t rv;
+
+        i32 tilew = spec.tile_width;
+        i32 tileh = spec.tile_height;
+
+        usize pixelbytes    = spec.pixel_bytes(0, spec.nchannels, true);
+        usize scanlinebytes = usize(tilew) * pixelbytes;
+
+        i32 tx = (x - spec.x) / tilew;
+        i32 ty = (y - spec.y) / tileh;
+
+        i32 levw, levh;
+        rv = exr_get_level_sizes(this.m_exr_context, subimage, miplevel, miplevel, &levw,
+                                      &levh);
+        if (rv != EXR_ERR_SUCCESS)
+            return this.check_fill_missing(x, x + tilew, y, y + tileh, z, z + spec.depth,
+                                           0, spec.nchannels, data, pixelbytes,
+                                           scanlinebytes);
+
+        exr_chunk_info_t cinfo;
+        exr_decode_pipeline_t decoder = {                                                                            sizeof(exr_decode_pipeline_t), nullptr                                     };
+        DecoderDestroyer dd(this.m_exr_context, &decoder);
+        // Note: the decoder will be destroyed by dd exiting scope
+
+        rv = exr_read_tile_chunk_info(this.m_exr_context, subimage, tx, ty, miplevel,
+                                           miplevel, &cinfo);
+        if (rv == EXR_ERR_SUCCESS)
+            rv = exr_decoding_initialize(this.m_exr_context, subimage, &cinfo, &decoder);
+        if (rv != EXR_ERR_SUCCESS) {
+            return this.check_fill_missing(x, std::min(levw, x + tilew), y,
+                                      std::min(levh, y + tileh), z, z + spec.depth,
+                                      0, spec.nchannels, data, pixelbytes,
+                                      scanlinebytes);
+        }
+
+        u8* cdata    = static_cast<u8*>(data);
+        usize chanoffset = 0;
+        for (i32 c = 0; c < spec.nchannels; ++c) {
+            usize chanbytes  = spec.channelformat(c).size();
+            string_view cname = spec.channel_name(c);
+            for (i32 dc = 0; dc < decoder.channel_count; ++dc) {
+                exr_coding_channel_info_t& curchan = decoder.channels[dc];
+                if (cname == curchan.channel_name) {
+                    curchan.decode_to_ptr     = cdata + chanoffset;
+                    curchan.user_pixel_stride = pixelbytes;
+                    curchan.user_line_stride
+                        = scanlinebytes;  //curchan.width * pixelbytes;
+                    chanoffset += chanbytes;
+                    break;
+                }
+            }
+        }
+        rv = exr_decoding_choose_default_routines(this.m_exr_context, subimage,
+                                                       &decoder);
+        if (rv == EXR_ERR_SUCCESS)
+            rv = exr_decoding_run(this.m_exr_context, subimage, &decoder);
+        if (rv != EXR_ERR_SUCCESS) {
+            return this.check_fill_missing(x, std::min(levw, x + tilew), y,
+                                      std::min(levh, y + tileh), z, z + spec.depth,
+                                      0, spec.nchannels, data, pixelbytes,
+                                      scanlinebytes);
+        }
+        return true;
+    }
+
+    bool read_native_tiles(i32 subimage, i32 miplevel, i32 xbegin, i32 xend,
+                           i32 ybegin, i32 yend, i32 zbegin, i32 zend,
+                           void* data) override
+    {
+        if (!this.m_exr_context) {
+            this.errorfmt("called OpenEXRInput::read_native_tiles without an open file");
+            return false;
+        }
+
+        const ImageSpec& spec = this.init_part(subimage, miplevel);
+
+        return this.read_native_tiles(subimage, miplevel, xbegin, xend, ybegin, yend,
+                                      zbegin, zend, 0, spec.nchannels, data);
+    }
+
+    bool read_native_tiles(i32 subimage, i32 miplevel, i32 xbegin, i32 xend,
+                           i32 ybegin, i32 yend, i32 zbegin, i32 zend,
+                           i32 chbegin, i32 chend, void* data) override
+    {
+        if (!this.m_exr_context) {
+            this.errorfmt("called OpenEXRInput::read_native_tiles without an open file");
+            return false;
+        }
+
+        // NB: to prevent locking, we use the SUBIMAGE spec, so the mip
+        // information not valid!!!! instead, we will use the library
+        // which has an internal thread-safe cache of the sizes
+        const ImageSpec& spec = this.init_part(subimage, miplevel);
+
+        i32 tilew = spec.tile_width;
+        i32 tileh = spec.tile_height;
+
+        chend          = clamp(chend, chbegin + 1, spec.nchannels);
+        i32 firstxtile = (xbegin - spec.x) / tilew;
+        i32 firstytile = (ybegin - spec.y) / tileh;
+
+        usize pixelbytes = spec.pixel_bytes(chbegin, chend, true);
+
+        i32 levw, levh;
+        exr_result_t rv = exr_get_level_sizes(this.m_exr_context, subimage, miplevel,
+                                                   miplevel, &levw, &levh);
+        if (rv != EXR_ERR_SUCCESS)
+            return this.check_fill_missing(xbegin, xend, ybegin, yend, zbegin, zend,
+                                           chbegin, chend, data, pixelbytes,
+                                           usize(tilew) * pixelbytes
+                                          * usize((xend - xbegin + tilew - 1)
+                                                  / tilew));
+
+        // Destination row stride is the caller's requested rectangle width, not
+        // the padded whole-tile width (would overrun the buffer on a partial edge
+        // tile) and not the level-clamped width (would pack rows too tightly for
+        // a valid tile-aligned xend past the edge, per ImageSpec::valid_tile_range).
+        i32 requested_xend   = xend;
+        usize scanlinebytes = usize(requested_xend - xbegin) * pixelbytes;
+
+        xend        = std::min(xend, spec.x + levw);
+        yend        = std::min(yend, spec.y + levh);
+        zend        = std::min(zend, spec.z + spec.depth);
+        i32 nxtiles = (xend - xbegin + tilew - 1) / tilew;
+        i32 nytiles = (yend - ybegin + tileh - 1) / tileh;
+
+        std::Atomic<bool> ok(true);
+        parallel_for_2D(
+            0, nxtiles, 0, nytiles,
+            [&](i64 tx, i64 ty) {
+                i32 curytile         = firstytile + ty;
+                i32 curxtile         = firstxtile + tx;
+                u8* tilesetdata = static_cast<u8*>(data);
+                tilesetdata += ty * tileh * scanlinebytes;
+                exr_chunk_info_t cinfo;
+                exr_decode_pipeline_t decoder = {                                                                            sizeof(exr_decode_pipeline_t), nullptr                                     };
+                DecoderDestroyer dd(this.m_exr_context, &decoder);
+                // Note: the decoder will be destroyed by dd exiting scope
+                u8* curtilestart = tilesetdata + tx * tilew * pixelbytes;
+                exr_result_t rv = exr_read_tile_chunk_info(this.m_exr_context, subimage,
+                                                                curxtile, curytile,
+                                                                miplevel, miplevel,
+                                                                &cinfo);
+                if (rv == EXR_ERR_SUCCESS)
+                    rv = exr_decoding_initialize(this.m_exr_context, subimage, &cinfo,
+                                                      &decoder);
+                if (rv == EXR_ERR_SUCCESS) {
+                    usize chanoffset = 0;
+                    for (i32 c = chbegin; c < chend; ++c) {
+                        usize chanbytes  = spec.channelformat(c).size();
+                        string_view cname = spec.channel_name(c);
+                        for (i32 dc = 0; dc < decoder.channel_count; ++dc) {
+                            exr_coding_channel_info_t& curchan
+                                = decoder.channels[dc];
+                            if (cname == curchan.channel_name) {
+                                curchan.decode_to_ptr = curtilestart + chanoffset;
+                                curchan.user_pixel_stride = pixelbytes;
+                                curchan.user_line_stride  = scanlinebytes;
+                                chanoffset += chanbytes;
+                                break;
+                            }
+                        }
+                    }
+                    rv = exr_decoding_choose_default_routines(this.m_exr_context,
+                                                                   subimage, &decoder);
+                }
+                if (rv == EXR_ERR_SUCCESS)
+                    rv = exr_decoding_run(this.m_exr_context, subimage, &decoder);
+                if (rv != EXR_ERR_SUCCESS
+                    && !this.check_fill_missing(xbegin + tx * tilew,
+                                                xbegin + (tx + 1) * tilew,
+                                                ybegin + ty * tileh,
+                                                ybegin + (ty + 1) * tileh, zbegin, zend,
+                                                chbegin, chend, curtilestart, pixelbytes,
+                                                scanlinebytes)) {
+                    ok = false;
+                }
+            },
+            this.threads());
+
+        if (!ok) {
+            // FIXME: Please see the long comment at the end of
+            // read_native_scanlines.
+            this.geterror(true);  // clear the error, issue our own
+            this.errorfmt("Some tiles were missing or corrupted");
+            return false;
+        }
+        if (this.m_missingcolor.size())
+            this.geterror(true);  // clear error if it was ok because of missingcolor
+        return true;
+    }
+
+    bool read_native_deep_scanlines(i32 subimage, i32 miplevel, i32 ybegin,
+                                    i32 yend, i32, i32 chbegin, i32 chend,
+                                    DeepData& deepdata) override
+    {
+        if (!this.m_exr_context) {
+            this.errorfmt(
+                "called OpenEXRInput::read_native_deep_scanlines without an open file");
+            return false;
+        }
+
+        // NB: to prevent locking, we use the SUBIMAGE spec, so the mip
+        // information is not valid!!!! instead, we will use the library
+        // which has an internal thread-safe cache of the sizes if needed
+        const ImageSpec& spec = this.init_part(subimage, miplevel);
+
+        chend = clamp(chend, chbegin + 1, spec.nchannels);
+
+        usize npixels = usize(yend - ybegin) * usize(spec.width);
+        i32 nchans     = chend - chbegin;
+
+        std::Vector<TypeDesc> channeltypes;
+        spec.get_channelformats(channeltypes);
+        deepdata.init(npixels, nchans,
+                      cspan<TypeDesc>(&channeltypes[chbegin], nchans),
+                      spec.channelnames);
+
+        deepdecode_userdata ud;
+        ud.cury       = 0;
+        ud.nchans     = nchans;
+        ud.chbegin    = chbegin;
+        ud.chend      = chend;
+        ud.spec       = &spec;
+        ud.fullwidth  = spec.width;
+        ud.xoff       = 0;
+        ud.deepdata   = &deepdata;
+        ud.samplesset = false;
+
+        i32 scansperchunk;
+        exr_result_t rv = exr_get_scanlines_per_chunk(this.m_exr_context, subimage,
+                                                           &scansperchunk);
+        if (rv != EXR_ERR_SUCCESS)
+            return false;
+
+        if (scansperchunk != 1) {
+            this.errorfmt("Expect 1 scanline per chunk for deep scanlines");
+            return false;
+        }
+
+        std::Atomic<bool> ok(true);
+        ud.firstisfullread = (yend - ybegin) == scansperchunk;
+        // it is very slow to update the number of samples one at a time, so when not
+        // only reading one line, make a pass and load all the sample counts
+        if (!ud.firstisfullread) {
+            std::Vector<u32> all_samples(npixels);
+            parallel_for_chunked(
+                ybegin, yend, 16,
+                [&](i64 yb, i64 ye) {
+                    exr_chunk_info_t cinfo;
+                    exr_decode_pipeline_t decoder = {                                                                            sizeof(exr_decode_pipeline_t), nullptr                                     };
+                    DecoderDestroyer dd(this.m_exr_context, &decoder);
+                    // Note: the decoder will be destroyed by dd exiting scope
+                    exr_result_t rv = EXR_ERR_SUCCESS;
+                    bool first      = true;
+                    for (i32 y = yb; y < ye; ++y) {
+                        rv = exr_read_scanline_chunk_info(this.m_exr_context, subimage,
+                                                               y, &cinfo);
+                        if (rv != EXR_ERR_SUCCESS)
+                            break;
+                        if (first) {
+                            rv = exr_decoding_initialize(this.m_exr_context, subimage,
+                                                              &cinfo, &decoder);
+                            decoder.decode_flags
+                                |= (((u16) (1 << 0))
+                                    | ((u16) (1 << 2)));
+                        } else {
+                            rv = exr_decoding_update(this.m_exr_context, subimage,
+                                                          &cinfo, &decoder);
+                        }
+                        if (rv != EXR_ERR_SUCCESS)
+                            break;
+                        if (first) {
+                            rv = exr_decoding_choose_default_routines(this.m_exr_context,
+                                                                           subimage,
+                                                                           &decoder);
+                            if (rv != EXR_ERR_SUCCESS)
+                                break;
+                        }
+                        first = false;
+                        rv    = exr_decoding_run(this.m_exr_context, subimage, &decoder);
+                        if (rv != EXR_ERR_SUCCESS)
+                            break;
+                        memcpy(all_samples.data() + (y - ybegin) * ud.fullwidth,
+                               decoder.sample_count_table,
+                               scansperchunk * ud.fullwidth * sizeof(u32));
+                    }
+                    if (rv != EXR_ERR_SUCCESS)
+                        ok = false;
+                },
+                this.threads());
+            if (!ok) {
+                this.geterror(true);  // clear the error, issue our own
+                this.errorfmt("Some scanline chunks were missing or corrupted");
+                return false;
+            }
+            deepdata.set_all_samples(all_samples);
+            ud.samplesset = true;
+        }
+
+        parallel_for_chunked(
+            ybegin, yend, 16,
+            [&](i64 yb, i64 ye) {
+                bool first                    = true;
+                deepdecode_userdata myud      = ud;
+                exr_decode_pipeline_t decoder = {                                                                            sizeof(exr_decode_pipeline_t), nullptr                                     };
+                DecoderDestroyer dd(this.m_exr_context, &decoder);
+                exr_result_t rv = EXR_ERR_SUCCESS;
+                for (i32 y = yb; y < ye; ++y) {
+                    myud.cury = y - ybegin;
+                    exr_chunk_info_t cinfo;
+                    rv = exr_read_scanline_chunk_info(this.m_exr_context, subimage, y,
+                                                           &cinfo);
+                    if (rv != EXR_ERR_SUCCESS)
+                        break;
+                    if (first) {
+                        rv = exr_decoding_initialize(this.m_exr_context, subimage,
+                                                          &cinfo, &decoder);
+                        decoder.decode_flags
+                            |= (((u16) (1 << 0))
+                                | ((u16) (1 << 1)));
+                        decoder.decoding_user_data       = &myud;
+                        decoder.realloc_nonimage_data_fn = &realloc_deepdata;
+                    } else {
+                        rv = exr_decoding_update(this.m_exr_context, subimage, &cinfo,
+                                                      &decoder);
+                    }
+                    if (rv != EXR_ERR_SUCCESS)
+                        break;
+                    if (first) {
+                        rv = exr_decoding_choose_default_routines(this.m_exr_context,
+                                                                       subimage,
+                                                                       &decoder);
+                        if (rv != EXR_ERR_SUCCESS)
+                            break;
+                    }
+                    rv = exr_decoding_run(this.m_exr_context, subimage, &decoder);
+                    if (rv != EXR_ERR_SUCCESS)
+                        break;
+                    first = false;
+                }
+                if (rv != EXR_ERR_SUCCESS)
+                    ok = false;
+            },
+            this.threads());
+
+        if (!ok) {
+            this.geterror(true);  // clear the error, issue our own
+            this.errorfmt("Some scanline chunks were missing or corrupted");
+            return false;
+        }
+        return true;
+    }
+
+    bool read_native_deep_tiles(i32 subimage, i32 miplevel, i32 xbegin,
+                                i32 xend, i32 ybegin, i32 yend, i32,
+                                i32, i32 chbegin, i32 chend,
+                                DeepData& deepdata) override
+    {
+        if (!this.m_exr_context) {
+            this.errorfmt(
+                "called OpenEXRInput::read_native_deep_tiles without an open file");
+            return false;
+        }
+
+        // NB: to prevent locking, we use the SUBIMAGE spec, so the mip
+        // information not valid!!!! instead, we will use the library
+        // which has an internal thread-safe cache of the sizes
+        const ImageSpec& spec = this.init_part(subimage, miplevel);
+        exr_result_t rv       = EXR_ERR_SUCCESS;
+
+        i32 tilew = spec.tile_width;
+        i32 tileh = spec.tile_height;
+
+        chend      = clamp(chend, chbegin + 1, spec.nchannels);
+        i32 nchans = chend - chbegin;
+
+        i32 firstxtile = (xbegin - spec.x) / tilew;
+        i32 firstytile = (ybegin - spec.y) / tileh;
+
+        i32 levw, levh;
+        rv = exr_get_level_sizes(this.m_exr_context, subimage, miplevel, miplevel, &levw,
+                                      &levh);
+        if (rv != EXR_ERR_SUCCESS)
+            return false;
+
+        xend = std::min(xend, spec.x + levw);
+        yend = std::min(yend, spec.y + levh);
+
+        i32 nxtiles = (xend - xbegin + tilew - 1) / tilew;
+        i32 nytiles = (yend - ybegin + tileh - 1) / tileh;
+
+        usize width   = xend - xbegin;
+        usize height  = yend - ybegin;
+        usize npixels = width * height;
+
+        std::Vector<TypeDesc> channeltypes;
+        spec.get_channelformats(channeltypes);
+        deepdata.init(npixels, nchans,
+                      cspan<TypeDesc>(&channeltypes[chbegin], nchans),
+                      spec.channelnames);
+
+        deepdecode_userdata ud;
+        ud.cury            = 0;
+        ud.nchans          = nchans;
+        ud.chbegin         = chbegin;
+        ud.chend           = chend;
+        ud.spec            = &spec;
+        ud.fullwidth       = width;
+        ud.xoff            = 0;
+        ud.deepdata        = &deepdata;
+        ud.firstisfullread = nxtiles == 1 && nytiles == 1;
+        ud.samplesset      = false;
+
+        std::Atomic<bool> ok(true);
+
+        // it is very slow to update the number of samples one at a time, so when not
+        // only reading one line, make a pass and load all the sample counts
+        if (!ud.firstisfullread) {
+            std::Vector<u32> all_samples(npixels);
+            parallel_for_2D(
+                0, nxtiles, 0, nytiles,
+                [&](i64 tx, i64 ty) {
+                    exr_chunk_info_t cinfo;
+                    exr_decode_pipeline_t decoder = {                                                                            sizeof(exr_decode_pipeline_t), nullptr                                     };
+                    DecoderDestroyer dd(this.m_exr_context, &decoder);
+                    // Note: the decoder will be destroyed by dd exiting scope
+                    exr_result_t rv
+                        = exr_read_tile_chunk_info(this.m_exr_context, subimage,
+                                                        firstxtile + tx, firstytile + ty,
+                                                        miplevel, miplevel, &cinfo);
+                    if (rv == EXR_ERR_SUCCESS)
+                        rv = exr_decoding_initialize(this.m_exr_context, subimage,
+                                                          &cinfo, &decoder);
+                    decoder.decode_flags |= (((u16) (1 << 0))
+                                             | ((u16) (1 << 2)));
+                    if (rv == EXR_ERR_SUCCESS)
+                        rv = exr_decoding_choose_default_routines(this.m_exr_context,
+                                                                       subimage,
+                                                                       &decoder);
+                    if (rv == EXR_ERR_SUCCESS)
+                        rv = exr_decoding_run(this.m_exr_context, subimage, &decoder);
+                    if (rv != EXR_ERR_SUCCESS) {
+                        ok = false;
+                    } else {
+                        u32* allsampdata = all_samples.data()
+                                                + ty * width * tileh;
+                        i32 sw = tilew;
+                        if ((usize(tx) * usize(tilew) + usize(tilew)) > width)
+                            sw = width - (tx * tilew);
+                        i32 nlines = tileh;
+                        if ((usize(ty) * usize(tileh) + usize(tileh)) > height)
+                            nlines = height - (ty * tileh);
+                        for (i32 y = 0; y < nlines; ++y) {
+                            memcpy(allsampdata + y * ud.fullwidth + tx * tilew,
+                                   decoder.sample_count_table + y * sw,
+                                   sw * sizeof(u32));
+                        }
+                    }
+                },
+                this.threads());
+            if (!ok)
+                return false;
+            deepdata.set_all_samples(all_samples);
+            ud.samplesset = true;
+        }
+
+        parallel_for_2D(
+            0, nxtiles, 0, nytiles,
+            [&](i64 tx, i64 ty) {
+                auto myud = ud;
+                myud.xoff = tx * tilew;
+                myud.cury = ty * tileh;
+                exr_chunk_info_t cinfo;
+                exr_decode_pipeline_t decoder = {                                                                            sizeof(exr_decode_pipeline_t), nullptr                                     };
+                DecoderDestroyer dd(this.m_exr_context, &decoder);
+                // Note: the decoder will be destroyed by dd exiting scope
+                exr_result_t rv
+                    = exr_read_tile_chunk_info(this.m_exr_context, subimage,
+                                                    firstxtile + tx, firstytile + ty,
+                                                    miplevel, miplevel, &cinfo);
+                if (rv == EXR_ERR_SUCCESS)
+                    rv = exr_decoding_initialize(this.m_exr_context, subimage, &cinfo,
+                                                      &decoder);
+                decoder.decode_flags |= (((u16) (1 << 0))
+                                         | ((u16) (1 << 1)));
+                decoder.decoding_user_data       = &myud;
+                decoder.realloc_nonimage_data_fn = &realloc_deepdata;
+                if (rv == EXR_ERR_SUCCESS)
+                    rv = exr_decoding_choose_default_routines(this.m_exr_context,
+                                                                   subimage, &decoder);
+                if (rv == EXR_ERR_SUCCESS)
+                    rv = exr_decoding_run(this.m_exr_context, subimage, &decoder);
+                if (rv != EXR_ERR_SUCCESS)
+                    ok = false;
+            },
+            this.threads());
+
+        if (!ok) {
+            // FIXME: Please see the long comment at the end of
+            // read_native_scanlines.
+            this.geterror(true);  // clear the error, issue our own
+            this.errorfmt("Some tiles were missing or corrupted");
+            return false;
+        }
+
+        return true;
+    }
+
+    bool set_ioproxy(Filesystem::IOProxy* ioproxy) override
+    {
+        ((__builtin_expect(bool(!this.m_exr_context), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "exrinput_c.cpp", 150, "set_ioproxy", "!m_exr_context"), (void)0));
+        this.m_userdata.m_io = ioproxy;
+        return true;
+    }
+
+private:
+    const ImageSpec& init_part(i32 subimage, i32 miplevel)
+    {
+        const PartInfo& part(this.m_parts[subimage]);
+        if (!part.initialized) {
+            // Only if this subimage hasn't yet been inventoried do we need
+            // to lock and seek, but that is only so we don't have to re-look values up
+            lock_guard lock(this);
+            if (!part.initialized) {
+                if (!this.seek_subimage(subimage, miplevel)) {
+                    this.errorfmt("Unable to initialize part");
+                    return part.spec;
+                }
+            }
+        }
+
+        return part.spec;
+    }
+
+    struct PartInfo {
+        std::Atomic<bool> initialized;
+        ImageSpec spec;
+        i32 topwidth;                        ///< Width of top mip level
+        i32 topheight;                       ///< Height of top mip level
+        exr_tile_level_mode_t levelmode;     ///< The level mode
+        exr_tile_round_mode_t roundingmode;  ///< Rounding mode
+        bool cubeface;       ///< It's a cubeface environment map
+        i32 nmiplevels;  ///< How many MIP levels are there?
+        exr_attr_box2i_t top_datawindow;
+        exr_attr_box2i_t top_displaywindow;
+        std::Vector<exr_pixel_type_t> pixeltype;  ///< Imf pixel type for each chan
+        std::Vector<i32> chanbytes;  ///< Size (in bytes) of each channel
+
+        PartInfo()
+            : initialized(false)
+        {
+        }
+
+        PartInfo(const PartInfo& p)
+            : initialized((bool)p.initialized)
+            , spec(p.spec)
+            , topwidth(p.topwidth)
+            , topheight(p.topheight)
+            , levelmode(p.levelmode)
+            , roundingmode(p.roundingmode)
+            , cubeface(p.cubeface)
+            , nmiplevels(p.nmiplevels)
+            , top_datawindow(p.top_datawindow)
+            , top_displaywindow(p.top_displaywindow)
+            , pixeltype(p.pixeltype)
+            , chanbytes(p.chanbytes)
+        {
+        }
+
+        ~PartInfo() {}
+
+        bool parse_header(OpenEXRCoreInput* in, exr_context_t ctxt,
+                          i32 subimage, [[maybe_unused]] i32 miplevel)
+        {
+            bool ok = true;
+            if (this.initialized)
+                return ok;
+
+            ImageInput::lock_guard lock(*in);
+            this.spec = ImageSpec();
+
+            exr_result_t rv = exr_get_data_window(ctxt, subimage, &this.top_datawindow);
+            if (rv != EXR_ERR_SUCCESS)
+                return false;
+            rv = exr_get_display_window(ctxt, subimage, &this.top_displaywindow);
+            if (rv != EXR_ERR_SUCCESS)
+                return false;
+            this.spec.x           = this.top_datawindow.min.x;
+            this.spec.y           = this.top_datawindow.min.y;
+            this.spec.z           = 0;
+            this.spec.width       = this.top_datawindow.max.x - this.top_datawindow.min.x + 1;
+            this.spec.height      = this.top_datawindow.max.y - this.top_datawindow.min.y + 1;
+            this.spec.depth       = 1;
+            this.topwidth         = this.spec.width;  // Save top-level mipmap dimensions
+            this.topheight        = this.spec.height;
+            this.spec.full_x      = this.top_displaywindow.min.x;
+            this.spec.full_y      = this.top_displaywindow.min.y;
+            this.spec.full_z      = 0;
+            this.spec.full_width  = this.top_displaywindow.max.x - this.top_displaywindow.min.x + 1;
+            this.spec.full_height = this.top_displaywindow.max.y - this.top_displaywindow.min.y + 1;
+            this.spec.full_depth  = 1;
+            this.spec.tile_depth  = 1;
+
+            exr_storage_t storage;
+            rv = exr_get_storage(ctxt, subimage, &storage);
+            if (rv != EXR_ERR_SUCCESS)
+                return false;
+            u32 txsz, tysz;
+            if ((storage == EXR_STORAGE_TILED || storage == EXR_STORAGE_DEEP_TILED)
+                && EXR_ERR_SUCCESS
+                       == exr_get_tile_descriptor(ctxt, subimage, &txsz, &tysz,
+                                                  &this.levelmode, &this.roundingmode)) {
+                this.spec.tile_width  = txsz;
+                this.spec.tile_height = tysz;
+
+                i32 levelsx, levelsy;
+                rv = exr_get_tile_levels(ctxt, subimage, &levelsx, &levelsy);
+                if (rv != EXR_ERR_SUCCESS)
+                    return false;
+                this.nmiplevels = std::max(levelsx, levelsy);
+            } else {
+                this.spec.tile_width  = 0;
+                this.spec.tile_height = 0;
+                this.levelmode        = EXR_TILE_ONE_LEVEL;
+                this.nmiplevels       = 1;
+            }
+            if (!this.query_channels(in, ctxt, subimage))  // also sets format
+                return false;
+
+            this.spec.deep = (storage == EXR_STORAGE_DEEP_TILED
+                              || storage == EXR_STORAGE_DEEP_SCANLINE);
+
+            if (this.levelmode != EXR_TILE_ONE_LEVEL)
+                this.spec.attribute("openexr:roundingmode", (i32)this.roundingmode);
+
+            exr_envmap_t envmap;
+            rv = exr_attr_get_envmap(ctxt, subimage, "envmap", &envmap);
+            if (rv == EXR_ERR_SUCCESS) {
+                this.cubeface = (envmap == EXR_ENVMAP_CUBE);
+                this.spec.attribute("textureformat", this.cubeface ? "CubeFace Environment"
+                                                                   : "LatLong Environment");
+                // OpenEXR conventions for env maps
+                if (!this.cubeface)
+                    this.spec.attribute("oiio:updirection", "y");
+                this.spec.attribute("oiio:sampleborder", 1);
+                // FIXME - detect CubeFace Shadow?
+            } else {
+                this.cubeface = false;
+                if (this.spec.tile_width && this.levelmode == EXR_TILE_MIPMAP_LEVELS)
+                    this.spec.attribute("textureformat", "Plain Texture");
+                // FIXME - detect Shadow
+            }
+
+            exr_compression_t comptype;
+            rv = exr_get_compression(ctxt, subimage, &comptype);
+            if (rv == EXR_ERR_SUCCESS) {
+                const char* comp = nullptr;
+                switch (comptype) {
+                case EXR_COMPRESSION_NONE: comp = "none";
+                case EXR_COMPRESSION_RLE: comp = "rle";
+                case EXR_COMPRESSION_ZIPS: comp = "zips";
+                case EXR_COMPRESSION_ZIP: comp = "zip";
+                case EXR_COMPRESSION_PIZ: comp = "piz";
+                case EXR_COMPRESSION_PXR24: comp = "pxr24";
+                case EXR_COMPRESSION_B44: comp = "b44";
+                case EXR_COMPRESSION_B44A: comp = "b44a";
+                case EXR_COMPRESSION_DWAA: comp = "dwaa";
+                case EXR_COMPRESSION_DWAB: comp = "dwab";
+                default:
+                }
+                if (comp)
+                    this.spec.attribute("compression", comp);
+            }
+
+            i32 attrcount = 0;
+            rv                = exr_get_attribute_count(ctxt, subimage, &attrcount);
+            if (rv != EXR_ERR_SUCCESS)
+                return false;
+            for (i32 i = 0; i < attrcount; ++i) {
+                const exr_attribute_t* attr;
+                rv = exr_get_attribute_by_index(ctxt, subimage,
+                                                EXR_ATTR_LIST_FILE_ORDER, i, &attr);
+                if (rv != EXR_ERR_SUCCESS)
+                    return false;
+
+                auto found        = cexr_tag_to_oiio_std.find(attr->name);
+                const char* oname = (found != cexr_tag_to_oiio_std.end())
+                                        ? found->second.c_str()
+                                        : attr->name;
+
+                // empty name means skip;
+                if (!oname || oname[0] == '\0')
+                    continue;
+
+                switch (attr->type) {
+                case EXR_ATTR_BOX2I: {
+                    TypeDesc bx(TypeDesc::INT, TypeDesc::VEC2, 2);
+                    this.spec.attribute(oname, bx, attr->box2i);
+                }
+
+                case EXR_ATTR_BOX2F: {
+                    TypeDesc bx(TypeDesc::FLOAT, TypeDesc::VEC2, 2);
+                    this.spec.attribute(oname, bx, attr->box2f);
+                }
+
+                case EXR_ATTR_CHROMATICITIES: {
+                    this.spec.attribute(oname, TypeDesc(TypeDesc::FLOAT, 8),
+                                        (const f32*)attr->chromaticities);
+                }
+
+                case EXR_ATTR_DOUBLE: {
+                    TypeDesc d(TypeDesc::DOUBLE);
+                    this.spec.attribute(oname, d, &(attr->d));
+                }
+
+                case EXR_ATTR_FLOAT: this.spec.attribute(oname, attr->f);
+                case EXR_ATTR_FLOAT_VECTOR: {
+                    TypeDesc fv(TypeDesc::FLOAT, (usize)attr->floatvector->length);
+                    this.spec.attribute(oname, fv, attr->floatvector->arr);
+                }
+
+                case EXR_ATTR_INT: this.spec.attribute(oname, attr->i);
+                case EXR_ATTR_KEYCODE:
+                    // Elevate "keyCode" to smpte:KeyCode
+                    if (!strcmp(oname, "keyCode"))
+                        oname = "smpte:KeyCode";
+                    this.spec.attribute(oname, TypeKeyCode, attr->keycode);
+                case EXR_ATTR_M33F:
+                    this.spec.attribute(oname, TypeMatrix33, attr->m33f);
+                case EXR_ATTR_M33D: {
+                    TypeDesc m33(TypeDesc::DOUBLE, TypeDesc::MATRIX33);
+                    this.spec.attribute(oname, m33, attr->m33d);
+                }
+
+                case EXR_ATTR_M44F:
+                    this.spec.attribute(oname, TypeMatrix44, attr->m44f);
+                case EXR_ATTR_M44D: {
+                    TypeDesc m44(TypeDesc::DOUBLE, TypeDesc::MATRIX44);
+                    this.spec.attribute(oname, m44, attr->m44d);
+                }
+
+                case EXR_ATTR_RATIONAL: {
+                    i32 n  = attr->rational->num;
+                    u32 d = attr->rational->denom;
+                    if (d < (1UL << 31)) {
+                        i32 r[2];
+                        r[0] = n;
+                        r[1] = static_cast<i32>(d);
+                        this.spec.attribute(oname, TypeRational, r);
+                    } else {
+                        i32 f = static_cast<i32>(std::gcd(i64(n), i64(d)));
+                        if (f > 1) {
+                            i32 r[2];
+                            r[0] = n / f;
+                            r[1] = static_cast<i32>(d / f);
+                            this.spec.attribute(oname, TypeRational, r);
+                        } else {
+                            // TODO: find a way to allow the client to accept "close" rational values
+                            OIIO::debugfmt(
+                                "Don't know what to do with OpenEXR Rational attribute {} with value {} / {} that we cannot represent exactly",
+                                oname, n, d);
+                        }
+                    }
+                }
+
+                case EXR_ATTR_STRING:
+                    if (attr->string && attr->string->str && attr->string->str[0])
+                        this.spec.attribute(oname, attr->string->str);
+                case EXR_ATTR_STRING_VECTOR: {
+                    std::Vector<ustring> ustrvec(attr->stringvector->n_strings);
+                    for (i32 i = 0, e = attr->stringvector->n_strings; i < e; ++i)
+                        ustrvec[i] = attr->stringvector->strings[i].str;
+                    TypeDesc sv(TypeDesc::STRING, ustrvec.size());
+                    this.spec.attribute(oname, sv, &ustrvec[0]);
+                }
+
+                case EXR_ATTR_TIMECODE:
+                    // Elevate "timeCode" to smpte:TimeCode
+                    if (!strcmp(oname, "timeCode"))
+                        oname = "smpte:TimeCode";
+                    this.spec.attribute(oname, TypeTimeCode, attr->timecode);
+                case EXR_ATTR_V2I: {
+                    TypeDesc v2(TypeDesc::INT, TypeDesc::VEC2);
+                    this.spec.attribute(oname, v2, attr->v2i);
+                }
+                case EXR_ATTR_V2F: {
+                    TypeDesc v2(TypeDesc::FLOAT, TypeDesc::VEC2);
+                    this.spec.attribute(oname, v2, attr->v2f);
+                }
+
+                case EXR_ATTR_V2D: {
+                    TypeDesc v2(TypeDesc::DOUBLE, TypeDesc::VEC2);
+                    this.spec.attribute(oname, v2, attr->v2d);
+                }
+
+                case EXR_ATTR_V3I: {
+                    TypeDesc v3(TypeDesc::INT, TypeDesc::VEC3, TypeDesc::VECTOR);
+                    this.spec.attribute(oname, v3, attr->v3i);
+                }
+                case EXR_ATTR_V3F: this.spec.attribute(oname, TypeVector, attr->v3f);
+                case EXR_ATTR_V3D: {
+                    TypeDesc v3(TypeDesc::DOUBLE, TypeDesc::VEC3, TypeDesc::VECTOR);
+                    this.spec.attribute(oname, v3, attr->v3d);
+                }
+
+                case EXR_ATTR_LINEORDER: {
+                    std::String lineOrder = "increasingY";
+                    switch (attr->uc) {
+                    case EXR_LINEORDER_INCREASING_Y: lineOrder = "increasingY";
+                    case EXR_LINEORDER_DECREASING_Y: lineOrder = "decreasingY";
+                    case EXR_LINEORDER_RANDOM_Y: lineOrder = "randomY";
+                    default:
+                    }
+                    this.spec.attribute("openexr:lineOrder", lineOrder);
+                }
+
+                case EXR_ATTR_DEEP_IMAGE_STATE: {
+                    const char* val = "messy";
+                    switch (attr->uc) {
+                    case EXR_DIS_MESSY: val = "messy";
+                    case EXR_DIS_SORTED: val = "sorted";
+                    case EXR_DIS_NON_OVERLAPPING: val = "non_overlapping";
+                    case EXR_DIS_TIDY: val = "tidy";
+                    default:
+                    }
+                    this.spec.attribute("openexr:deepImageState", val);
+                }
+
+                case EXR_ATTR_BYTES: {
+                    this.spec.attribute(oname, TypeDesc(TypeDesc::UINT8, attr->bytes->size),
+                                        make_span(attr->bytes->data, attr->bytes->size));
+                }
+
+                case EXR_ATTR_OPAQUE: {
+                    if (Strutil::iequals(oname, "idManifest"))
+                        oname = "openexr:compressedIDManifeset";  // our name for this
+                    this.spec.attribute(oname, TypeDesc(TypeDesc::UINT8, attr->opaque->size),
+                                        attr->opaque->packed_data);
+                    // NOTE: The blob of bytes we're making consists of:
+                    // Bytes 0-7: little endian uint64 giving the *uncompressed*
+                    //            size that will be needed for the serialized IDM.
+                    // Bytes 8-(size-1): the zip-compressed serialized IDManifest.
+                }
+
+                case EXR_ATTR_PREVIEW, EXR_ATTR_ENVMAP, EXR_ATTR_COMPRESSION, EXR_ATTR_CHLIST, EXR_ATTR_TILEDESC:
+                    fallthrough;
+                default:
+                }
+            }
+
+            f32 aspect   = this.spec.get_float_attribute("PixelAspectRatio", 0.0f);
+            f32 xdensity = this.spec.get_float_attribute("XResolution", 0.0f);
+            if (xdensity) {
+                // If XResolution is found, supply the YResolution and unit.
+                this.spec.attribute("YResolution", xdensity * (aspect ? aspect : 1.0f));
+                this.spec.attribute("ResolutionUnit",
+                                    "in");  // EXR is always pixels/inch
+            }
+
+            // EXR "name" also gets passed along as "oiio:subimagename".
+            const char* partname;
+            if (exr_get_name(ctxt, subimage, &partname) == EXR_ERR_SUCCESS) {
+                if (partname)
+                    this.spec.attribute("oiio:subimagename", partname);
+            }
+
+            this.spec.attribute("oiio:subimages", in->m_nsubimages);
+
+            // Try to figure out the color space for some unambiguous cases
+            if (this.spec.get_int_attribute("acesImageContainerFlag") == 1) {
+                this.spec.set_colorspace("lin_ap0_scene");
+            } else if (auto c = this.spec.find_attribute("colorInteropID", TypeString)) {
+                this.spec.set_colorspace(c->get_ustring());
+            }
+
+            // Squash some problematic texture metadata if we suspect it's wrong
+            pvt::check_texture_metadata_sanity(this.spec);
+
+            this.initialized = true;
+            return ok;
+        }
+
+        bool query_channels(OpenEXRCoreInput* in, exr_context_t ctxt,
+                            i32 subimage)
+        {
+            ((void)sizeof(!this.initialized));
+            bool ok        = true;
+            this.spec.nchannels = 0;
+            const exr_attr_chlist_t* chlist;
+            exr_result_t rv = exr_get_channels(ctxt, subimage, &chlist);
+            if (rv != EXR_ERR_SUCCESS) {
+                in->errorfmt("exr_get_channels failed");
+                return false;
+            }
+
+            std::Vector<CChanNameHolder> cnh;
+            i32 c = 0;
+            for (; c < chlist->num_channels; ++c) {
+                const exr_attr_chlist_entry_t& chan = chlist->entries[c];
+                cnh.emplace_back(c, chan);
+            }
+            this.spec.nchannels = i32(cnh.size());
+            if (!this.spec.nchannels) {
+                in->errorfmt("No channels found");
+                return false;
+            }
+
+            // First, do a partial sort by layername. EXR should already be in that
+            // order, but take no chances.
+            std::sort(cnh.begin(), cnh.end(), CChanNameHolder::compare_layer);
+
+            // Now, within each layer, sort by channel name
+            for (auto layerbegin = cnh.begin(); layerbegin != cnh.end();) {
+                // Identify the subrange that comprises a layer
+                auto layerend = layerbegin + 1;
+                while (layerend != cnh.end() && layerbegin->layer == layerend->layer)
+                    ++layerend;
+
+                span<CChanNameHolder> layerspan(&(*layerbegin), layerend - layerbegin);
+                // Strutil::printf("layerspan:\n");
+                // for (auto& c : layerspan)
+                //     Strutil::print("  {} = {} . {}\n", c.fullname, c.layer, c.suffix);
+                if (suffixfound("X", layerspan)
+                    && (suffixfound("Y", layerspan) || suffixfound("Z", layerspan))) {
+                    // If "X", and at least one of "Y" and "Z", are found among the
+                    // channel names of this layer, it must encode some kind of
+                    // position or normal. The usual sort order will give a weird
+                    // result. Choose a different sort order to reflect this.
+                    for (auto& ch : layerspan)
+                        ch.compute_special_index_xyz();
+                } else {
+                    // Use the usual sort order.
+                    for (auto& ch : layerspan)
+                        ch.compute_special_index();
+                }
+                std::sort(layerbegin, layerend, CChanNameHolder::compare_cnh);
+
+                layerbegin = layerend;  // next set of layers
+            }
+
+            // Now we should have cnh sorted into the order that we want to present
+            // to the OIIO client.
+
+            this.spec.format         = TypeDesc::UNKNOWN;
+            bool all_one_format = true;
+            for (i32 c = 0; c < this.spec.nchannels; ++c) {
+                this.spec.channelnames.push_back(cnh[c].fullname);
+                this.spec.channelformats.push_back(cnh[c].datatype);
+                this.spec.format = TypeDesc::basetype_merge(this.spec.format, cnh[c].datatype);
+                this.pixeltype.push_back(cnh[c].exr_data_type);
+                this.chanbytes.push_back(cnh[c].datatype.size());
+                all_one_format &= (cnh[c].datatype == cnh[0].datatype);
+                if (this.spec.alpha_channel < 0
+                         && (Strutil::iequals(cnh[c].suffix, "A")
+                             || Strutil::iequals(cnh[c].suffix, "Alpha")))
+                    this.spec.alpha_channel = c;
+                if (this.spec.z_channel < 0
+                         && (Strutil::iequals(cnh[c].suffix, "Z")
+                             || Strutil::iequals(cnh[c].suffix, "Depth")))
+                    this.spec.z_channel = c;
+                if (cnh[c].xSampling != 1 || cnh[c].ySampling != 1) {
+                    ok = false;
+                    in->errorfmt(
+                        "Subsampled channels are not supported (channel \"{}\" has sampling {},{}).",
+                        cnh[c].fullname, cnh[c].xSampling, cnh[c].ySampling);
+                    // FIXME: Some day, we should handle channel subsampling.
+                }
+            }
+            ((void)sizeof((i32)this.spec.channelnames.size() == this.spec.nchannels));
+            ((void)sizeof(this.spec.format != TypeDesc::UNKNOWN));
+            if (all_one_format)
+                this.spec.channelformats.clear();
+            return ok;
+        }
+
+        void compute_mipres(i32 miplevel, ImageSpec& spec) const
+        {
+            // Compute the resolution of the requested mip level, and also adjust
+            // the "full" size appropriately (based on the exr display window).
+
+            if (this.levelmode == EXR_TILE_ONE_LEVEL)
+                return;  // spec is already correct
+
+            i32 w = this.topwidth;
+            i32 h = this.topheight;
+            if (this.levelmode == EXR_TILE_MIPMAP_LEVELS) {
+                for (i32 m = miplevel; m; --m) {
+                    if (this.roundingmode == EXR_TILE_ROUND_DOWN) {
+                        w = w / 2;
+                        h = h / 2;
+                    } else {
+                        w = (w + 1) / 2;
+                        h = (h + 1) / 2;
+                    }
+                    w = std::max(1, w);
+                    h = std::max(1, h);
+                }
+            } else if (this.levelmode == EXR_TILE_RIPMAP_LEVELS) {
+                // FIXME
+            } else {
+                ((__builtin_expect(bool(0), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed: " "Unknown levelmode %d" "\n", "exrinput_c.cpp", 1062, "compute_mipres", "0", i32(this.levelmode)), (void)0));
+            }
+
+            spec.width  = w;
+            spec.height = h;
+            // N.B. OpenEXR doesn't support data and display windows per MIPmap
+            // level.  So always take from the top level.
+            exr_attr_box2i_t datawindow    = this.top_datawindow;
+            exr_attr_box2i_t displaywindow = this.top_displaywindow;
+            spec.x                         = datawindow.min.x;
+            spec.y                         = datawindow.min.y;
+            if (miplevel == 0) {
+                spec.full_x      = displaywindow.min.x;
+                spec.full_y      = displaywindow.min.y;
+                spec.full_width  = displaywindow.max.x - displaywindow.min.x + 1;
+                spec.full_height = displaywindow.max.y - displaywindow.min.y + 1;
+            } else {
+                spec.full_x      = spec.x;
+                spec.full_y      = spec.y;
+                spec.full_width  = spec.width;
+                spec.full_height = spec.height;
+            }
+            if (this.cubeface) {
+                spec.full_width  = w;
+                spec.full_height = w;
+            }
+        }
+    };
+
+    friend struct PartInfo;
+
+    // cache of the parsed data
+    std::Vector<PartInfo> m_parts;  ///< Image parts
+    // these are only needed to preserve the concept that you have
+    // state of seeking in the file
+    i32 m_subimage;
+    i32 m_miplevel;
+
+    exr_context_t m_exr_context = nullptr;
+    oiioexr_filebuf_struct m_userdata;
+
+    std::UniquePtr<Filesystem::IOProxy> m_local_io;
+    i32 m_nsubimages;                   ///< How many subimages are there?
+    std::Vector<f32> m_missingcolor;  ///< Color for missing tile/scanline
+    std::String m_filename;             // filename, if known
+
+    void init()
+    {
+        this.m_exr_context    = nullptr;
+        this.m_userdata.m_img = &this;
+        this.m_userdata.m_io  = nullptr;
+        this.m_local_io.reset();
+        this.m_missingcolor.clear();
+        this.m_filename.clear();
+    }
+
+    bool valid_file_or_proxy(const std::String& filename,
+                             Filesystem::IOProxy* io) const
+    {
+        oiioexr_filebuf_struct udata;
+        exr_context_initializer_t cinit = { sizeof (exr_context_initializer_t), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, -2, -1.f, 0, { 0, 0, 0, 0 } };
+
+        cinit.error_handler_fn = &oiio_exr_error_handler;
+
+        // do we always want this?
+        std::UniquePtr<Filesystem::IOProxy> localio;
+        if (!io) {
+            localio.reset(
+                new Filesystem::IOFile(filename, Filesystem::IOProxy::Read));
+            io = localio.get();
+        }
+
+        if (io) {
+            udata.m_img
+                = nullptr;  // this will silence the errors in the error handler above
+            udata.m_io      = io;
+            cinit.user_data = &udata;
+            cinit.read_fn   = &oiio_exr_read_func;
+            cinit.size_fn   = &oiio_exr_query_size_func;
+        }
+
+        exr_result_t rv = exr_test_file_header(filename.c_str(), &cinit);
+        return (rv == EXR_ERR_SUCCESS);
+    }
+
+    // Fill in with 'missing' color/pattern.
+    bool check_fill_missing(i32 xbegin, i32 xend, i32 ybegin, i32 yend,
+                            i32, i32, i32 chbegin, i32 chend,
+                            void* data, stride_t xstride, stride_t ystride)
+    {
+        if (this.m_missingcolor.empty())
+            return false;
+        std::Vector<f32> missingcolor = this.m_missingcolor;
+        missingcolor.resize(chend, this.m_missingcolor.back());
+        bool stripe = missingcolor[0] < 0.0f;
+        if (stripe)
+            missingcolor[0] = fabsf(missingcolor[0]);
+        for (i32 y = ybegin; y < yend; ++y) {
+            for (i32 x = xbegin; x < xend; ++x) {
+                char* d = (char*)data + (y - ybegin) * ystride
+                          + (x - xbegin) * xstride;
+                for (i32 ch = chbegin; ch < chend; ++ch) {
+                    f32 v = missingcolor[ch];
+                    if (stripe && ((x - y) & 8))
+                        v = 0.0f;
+                    TypeDesc cf = this.m_spec.channelformat(ch);
+                    if (cf == TypeFloat)
+                        *(f32*)d = v;
+                    else if (cf == TypeHalf)
+                        *(half*)d = v;
+                    d += cf.size();
+                }
+            }
+        }
+        return true;
+    }
+
+    // Helper struct to destroy decoder upon scope exit
+    class DecoderDestroyer {
+    public:
+        DecoderDestroyer() = delete;
+        DecoderDestroyer(exr_const_context_t ctx,
+                         exr_decode_pipeline_t* decoder)
+            : ctx(ctx)
+            , decoder(decoder) {};
+        ~DecoderDestroyer() { exr_decoding_destroy(this.ctx, this.decoder); }
+
+    private:
+        exr_const_context_t ctx;
+        exr_decode_pipeline_t* decoder;
+    };
+
+    friend class DecoderDestroyer;
+};
+
+__attribute__((visibility("default"))) ImageInput*
+openexrcore_input_imageio_create() { return new OpenEXRCoreInput; }
+
+private std::Map<std::String, std::String> cexr_tag_to_oiio_std {
+    // Ones whose name we change to our convention
+    { "cameraTransform", "worldtocamera" },
+    { "capDate", "DateTime" },
+    { "comments", "ImageDescription" },
+    { "owner", "Copyright" },
+    { "pixelAspectRatio", "PixelAspectRatio" },
+    { "xDensity", "XResolution" },
+    { "expTime", "ExposureTime" },
+    // Ones we don't rename -- OpenEXR convention matches ours
+    { "wrapmodes", "wrapmodes" },
+    { "aperture", "FNumber" },
+    // Ones to prefix with openexr:
+    { "chunkCount", "openexr:chunkCount" },
+    { "maxSamplesPerPixel", "openexr:maxSamplesPerPixel" },
+    { "dwaCompressionLevel", "openexr:dwaCompressionLevel" },
+    { "idManifest", "openexr:compressedIDManifest" },
+    // Ones to skip because we handle specially or consider them irrelevant
+    { "channels", "" },
+    { "compression", "" },
+    { "dataWindow", "" },
+    { "displayWindow", "" },
+    { "envmap", "" },
+    { "tiledesc", "" },
+    { "tiles", "" },
+    { "type", "" },
+
+    // FIXME: Things to consider in the future:
+    // preview
+    // screenWindowCenter
+    // adoptedNeutral
+    // renderingTransform, lookModTransform
+    // utcOffset
+    // longitude latitude altitude
+    // focus isoSpeed
+};
+
+private TypeDesc
+TypeDesc_from_ImfPixelType(exr_pixel_type_t ptype)
+{
+    switch (ptype) {
+    case EXR_PIXEL_UINT: return TypeDesc::UINT;
+    case EXR_PIXEL_HALF: return TypeDesc::HALF;
+    case EXR_PIXEL_FLOAT: return TypeDesc::FLOAT;
+    default:
+        ((__builtin_expect(bool(0), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed: " "Unknown EXR exr_pixel_type_t %d" "\n", "exrinput_c.cpp", 841, "TypeDesc_from_ImfPixelType", "0", i32(ptype)), (void)0));
+        return TypeUnknown;
+    }
+}
+
+// Used to hold channel information for sorting into canonical order
+private struct CChanNameHolder {
+    string_view fullname;    // layer.suffix
+    string_view layer;       // just layer
+    string_view suffix;      // just suffix (or the fillname, if no layer)
+    i32 exr_channel_number;  // channel index in the exr (sorted by name)
+    i32 special_index;       // sort order for special reserved names
+    exr_pixel_type_t exr_data_type;
+    TypeDesc datatype;
+    i32 xSampling;
+    i32 ySampling;
+
+    CChanNameHolder() = delete;
+
+    CChanNameHolder(i32 n, const exr_attr_chlist_entry_t& exrchan)
+        : fullname(exrchan.name.str)
+        , exr_channel_number(n)
+        , special_index(10000)
+        , exr_data_type(exrchan.pixel_type)
+        , datatype(TypeDesc_from_ImfPixelType(exrchan.pixel_type))
+        , xSampling(exrchan.x_sampling)
+        , ySampling(exrchan.y_sampling)
+    {
+        pvt::split_name(this.fullname, this.layer, this.suffix);
+    }
+
+    // Compute canoninical channel list sort priority
+    void compute_special_index()
+    {
+        static const char* special[]
+            = { "R",    "Red",  "G",  "Green", "B",     "Blue",  "Y",
+                "real", "imag", "A",  "Alpha", "AR",    "RA",    "AG",
+                "GA",   "AB",   "BA", "Z",     "Depth", "Zback", nullptr };
+        for (i32 i = 0; special[i]; ++i)
+            if (Strutil::iequals(this.suffix, special[i])) {
+                this.special_index = i;
+                return;
+            }
+    }
+
+    // Compute alternate channel sort priority for layers that contain
+    // x,y,z.
+    void compute_special_index_xyz()
+    {
+        static const char* special[]
+            = { "R",  "Red", "G",  "Green", "B",    "Blue", /* "Y", */
+                "X",  "Y",   "Z",  "real",  "imag", "A",     "Alpha", "AR",
+                "RA", "AG",  "GA", "AB",    "BA",   "Depth", "Zback", nullptr };
+        for (i32 i = 0; special[i]; ++i)
+            if (Strutil::iequals(this.suffix, special[i])) {
+                this.special_index = i;
+                return;
+            }
+    }
+
+    // Partial sort on layer only
+    static bool compare_layer(const CChanNameHolder& a,
+                              const CChanNameHolder& b) { return (a.layer < b.layer); }
+
+    // Full sort on layer name, special index, suffix
+    static bool compare_cnh(const CChanNameHolder& a, const CChanNameHolder& b)
+    {
+        if (a.layer < b.layer)
+            return true;
+        if (a.layer > b.layer)
+            return false;
+        // Within the same layer
+        if (a.special_index < b.special_index)
+            return true;
+        if (a.special_index > b.special_index)
+            return false;
+        return a.suffix < b.suffix;
+    }
+};
+
+// Is the channel name (suffix only) in the list?
+private bool
+suffixfound(string_view name, span<CChanNameHolder> chans)
+{
+    for (auto& c : chans)
+        if (Strutil::iequals(name, c.suffix))
+            return true;
+    return false;
+}
+
+  // namespace
+
+struct deepdecode_userdata {
+    i32 cury;
+    i32 nchans;
+    i32 chbegin;
+    i32 chend;
+    usize fullwidth;
+    usize xoff;
+    const ImageSpec* spec;
+    DeepData* deepdata;
+    std::Vector<void*> linepointers;
+    bool firstisfullread;
+    bool samplesset;
+};
+
+private exr_result_t
+realloc_deepdata(exr_decode_pipeline_t* decode)
+{
+    deepdecode_userdata* ud = static_cast<deepdecode_userdata*>(
+        decode->decoding_user_data);
+
+    // TODO: In order to read an entire image in, this is not as
+    // efficient as it will cause a number of re-allocations. But
+    // hopefully people are asking for an individual scanline at a
+    // time.
+    i32 w            = decode->chunk.width;
+    i32 h            = decode->chunk.height;
+    i32 chans        = ud->nchans;
+    usize fullwidth = ud->fullwidth;
+    usize xoff      = ud->xoff;
+    ud->linepointers.resize(w * h * chans);
+    if (ud->firstisfullread) {
+        ud->deepdata->set_all_samples(
+            cspan<u32>((const u32*)decode->sample_count_table,
+                       (const u32*)decode->sample_count_table
+                                    + w * h));
+        ud->deepdata->get_pointers(ud->linepointers);
+    } else {
+        // this is super slow, read the sample counts up front and set the counts once
+        // unless that is hard...
+        if (!ud->samplesset) {
+            for (i32 y = 0; y < h; ++y)
+                for (i32 x = 0; x < w; ++x)
+                    ud->deepdata->set_samples(
+                        (y + ud->cury) * fullwidth + xoff + x,
+                        decode->sample_count_table[y * w + x]);
+        }
+        for (i32 y = 0; y < h; ++y)
+            for (i32 x = 0; x < w; ++x)
+                for (i32 c = 0; c < chans; ++c)
+                    ud->linepointers[(y * w + x) * chans + c]
+                        = ud->deepdata->data_ptr((y + ud->cury) * fullwidth
+                                                     + xoff + x,
+                                                 c, 0);
+    }
+
+    const ImageSpec& spec = *(ud->spec);
+    usize chanoffset     = 0;
+    void** cdata          = &(ud->linepointers[0]);
+    for (i32 c = ud->chbegin; c < ud->chend; ++c) {
+        string_view cname = spec.channel_name(c);
+        for (i32 dc = 0; dc < decode->channel_count; ++dc) {
+            exr_coding_channel_info_t& curchan = decode->channels[dc];
+
+            if (cname == curchan.channel_name) {
+                curchan.decode_to_ptr = reinterpret_cast<u8*>(
+                    cdata + chanoffset);
+                curchan.user_bytes_per_element = ud->deepdata->samplesize();
+                curchan.user_pixel_stride      = usize(chans) * sizeof(void*);
+                curchan.user_line_stride       = (usize(w) * usize(chans)
+                                            * sizeof(void*));
+                chanoffset += 1;
+                break;
+            }
+        }
+    }
+    return EXR_ERR_SUCCESS;
+}
+} }

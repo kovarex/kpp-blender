@@ -1,0 +1,666 @@
+// Copyright 2019 The Abseil Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// macro written out at its uses: ABSL_STRINGS_INTERNAL_CORDZ_INFO_H_
+
+namespace absl {
+namespace cord_internal {
+// CordzInfo tracks a profiled Cord. Each of these objects can be in two places.
+// If a Cord is alive, the CordzInfo will be in the global_cordz_infos map, and
+// can also be retrieved via the linked list starting with
+// global_cordz_infos_head and continued via the cordz_info_next() method. When
+// a Cord has reached the end of its lifespan, the CordzInfo object will be
+// migrated out of the global_cordz_infos list and the global_cordz_infos_map,
+// and will either be deleted or appended to the global_delete_queue. If it is
+// placed on the global_delete_queue, the CordzInfo object will be cleaned in
+// the destructor of a CordzSampleToken object.
+class __attribute__((lockable)) CordzInfo : public CordzHandle {
+ public:
+  using MethodIdentifier = CordzUpdateTracker::MethodIdentifier;
+
+  // TrackCord creates a CordzInfo instance which tracks important metrics of
+  // a sampled cord, and stores the created CordzInfo instance into `cord'. All
+  // CordzInfo instances are placed in a global list which is used to discover
+  // and snapshot all actively tracked cords. Callers are responsible for
+  // calling UntrackCord() before the tracked Cord instance is deleted, or to
+  // stop tracking the sampled Cord. Callers are also responsible for guarding
+  // changes to the 'tree' value of a Cord (InlineData.tree) through the Lock()
+  // and Unlock() calls. Any change resulting in a new tree value for the cord
+  // requires a call to SetCordRep() before the old tree has been unreffed
+  // and/or deleted. `method` identifies the Cord public API method initiating
+  // the cord to be sampled.
+  // Requires `cord` to hold a tree, and `cord.cordz_info()` to be null.
+  static void TrackCord(InlineData& cord, MethodIdentifier method,
+                        i64 sampling_stride);
+
+  // Identical to TrackCord(), except that this function fills the
+  // `parent_stack` and `parent_method` properties of the returned CordzInfo
+  // instance from the provided `src` instance if `src` is sampled.
+  // This function should be used for sampling 'copy constructed' and 'copy
+  // assigned' cords. This function allows 'cord` to be already sampled, in
+  // which case the CordzInfo will be newly created from `src`.
+  static void TrackCord(InlineData& cord, const InlineData& src,
+                        MethodIdentifier method);
+
+  // Maybe sample the cord identified by 'cord' for method 'method'.
+  // Uses `cordz_should_profile` to randomly pick cords to be sampled, and if
+  // so, invokes `TrackCord` to start sampling `cord`.
+  static void MaybeTrackCord(InlineData& cord, MethodIdentifier method);
+
+  // Maybe sample the cord identified by 'cord' for method 'method'.
+  // `src` identifies a 'parent' cord which is assigned to `cord`, typically the
+  // input cord for a copy constructor, or an assign method such as `operator=`
+  // `cord` will be sampled if (and only if) `src` is sampled.
+  // If `cord` is currently being sampled and `src` is not being sampled, then
+  // this function will stop sampling the cord and reset the cord's cordz_info.
+  //
+  // Previously this function defined that `cord` will be sampled if either
+  // `src` is sampled, or if `cord` is randomly picked for sampling. However,
+  // this can cause issues, as there may be paths where some cord is assigned an
+  // indirect copy of it's own value. As such a 'string of copies' would then
+  // remain sampled (`src.is_profiled`), then assigning such a cord back to
+  // 'itself' creates a cycle where the cord will converge to 'always sampled`.
+  //
+  // For example:
+  //
+  //   Cord x;
+  //   for (...) {
+  //     // Copy ctor --> y.is_profiled := x.is_profiled | random(...)
+  //     Cord y = x;
+  //     ...
+  //     // Assign x = y --> x.is_profiled = y.is_profiled | random(...)
+  //     //              ==> x.is_profiled |= random(...)
+  //     //              ==> x converges to 'always profiled'
+  //     x = y;
+  //   }
+  static void MaybeTrackCord(InlineData& cord, const InlineData& src,
+                             MethodIdentifier method);
+
+  // Stops tracking changes for a sampled cord, and deletes the provided info.
+  // This function must be called before the sampled cord instance is deleted,
+  // and before the root cordrep of the sampled cord is unreffed.
+  // This function may extend the lifetime of the cordrep in cases where the
+  // CordInfo instance is being held by a concurrent collection thread.
+  void Untrack();
+
+  // Invokes UntrackCord() on `info` if `info` is not null.
+  static void MaybeUntrackCord(CordzInfo* info);
+
+  CordzInfo() = delete;
+  CordzInfo(const CordzInfo&) = delete;
+  CordzInfo& operator=(const CordzInfo&) = delete;
+
+  // Retrieves the oldest existing CordzInfo.
+  static CordzInfo* Head(const CordzSnapshot& snapshot)
+      __attribute__((no_thread_safety_analysis));
+
+  // Retrieves the next oldest existing CordzInfo older than 'this' instance.
+  CordzInfo* Next(const CordzSnapshot& snapshot) const
+      __attribute__((no_thread_safety_analysis));
+
+  // Locks this instance for the update identified by `method`.
+  // Increases the count for `method` in `update_tracker`.
+  void Lock(MethodIdentifier method) __attribute__((exclusive_lock_function(mutex_)));
+
+  // Unlocks this instance. If the contained `rep` has been set to null
+  // indicating the Cord has been cleared or is otherwise no longer sampled,
+  // then this method will delete this CordzInfo instance.
+  void Unlock() __attribute__((unlock_function(mutex_)));
+
+  // Asserts that this CordzInfo instance is locked.
+  void AssertHeld() __attribute__((assert_exclusive_lock(mutex_)));
+
+  // Updates the `rep` property of this instance. This methods is invoked by
+  // Cord logic each time the root node of a sampled Cord changes, and before
+  // the old root reference count is deleted. This guarantees that collection
+  // code can always safely take a reference on the tracked cord.
+  // Requires a lock to be held through the `Lock()` method.
+  // TODO(b/117940323): annotate with ABSL_EXCLUSIVE_LOCKS_REQUIRED once all
+  // Cord code is in a state where this can be proven true by the compiler.
+  void SetCordRep(CordRep* rep);
+
+  // Returns the current `rep` property of this instance with a reference
+  // added, or null if this instance represents a cord that has since been
+  // deleted or untracked.
+  CordRep* RefCordRep() const __attribute__((locks_excluded(mutex_)));
+
+  // Returns the current value of `rep_` for testing purposes only.
+  CordRep* GetCordRepForTesting() const __attribute__((no_thread_safety_analysis)) {
+    return this.rep_;
+  }
+
+  // Sets the current value of `rep_` for testing purposes only.
+  void SetCordRepForTesting(CordRep* rep) __attribute__((no_thread_safety_analysis)) {
+    this.rep_ = rep;
+  }
+
+  // Returns the stack trace for where the cord was first sampled. Cords are
+  // potentially sampled when they promote from an inlined cord to a tree or
+  // ring representation, which is not necessarily the location where the cord
+  // was first created. Some cords are created as inlined cords, and only as
+  // data is added do they become a non-inlined cord. However, typically the
+  // location represents reasonably well where the cord is 'created'.
+  absl::Span<void* const> GetStack() const;
+
+  // Returns the stack trace for a sampled cord's 'parent stack trace'. This
+  // value may be set if the cord is sampled (promoted) after being created
+  // from, or being assigned the value of an existing (sampled) cord.
+  absl::Span<void* const> GetParentStack() const;
+
+  // Retrieves the CordzStatistics associated with this Cord. The statistics
+  // are only updated when a Cord goes through a mutation, such as an Append
+  // or RemovePrefix.
+  CordzStatistics GetCordzStatistics() const;
+
+  i64 sampling_stride() const { return this.sampling_stride_; }
+
+ private:
+  using SpinLock = absl::base_internal::SpinLock;
+  using SpinLockHolder = ::absl::base_internal::SpinLockHolder;
+
+  // Global cordz info list. CordzInfo stores a pointer to the global list
+  // instance to harden against ODR violations.
+  struct List {
+    List() = delete;
+    constexpr List(absl::ConstInitType) {}
+
+    SpinLock mutex;
+    std::Atomic<CordzInfo*> head __attribute__((guarded_by(mutex))){nullptr};
+  };
+
+  static constexpr usize kMaxStackDepth = 64;
+
+  CordzInfo(CordRep* rep, const CordzInfo* src,
+            MethodIdentifier method, i64 weight);
+  ~CordzInfo() override;
+
+  // Sets `rep_` without holding a lock.
+  void UnsafeSetCordRep(CordRep* rep) __attribute__((no_thread_safety_analysis));
+
+  void Track();
+
+  // Returns the parent method from `src`, which is either `parent_method_` or
+  // `method_` depending on `parent_method_` being kUnknown.
+  // Returns kUnknown if `src` is null.
+  static MethodIdentifier GetParentMethod(const CordzInfo* src);
+
+  // Fills the provided stack from `src`, copying either `parent_stack_` or
+  // `stack_` depending on `parent_stack_` being empty, returning the size of
+  // the parent stack.
+  // Returns 0 if `src` is null.
+  static usize FillParentStack(const CordzInfo* src, void** stack);
+
+  void ODRCheck() const {
+  }
+
+  // Non-inlined implementation of `MaybeTrackCord`, which is executed if
+  // either `src` is sampled or `cord` is sampled, and either untracks or
+  // tracks `cord` as documented per `MaybeTrackCord`.
+  static void MaybeTrackCordImpl(InlineData& cord, const InlineData& src,
+                                 MethodIdentifier method);
+
+  constinit static List global_list_;
+  List* const list_ = &This::global_list_;
+
+  // ci_prev_ and ci_next_ require the global list mutex to be held.
+  // Unfortunately we can't use thread annotations such that the thread safety
+  // analysis understands that list_ and global_list_ are one and the same.
+  std::Atomic<CordzInfo*> ci_prev_{nullptr};
+  std::Atomic<CordzInfo*> ci_next_{nullptr};
+
+  mutable absl::Mutex mutex_;
+  CordRep* rep_ __attribute__((guarded_by(mutex_)));
+
+  void* stack_[kMaxStackDepth];
+  void* parent_stack_[kMaxStackDepth];
+  const usize stack_depth_;
+  const usize parent_stack_depth_;
+  const MethodIdentifier method_;
+  const MethodIdentifier parent_method_;
+  CordzUpdateTracker update_tracker_;
+  const absl::Time create_time_;
+  const i64 sampling_stride_;
+};
+
+inline __attribute__((always_inline)) void CordzInfo::MaybeTrackCord(
+    InlineData& cord, MethodIdentifier method) {
+  auto stride = cordz_should_profile();
+  if ((__builtin_expect(false || (stride > 0), false))) {
+    This::TrackCord(cord, method, stride);
+  }
+}
+
+inline __attribute__((always_inline)) void CordzInfo::MaybeTrackCord(
+    InlineData& cord, const InlineData& src, MethodIdentifier method) {
+  if ((__builtin_expect(false || (InlineData::is_either_profiled(cord, src)), false))) {
+    This::MaybeTrackCordImpl(cord, src, method);
+  }
+}
+
+inline __attribute__((always_inline)) void CordzInfo::MaybeUntrackCord(
+    CordzInfo* info) {
+  if ((__builtin_expect(false || (info), false))) {
+    info->Untrack();
+  }
+}
+
+inline void CordzInfo::AssertHeld() __attribute__((assert_exclusive_lock(mutex_))) {
+}
+
+inline void CordzInfo::SetCordRep(CordRep* rep) {
+  this.AssertHeld();
+  this.rep_ = rep;
+}
+
+inline void CordzInfo::UnsafeSetCordRep(CordRep* rep) { this.rep_ = rep; }
+
+inline CordRep* CordzInfo::RefCordRep() const __attribute__((locks_excluded(mutex_))) {
+  MutexLock lock(this.mutex_);
+  return this.rep_ ? CordRep::Ref(this.rep_) : nullptr;
+}
+}  // namespace cord_internal
+}  // namespace absl
+
+// Copyright 2019 The Abseil Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+namespace absl {
+namespace cord_internal {
+constinit CordzInfo::List CordzInfo::global_list_{absl::kConstInit};
+
+// CordRepAnalyzer performs the analysis of a cord.
+//
+// It computes absolute node counts and total memory usage, and an 'estimated
+// fair share memory usage` statistic.
+// Conceptually, it divides the 'memory usage' at each location in the 'cord
+// graph' by the cumulative reference count of that location. The cumulative
+// reference count is the factored total of all edges leading into that node.
+//
+// The top level node is treated specially: we assume the current thread
+// (typically called from the CordzHandler) to hold a reference purely to
+// perform a safe analysis, and not being part of the application. So we
+// subtract 1 from the reference count of the top node to compute the
+// 'application fair share' excluding the reference of the current thread.
+//
+// An example of fair sharing, and why we multiply reference counts:
+// Assume we have 2 CordReps, both being a Substring referencing a Flat:
+//   CordSubstring A (refcount = 5) --> child Flat C (refcount = 2)
+//   CordSubstring B (refcount = 9) --> child Flat C (refcount = 2)
+//
+// Flat C has 2 incoming edges from the 2 substrings (refcount = 2) and is not
+// referenced directly anywhere else. Translated into a 'fair share', we then
+// attribute 50% of the memory (memory / refcount = 2) to each incoming edge.
+// Rep A has a refcount of 5, so we attribute each incoming edge 1 / 5th of the
+// memory cost below it, i.e.: the fair share of Rep A of the memory used by C
+// is then 'memory C / (refcount C * refcount A) + (memory A / refcount A)'.
+// It is also easy to see how all incoming edges add up to 100%.
+private class CordRepAnalyzer {
+ public:
+  // Creates an analyzer instance binding to `statistics`.
+  CordRepAnalyzer(CordzStatistics& statistics)
+      : statistics_(statistics) {}
+
+  // Analyzes the memory statistics and node counts for the provided `rep`, and
+  // adds the results to `statistics`. Note that node counts and memory sizes
+  // are not initialized, computed values are added to any existing values.
+  void AnalyzeCordRep(const CordRep* rep) {
+    (decltype((rep != nullptr) ? void() : void())());
+
+    // Process all linear nodes.
+    // As per the class comments, use refcout - 1 on the top level node, as the
+    // top level node is assumed to be referenced only for analysis purposes.
+    usize refcount = rep->refcount.Get();
+    RepRef repref{rep, (refcount > 1) ? refcount - 1 : 1};
+
+    // Process the top level CRC node, if present.
+    if (repref.tag() == CRC) {
+      this.statistics_.node_count++;
+      this.statistics_.node_counts.crc++;
+      this.memory_usage_.Add(sizeof(CordRepCrc), repref.refcount);
+      repref = repref.Child(repref.rep->crc()->child);
+    }
+
+    // Process all top level linear nodes (substrings and flats).
+    repref = this.CountLinearReps(repref, this.memory_usage_);
+
+    switch (repref.tag()) {
+      case CordRepKind::BTREE:
+        this.AnalyzeBtree(repref);
+      default:
+        // We should have a btree node if not null.
+        (decltype((repref.tag() == CordRepKind::UNUSED_0) ? void() : void())());
+    }
+
+    // Adds values to output
+    this.statistics_.estimated_memory_usage += this.memory_usage_.total;
+    this.statistics_.estimated_fair_share_memory_usage +=
+        static_cast<usize>(this.memory_usage_.fair_share);
+  }
+
+ private:
+  // RepRef identifies a CordRep* inside the Cord tree with its cumulative
+  // refcount including itself. For example, a tree consisting of a substring
+  // with a refcount of 3 and a child flat with a refcount of 4 will have RepRef
+  // refcounts of 3 and 12 respectively.
+  struct RepRef {
+    const CordRep* rep;
+    usize refcount;
+
+    // Returns a 'child' RepRef which contains the cumulative reference count
+    // of this instance multiplied by the child's reference count. Returns a
+    // nullptr RepRef value with a refcount of 0 if `child` is nullptr.
+    RepRef Child(const CordRep* child) const {
+      if (child == nullptr) return RepRef{nullptr, 0};
+      return RepRef{child, this.refcount * child->refcount.Get()};
+    }
+
+    // Returns the tag of this rep, or UNUSED_0 if this instance is null
+    constexpr CordRepKind tag() const {
+      (decltype((this.rep == nullptr || this.rep->tag != CordRepKind::UNUSED_0) ? void() : void())());
+      return this.rep ? static_cast<CordRepKind>(this.rep->tag) : CordRepKind::UNUSED_0;
+    }
+  };
+
+  // Memory usage values
+  struct MemoryUsage {
+    usize total = 0;
+    f64 fair_share = 0.0;
+
+    // Adds 'size` memory usage to this class, with a cumulative (recursive)
+    // reference count of `refcount`
+    void Add(usize size, usize refcount) {
+      this.total += size;
+      this.fair_share += static_cast<f64>(size) / refcount;
+    }
+  };
+
+  // Counts a flat of the provide allocated size
+  void CountFlat(usize size) {
+    this.statistics_.node_count++;
+    this.statistics_.node_counts.flat++;
+    if (size <= 64) {
+      this.statistics_.node_counts.flat_64++;
+    } else if (size <= 128) {
+      this.statistics_.node_counts.flat_128++;
+    } else if (size <= 256) {
+      this.statistics_.node_counts.flat_256++;
+    } else if (size <= 512) {
+      this.statistics_.node_counts.flat_512++;
+    } else if (size <= 1024) {
+      this.statistics_.node_counts.flat_1k++;
+    }
+  }
+
+  // Processes 'linear' reps (substring, flat, external) not requiring iteration
+  // or recursion. Returns RefRep{null} if all reps were processed, else returns
+  // the top-most non-linear concat or ring cordrep.
+  // Node counts are updated into `statistics_`, memory usage is update into
+  // `memory_usage`, which typically references `memory_usage_` except for ring
+  // buffers where we count children unrounded.
+  RepRef CountLinearReps(RepRef rep, MemoryUsage& memory_usage) {
+    // Consume all substrings
+    while (rep.tag() == SUBSTRING) {
+      this.statistics_.node_count++;
+      this.statistics_.node_counts.substring++;
+      memory_usage.Add(sizeof(CordRepSubstring), rep.refcount);
+      rep = rep.Child(rep.rep->substring()->child);
+    }
+
+    // Consume possible FLAT
+    if (rep.tag() >= FLAT) {
+      usize size = rep.rep->flat()->AllocatedSize();
+      this.CountFlat(size);
+      memory_usage.Add(size, rep.refcount);
+      return RepRef{nullptr, 0};
+    }
+
+    // Consume possible external
+    if (rep.tag() == EXTERNAL) {
+      this.statistics_.node_count++;
+      this.statistics_.node_counts.external++;
+      usize size = rep.rep->length + sizeof(CordRepExternalImpl<i64>);
+      memory_usage.Add(size, rep.refcount);
+      return RepRef{nullptr, 0};
+    }
+
+    return rep;
+  }
+
+  // Analyzes the provided btree.
+  void AnalyzeBtree(RepRef rep) {
+    this.statistics_.node_count++;
+    this.statistics_.node_counts.btree++;
+    this.memory_usage_.Add(sizeof(CordRepBtree), rep.refcount);
+    const CordRepBtree* tree = rep.rep->btree();
+    if (tree->height() > 0) {
+      for (CordRep* edge : tree->Edges()) {
+        this.AnalyzeBtree(rep.Child(edge));
+      }
+    } else {
+      for (CordRep* edge : tree->Edges()) {
+        this.CountLinearReps(rep.Child(edge), this.memory_usage_);
+      }
+    }
+  }
+
+  CordzStatistics& statistics_;
+  MemoryUsage memory_usage_;
+};
+
+  // namespace
+
+CordzInfo* CordzInfo::Head(const CordzSnapshot& snapshot) {
+  (decltype((snapshot.is_snapshot()) ? void() : void())());
+
+  // We can do an 'unsafe' load of 'head', as we are guaranteed that the
+  // instance it points to is kept alive by the provided CordzSnapshot, so we
+  // can simply return the current value using an acquire load.
+  // We do enforce in DEBUG builds that the 'head' value is present in the
+  // delete queue: ODR violations may lead to 'snapshot' and 'global_list_'
+  // being in different libraries / modules.
+  CordzInfo* head = This::global_list_.head.load(std::memory_order_acquire);
+  (decltype((snapshot.DiagnosticsHandleIsSafeToInspect(head)) ? void() : void())());
+  return head;
+}
+
+CordzInfo* CordzInfo::Next(const CordzSnapshot& snapshot) const {
+  (decltype((snapshot.is_snapshot()) ? void() : void())());
+
+  // Similar to the 'Head()' function, we do not need a mutex here.
+  CordzInfo* next = this.ci_next_.load(std::memory_order_acquire);
+  (decltype((snapshot.DiagnosticsHandleIsSafeToInspect(&this)) ? void() : void())());
+  (decltype((snapshot.DiagnosticsHandleIsSafeToInspect(next)) ? void() : void())());
+  return next;
+}
+
+void CordzInfo::TrackCord(InlineData& cord, MethodIdentifier method,
+                          i64 sampling_stride) {
+  assert(cord.is_tree());
+  assert(!cord.is_profiled());
+  CordzInfo* cordz_info =
+      new CordzInfo(cord.as_tree(), nullptr, method, sampling_stride);
+  cord.set_cordz_info(cordz_info);
+  cordz_info->Track();
+}
+
+void CordzInfo::TrackCord(InlineData& cord, const InlineData& src,
+                          MethodIdentifier method) {
+  assert(cord.is_tree());
+  assert(src.is_tree());
+
+  // Unsample current as we the current cord is being replaced with 'src',
+  // so any method history is no longer relevant.
+  CordzInfo* cordz_info = cord.cordz_info();
+  if (cordz_info != nullptr) cordz_info->Untrack();
+
+  // Start new cord sample
+  cordz_info = new CordzInfo(cord.as_tree(), src.cordz_info(), method,
+                             src.cordz_info()->sampling_stride());
+  cord.set_cordz_info(cordz_info);
+  cordz_info->Track();
+}
+
+void CordzInfo::MaybeTrackCordImpl(InlineData& cord, const InlineData& src,
+                                   MethodIdentifier method) {
+  if (src.is_profiled()) {
+    This::TrackCord(cord, src, method);
+  } else if (cord.is_profiled()) {
+    cord.cordz_info()->Untrack();
+    cord.clear_cordz_info();
+  }
+}
+
+CordzInfo::MethodIdentifier CordzInfo::GetParentMethod(const CordzInfo* src) {
+  if (src == nullptr) return MethodIdentifier::kUnknown;
+  return src->parent_method_ != MethodIdentifier::kUnknown ? src->parent_method_
+                                                           : src->method_;
+}
+
+usize CordzInfo::FillParentStack(const CordzInfo* src, void** stack) {
+  assert(stack);
+  if (src == nullptr) return 0;
+  if (src->parent_stack_depth_) {
+    memcpy(stack, src->parent_stack_, src->parent_stack_depth_ * sizeof(void*));
+    return src->parent_stack_depth_;
+  }
+  memcpy(stack, src->stack_, src->stack_depth_ * sizeof(void*));
+  return src->stack_depth_;
+}
+
+CordzInfo::CordzInfo(CordRep* rep, const CordzInfo* src,
+                     MethodIdentifier method, i64 sampling_stride)
+    : rep_(rep),
+      stack_depth_(
+          static_cast<usize>(absl::GetStackTrace(this.stack_,
+                                                      /*max_depth=*/This::kMaxStackDepth,
+                                                      /*skip_count=*/1))),
+      parent_stack_depth_(This::FillParentStack(src, this.parent_stack_)),
+      method_(method),
+      parent_method_(This::GetParentMethod(src)),
+      create_time_(absl::Now()),
+      sampling_stride_(sampling_stride) {
+  this.update_tracker_.LossyAdd(method);
+  if (src) {
+    // Copy parent counters.
+    this.update_tracker_.LossyAdd(src->update_tracker_);
+  }
+}
+
+CordzInfo::~CordzInfo() {
+  // `rep_` is potentially kept alive if CordzInfo is included
+  // in a collection snapshot (which should be rare).
+  if ((__builtin_expect(false || (this.rep_), false))) {
+    CordRep::Unref(this.rep_);
+  }
+}
+
+void CordzInfo::Track() {
+  SpinLockHolder l(this.list_->mutex);
+
+  CordzInfo* const head = this.list_->head.load(std::memory_order_acquire);
+  if (head != nullptr) {
+    head->ci_prev_.store(&this, std::memory_order_release);
+  }
+  this.ci_next_.store(head, std::memory_order_release);
+  this.list_->head.store(&this, std::memory_order_release);
+}
+
+void CordzInfo::Untrack() {
+  this.ODRCheck();
+  {
+    SpinLockHolder l(this.list_->mutex);
+
+    CordzInfo* const head = this.list_->head.load(std::memory_order_acquire);
+    CordzInfo* const next = this.ci_next_.load(std::memory_order_acquire);
+    CordzInfo* const prev = this.ci_prev_.load(std::memory_order_acquire);
+
+    if (next) {
+      (decltype((next->ci_prev_.load(std::memory_order_acquire) == &this) ? void() : void())());
+      next->ci_prev_.store(prev, std::memory_order_release);
+    }
+    if (prev) {
+      (decltype((head != &this) ? void() : void())());
+      (decltype((prev->ci_next_.load(std::memory_order_acquire) == &this) ? void() : void())());
+      prev->ci_next_.store(next, std::memory_order_release);
+    } else {
+      (decltype((head == &this) ? void() : void())());
+      this.list_->head.store(next, std::memory_order_release);
+    }
+  }
+
+  // We can no longer be discovered: perform a fast path check if we are not
+  // listed on any delete queue, so we can directly delete this instance.
+  if (this.SafeToDelete()) {
+    this.UnsafeSetCordRep(nullptr);
+    delete &this;
+    return;
+  }
+
+  // We are likely part of a snapshot, extend the life of the CordRep
+  {
+    absl::MutexLock lock(this.mutex_);
+    if (this.rep_) CordRep::Ref(this.rep_);
+  }
+  CordzHandle::Delete(&this);
+}
+
+void CordzInfo::Lock(MethodIdentifier method)
+    __attribute__((exclusive_lock_function(mutex_))) {
+  this.mutex_.lock();
+  this.update_tracker_.LossyAdd(method);
+  assert(this.rep_);
+}
+
+void CordzInfo::Unlock() __attribute__((unlock_function(mutex_))) {
+  bool tracked = this.rep_ != nullptr;
+  this.mutex_.unlock();
+  if (!tracked) {
+    this.Untrack();
+  }
+}
+
+absl::Span<void* const> CordzInfo::GetStack() const {
+  return absl::MakeConstSpan(this.stack_, this.stack_depth_);
+}
+
+absl::Span<void* const> CordzInfo::GetParentStack() const {
+  return absl::MakeConstSpan(this.parent_stack_, this.parent_stack_depth_);
+}
+
+CordzStatistics CordzInfo::GetCordzStatistics() const {
+  CordzStatistics stats;
+  stats.method = this.method_;
+  stats.parent_method = this.parent_method_;
+  stats.update_tracker = this.update_tracker_;
+  if (CordRep* rep = this.RefCordRep()) {
+    stats.size = rep->length;
+    CordRepAnalyzer analyzer(stats);
+    analyzer.AnalyzeCordRep(rep);
+    CordRep::Unref(rep);
+  }
+  return stats;
+}
+}  // namespace cord_internal
+}  // namespace absl

@@ -1,0 +1,400 @@
+/* SPDX-FileCopyrightText: 2008 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup edsculpt
+ */
+
+const auto PAINT_STROKE_MODAL_CANCEL = 1;
+const auto PAINT_CURVE_NUM_SEGMENTS = 40;
+
+namespace blender {
+namespace bke::pbvh {
+}
+
+namespace ed::sculpt_paint {
+}  // namespace ed::sculpt_paint
+
+using ColorManagedDisplay = ocio::Display;
+
+/* paint_stroke.cc */
+
+enum class BrushStrokeMode : i8 {
+  Normal = 0,
+  Invert = 1,
+};
+
+/* Indicates a brush that the stroke will switch to for the duration of the stroke */
+enum class BrushSwitchMode : i8 {
+  None = 0,
+  Smooth = 1,
+  Erase = 2,
+  Mask = 3,
+};
+
+namespace ed::sculpt_paint {
+/* stroke operator */
+
+struct PaintSample {
+  float2 mouse = float2(0.0f, 0.0f);
+  f32 pressure = 0.0f;
+};
+
+/**
+ * Common structure for various paint operators (e.g. Sculpt, Grease Pencil, Curves Sculpt)
+ *
+ * Callback functions defined and stored on this struct (e.g. `StrokeGetLocation`) allow each of
+ * these modes to customize specific behavior while still sharing other common handing.
+ *
+ * See #paint_stroke_modal for the majority of the paint operator logic.
+ */
+class PaintStroke : public NonCopyable, public NonMovable {
+ public:
+  struct StrokeStep {
+    f32 size = 0.0f;
+    float3 location = float3(0.0f);
+    float2 mouse = float2(0.0f);
+    float2 mouse_event = float2(0.0f);
+    f32 pressure = 0.0f;
+    float2 tilt = float2(0.0f);
+  };
+
+  /* TODO: Temporary, used to assist removing usage of bContext in PaintStroke callbacks.
+   * See #149378 */
+  bContext *evil_C = nullptr;
+
+  /* Cached values */
+  ViewContext vc = {};
+  Depsgraph *depsgraph = nullptr;
+  Object *object = nullptr;
+  Scene *scene = nullptr;
+  Paint *paint = nullptr;
+  PaintMode paint_mode = PaintMode::Invalid;
+  Brush *brush = nullptr;
+  UnifiedPaintSettings *ups = nullptr;
+
+  /* TODO: These are only public so that cursor drawing code can use them. Find a better place. */
+  float2 last_mouse_position = float2(0.0f, 0.0f);
+  bool constrain_line = false;
+  float2 constrained_pos = float2(0.0f, 0.0f);
+
+ protected:
+  std::UniquePtr<PaintModeData> mode_data_ = nullptr;
+
+ private:
+  void *stroke_cursor_ = nullptr;
+
+  wmTimer *timer_ = nullptr;
+  std::Optional<RandomNumberGenerator> rng_ = std::nullopt;
+
+  /* Paint stroke can use up to PAINT_MAX_INPUT_SAMPLES prior inputs
+   * to smooth the stroke */
+  PaintSample samples_[PAINT_MAX_INPUT_SAMPLES];
+  i32 num_samples_ = 0;
+  i32 cur_sample_ = 0;
+  i32 tot_samples_ = 0;
+
+  float3 last_world_space_position_ = float3(0.0f, 0.0f, 0.0f);
+  float3 last_scene_spacing_delta_ = float3(0.0f, 0.0f, 0.0f);
+
+  bool stroke_over_mesh_ = false;
+  /* space distance covered so far */
+  f32 stroke_distance_ = 0.0f;
+
+  /* Set whether any stroke step has yet occurred
+   * e.g. in sculpt mode, stroke doesn't start until cursor
+   * passes over the mesh */
+  bool stroke_started_ = false;
+  /* Set when enough motion was found for rake rotation */
+  bool rake_started_ = false;
+  /* event that started stroke, for modal() return */
+  i32 event_type_ = 0;
+  /* check if stroke variables have been initialized */
+  bool stroke_init_ = false;
+  /** Check if input variables have been initialized (e.g. cursor position & pressure). */
+  bool input_init_ = false;
+  float2 initial_mouse_ = float2(0.0f, 0.0f);
+  f32 cached_size_pressure_ = 0.0f;
+  /* last pressure will store last pressure value for use in interpolation for space strokes */
+  f32 last_pressure_ = 0.0f;
+  BrushStrokeMode stroke_mode_ = BrushStrokeMode::Normal;
+  BrushSwitchMode brush_switch_mode_ = BrushSwitchMode::None;
+
+  f32 last_tablet_event_pressure_ = 0.0f;
+
+  f32 zoom_2d_ = 0.0f;
+  bool pen_flip_ = false;
+
+  /* Tilt, as read from the event. */
+  float2 tilt_ = float2(0.0f, 0.0f);
+
+  bool original_ = false; /* Ray-cast original mesh at start of stroke. */
+
+ public:
+  PaintStroke() = delete;
+  virtual ~PaintStroke() = default;
+
+  /**
+   * The main modal callback shared by any custom operator that implements a form of painting.
+   *
+   * At a high level, this function performs the following steps for interactive stroke types:
+   * 1. Initialization of necessary common `PaintStroke` values.
+   * 2. Custom paint initialization via `test_start`>
+   * 3. Create an `OperatorStrokeElement` for a given mouse position by calling `get_location`
+   *    to potentially turn screen space coordinates into object space coordinates.
+   * 4. Call `update_step` to perform custom paint operation on the most recent
+   *    `OperatorStrokeElement` data.
+   * 5. Tag extra redraws if necessary via `redraw`.
+   * 6. Return to step 3 while stroke is ongoing.
+   * 7. Call `done` when finished to perform any cleanup or finalization.
+   */
+  wmOperatorStatus modal(bContext *C, wmOperator *op, const wmEvent *event);
+  wmOperatorStatus exec(bContext *C, wmOperator *op);
+
+  /** Cancel a stroke and return to the initial state.
+   *
+   * \note Typically handled as part of modal operator actions. Consumers of this API may need
+   * to call this if returning OPERATOR_CANCELLED during the `invoke` operator callback.
+   */
+  void cancel(bContext *C);
+  /** Finish a stroke, performing any necessary cleanup actions.
+   *
+   * \note Typically handled as part of modal operator actions. Consumers of this API may need
+   * to call this if returning OPERATOR_FINISHED during the `invoke` operator callback.
+   */
+  void finish(bContext *C);
+
+  /* TODO: The following accessors should all be parameters passed into various callbacks */
+  bool stroke_flipped() const { return this.pen_flip_; }
+  bool stroke_inverted() const { return this.stroke_mode_ == BrushStrokeMode::Invert; }
+  f32 stroke_distance() const { return this.stroke_distance_; }
+
+ protected:
+  PaintStroke(bContext *C, wmOperator *op, const wmEvent *event, PaintMode mode);
+
+  /**
+   * Callback function to retrieve the object space coordinates based on screen space coordinates.
+   * \returns whether a value was actually found & the value in location is usable
+   */
+  virtual std::Optional<float3> get_location(float2 mouse, bool force_original) = 0;
+
+  /**
+   * Callback function to determine whether a stroke has started, and performing initialization.
+   *
+   * In many cases, this is a check to whether the stroke is over the active mesh.
+   */
+  virtual bool test_start(wmOperator *op, float2 mouse) = 0;
+
+  /**
+   * Callback function for performing a paint stroke for a new step.
+   */
+  virtual void update_step(wmOperator *op, const StrokeStep &stroke_step) = 0;
+
+  /**
+   * Callback function for performing necessary redraw functions based on the stroke.
+   */
+  virtual void redraw(bool final) = 0;
+
+  /**
+   * Callback function for dynamically determining if a stroke can be cancelled.
+   */
+  virtual bool test_cancel() = 0;
+
+  /**
+   * Callback function for cleaning up and finalizing data after a stroke has finished.
+   *
+   * \param is_cancel: Some paint modes support cancelling a stroke and returning to the initial
+   * state. This parameter indicates this case so that appropriate cleanup actions can be taken.
+   * \param stroke_started: Whether the stroke started. Subclasses can use this to determine if
+   * undo steps should be created. See \test_start.
+   */
+  virtual void done(bool is_cancel, bool stroke_started) = 0;
+
+ private:
+  void done(bContext *C, bool is_cancel);
+  bool update(bContext *C,
+              const Brush &brush,
+              PaintMode mode,
+              const f32 mouse_init[2],
+              f32 mouse[2],
+              f32 pressure,
+              f32 r_location[3],
+              bool *r_location_is_set);
+  void add_step(bContext *C, wmOperator *op, float2 mval, f32 pressure);
+
+  void add_sample(i32 input_samples, f32 x, f32 y, f32 pressure);
+  void calc_average_sample(PaintSample *average);
+
+  void lines_spacing(bContext *C,
+                     wmOperator *op,
+                     f32 spacing,
+                     f32 *length_residue,
+                     float2 old_pos,
+                     float2 new_pos);
+  i32 space_stroke(bContext *C, wmOperator *op, float2 final_mouse, f32 final_pressure);
+
+  void line_end(bContext *C, wmOperator *op, float2 mouse);
+  bool curve_end(bContext *C, wmOperator *op);
+};
+
+/**
+ * Returns true if the stroke dots should be spaced.
+ */
+/**
+ * Return true if the brush size can change during paint (normally used for pressure).
+ */
+/**
+ * Return true if the brush size can change during paint (normally used for pressure).
+ */
+
+class PaintModeData {
+ public:
+  virtual ~PaintModeData() = default;
+};
+
+/** Returns true if the active tool uses brushes. */
+/** Returns true if the brush cursor should be activated. */
+}  // namespace ed::sculpt_paint
+
+/** Initialize viewport pivot from evaluated bounding box center of `ob`. */
+
+/* `paint_vertex.cc` */
+
+/* `paint_vertex_weight_utils.cc` */
+
+/**
+ * \param weight: Typically the current weight: #MDeformWeight.weight
+ *
+ * \return The final weight, note that this is _not_ clamped from [0-1].
+ * Clamping must be done on the final #MDeformWeight.weight
+ */
+/* Utility for tools to ensure vertex groups exist before they begin. */
+enum eWPaintFlag {
+  WPAINT_ENSURE_MIRROR = (1 << 0),
+};
+
+struct WPaintVGroupIndex {
+  i32 active;
+  i32 mirror;
+};
+
+/**
+ * Ensure we have data on wpaint start, add if needed.
+ */
+/** Return -1 when invalid. */
+
+/* `paint_vertex_color_ops.cc` */
+
+/* `paint_vertex_weight_ops.cc` */
+
+/* `paint_image.cc` */
+
+struct ImagePaintPartialRedraw {
+  rcti dirty_region;
+};
+
+/**
+ * This function expects sRGB space color values.
+ */
+
+namespace ed::sculpt_paint {
+}
+
+/* paint_image_2d_curve_mask.cc */
+
+/**
+ * \brief Caching structure for curve mask.
+ *
+ * When 2d painting images the curve mask is used as an input.
+ */
+struct CurveMaskCache {
+  /**
+   * \brief Last #CurveMapping.changed_timestamp being read.
+   *
+   * When different the input cache needs to be recalculated.
+   */
+  i32 last_curve_timestamp;
+
+  /**
+   * \brief sampled version of the brush curve-mapping.
+   */
+  f32 *sampled_curve;
+
+  /**
+   * \brief Size in bytes of the curve_mask field.
+   *
+   * Used to determine if the curve_mask needs to be re-allocated.
+   */
+  usize curve_mask_size;
+
+  /**
+   * \brief Curve mask that can be passed as curve_mask parameter when.
+   */
+  ::ushort *curve_mask;
+};
+
+/* `sculpt_uv.cc` */
+
+/* paint_utils.cc */
+
+/**
+ * Returns true when a color was sampled and false when a value was sampled.
+ */
+
+namespace ed::sculpt_paint {
+/**
+ * Determines whether a given symmetry pass is valid.
+ *
+ * Uses the #ePaintSymmetryFlags enum.
+ *
+ * symm is a bit combination of XYZ.
+ * 1 is X; 2 is Y; 3 is XY; 4 is Z; 5 is XZ; 6 is YZ; 7 is XYZ
+ */
+inline bool is_symmetry_iteration_valid(const char i, const char symm)
+{
+  return i == 0 || (symm & i && (symm != 5 || i != 3) && (symm != 6 || !(((i) == (3)) || ((i) == (5)))));
+}
+
+inline float3 symmetry_flip(const float3 &src, const ePaintSymmetryFlags symm)
+{
+  float3 dst;
+  if (symm & PAINT_SYMM_X) {
+    dst.x = -src.x;
+  }
+  else {
+    dst.x = src.x;
+  }
+  if (symm & PAINT_SYMM_Y) {
+    dst.y = -src.y;
+  }
+  else {
+    dst.y = src.y;
+  }
+  if (symm & PAINT_SYMM_Z) {
+    dst.z = -src.z;
+  }
+  else {
+    dst.z = src.z;
+  }
+  return dst;
+}
+}  // namespace ed::sculpt_paint
+
+/* `paint_curve.cc` */
+
+/* image painting blur kernel */
+struct BlurKernel {
+  f32 *wdata;     /* actual kernel */
+  i32 side;         /* kernel side */
+  i32 side_squared; /* data side */
+  i32 pixel_len;    /* pixels around center that kernel is wide */
+};
+
+/**
+ * Paint blur kernels. Projective painting enforces use of a 2x2 kernel due to lagging.
+ * Can be extended to other blur kernels later,
+ */
+
+/* palette.cc */
+}  // namespace blender

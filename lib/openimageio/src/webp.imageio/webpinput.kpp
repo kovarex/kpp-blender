@@ -1,0 +1,389 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+namespace OpenImageIO { inline namespace v3_1 {
+namespace webp_pvt {
+// Layout of the start of any webp file
+struct WebpHead {
+    char RIFF[4];  // should contain "RIFF"
+    u32 file_size;
+    char WEBP[4];  // should contain "WEBP"
+};
+
+private bool
+webp_exif_payload_has_tiff_header(cspan<u8> exif)
+{
+    const usize exif_header_size = 6;
+    const bool has_exif_header    = exif.size() >= exif_header_size
+                                 && exif[0] == 'E' && exif[1] == 'x'
+                                 && exif[2] == 'i' && exif[3] == 'f'
+                                 && exif[4] == 0 && exif[5] == 0;
+    const usize tiff_header_offset = has_exif_header ? exif_header_size : 0;
+    return exif.size() >= tiff_header_offset + sizeof(TIFFHeader);
+}
+
+class WebpInput final : public ImageInput {
+public:
+    WebpInput() {}
+    ~WebpInput() override { this.close(); }
+    const char* format_name() const override { return "webp"; }
+    i32 supports(string_view feature) const override { return feature == "exif" || feature == "ioproxy"; }
+
+    bool valid_file(Filesystem::IOProxy* ioproxy) const override
+    {
+        if (!ioproxy || ioproxy->mode() != Filesystem::IOProxy::Mode::Read)
+            return false;
+
+        WebpHead head;
+        return ioproxy->pread(&head, sizeof(head), 0) == sizeof(head)
+               && head.RIFF[0] == 'R' && head.RIFF[1] == 'I'  //
+               && head.RIFF[2] == 'F' && head.RIFF[3] == 'F'  //
+               && head.WEBP[0] == 'W' && head.WEBP[1] == 'E'  //
+               && head.WEBP[2] == 'B' && head.WEBP[3] == 'P';
+    }
+
+    bool open(const std::String& name, ImageSpec& newspec) override { return this.open(name, newspec, ImageSpec()); }
+
+    bool open(const std::String& name, ImageSpec& spec,
+              const ImageSpec& config) override
+    {
+        this.m_filename = name;
+
+        this.ioproxy_retrieve_from_config(config);
+        if (!this.ioproxy_use_or_open(name))
+            return false;
+        Filesystem::IOProxy* io = this.ioproxy();
+
+        // Get file size and check we've got enough data to decode WebP.
+        this.m_image_size = io->size();
+        if (this.m_image_size == usize(-1)) {
+            this.errorfmt("Failed to get size for \"{}\"", this.m_filename);
+            return false;
+        }
+
+        // Read header and verify we've got WebP image.
+        std::Vector<u8> image_header;
+        image_header.resize(std::min(this.m_image_size, (u64)64), 0);
+        if (!io->pread(image_header.data(), image_header.size(), 0)) {
+            this.close();
+            return false;
+        }
+
+        if (!this.valid_file(io)) {
+            this.errorfmt("{} is not a WebP image file", this.m_filename);
+            this.close();
+            return false;
+        }
+
+        // Read actual data and decode.
+        this.m_encoded_image.reset(new u8[this.m_image_size]);
+        if (!io->pread(this.m_encoded_image.get(), this.m_image_size, 0)) {
+            this.close();
+            return false;
+        }
+
+        // WebPMuxError err;
+        WebPData bitstream { this.m_encoded_image.get(), usize(this.m_image_size) };
+        this.m_demux = WebPDemux(&bitstream);
+        if (!this.m_demux) {
+            this.errorfmt("Couldn't decode");
+            this.close();
+            return false;
+        }
+        u32 w             = WebPDemuxGetI(this.m_demux, WEBP_FF_CANVAS_WIDTH);
+        u32 h             = WebPDemuxGetI(this.m_demux, WEBP_FF_CANVAS_HEIGHT);
+        u32 m_demux_flags = WebPDemuxGetI(this.m_demux, WEBP_FF_FORMAT_FLAGS);
+
+        this.m_spec = ImageSpec(w, h, (m_demux_flags & ALPHA_FLAG) ? 4 : 3, TypeUInt8);
+        this.m_scanline_size = this.m_spec.scanline_bytes();
+        this.m_spec.set_colorspace("srgb_rec709_scene");  // webp is always sRGB
+        if (m_demux_flags & ANIMATION_FLAG) {
+            this.m_spec.attribute("oiio:Movie", 1);
+            this.m_frame_count       = (i32)WebPDemuxGetI(this.m_demux, WEBP_FF_FRAME_COUNT);
+            u32 loop_count = WebPDemuxGetI(this.m_demux, WEBP_FF_LOOP_COUNT);
+            if (loop_count) {
+                this.m_spec.attribute("oiio:LoopCount", (i32)loop_count);
+                this.m_spec.attribute("webp:LoopCount", (i32)loop_count);  // DEPRECATED
+            }
+            // uint32_t bgcolor = WebPDemuxGetI(m_demux, WEBP_FF_BACKGROUND_COLOR    );
+            // Strutil::print("  animated {} frames, loop {}, bgcolor={}\n",
+            //                frame_count, loop_count, bgcolor);
+        } else {
+            this.m_frame_count = 1;
+        }
+
+        WebPChunkIterator chunk_iter;
+        if (m_demux_flags & EXIF_FLAG
+            && WebPDemuxGetChunk(this.m_demux, "EXIF", 1, &chunk_iter)) {
+            cspan<u8> exif_span(chunk_iter.chunk.bytes, chunk_iter.chunk.size);
+            if (webp_exif_payload_has_tiff_header(exif_span)) {
+                bool ok = decode_exif(exif_span, this.m_spec);
+                if (!ok && OIIO::get_int_attribute("imageinput:strict")) {
+                    this.errorfmt("Could not decode Exif");
+                    return false;
+                }
+            }
+            WebPDemuxReleaseChunkIterator(&chunk_iter);
+        }
+        if (m_demux_flags & XMP_FLAG
+            && WebPDemuxGetChunk(this.m_demux, "XMP ", 1, &chunk_iter)) {
+            // FIXME: This is where we would extract XMP. Come back to this when
+            // I have found an example webp containing XMP that I can use as a
+            // test case, otherwise I'm just guessing.
+            WebPDemuxReleaseChunkIterator(&chunk_iter);
+        }
+        if (m_demux_flags & ICCP_FLAG
+            && WebPDemuxGetChunk(this.m_demux, "ICCP", 1, &chunk_iter)) {
+            cspan<u8> icc_span(chunk_iter.chunk.bytes, chunk_iter.chunk.size);
+            this.m_spec.attribute("ICCProfile",
+                                  TypeDesc(TypeDesc::UINT8, icc_span.size_bytes()),
+                                  icc_span.data());
+
+            std::String errormsg;
+            const bool ok = decode_icc_profile(icc_span, this.m_spec, errormsg);
+            WebPDemuxReleaseChunkIterator(&chunk_iter);
+
+            if (!ok && OIIO::get_int_attribute("imageinput:strict")) {
+                this.errorfmt("Possible corrupt file, could not decode ICC profile: {}\n",
+                              errormsg);
+                return false;
+            }
+        }
+
+        // Make space for the decoded image
+        this.m_decoded_image.reset(new u8[this.m_spec.image_bytes()]);
+
+        if (config.get_int_attribute("oiio:UnassociatedAlpha", 0) == 1) {
+            this.m_keep_unassociated_alpha = true;
+            if (this.m_spec.alpha_channel != -1)
+                this.m_spec.attribute("oiio:UnassociatedAlpha", 1);
+        }
+
+        if (!this.check_open(this.m_spec, OpenImageIO::v3_1::ROI{ 0, (1 << 14) - 1, 0, (1 << 14) - 1, 0, 1, 0, 4 }))
+            return false;
+
+        this.seek_subimage(0, 0);
+        spec = this.m_spec;
+        return true;
+    }
+
+    bool seek_subimage(i32 subimage, i32 miplevel) override
+    {
+        lock_guard lock(this);
+        if (miplevel != 0 || subimage < 0)
+            return false;
+
+        if (subimage == this.m_subimage)
+            return true;  // Already seeked to the requested subimage
+
+        return this.read_subimage(subimage, false);
+    }
+
+    bool read_native_scanline(i32 subimage, i32 miplevel, i32 y, i32,
+                              void* data) override
+    {
+        lock_guard lock(this);
+        if (!this.read_subimage(subimage, true))
+            return false;
+        if (y < 0 || y >= this.m_spec.height)  // out of range scanline
+            return false;
+        memcpy(data, this.m_decoded_image.get() + (y * this.m_scanline_size),
+               this.m_scanline_size);
+        return true;
+    }
+
+    bool close() override
+    {
+        if (this.m_demux) {
+            WebPDemuxReleaseIterator(&this.m_iter);
+            WebPDemuxDelete(this.m_demux);
+            this.m_demux = nullptr;
+        }
+        this.m_decoded_image.reset();
+        this.m_encoded_image.reset();
+        this.m_subimage                = -1;
+        this.m_keep_unassociated_alpha = false;
+        this.init();
+        return true;
+    }
+
+    i32 current_subimage(void) const override { return this.m_subimage; }
+
+private:
+    std::String m_filename;
+    std::UniqueArray<u8> m_encoded_image;
+    std::UniqueArray<u8> m_decoded_image;
+    u64 m_image_size    = 0;
+    long int m_scanline_size = 0;
+    u32 m_demux_flags   = 0;
+    i32 m_frame_count        = 1;
+    WebPDemuxer* m_demux     = nullptr;
+    WebPIterator m_iter;
+    i32 m_subimage      = -1;                // Subimage we're pointed to
+    i32 m_subimage_read = -1;                // Subimage stored in decoded_image
+    bool m_keep_unassociated_alpha = false;  // Do not convert unassociated alpha
+
+    void init(void)
+    {
+        this.m_filename.clear();
+        this.ioproxy_clear();
+    }
+
+    // Reposition the m_iter to the desired subimage, return true for
+    // success and adjust m_subimage, false for failure.
+    bool iter_to_subimage(i32 subimage)
+    {
+        if (WebPDemuxGetFrame(this.m_demux, subimage + 1, &this.m_iter)) {
+            this.m_subimage = subimage;
+            return true;
+        }
+        return false;
+    }
+
+    // Read the pixels of the current subimage (if they aren't already),
+    // return true for  success, false for failure. It's a failure if the
+    // last pixels read aren't either the requested subimage or the one
+    // immediately preceding it.
+    // Read the current subimage, if we haven't already. This fails if we need
+    // to perform the pixel read but m_subimage_read is not the immediately
+    // prior frame.
+    bool read_current_subimage()
+    {
+        if (this.m_subimage_read == this.m_subimage) {
+            return true;  // Already read this frame's pixels
+        }
+
+        if (this.m_subimage_read != this.m_subimage - 1)
+            return false;  // fail -- last read is not merely one frame behind
+
+        u8* okptr = nullptr;
+        if (this.m_subimage == 0 || !this.m_iter.has_alpha) {
+            // No alpha supplied (or first image) -- full overwrite
+            usize offset = (this.m_iter.y_offset * this.m_spec.width + this.m_iter.x_offset)
+                            * this.m_spec.pixel_bytes();
+            if (this.m_spec.nchannels == 3) {
+                okptr = WebPDecodeRGBInto(this.m_iter.fragment.bytes,
+                                          this.m_iter.fragment.size,
+                                          this.m_decoded_image.get() + offset,
+                                          this.m_spec.image_bytes() - offset,
+                                          this.m_spec.scanline_bytes());
+            } else {
+                ((void)sizeof(this.m_spec.nchannels == 4));
+                okptr = WebPDecodeRGBAInto(this.m_iter.fragment.bytes,
+                                           this.m_iter.fragment.size,
+                                           this.m_decoded_image.get() + offset,
+                                           this.m_spec.image_bytes() - offset,
+                                           this.m_spec.scanline_bytes());
+
+                // WebP is unassociated alpha and sRGB.
+                // Convert to the OIIO-native associated form if required.
+                if (!this.m_keep_unassociated_alpha) {
+                    ImageBuf fullbuf(
+                        this.m_spec, span<u8>((u8*)this.m_decoded_image.get(),
+                                               this.m_spec.image_bytes()));
+                    ImageBufAlgo::premult(fullbuf, fullbuf);
+                }
+            }
+        } else {
+            // This subimage writes *atop* the prior image, we must composite
+            ImageSpec fullspec(this.m_spec.width, this.m_spec.height, this.m_spec.nchannels,
+                               this.m_spec.format);
+            ImageBuf fullbuf(fullspec,
+                             span<u8>((u8*)this.m_decoded_image.get(),
+                                      fullspec.image_bytes()));
+            ImageSpec fragspec(this.m_iter.width, this.m_iter.height, 4, TypeUInt8);
+            fragspec.x = this.m_iter.x_offset;
+            fragspec.y = this.m_iter.y_offset;
+            ImageBuf fragbuf(fragspec);
+            okptr = WebPDecodeRGBAInto(this.m_iter.fragment.bytes, this.m_iter.fragment.size,
+                                            (u8*)fragbuf.localpixels(),
+                                            fragspec.image_bytes(),
+                                            fragspec.scanline_bytes());
+
+            // WebP is unassociated alpha and sRGB.
+            // Convert to the OIIO-native associated form if required.
+            if (!this.m_keep_unassociated_alpha) {
+                ImageBufAlgo::premult(fragbuf, fragbuf);
+                ImageBufAlgo::over(fullbuf, fragbuf, fullbuf);
+            }
+        }
+
+        if (!okptr) {
+            this.errorfmt("Couldn't decode subimage {}", this.m_subimage);
+            return false;
+        }
+
+        this.m_subimage_read = this.m_subimage;
+        return true;
+    }
+
+    // Reposition to the desired subimage and also read the pixels if `read`
+    // is true. Return true for success, false for failure. This is all the
+    // hard logic about how to get to the right spot if it's not the next
+    // sequential frame.
+    // Seek to the requested subimage, if read==true also make sure we have a
+    // proper representation of the image in decoded_image.
+    bool read_subimage(i32 subimage, bool read)
+    {
+        // Already pointed to the right place? Done.
+        if (this.m_subimage == subimage && (!read || this.m_subimage_read == subimage))
+            return true;
+
+        // If we're not reading, just do the seek and we're done
+        if (!read)
+            return this.iter_to_subimage(subimage);
+
+        // If we're pointing to (and have read) the immediately previous frame,
+        // catch up.
+        if (this.m_subimage == subimage - 1 && this.m_subimage_read == subimage - 1) {
+            if (!this.iter_to_subimage(subimage))
+                return false;
+        }
+
+        // If we're pointing to the right subimage, read it if we need to, and
+        // we're done.
+        if (this.m_subimage == subimage && this.read_current_subimage())
+            return true;
+
+        // All other cases: backtrack to the beginning and read up to where
+        // we need to be.
+        this.m_subimage      = -1;
+        this.m_subimage_read = -1;
+        while (this.m_subimage < subimage) {
+            if (this.iter_to_subimage(this.m_subimage + 1) && this.read_current_subimage())
+                this.m_subimage_read = this.m_subimage;
+            else
+                return false;
+        }
+
+        return true;
+
+        // FIXME: this covers the common cases efficiently: sequential or random
+        // access for reading just subimage metadata, and sequential access to
+        // subimages for reading pixels. Random access to subimages requiring
+        // pixel reads incurs lots of backtracking. It would be straightforward
+        // to add the case where we randomly seek forward (just keep reading
+        // until we catch up), but we can leave that until it becomes apparent
+        // that this is an important performance case.
+    }
+};
+}  // namespace webp_pvt
+
+// Obligatory material to make this a recognizable imageio plugin
+
+__attribute__((visibility("default"))) i32 webp_imageio_version = OIIO_PLUGIN_VERSION;
+
+__attribute__((visibility("default"))) const char*
+webp_imageio_library_version()
+{
+    i32 v = WebPGetDecoderVersion();
+    return ustring::fmtformat("Webp {}.{}.{}", v >> 16, (v >> 8) & 255, v & 255)
+        .c_str();
+}
+
+__attribute__((visibility("default"))) ImageInput*
+webp_input_imageio_create() { return new webp_pvt::WebpInput; }
+
+__attribute__((visibility("default"))) const char* webp_input_extensions[] = { "webp", nullptr };
+} }

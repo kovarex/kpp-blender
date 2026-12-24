@@ -1,0 +1,314 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender::gpu {
+class GLTexturePool : public TexturePoolBase {
+  /* Defer deallocation enough cycles to avoid interleaved calls to different viewport render
+   * functions (selection / display) causing constant allocation / deallocation (See #113024). */
+  static constexpr i32 max_unused_cycles_ = 8;
+
+  struct AllocationHandle {
+    GLTexture *texture = nullptr;
+
+    /* Counter to track the number of unused cycles before deallocation in `pool_`. */
+    i32 unused_cycles_count = 0;
+  };
+
+  struct TextureHandle {
+    GLTexture *view = nullptr;
+    GLTexture *texture = nullptr;
+
+    /* Counter to track texture acquire/retain mismatches in `acquire_`.  */
+    i32 users_count = 1;
+
+    /* We use the pointer as hash/comparator, as a texture cannot be acquired twice. */
+    u64 hash() const { return get_default_hash(this.view); }
+    bool operator==(const TextureHandle &o) const { return this.view == o.view; }
+  };
+
+  Vector<AllocationHandle> pool_;
+  Set<TextureHandle> acquired_;
+
+  /* Debug storage to log memory usage. Log is only output
+   * if values have changed since the last `::reset()`. */
+  struct LogUsageData {
+    i64 usage_count = 0;
+    i64 usage_count_max = 0;
+
+    bool operator==(const LogUsageData &o) const
+    {
+      return std::tie(this.usage_count, this.usage_count_max) == std::tie(o.usage_count, o.usage_count_max);
+    }
+  };
+
+  LogUsageData previous_usage_data_ = {};
+  LogUsageData current_usage_data_ = {};
+
+  /* Output usage data to debug log. Called on `--debug-gpu` */
+  void log_usage_data() const
+  {
+    i64 total_texture_count = this.acquired_.size() + this.pool_.size();
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_TRACE) { CLG_logf(_lg_ty, CLG_LEVEL_TRACE, "gl_texture_pool.cc" ":" "" "" "284", "log_usage_data", "GLTexturePool uses %ld textures (%ld consecutively)", long(total_texture_count), long(this.current_usage_data_.usage_count_max)); } } ((void)0);
+  }
+
+ protected:
+  Texture *acquire_texture_impl(int3 extent,
+                                i32 mip_len,
+                                GPUTextureType type,
+                                TextureFormat format,
+                                eGPUTextureUsage usage = GPU_TEXTURE_USAGE_GENERAL,
+                                const char *name = nullptr) override
+  {
+    /* Determine format of compatible underlying texture. If there is no
+     * compatible format to alias upon, we simply require an exact match
+     * for the underlying texture. */
+    TextureFormat compatible_format = get_compatible_texture_format(format);
+    assert(compatible_format != TextureFormat::Invalid);
+
+    /* Determine actual mipmap depth. */
+    i32 mip_len_max = 1 + floorf(log2f(std::max({extent.x, extent.y, extent.z})));
+    mip_len = min_ii(mip_len, mip_len_max);
+
+    /* Search for the first compatible existing texture. */
+    i64 match_index = -1;
+    for (u64 i : this.pool_.index_range()) {
+      const AllocationHandle &handle = this.pool_[i];
+      if (handle.texture->format_ != compatible_format) {
+        continue;
+      }
+      if (int3(handle.texture->w_, handle.texture->h_, handle.texture->d_) != extent) {
+        /* TODO(not_mark): sub-view on `texture->d_`. */
+        continue;
+      }
+      if (handle.texture->mip_count() != mip_len) {
+        /* TODO(not_mark): sub-view on mip levels. */
+        continue;
+      }
+      match_index = i;
+      break;
+    }
+
+    /* Return value. */
+    TextureHandle texture_handle;
+
+    /* Acquire the compatible texture, or create a new one as a last resort. */
+    if (match_index != -1) {
+      texture_handle.texture = this.pool_[match_index].texture;
+      this.pool_.remove_and_reorder(match_index);
+      /* Override the usage. It doesn't really apply to OpenGL in practice, but `GPU_texture_usage`
+       * callers may still rely on it. */
+      texture_handle.texture->usage_set(usage | GPU_TEXTURE_USAGE_FORMAT_VIEW);
+    }
+    else {
+      /* Debug label attached to allocated texture object. */
+      std::String texture_name_str;
+      if (G.debug & G_DEBUG_GPU) {
+        texture_name_str = std::toString("TexFromPool_", this.pool_.size());
+      }
+
+      Texture *texture = GPUBackend::get()->texture_alloc(texture_name_str.c_str());
+      texture->usage_set(usage | GPU_TEXTURE_USAGE_FORMAT_VIEW);
+      bool texture_result = false;
+      ((void)(texture_result));
+      switch (type) {
+        case GPU_TEXTURE_1D, GPU_TEXTURE_1D_ARRAY:
+          texture_result = texture->init_1D(extent.x, extent.y, mip_len, compatible_format);
+        case GPU_TEXTURE_2D, GPU_TEXTURE_2D_ARRAY:
+          texture_result = texture->init_2D(
+              extent.x, extent.y, extent.z, mip_len, compatible_format);
+        case GPU_TEXTURE_3D:
+          texture_result = texture->init_3D(
+              extent.x, extent.y, extent.z, mip_len, compatible_format);
+        case GPU_TEXTURE_CUBE, GPU_TEXTURE_CUBE_ARRAY:
+          texture_result = texture->init_cubemap(extent.x, extent.y, mip_len, compatible_format);
+        default:
+          { _BLI_assert_unreachable_print("gl_texture_pool.cc", 139, "acquire_texture_impl"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+      }
+      assert(texture_result);
+
+      texture_handle.texture = unwrap_gl(texture);
+    }
+
+    /* On acquire, issue barriers; backing texture or view may still be in flight somewhere. */
+    GPUBarrier barrier = {};
+    if (usage & GPU_TEXTURE_USAGE_SHADER_READ) {
+      barrier |= (GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+    }
+    if (usage & GPU_TEXTURE_USAGE_SHADER_WRITE) {
+      barrier |= GPU_BARRIER_SHADER_IMAGE_ACCESS;
+    }
+    if (usage & GPU_TEXTURE_USAGE_ATTACHMENT) {
+      barrier |= GPU_BARRIER_FRAMEBUFFER;
+    }
+    GPU_memory_barrier(barrier);
+
+    /* Debug label attached to view texture object. */
+    std::String view_name_str;
+    if (G.debug & G_DEBUG_GPU) {
+      view_name_str = name ? name : texture_handle.texture->name_;
+    }
+
+    /* Assemble texture view and add to handle. Note, glTextureView with identical formats is
+     * allowed, even if the formats are not listed for aliasing in the Internal Formats table. */
+    Texture *view = GPUBackend::get()->texture_alloc(view_name_str.c_str());
+    bool view_result = false;
+    ((void)(view_result));
+    switch (type) {
+      case GPU_TEXTURE_1D, GPU_TEXTURE_2D, GPU_TEXTURE_3D, GPU_TEXTURE_CUBE:
+        view_result = view->init_view(
+            texture_handle.texture, format, type, 0, mip_len, 0, 1, false, false);
+      case GPU_TEXTURE_1D_ARRAY:
+        view_result = view->init_view(
+            texture_handle.texture, format, type, 0, mip_len, 0, extent.y, false, false);
+      case GPU_TEXTURE_2D_ARRAY, GPU_TEXTURE_CUBE_ARRAY:
+        view_result = view->init_view(
+            texture_handle.texture, format, type, 0, mip_len, 0, extent.z, false, false);
+      default:
+        { _BLI_assert_unreachable_print("gl_texture_pool.cc", 189, "acquire_texture_impl"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+    }
+    assert(view_result);
+
+    /* On integer textures, disable filtering by default, as this is not guaranteed to be
+     * consistently supported across backends. */
+    if (GPU_texture_has_integer_format(view)) {
+      view->sampler_state.set_filtering_flag_from_test(GPU_SAMPLER_FILTERING_LINEAR, false);
+      view->sampler_state.set_filtering_flag_from_test(GPU_SAMPLER_FILTERING_MIPMAP, false);
+      view->sampler_state.set_filtering_flag_from_test(GPU_SAMPLER_FILTERING_ANISOTROPIC_MASK,
+                                                       false);
+    }
+
+    texture_handle.view = unwrap_gl(view);
+
+    if (G.debug & G_DEBUG_GPU) {
+      this.current_usage_data_.usage_count++;
+      this.current_usage_data_.usage_count_max = std::max(this.current_usage_data_.usage_count,
+                                                    this.current_usage_data_.usage_count_max);
+    }
+
+    this.acquired_.add(texture_handle);
+    return wrap(texture_handle.view);
+  }
+
+ public:
+  ~GLTexturePool()
+  {
+    for (const TextureHandle &handle : this.acquired_) {
+      this.release_texture(wrap(handle.view));
+    }
+    for (AllocationHandle &handle : this.pool_) {
+      GPU_texture_free(handle.texture);
+    }
+  }
+
+  void release_texture(Texture *tex) override
+  {
+    assert(this.acquired_.contains(blender::gpu::GLTexturePool::TextureHandle{unwrap_gl(tex)}), "Unacquired texture passed to TexturePool::release_texture()");
+    TextureHandle texture_handle = this.acquired_.lookup_key(blender::gpu::GLTexturePool::TextureHandle{unwrap_gl(tex), {}, 1});
+
+    if (G.debug & G_DEBUG_GPU) {
+      this.current_usage_data_.usage_count--;
+    }
+
+    /* Move allocation back to `pool_`. */
+    AllocationHandle allocation_handle;
+    allocation_handle.texture = texture_handle.texture;
+    this.pool_.append(allocation_handle);
+
+    /* Destroy view and handle, if a view was created. */
+    GPU_texture_free(texture_handle.view);
+    this.acquired_.remove(texture_handle);
+  }
+
+  void reset(bool force_free = false) override
+  {
+    if constexpr (config::debug)
+    {
+      /* Iterate acquired textures, and ensure the internal counter equals 0; otherwise
+       * this indicates a missing `::retain()` or `::release()`. */
+      for (const TextureHandle &tex : this.acquired_) {
+        assert(tex.users_count == 0, "Missing texture release/retain. Likely TextureFromPool::release(), "
+                       "TextureFromPool::retain() or TexturePool::release_texture().");
+      }
+    }
+
+    /* Reverse iterate unused allocations, to make sure we only reorder known good handles. */
+    for (i32 i = this.pool_.size() - 1; i >= 0; i--) {
+      AllocationHandle &handle = this.pool_[i];
+      if (handle.unused_cycles_count >= This::max_unused_cycles_ || force_free) {
+        GPU_texture_free(handle.texture);
+        this.pool_.remove_and_reorder(i);
+      }
+      else {
+        handle.unused_cycles_count++;
+      }
+    }
+
+    if (G.debug & G_DEBUG_GPU) {
+      /* Log debug usage if it differs from the last reset. */
+      if (!(this.previous_usage_data_ == this.current_usage_data_)) {
+        this.log_usage_data();
+      }
+
+      /* Reset usage data to track it for the next reset. */
+      this.previous_usage_data_ = this.current_usage_data_;
+      this.current_usage_data_ = {};
+      this.current_usage_data_.usage_count = this.acquired_.size();
+    }
+  }
+
+  void offset_users_count(Texture *tex, i32 offset) override
+  {
+    assert(this.acquired_.contains(blender::gpu::GLTexturePool::TextureHandle{unwrap_gl(tex)}), "Unacquired texture passed to TexturePool::offset_users_count()");
+    TextureHandle texture_handle = this.acquired_.lookup_key(blender::gpu::GLTexturePool::TextureHandle{unwrap_gl(tex), {}, 1});
+    texture_handle.users_count += offset;
+    this.acquired_.add_overwrite(texture_handle);
+  }
+};
+}  // namespace blender::gpu
+
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender::gpu {
+private CLG_LogRef LOG = {"gpu.opengl"};
+
+/* Given a TextureFormat, return an underlying format on which to alias. If the
+ * format does not support aliasing to another format, simply return the input. */
+private TextureFormat get_compatible_texture_format(TextureFormat format)
+{
+  /* glTextureView doesn't support aliasing on depth, stencil, or most compressed formats. */
+  GPUTextureFormatFlag format_flag = to_format_flag(format);
+  if (bool(format_flag & GPU_FORMAT_DEPTH_STENCIL)) {
+    return format;
+  }
+  if (bool(format_flag & GPU_FORMAT_COMPRESSED)) {
+    return format;
+  }
+
+  /* Given expected byte size, we use a default format available as write/target format. */
+  switch (to_bytesize(format)) {
+    case 16:
+      return TextureFormat::SFLOAT_32_32_32_32;
+    case 8:
+      return TextureFormat::SFLOAT_32_32;
+    case 4:
+      return TextureFormat::SFLOAT_32;
+    case 2:
+      return TextureFormat::SFLOAT_16;
+    case 1:
+      return TextureFormat::UINT_8;
+    default:
+      return TextureFormat::Invalid;
+  }
+}
+}  // namespace blender::gpu

@@ -1,0 +1,762 @@
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup editors
+ */
+
+const auto LRT_TILE_SPLITTING_TRIANGLE_LIMIT = 100;
+const auto LRT_TILE_EDGE_COUNT_INITIAL = 32;
+const auto DBL_TRIANGLE_LIM = 1e-8;
+const auto DBL_EDGE_LIM = 1e-9;
+const auto LRT_MEMORY_POOL_1MB = (1 << 20);
+const auto LRT_SHADOW_MASK_UNDEFINED = 0;
+const auto LRT_SHADOW_MASK_ILLUMINATED = (1 << 0);
+const auto LRT_SHADOW_MASK_SHADED = (1 << 1);
+const auto LRT_SHADOW_MASK_ENCLOSED_SHAPE = (1 << 2);
+const auto LRT_SHADOW_MASK_INHIBITED = (1 << 3);
+const auto LRT_SHADOW_SILHOUETTE_ERASED_GROUP = (1 << 4);
+const auto LRT_SHADOW_SILHOUETTE_ERASED_OBJECT = (1 << 5);
+const auto LRT_SHADOW_MASK_ILLUMINATED_SHAPE = (1 << 6);
+const auto LRT_SHADOW_TEST_SHAPE_BITS = 
+  (LRT_SHADOW_MASK_ILLUMINATED | LRT_SHADOW_MASK_SHADED | LRT_SHADOW_MASK_INHIBITED | 
+   LRT_SHADOW_MASK_ILLUMINATED_SHAPE);
+const auto LRT_THREAD_EDGE_COUNT = 1000;
+const auto LRT_OBINDEX_SHIFT = 20;
+const auto LRT_OBINDEX_LOWER = 0x0FFFFF    /* Lower 20 bits. */;
+const auto LRT_OBINDEX_HIGHER = 0xFFF00000 /* Higher 12 bits. */;
+const auto LRT_LIGHT_CONTOUR_TARGET = 0xFFFFFFFF;
+const auto DBL_LOOSER = 1e-5;
+
+namespace blender {
+struct LineartModifierRuntime {
+  /* This list is constructed during `update_depsgraph()` call, and stays valid until the next
+   * update. This way line art can load objects from this list instead of iterating over all
+   * objects that may or may not have finished evaluating. */
+  Set<const Object *> object_dependencies;
+};
+
+struct LineartStaticMemPoolNode {
+  Link item;
+  usize size;
+  usize used_byte;
+  /* User memory starts here */
+};
+
+struct LineartStaticMemPool {
+  ListBaseT<LineartStaticMemPoolNode> pools;
+  SpinLock lock_mem;
+};
+
+struct LineartTriangleAdjacent {
+  LineartEdge *e[3];
+};
+
+struct LineartTriangle {
+  LineartVert *v[3];
+
+  /* first culled in line list to use adjacent triangle info, then go through triangle list. */
+  f64 gn[3];
+
+  u8 material_mask_bits;
+  u8 intersection_mask;
+  u8 mat_occlusion;
+  u8 flags; /* #eLineartTriangleFlags */
+
+  /* target_reference = (obi->obindex | triangle_index) */
+  /*        higher 12 bits-------^         ^-----index in object, lower 20 bits */
+  u32 target_reference;
+
+  u8 intersection_priority;
+
+  /**
+   * Only use single link list, because we don't need to go back in order.
+   * This variable is also reused to store the pointer to adjacent lines of this triangle before
+   * intersection stage.
+   */
+  LinkNode *intersecting_verts;
+};
+
+struct LineartTriangleThread {
+  LineartTriangle base;
+  /**
+   * This variable is used to store per-thread triangle-line testing pair,
+   * also re-used to store triangle-triangle pair for intersection testing stage.
+   * Do not directly use #LineartTriangleThread.
+   * The size of #LineartTriangle is dynamically allocated to contain set thread number of
+   * "testing_e" field. Worker threads will test lines against the "base" triangle.
+   * At least one thread is present, thus we always have at least `testing_e[0]`.
+   */
+  LineartEdge *testing_e[1];
+};
+
+enum eLineArtElementNodeFlag {
+  LRT_ELEMENT_IS_ADDITIONAL = (1 << 0),
+  LRT_ELEMENT_BORDER_ONLY = (1 << 1),
+  LRT_ELEMENT_NO_INTERSECTION = (1 << 2),
+  LRT_ELEMENT_INTERSECTION_DATA = (1 << 3),
+};
+
+[[maybe_unused]] [[nodiscard]] inline constexpr eLineArtElementNodeFlag operator|(eLineArtElementNodeFlag a, eLineArtElementNodeFlag b) { return (eLineArtElementNodeFlag)(u64(a) | u64(b)); } [[maybe_unused]] [[nodiscard]] inline constexpr eLineArtElementNodeFlag operator&(eLineArtElementNodeFlag a, eLineArtElementNodeFlag b) { return (eLineArtElementNodeFlag)(u64(a) & u64(b)); } [[maybe_unused]] [[nodiscard]] inline constexpr eLineArtElementNodeFlag operator&( eLineArtElementNodeFlag a, ::blender::BitwiseNotEnumValue<eLineArtElementNodeFlag> b) { return (eLineArtElementNodeFlag)(u64(a) & u64(b.value)); } [[maybe_unused]] [[nodiscard]] inline constexpr ::blender::BitwiseNotEnumValue<eLineArtElementNodeFlag> operator~(eLineArtElementNodeFlag a) { ::blender::BitwiseNotEnumValue<eLineArtElementNodeFlag> result = {~u64(a)}; return result; } [[maybe_unused]] inline eLineArtElementNodeFlag &operator|=(eLineArtElementNodeFlag &a, eLineArtElementNodeFlag b) { return a = (eLineArtElementNodeFlag)(u64(a) | u64(b)); } [[maybe_unused]] inline eLineArtElementNodeFlag &operator&=(eLineArtElementNodeFlag &a, eLineArtElementNodeFlag b) { return a = (eLineArtElementNodeFlag)(u64(a) & u64(b)); } [[maybe_unused]] inline eLineArtElementNodeFlag &operator&=(eLineArtElementNodeFlag &a, ::blender::BitwiseNotEnumValue<eLineArtElementNodeFlag> b) { return a = (eLineArtElementNodeFlag)(u64(a) & u64(b.value)); } [[maybe_unused]] inline eLineArtElementNodeFlag &operator^=(eLineArtElementNodeFlag &a, eLineArtElementNodeFlag b) { return a = (eLineArtElementNodeFlag)(u64(a) ^ u64(b)); } [[maybe_unused]] [[nodiscard]] inline constexpr bool flag_is_set(eLineArtElementNodeFlag flags, eLineArtElementNodeFlag flag_to_test) { return (u64(flags) & u64(flag_to_test)) != 0; } [[maybe_unused]] inline void flag_update( eLineArtElementNodeFlag &flags, eLineArtElementNodeFlag flag_to_set, bool new_flag_value) { if ((new_flag_value)) { (flags) |= (flag_to_set); } else { (flags) &= ~(flag_to_set); } };
+
+struct LineartElementLinkNode {
+  LineartElementLinkNode *next, *prev;
+  void *pointer;
+  i32 element_count;
+  void *object_ref;
+  eLineArtElementNodeFlag flags;
+
+  /* For edge element link nodes, used for shadow edge matching. */
+  i32 obindex;
+  i32 global_index_offset;
+
+  /** Per object value, always set, if not enabled by #ObjectLineArt, then it's set to global. */
+  f32 crease_threshold;
+};
+
+struct LineartEdgeSegment {
+  LineartEdgeSegment *next, *prev;
+  /**
+   * The point after which a property of the segment is changed, e.g. occlusion/material mask etc.
+   * ratio==0: v1  ratio==1: v2 (this is in 2D projected space),
+   */
+  f64 ratio;
+  /** Occlusion level after "ratio" point */
+  u8 occlusion;
+
+  /** Used to filter line art occlusion edges. */
+  u8 material_mask_bits;
+
+  /**
+   * Lit/shaded flag for shadow is stored here.
+   * TODO(Yiming): Transfer material masks from shadow results
+   * onto here so then we can even filter transparent shadows.
+   */
+  u32 shadow_mask_bits;
+};
+
+struct LineartShadowEdge {
+  LineartShadowEdge *next, *prev;
+  /* Two end points in frame-buffer coordinates viewed from the light source. */
+  f64 fbc1[4], fbc2[4];
+  f64 g1[3], g2[3];
+  bool orig1, orig2;
+  LineartEdge *e_ref;
+  LineartEdge *e_ref_light_contour;
+  LineartEdgeSegment *es_ref; /* Only for 3rd stage casting. */
+  ListBaseT<LineartShadowSegment> shadow_segments;
+};
+
+enum eLineartShadowSegmentFlag {
+  LRT_SHADOW_CASTED = 1,
+  LRT_SHADOW_FACING_LIGHT = 2,
+};
+
+/* Represents a cutting point on a #LineartShadowEdge */
+struct LineartShadowSegment {
+  LineartShadowSegment *next, *prev;
+  /* eLineartShadowSegmentFlag */
+  i32 flag;
+  /* The point after which a property of the segment is changed. e.g. shadow mask/target_ref etc.
+   * Coordinates in NDC during shadow calculation but transformed to global linear before cutting
+   * onto edges during the loading stage of the "actual" rendering. */
+  f64 ratio;
+  /* Left and right pos, because when casting shadows at some point there will be
+   * non-continuous cuts, see #lineart_shadow_edge_cut for detailed explanation. */
+  f64 fbc1[4], fbc2[4];
+  /* Global position. */
+  f64 g1[4], g2[4];
+  u32 target_reference;
+  u32 shadow_mask_bits;
+};
+
+struct LineartVert {
+  f64 gloc[3];
+  f64 fbcoord[4];
+
+  /* Scene global index. */
+  i32 index;
+};
+
+struct LineartEdge {
+  LineartVert *v1, *v2;
+
+  /**
+   * These two variables are also used to specify original edge and segment during 3rd stage
+   * reprojection, So we can easily find out the line which results come from.
+   */
+  LineartTriangle *t1, *t2;
+
+  ListBaseT<LineartEdgeSegment> segments;
+  i8 min_occ;
+
+  /** Also for line type determination on chaining. */
+  u16 flags;
+  u8 intersection_mask;
+
+  /**
+   * Matches the shadow result, used to determine whether a line is in the shadow or not.
+   * #edge_identifier usages:
+   * - Intersection lines:
+   *    ((e->t1->target_reference << 32) | e->t2->target_reference);
+   * - Other lines: LRT_EDGE_IDENTIFIER(obi, e);
+   * - After shadow calculation: (search the shadow result and set reference to that);
+   */
+  u64 edge_identifier;
+
+  /**
+   * - Light contour: original_e->t1->target_reference | original_e->t2->target_reference.
+   * - Cast shadow: triangle_projected_onto->target_reference.
+   */
+  u64 target_reference;
+
+  /**
+   * Still need this entry because culled lines will not add to object
+   * #LineartElementLinkNode node (known as `eln` internally).
+   *
+   * TODO: If really need more savings, we can allocate this in a "extended" way too, but we need
+   * another bit in flags to be able to show the difference.
+   */
+  Object *object_ref;
+};
+
+struct LineartEdgeChain {
+  LineartEdgeChain *next, *prev;
+  ListBaseT<LineartEdgeChainItem> chain;
+
+  /** Calculated before draw command. */
+  f32 length;
+
+  /** Used when re-connecting and grease-pencil stroke generation. */
+  u8 picked;
+  u8 level;
+
+  /** Chain now only contains one type of segments */
+  i32 type;
+  /** Will only connect chains that has the same loop id. */
+  i32 loop_id;
+  u8 material_mask_bits;
+  u8 intersection_mask;
+  u32 shadow_mask_bits;
+
+  /* We need local index for correct weight transfer, line art index is global, thus
+   * local_index=lineart_index-index_offset. */
+  u32 index_offset;
+
+  Object *object_ref;
+  Object *silhouette_backdrop;
+};
+
+struct LineartEdgeChainItem {
+  LineartEdgeChainItem *next, *prev;
+  /** Need z value for fading, w value for image frame clipping. */
+  f32 pos[4];
+  /** For restoring position to 3d space. */
+  f32 gpos[3];
+  f32 normal[3];
+  u16 line_type;
+  u8 occlusion;
+  u8 material_mask_bits;
+  u8 intersection_mask;
+  u32 shadow_mask_bits;
+  usize index;
+};
+
+struct LineartChainRegisterEntry {
+  LineartChainRegisterEntry *next, *prev;
+  LineartEdgeChain *ec;
+  LineartEdgeChainItem *eci;
+  i8 picked;
+
+  /* left/right mark.
+   * Because we revert list in chaining so we need the flag. */
+  i8 is_left;
+};
+
+struct LineartAdjacentEdge {
+  u32 v1;
+  u32 v2;
+  u32 e;
+};
+
+enum eLineArtTileRecursiveLimit {
+  /* If tile gets this small, it's already much smaller than a pixel. No need to continue
+   * splitting. */
+  LRT_TILE_RECURSIVE_PERSPECTIVE = 16,
+  /* This is a tried-and-true safe value for high poly models that also needed ortho rendering. */
+  LRT_TILE_RECURSIVE_ORTHO = 10,
+};
+
+enum eLineartShadowCameraType {
+  LRT_SHADOW_CAMERA_DIRECTIONAL = 1,
+  LRT_SHADOW_CAMERA_POINT = 2,
+};
+
+struct LineartPendingEdges {
+  LineartEdge **array;
+  i32 max;
+  i32 next;
+};
+
+struct LineartData {
+  i32 w, h;
+  i32 thread_count;
+  i32 sizeof_triangle;
+
+  LineartStaticMemPool render_data_pool;
+  /* A pointer to LineartCache::chain_data_pool, which acts as a cache for edge chains. */
+  LineartStaticMemPool *chain_data_pool;
+  /* Reference to LineartCache::shadow_data_pool, stay available until the final round of line art
+   * calculation is finished. */
+  LineartStaticMemPool *shadow_data_pool;
+
+  /* Storing shadow edge eln, array, and cuts for shadow information, so it's available when line
+   * art runs the second time for occlusion. Either a reference to LineartCache::shadow_data_pool
+   * (shadow stage) or a reference to LineartData::render_data_pool (final stage). */
+  LineartStaticMemPool *edge_data_pool;
+
+  struct _qtree {
+    i32 count_x, count_y;
+    f64 tile_width, tile_height;
+
+    /* When splitting bounding areas, if there's an ortho camera placed at a straight angle, there
+     * will be a lot of triangles aligned in line which can not be separated by continue
+     * subdividing the tile. So we set a strict limit when using ortho camera. See
+     * eLineArtTileRecursiveLimit. */
+    i32 recursive_level;
+
+    LineartBoundingArea *initials;
+
+    u32 initial_tile_count;
+  } qtree;
+
+  struct _geom {
+    ListBaseT<LineartElementLinkNode> vertex_buffer_pointers;
+    ListBaseT<LineartElementLinkNode> line_buffer_pointers;
+    ListBaseT<LineartElementLinkNode> triangle_buffer_pointers;
+
+    /** This one's memory is not from main pool and is free()ed after culling stage. */
+    ListBaseT<LineartElementLinkNode> triangle_adjacent_pointers;
+
+    ListBaseT<LineartElementLinkNode> intersecting_vertex_buffer;
+  } geom;
+
+  struct _conf {
+    f64 view_projection[4][4];
+    f64 view[4][4];
+
+    f32 overscan;
+
+    i32 max_occlusion_level;
+    f64 crease_angle;
+    f64 crease_cos;
+
+    i32 draw_material_preview;
+    f64 material_transparency;
+
+    bool use_contour;
+    bool use_crease;
+    bool use_material;
+    bool use_edge_marks;
+    bool use_intersections;
+    bool use_loose;
+    bool use_light_contour;
+    bool use_shadow;
+    bool use_contour_secondary; /* From viewing camera, during shadow calculation. */
+
+    i32 shadow_selection; /* Needs to be numeric because it's not just on/off. */
+    bool shadow_enclose_shapes;
+    bool shadow_use_silhouette;
+
+    bool fuzzy_intersections;
+    bool fuzzy_everything;
+    bool allow_boundaries;
+    bool allow_overlapping_edges;
+    bool allow_duplicated_types;
+    bool remove_doubles;
+    bool use_loose_as_contour;
+    bool use_loose_edge_chain;
+    bool use_geometry_space_chain;
+    bool use_image_boundary_trimming;
+    bool use_back_face_culling;
+
+    bool filter_face_mark;
+    bool filter_face_mark_invert;
+    bool filter_face_mark_boundaries;
+    bool filter_face_mark_keep_contour;
+
+    bool force_crease;
+    bool sharp_as_crease;
+
+    bool chain_preserve_details;
+
+    bool do_shadow_cast;
+    bool light_reference_available;
+
+    /* Keep an copy of these data so when line art is running itself contained. */
+    bool cam_is_persp;
+    /* "Secondary" ones are from viewing camera
+     * (as opposed to shadow camera), during shadow calculation. */
+    bool cam_is_persp_secondary;
+    f32 cam_obmat[4][4];
+    f32 cam_obmat_secondary[4][4];
+    f64 camera_pos[3];
+    f64 camera_pos_secondary[3];
+    f64 active_camera_pos[3]; /* Stroke offset calculation may use active or selected camera. */
+    f64 near_clip, far_clip;
+    f32 shift_x, shift_y;
+
+    f32 crease_threshold;
+    f32 chaining_image_threshold;
+    f32 angle_splitting_threshold;
+
+    f32 chain_smooth_tolerance;
+
+    f64 view_vector[3];
+    f64 view_vector_secondary[3]; /* For shadow. */
+  } conf;
+
+  LineartElementLinkNode *isect_scheduled_up_to;
+  i32 isect_scheduled_up_to_index;
+
+  /* NOTE: Data inside #pending_edges are allocated with MEM_xxx call instead of in pool. */
+  struct LineartPendingEdges pending_edges;
+  i32 scheduled_count;
+
+  /* Intermediate shadow results, list of LineartShadowEdge */
+  LineartShadowEdge *shadow_edges;
+  i32 shadow_edges_count;
+
+  ListBaseT<LineartEdgeChain> chains;
+
+  ListBaseT<LineartEdgeSegment> wasted_cuts;
+  ListBaseT<LineartShadowSegment> wasted_shadow_cuts;
+  SpinLock lock_cuts;
+  SpinLock lock_task;
+};
+
+struct LineartCache {
+  ed::greasepencil::LineartLimitInfo LimitInfo;
+  /**
+   * Separate memory pool for chain data and shadow, this goes to the cache, so when we free the
+   * main pool, chains and shadows will still be available.
+   */
+  LineartStaticMemPool chain_data_pool;
+  LineartStaticMemPool shadow_data_pool;
+
+  /** A copy of ld->chains so we have that data available after ld has been destroyed. */
+  ListBaseT<LineartEdgeChain> chains;
+
+  /**
+   * Shadow-computed feature lines from original meshes to be matched with the second load of
+   * meshes thus providing lit/shade info in the second run of line art.
+   */
+  ListBaseT<LineartElementLinkNode> shadow_elns;
+
+  /** Cache only contains edge types specified in this variable. */
+  u16 all_enabled_edge_types;
+};
+
+enum eLineartTriangleFlags {
+  LRT_CULL_DONT_CARE = 0,
+  LRT_CULL_USED = (1 << 0),
+  LRT_CULL_DISCARD = (1 << 1),
+  LRT_CULL_GENERATED = (1 << 2),
+  LRT_TRIANGLE_INTERSECTION_ONLY = (1 << 3),
+  LRT_TRIANGLE_NO_INTERSECTION = (1 << 4),
+  LRT_TRIANGLE_MAT_BACK_FACE_CULLING = (1 << 5),
+  LRT_TRIANGLE_FORCE_INTERSECTION = (1 << 6),
+};
+
+/**
+ * Controls how many edges a worker thread is processing at one request.
+ * There's no significant performance impact on choosing different values.
+ * Don't make it too small so that the worker thread won't request too many times.
+ */
+
+struct LineartRenderTaskInfo {
+  struct LineartData *ld;
+
+  i32 thread_id;
+
+  /**
+   * #pending_edges here only stores a reference to a portion in
+   * LineartData::pending_edges, assigned by the occlusion scheduler.
+   */
+  struct LineartPendingEdges pending_edges;
+};
+
+struct LineartObjectInfo {
+  LineartObjectInfo *next;
+  Object *original_ob;
+  Object *original_ob_eval; /* For evaluated materials */
+  Mesh *original_me;
+  f64 model_view_proj[4][4];
+  f64 model_view[4][4];
+  f64 normal[4][4];
+  LineartElementLinkNode *v_eln;
+  i32 usage;
+  u8 override_intersection_mask;
+  u8 intersection_priority;
+  i32 global_i_offset;
+
+  /* Shifted LRT_OBINDEX_SHIFT bits to be combined with object triangle index. */
+  i32 obindex;
+
+  bool free_use_mesh;
+
+  /** NOTE: Data inside #pending_edges are allocated with MEM_xxx call instead of in pool. */
+  LineartPendingEdges pending_edges;
+};
+
+struct LineartObjectLoadTaskInfo {
+  LineartData *ld;
+  i32 thread_id;
+  /* LinkNode styled list */
+  LineartObjectInfo *pending;
+  /* Used to spread the load across several threads. This can not overflow. */
+  u64 total_faces;
+  ListBaseT<LineartElementLinkNode> *shadow_elns;
+};
+
+/**
+ * Bounding area diagram:
+ * \code{.txt}
+ * +----+ <----U (Upper edge Y value)
+ * |    |
+ * +----+ <----B (Bottom edge Y value)
+ * ^    ^
+ * L    R (Left/Right edge X value)
+ * \endcode
+ *
+ * Example structure when subdividing 1 bounding areas:
+ * 1 area can be divided into 4 smaller children to
+ * accommodate image areas with denser triangle distribution.
+ * \code{.txt}
+ * +--+--+-----+
+ * +--+--+     |
+ * +--+--+-----+
+ * |     |     |
+ * +-----+-----+
+ * \endcode
+ *
+ * lp/rp/up/bp is the list for
+ * storing pointers to adjacent bounding areas.
+ */
+struct LineartBoundingArea {
+  f64 l, r, u, b;
+  f64 cx, cy;
+
+  /** 1,2,3,4 quadrant */
+  LineartBoundingArea *child;
+
+  SpinLock lock;
+
+  ListBaseT<LinkData> lp;
+  ListBaseT<LinkData> rp;
+  ListBaseT<LinkData> up;
+  ListBaseT<LinkData> bp;
+
+  u32 triangle_count;
+  u32 max_triangle_count;
+  u32 line_count;
+  u32 max_line_count;
+  u32 insider_triangle_count;
+
+  /* Use array for speeding up multiple accesses. */
+  LineartTriangle **linked_triangles;
+  LineartEdge **linked_lines;
+
+  /** Reserved for image space reduction && multi-thread chaining. */
+  ListBaseT<LineartChainRegisterEntry> linked_chains;
+};
+
+/* Notes on this function:
+ *
+ * r_ratio: The ratio on segment a1-a2. When r_ratio is very close to zero or one, it
+ * fixes the value to zero or one, this makes it easier to identify "on the tip" situations.
+ *
+ * r_aligned: True when 1) a and b is exactly on the same straight line and 2) a and b share a
+ * common end-point.
+ *
+ * IMPORTANT: if r_aligned is true, r_ratio will be either 0 or 1 depending on which point from
+ * segment a is shared with segment b. If it's a1 then r_ratio is 0, else then r_ratio is 1. This
+ * extra information is needed for line art occlusion stage to work correctly in such cases.
+ */
+inline __attribute__((always_inline)) __attribute__((__unused__)) i32 lineart_intersect_seg_seg(const f64 a1[2],
+                                                                                                       const f64 a2[2],
+                                                                                                       const f64 b1[2],
+                                                                                                       const f64 b2[2],
+                                                                                                       f64 *r_ratio,
+                                                                                                       bool *r_aligned)
+{
+/* Legacy intersection math aligns better with occlusion function quirks. */
+// #define USE_VECTOR_LINE_INTERSECTION
+  f64 k1, k2;
+  f64 x;
+  f64 y;
+  f64 ratio;
+  f64 x_diff = (a2[0] - a1[0]);
+  f64 x_diff2 = (b2[0] - b1[0]);
+
+  *r_aligned = false;
+
+  if ((((x_diff) + DBL_EDGE_LIM) >= (0) && ((x_diff) - DBL_EDGE_LIM) <= (0))) {
+    if ((((x_diff2) + DBL_EDGE_LIM) >= (0) && ((x_diff2) - DBL_EDGE_LIM) <= (0))) {
+      /* This means two segments are both vertical. */
+      if (((((a2[0]) + DBL_EDGE_LIM) >= (b1[0]) && ((a2[0]) - DBL_EDGE_LIM) <= (b1[0])) && (((a2[1]) + DBL_EDGE_LIM) >= (b1[1]) && ((a2[1]) - DBL_EDGE_LIM) <= (b1[1]))) ||
+          ((((a2[0]) + DBL_EDGE_LIM) >= (b2[0]) && ((a2[0]) - DBL_EDGE_LIM) <= (b2[0])) && (((a2[1]) + DBL_EDGE_LIM) >= (b2[1]) && ((a2[1]) - DBL_EDGE_LIM) <= (b2[1]))))
+      {
+        *r_aligned = true;
+        *r_ratio = 1;
+      }
+      else if (((((a1[0]) + DBL_EDGE_LIM) >= (b1[0]) && ((a1[0]) - DBL_EDGE_LIM) <= (b1[0])) && (((a1[1]) + DBL_EDGE_LIM) >= (b1[1]) && ((a1[1]) - DBL_EDGE_LIM) <= (b1[1]))) ||
+               ((((a1[0]) + DBL_EDGE_LIM) >= (b2[0]) && ((a1[0]) - DBL_EDGE_LIM) <= (b2[0])) && (((a1[1]) + DBL_EDGE_LIM) >= (b2[1]) && ((a1[1]) - DBL_EDGE_LIM) <= (b2[1]))))
+      {
+        *r_aligned = true;
+        *r_ratio = 0;
+      }
+      return 0;
+    }
+    f64 r2 = ratiod(b1[0], b2[0], a1[0]);
+    x = interpd(b2[0], b1[0], r2);
+    y = interpd(b2[1], b1[1], r2);
+    *r_ratio = ratio = ratiod(a1[1], a2[1], y);
+  }
+  else {
+    if ((((x_diff2) + DBL_EDGE_LIM) >= (0) && ((x_diff2) - DBL_EDGE_LIM) <= (0))) {
+      ratio = ratiod(a1[0], a2[0], b1[0]);
+      x = interpd(a2[0], a1[0], ratio);
+      *r_ratio = ratio;
+    }
+    else {
+      f64 y_diff = a2[1] - a1[1], y_diff2 = b2[1] - b1[1];
+      k1 = y_diff / x_diff;
+      k2 = y_diff2 / x_diff2;
+
+      if ((((k2) + DBL_TRIANGLE_LIM) >= (k1) && ((k2) - DBL_TRIANGLE_LIM) <= (k1))) {
+        /* This means two segments are parallel. This also handles k==0 (both completely
+         * horizontal) cases. */
+        if (((((a2[0]) + DBL_EDGE_LIM) >= (b1[0]) && ((a2[0]) - DBL_EDGE_LIM) <= (b1[0])) && (((a2[1]) + DBL_EDGE_LIM) >= (b1[1]) && ((a2[1]) - DBL_EDGE_LIM) <= (b1[1]))) ||
+            ((((a2[0]) + DBL_EDGE_LIM) >= (b2[0]) && ((a2[0]) - DBL_EDGE_LIM) <= (b2[0])) && (((a2[1]) + DBL_EDGE_LIM) >= (b2[1]) && ((a2[1]) - DBL_EDGE_LIM) <= (b2[1]))))
+        {
+          *r_aligned = true;
+          *r_ratio = 1;
+        }
+        else if (((((a1[0]) + DBL_EDGE_LIM) >= (b1[0]) && ((a1[0]) - DBL_EDGE_LIM) <= (b1[0])) &&
+                  (((a1[1]) + DBL_EDGE_LIM) >= (b1[1]) && ((a1[1]) - DBL_EDGE_LIM) <= (b1[1]))) ||
+                 ((((a1[0]) + DBL_EDGE_LIM) >= (b2[0]) && ((a1[0]) - DBL_EDGE_LIM) <= (b2[0])) && (((a1[1]) + DBL_EDGE_LIM) >= (b2[1]) && ((a1[1]) - DBL_EDGE_LIM) <= (b2[1]))))
+        {
+          *r_aligned = true;
+          *r_ratio = 0;
+        }
+        return 0;
+      }
+
+      x = (a1[1] - b1[1] - k1 * a1[0] + k2 * b1[0]) / (k2 - k1);
+
+      ratio = (x - a1[0]) / x_diff;
+
+      *r_ratio = ratio;
+    }
+  }
+
+  if ((((b1[0]) + DBL_EDGE_LIM) >= (b2[0]) && ((b1[0]) - DBL_EDGE_LIM) <= (b2[0]))) {
+    y = interpd(a2[1], a1[1], ratio);
+    if (y > std::max(b1[1], b2[1]) || y < std::min(b1[1], b2[1])) {
+      return 0;
+    }
+  }
+  else if (ratio <= 0 || ratio > 1 || (b1[0] > b2[0] && x > b1[0]) ||
+           (b1[0] < b2[0] && x < b1[0]) || (b2[0] > b1[0] && x > b2[0]) ||
+           (b2[0] < b1[0] && x < b2[0])) { return 0; }
+
+  if ((((*r_ratio) + DBL_TRIANGLE_LIM) >= (1) && ((*r_ratio) - DBL_TRIANGLE_LIM) <= (1))) {
+    *r_ratio = 1;
+  }
+  else if ((((*r_ratio) + DBL_TRIANGLE_LIM) >= (0) && ((*r_ratio) - DBL_TRIANGLE_LIM) <= (0))) {
+    *r_ratio = 0;
+  }
+
+  return 1;
+}
+
+/* This is a special convenience function to lineart_intersect_seg_seg which will return true when
+ * the intersection point falls in the range of a1-a2 but not necessarily in the range of b1-b2. */
+inline __attribute__((always_inline)) __attribute__((__unused__)) i32 lineart_line_isec_2d_ignore_line2pos(const f64 a1[2],
+                                                                                                                  const f64 a2[2],
+                                                                                                                  const f64 b1[2],
+                                                                                                                  const f64 b2[2],
+                                                                                                                  f64 *r_a_ratio)
+{
+  /* The define here is used to check how vector or slope method handles boundary cases. The result
+   * of `lim(div->0)` and `lim(k->0)` could both produce some unwanted flickers in line art, the
+   * influence of which is still not fully understood, so keep the switch there for further
+   * investigations. */
+// macro written out at its uses: USE_VECTOR_LINE_INTERSECTION_IGN
+
+  /* from isect_line_line_v2_point() */
+
+  f64 s10[2], s32[2];
+  f64 div;
+
+  sub_v2_v2v2_db(s10, a2, a1);
+  sub_v2_v2v2_db(s32, b2, b1);
+
+  div = cross_v2v2_db(s10, s32);
+  if (div != 0.0f) {
+    const f64 u = cross_v2v2_db(a2, a1);
+    const f64 v = cross_v2v2_db(b2, b1);
+
+    const f64 rx = ((s32[0] * u) - (s10[0] * v)) / div;
+    const f64 ry = ((s32[1] * u) - (s10[1] * v)) / div;
+
+    if (std::fabs(a2[0] - a1[0]) > std::fabs(a2[1] - a1[1])) {
+      *r_a_ratio = ratiod(a1[0], a2[0], rx);
+      if ((*r_a_ratio) >= -DBL_EDGE_LIM && (*r_a_ratio) <= 1 + DBL_EDGE_LIM) {
+        return 1;
+      }
+      return 0;
+    }
+
+    *r_a_ratio = ratiod(a1[1], a2[1], ry);
+    if ((*r_a_ratio) >= -DBL_EDGE_LIM && (*r_a_ratio) <= 1 + DBL_EDGE_LIM) {
+      return 1;
+    }
+    return 0;
+  }
+  return 0;
+}
+
+/**
+ * This function only connects two different chains. It will not do any clean up or smart chaining.
+ * So no: removing overlapping chains, removal of short isolated segments, and no loop reduction is
+ * implemented yet.
+ */
+/**
+ * This should always be the last stage!, see the end of
+ * #MOD_lineart_chain_split_for_fixed_occlusion().
+ */
+
+/**
+ * This is the entry point of all line art calculations.
+ *
+ * \return True when a change is made.
+ */
+
+/**
+ * This only gets initial "biggest" tile.
+ */
+
+/**
+ * Wrapper for more convenience.
+ */
+
+namespace bke::greasepencil {
+}
+
+/**
+ * Length is in image space.
+ */
+}  // namespace blender

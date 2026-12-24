@@ -1,0 +1,272 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Base class for HIP queues. */
+class HIPDeviceQueue : public DeviceQueue {
+ public:
+  HIPDeviceQueue() = delete;
+  implicit HIPDeviceQueue(HIPDevice *device);
+  ~HIPDeviceQueue() override;
+
+  void init_execution() override;
+  void load_image_info() override;
+
+  bool enqueue(DeviceKernel kernel,
+               const i32 work_size,
+               const DeviceKernelArguments &args) override;
+
+  bool synchronize() override;
+
+  void zero_to_device(device_memory &mem) override;
+  void copy_to_device(device_memory &mem) override;
+  void copy_from_device(device_memory &mem) override;
+  void *copy_from_device_synchronized(device_memory &mem, vector<u8> &storage) override;
+
+  virtual hipStream_t stream() { return this.hip_stream_; }
+
+  std::UniquePtr<DeviceGraphicsInterop> graphics_interop_create() override;
+
+ protected:
+  HIPDevice *hip_device_;
+  hipStream_t hip_stream_;
+
+  ConcurrentStatesParams concurrent_states_params() const override;
+  void get_memory_info(usize &total, usize &free) const override;
+
+  void assert_success(hipError_t result, const char *operation);
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* HIPDeviceQueue */
+
+implicit HIPDeviceQueue::HIPDeviceQueue(HIPDevice *device)
+    : DeviceQueue(device), hip_device_(device), hip_stream_(nullptr)
+{
+  const HIPContextScope scope(this.hip_device_);
+  { hipError_t result = hipStreamCreateWithFlags(&this.hip_stream_, hipStreamNonBlocking); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.hip_device_->set_error( string_printf("%s in %s (%s:%d)", name, "hipStreamCreateWithFlags(&hip_stream_, hipStreamNonBlocking)", "queue.cpp", 21)); } } (void)0;
+}
+
+HIPDeviceQueue::~HIPDeviceQueue()
+{
+  const HIPContextScope scope(this.hip_device_);
+  hipStreamDestroy(this.hip_stream_);
+}
+
+ConcurrentStatesParams HIPDeviceQueue::concurrent_states_params() const
+{
+  const i32 max_num_threads = this.hip_device_->get_num_multiprocessors() *
+                              this.hip_device_->get_max_num_threads_per_multiprocessor();
+
+  /* Only shrink to fit within available memory. Growing up to 10x does show
+   * performance improvements, however it causes TDR timeouts, too much memory
+   * usage when there are multiple Blender instances, etc. */
+  ConcurrentStatesParams params;
+  params.baseline = ((max_num_threads == 0) ? 65536 : max_num_threads) * 16;
+  params.min = params.baseline / 2;
+  params.max = params.baseline;
+  return params;
+}
+
+void HIPDeviceQueue::get_memory_info(usize &total, usize &free) const { this.hip_device_->get_device_memory_info(total, free); }
+
+void HIPDeviceQueue::init_execution()
+{
+  /* Synchronize all textures and memory copies before executing task. */
+  HIPContextScope scope(this.hip_device_);
+  this.hip_device_->load_image_info(nullptr);
+  { hipError_t result = hipDeviceSynchronize(); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.hip_device_->set_error( string_printf("%s in %s (%s:%d)", name, "hipDeviceSynchronize()", "queue.cpp", 55)); } } (void)0;
+
+  this.debug_init_execution();
+}
+
+void HIPDeviceQueue::load_image_info()
+{
+  HIPContextScope scope(this.hip_device_);
+  this.hip_device_->load_image_info(&this);
+}
+
+bool HIPDeviceQueue::enqueue(DeviceKernel kernel,
+                             const i32 work_size,
+                             const DeviceKernelArguments &args)
+{
+  if (this.hip_device_->have_error()) {
+    return false;
+  }
+
+  this.debug_enqueue_begin(kernel, work_size);
+
+  const HIPContextScope scope(this.hip_device_);
+
+  /* Update image info in case memory moved to host. */
+  if (this.hip_device_->load_image_info(nullptr)) {
+    { hipError_t result = hipDeviceSynchronize(); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.hip_device_->set_error( string_printf("%s in %s (%s:%d)", name, "hipDeviceSynchronize()", "queue.cpp", 80)); } } (void)0;
+    if (this.hip_device_->have_error()) {
+      return false;
+    }
+  }
+
+  /* Compute kernel launch parameters. */
+  const HIPDeviceKernel &hip_kernel = this.hip_device_->kernels.get(kernel);
+  const i32 num_threads_per_block = hip_kernel.num_threads_per_block;
+  const i32 num_blocks = divide_up(work_size, num_threads_per_block);
+
+  i32 shared_mem_bytes = 0;
+
+  switch (kernel) {
+    case DEVICE_KERNEL_INTEGRATOR_QUEUED_PATHS_ARRAY, DEVICE_KERNEL_INTEGRATOR_QUEUED_SHADOW_PATHS_ARRAY,
+         DEVICE_KERNEL_INTEGRATOR_ACTIVE_PATHS_ARRAY, DEVICE_KERNEL_INTEGRATOR_TERMINATED_PATHS_ARRAY,
+         DEVICE_KERNEL_INTEGRATOR_SORTED_PATHS_ARRAY, DEVICE_KERNEL_INTEGRATOR_COMPACT_PATHS_ARRAY,
+         DEVICE_KERNEL_INTEGRATOR_TERMINATED_SHADOW_PATHS_ARRAY, DEVICE_KERNEL_INTEGRATOR_COMPACT_SHADOW_PATHS_ARRAY:
+      /* See parall_active_index.h for why this amount of shared memory is needed. */
+      shared_mem_bytes = (num_threads_per_block + 1) * sizeof(i32);
+    default:
+  }
+
+  /* Launch kernel. */
+  this.assert_success(hipModuleLaunchKernel(hip_kernel.function,
+                                            num_blocks,
+                                            1,
+                                            1,
+                                            num_threads_per_block,
+                                            1,
+                                            1,
+                                            shared_mem_bytes,
+                                       this.hip_stream_,
+                                       const_cast<void **>(args.values),
+                                       nullptr),
+                      "enqueue");
+
+  this.debug_enqueue_end();
+
+  return !(this.hip_device_->have_error());
+}
+
+bool HIPDeviceQueue::synchronize()
+{
+  if (this.hip_device_->have_error()) {
+    return false;
+  }
+
+  const HIPContextScope scope(this.hip_device_);
+  this.assert_success(hipStreamSynchronize(this.hip_stream_), "synchronize");
+  this.debug_synchronize();
+
+  return !(this.hip_device_->have_error());
+}
+
+void HIPDeviceQueue::zero_to_device(device_memory &mem)
+{
+  assert(mem.type != MEM_IMAGE_TEXTURE);
+
+  if (mem.memory_size() == 0) {
+    return;
+  }
+
+  /* Allocate on demand. */
+  if (mem.device_pointer == 0) {
+    if (mem.type == MEM_GLOBAL) {
+      this.hip_device_->global_alloc(mem);
+    }
+    else {
+      this.hip_device_->mem_alloc(mem);
+    }
+  }
+
+  /* Zero memory on device. */
+  device_ptr d_ptr = mem.device->mem_device_ptr(mem, this.hip_device_);
+  assert(d_ptr != 0);
+
+  const HIPContextScope scope(this.hip_device_);
+  this.assert_success(hipMemsetD8Async((hipDeviceptr_t)d_ptr, 0, mem.memory_size(), this.hip_stream_),
+                      "zero_to_device");
+}
+
+void HIPDeviceQueue::copy_to_device(device_memory &mem)
+{
+  assert(mem.type != MEM_IMAGE_TEXTURE);
+
+  if (mem.memory_size() == 0) {
+    return;
+  }
+
+  /* Allocate on demand. */
+  if (mem.device_pointer == 0) {
+    if (mem.type == MEM_GLOBAL) {
+      this.hip_device_->global_alloc(mem);
+    }
+    else {
+      this.hip_device_->mem_alloc(mem);
+    }
+  }
+
+  device_ptr d_ptr = mem.device->mem_device_ptr(mem, this.hip_device_);
+  assert(d_ptr != 0);
+  assert(mem.host_pointer != nullptr);
+
+  /* Copy memory to device. */
+  const HIPContextScope scope(this.hip_device_);
+  this.assert_success(
+      hipMemcpyHtoDAsync((hipDeviceptr_t)d_ptr, mem.host_pointer, mem.memory_size(), this.hip_stream_),
+      "copy_to_device");
+}
+
+void HIPDeviceQueue::copy_from_device(device_memory &mem)
+{
+  assert(mem.type != MEM_GLOBAL && mem.type != MEM_IMAGE_TEXTURE);
+
+  if (mem.memory_size() == 0) {
+    return;
+  }
+
+  assert(mem.device_pointer != 0);
+  assert(mem.host_pointer != nullptr);
+
+  /* Copy memory from device. */
+  const HIPContextScope scope(this.hip_device_);
+  this.assert_success(
+      hipMemcpyDtoHAsync(
+          mem.host_pointer, (hipDeviceptr_t)mem.device_pointer, mem.memory_size(), this.hip_stream_),
+      "copy_from_device");
+}
+
+void *HIPDeviceQueue::copy_from_device_synchronized(device_memory &mem, vector<u8> &storage)
+{
+  if (mem.memory_size() == 0) {
+    return nullptr;
+  }
+
+  storage.resize(mem.memory_size());
+
+  device_ptr d_ptr = mem.device->mem_device_ptr(mem, this.hip_device_);
+  assert(d_ptr != 0);
+
+  const HIPContextScope scope(this.hip_device_);
+  this.assert_success(
+      hipMemcpyDtoHAsync(storage.data(), (hipDeviceptr_t)d_ptr, mem.memory_size(), this.hip_stream_),
+      "copy_from_device_synchronized");
+
+  this.synchronize();
+  return storage.data();
+}
+
+void HIPDeviceQueue::assert_success(hipError_t result, const char *operation)
+{
+  if (result != hipSuccess) {
+    const char *name = hipewErrorString(result);
+    this.hip_device_->set_error(
+        string_printf("%s in HIP queue %s (%s)", name, operation, this.debug_active_kernels().c_str()));
+  }
+}
+
+std::UniquePtr<DeviceGraphicsInterop> HIPDeviceQueue::graphics_interop_create()
+{
+  return std::makeUnique<HIPDeviceGraphicsInterop>(&this);
+}
+}

@@ -1,0 +1,1097 @@
+/* SPDX-FileCopyrightText: 2020-2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup GHOST
+ */
+
+class GHOST_XrSession {
+ public:
+  enum LifeExpectancy {
+    SESSION_KEEP_ALIVE,
+    SESSION_DESTROY,
+  };
+
+  GHOST_XrSession() = delete;
+
+  implicit GHOST_XrSession(GHOST_XrContext &xr_context)
+      : context_(&xr_context), oxr_(std::makeUnique<OpenXRSessionData>())
+  {
+  }
+
+  ~GHOST_XrSession()
+  {
+    this.unbindGraphicsContext();
+
+    this.oxr_->swapchains.clear();
+    this.oxr_->action_sets.clear();
+
+    if (this.oxr_->reference_space != nullptr) {
+      { XrResult _res = xrDestroySpace(this.oxr_->reference_space); assert(_res == XR_SUCCESS); (void)_res; } (void)0;
+    }
+    if (this.oxr_->view_space != nullptr) {
+      { XrResult _res = xrDestroySpace(this.oxr_->view_space); assert(_res == XR_SUCCESS); (void)_res; } (void)0;
+    }
+    if (this.oxr_->combined_eye_space != nullptr) {
+      { XrResult _res = xrDestroySpace(this.oxr_->combined_eye_space); assert(_res == XR_SUCCESS); (void)_res; } (void)0;
+    }
+    if (this.oxr_->session != nullptr) {
+      { XrResult _res = xrDestroySession(this.oxr_->session); assert(_res == XR_SUCCESS); (void)_res; } (void)0;
+    }
+
+    this.oxr_->session = nullptr;
+    this.oxr_->session_state = XR_SESSION_STATE_UNKNOWN;
+
+    this.oxr_->passthrough_supported = false;
+    this.oxr_->passthrough_layer.layerHandle = nullptr;
+
+    this.context_->getCustomFuncs().session_exit_fn(this.context_->getCustomFuncs().session_exit_customdata);
+  }
+
+  void start()
+  {
+    assert(this.context_->getInstance() != nullptr);
+    assert(this.oxr_->session == nullptr);
+    if (this.context_->getCustomFuncs().gpu_ctx_bind_fn == nullptr) {
+      throw GHOST_XrException(
+          "Invalid API usage: No way to bind graphics context to the XR session. Call "
+          "GHOST_XrGraphicsContextBindFuncs() with valid parameters before starting the "
+          "session (through GHOST_XrSessionStart()).");
+    }
+
+    this.initSystem();
+
+    this.bindGraphicsContext();
+    if (this.gpu_ctx_ == nullptr) {
+      throw GHOST_XrException(
+          "Invalid API usage: No graphics context returned through the callback set with "
+          "GHOST_XrGraphicsContextBindFuncs(). This is required for session starting (through "
+          "GHOST_XrSessionStart()).");
+    }
+
+    std::String requirement_str;
+    this.gpu_binding_ = GHOST_XrGraphicsBindingCreateFromType(this.context_->getGraphicsBindingType(),
+                                                                   *this.gpu_ctx_);
+    if (!this.gpu_binding_->loadExtensionFunctions(this.context_->getInstance())) {
+      throw GHOST_XrException(
+          "Unable to load graphics bindings (could not load the needed extension functions from the "
+          "XrInstance)");
+    }
+    if (!this.gpu_binding_->checkVersionRequirements(
+            *this.gpu_ctx_, this.context_->getInstance(), this.oxr_->system_id, &requirement_str))
+    {
+      std::OutStringStream strstream;
+      strstream << "Available graphics context version does not meet the following requirements: "
+                << requirement_str;
+      throw GHOST_XrException(strstream.str().data());
+    }
+    this.gpu_binding_->initFromGhostContext(*this.gpu_ctx_, this.context_->getInstance(), this.oxr_->system_id);
+
+    XrSessionCreateInfo create_info = {};
+    create_info.type = XR_TYPE_SESSION_CREATE_INFO;
+    create_info.systemId = this.oxr_->system_id;
+    create_info.next = &this.gpu_binding_->oxr_binding;
+
+    { XrResult _res = xrCreateSession(this.context_->getInstance(), &create_info, &this.oxr_->session); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to create VR session. The OpenXR runtime may have additional requirements for "
+             "the graphics driver that are not met. Other causes are possible too however.\nTip: "
+             "The --debug-xr command line option for Blender might allow the runtime to output "
+             "detailed error information to the command line.", _res); } } (void)0;
+
+    this.prepareDrawing();
+    create_reference_spaces(*this.oxr_);
+
+    /* Create and bind actions here. */
+    this.context_->getCustomFuncs().session_create_fn();
+  }
+
+  void requestEnd() { xrRequestExitSession(this.oxr_->session); }
+
+  LifeExpectancy handleStateChangeEvent(const XrEventDataSessionStateChanged &lifecycle)
+  {
+    this.oxr_->session_state = lifecycle.state;
+
+    /* Runtime may send events for apparently destroyed session. Our handle should be nullptr then.
+     */
+    assert(this.oxr_->session == nullptr || this.oxr_->session == lifecycle.session);
+
+    switch (lifecycle.state) {
+      case XR_SESSION_STATE_READY:
+        this.beginSession();
+      case XR_SESSION_STATE_STOPPING:
+        this.endSession();
+      case XR_SESSION_STATE_EXITING, XR_SESSION_STATE_LOSS_PENDING:
+        return SESSION_DESTROY;
+      default:
+    }
+
+    return SESSION_KEEP_ALIVE;
+  }
+
+  bool isRunning() const
+  {
+    if (this.oxr_->session == nullptr) {
+      return false;
+    }
+    switch (this.oxr_->session_state) {
+      case XR_SESSION_STATE_READY, XR_SESSION_STATE_SYNCHRONIZED, XR_SESSION_STATE_VISIBLE, XR_SESSION_STATE_FOCUSED:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  void getRuntimeName(char *r_runtime_name)
+  {
+    XrInstanceProperties instance_properties = this.context_->getInstanceProperties();
+    blender::BLI_strncpy(r_runtime_name, instance_properties.runtimeName, XR_MAX_RUNTIME_NAME_SIZE);
+  }
+
+  bool needsUpsideDownDrawing() const
+  {
+    return this.gpu_binding_ && this.gpu_binding_->needsUpsideDownDrawing(*this.gpu_ctx_);
+  }
+
+  void unbindGraphicsContext()
+  {
+    const GHOST_XrCustomFuncs &custom_funcs = this.context_->getCustomFuncs();
+    if (custom_funcs.gpu_ctx_unbind_fn) {
+      custom_funcs.gpu_ctx_unbind_fn(this.gpu_ctx_);
+    }
+    this.gpu_ctx_ = nullptr;
+  } /* Public so context can ensure it's unbound as needed. */
+
+  void draw(void *draw_customdata)
+  {
+    std::Vector<XrCompositionLayerProjectionView>
+        projection_layer_views; /* Keep alive until #xrEndFrame() call! */
+    XrCompositionLayerProjection proj_layer;
+    std::Vector<XrCompositionLayerBaseHeader *> layers;
+
+    this.beginFrameDrawing();
+
+    if (this.context_->getCustomFuncs().passthrough_enabled_fn(draw_customdata)) {
+      this.enablePassthrough();
+      if (this.oxr_->passthrough_supported) {
+        layers.push_back((XrCompositionLayerBaseHeader *)&this.oxr_->passthrough_layer);
+      }
+      else {
+        this.context_->getCustomFuncs().disable_passthrough_fn(draw_customdata);
+      }
+    }
+
+    if (this.draw_info_->frame_state.shouldRender) {
+      proj_layer = this.drawLayer(projection_layer_views, draw_customdata);
+      if (layers.size() > 0) {
+        proj_layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+      }
+      layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader *>(&proj_layer));
+    }
+
+    this.endFrameDrawing(layers);
+  }
+
+  /** Action functions to be called pre-session start.
+   * NOTE: The "destroy" functions can also be called post-session start. */
+  bool createActionSet(const GHOST_XrActionSetInfo &info)
+  {
+    std::Map<std::String, GHOST_XrActionSet> &action_sets = this.oxr_->action_sets;
+    if (action_sets.find(info.name) != action_sets.end()) {
+      return false;
+    }
+
+    XrInstance instance = this.context_->getInstance();
+
+    action_sets.emplace(
+        std::piecewiseConstruct, std::makeTuple(info.name), std::makeTuple(instance, info));
+
+    return true;
+  }
+
+  void destroyActionSet(const char *action_set_name)
+  {
+    std::Map<std::String, GHOST_XrActionSet> &action_sets = this.oxr_->action_sets;
+    /* It's possible nothing is removed. */
+    action_sets.erase(action_set_name);
+  }
+
+  bool createActions(const char *action_set_name, u32 count, const GHOST_XrActionInfo *infos)
+  {
+    GHOST_XrActionSet *action_set = find_action_set(this.oxr_.get(), action_set_name);
+    if (action_set == nullptr) {
+      return false;
+    }
+
+    XrInstance instance = this.context_->getInstance();
+
+    for (u32 i = 0; i < count; ++i) {
+      if (!action_set->createAction(instance, infos[i])) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  void destroyActions(const char *action_set_name,
+                      u32 count,
+                      const char *const *action_names)
+  {
+    GHOST_XrActionSet *action_set = find_action_set(this.oxr_.get(), action_set_name);
+    if (action_set == nullptr) {
+      return;
+    }
+
+    for (u32 i = 0; i < count; ++i) {
+      action_set->destroyAction(action_names[i]);
+    }
+  }
+
+  bool createActionBindings(const char *action_set_name,
+                            u32 count,
+                            const GHOST_XrActionProfileInfo *infos)
+  {
+    GHOST_XrActionSet *action_set = find_action_set(this.oxr_.get(), action_set_name);
+    if (action_set == nullptr) {
+      return false;
+    }
+
+    XrInstance instance = this.context_->getInstance();
+    XrSession session = this.oxr_->session;
+
+    for (u32 profile_idx = 0; profile_idx < count; ++profile_idx) {
+      const GHOST_XrActionProfileInfo &info = infos[profile_idx];
+
+      GHOST_XrAction *action = action_set->findAction(info.action_name);
+      if (action == nullptr) {
+        continue;
+      }
+
+      action->createBinding(instance, session, info);
+    }
+
+    return true;
+  }
+
+  void destroyActionBindings(const char *action_set_name,
+                             u32 count,
+                             const char *const *action_names,
+                             const char *const *profile_paths)
+  {
+    GHOST_XrActionSet *action_set = find_action_set(this.oxr_.get(), action_set_name);
+    if (action_set == nullptr) {
+      return;
+    }
+
+    for (u32 i = 0; i < count; ++i) {
+      GHOST_XrAction *action = action_set->findAction(action_names[i]);
+      if (action == nullptr) {
+        continue;
+      }
+
+      action->destroyBinding(profile_paths[i]);
+    }
+  }
+
+  bool attachActionSets()
+  {
+    /* Suggest action bindings for all action sets. */
+    std::Map<XrPath, std::Vector<XrActionSuggestedBinding>> profile_bindings;
+    for (auto &[name, action_set] : this.oxr_->action_sets) {
+      action_set.getBindings(profile_bindings);
+    }
+
+    if (profile_bindings.size() < 1) {
+      return false;
+    }
+
+    XrInteractionProfileSuggestedBinding bindings_info{
+        XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+    XrInstance instance = this.context_->getInstance();
+
+    for (auto &[profile, bindings] : profile_bindings) {
+      bindings_info.interactionProfile = profile;
+      bindings_info.countSuggestedBindings = u32(bindings.size());
+      bindings_info.suggestedBindings = bindings.data();
+
+      { XrResult _res = xrSuggestInteractionProfileBindings(instance, &bindings_info); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to suggest interaction profile bindings.", _res); } } (void)0;
+    }
+
+    /* Attach action sets. */
+    XrSessionActionSetsAttachInfo attach_info{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+    attach_info.countActionSets = u32(this.oxr_->action_sets.size());
+
+    /* Create an aligned copy of the action sets to pass to xrAttachSessionActionSets(). */
+    std::Vector<XrActionSet> action_sets(attach_info.countActionSets);
+    u32 i = 0;
+    for (auto &[name, action_set] : this.oxr_->action_sets) {
+      action_sets[i++] = action_set.getActionSet();
+    }
+    attach_info.actionSets = action_sets.data();
+
+    { XrResult _res = xrAttachSessionActionSets(this.oxr_->session, &attach_info); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to attach XR action sets.", _res); } } (void)0;
+
+    return true;
+  }
+
+  /**
+   * Action functions to be called post-session start.
+   * \param action_set_name: When `nullptr`, all attached action sets will be synced.
+   */
+  bool syncActions(const char *action_set_name = nullptr)
+  {
+    std::Map<std::String, GHOST_XrActionSet> &action_sets = this.oxr_->action_sets;
+
+    XrActionsSyncInfo sync_info{XR_TYPE_ACTIONS_SYNC_INFO};
+    sync_info.countActiveActionSets = (action_set_name != nullptr) ? 1 :
+                                                                     u32(action_sets.size());
+    if (sync_info.countActiveActionSets < 1) {
+      return false;
+    }
+
+    std::Vector<XrActiveActionSet> active_action_sets(sync_info.countActiveActionSets);
+    GHOST_XrActionSet *action_set = nullptr;
+
+    if (action_set_name != nullptr) {
+      action_set = find_action_set(this.oxr_.get(), action_set_name);
+      if (action_set == nullptr) {
+        return false;
+      }
+
+      XrActiveActionSet &active_action_set = active_action_sets[0];
+      active_action_set.actionSet = action_set->getActionSet();
+      active_action_set.subactionPath = XR_NULL_PATH;
+    }
+    else {
+      u32 i = 0;
+      for (auto &[name, action_set] : action_sets) {
+        XrActiveActionSet &active_action_set = active_action_sets[i++];
+        active_action_set.actionSet = action_set.getActionSet();
+        active_action_set.subactionPath = XR_NULL_PATH;
+      }
+    }
+    sync_info.activeActionSets = active_action_sets.data();
+
+    { XrResult _res = xrSyncActions(this.oxr_->session, &sync_info); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to synchronize XR actions.", _res); } } (void)0;
+
+    /* Update action states (i.e. Blender custom data). */
+    XrSession session = this.oxr_->session;
+    XrSpace reference_space = this.oxr_->reference_space;
+    const XrTime &predicted_display_time = this.draw_info_->frame_state.predictedDisplayTime;
+
+    if (action_set != nullptr) {
+      action_set->updateStates(session, reference_space, predicted_display_time);
+    }
+    else {
+      for (auto &[name, action_set] : action_sets) {
+        action_set.updateStates(session, reference_space, predicted_display_time);
+      }
+    }
+
+    return true;
+  }
+
+  bool applyHapticAction(const char *action_set_name,
+                         const char *action_name,
+                         const char *subaction_path,
+                         const i64 &duration,
+                         const f32 &frequency,
+                         const f32 &amplitude)
+  {
+    GHOST_XrActionSet *action_set = find_action_set(this.oxr_.get(), action_set_name);
+    if (action_set == nullptr) {
+      return false;
+    }
+
+    GHOST_XrAction *action = action_set->findAction(action_name);
+    if (action == nullptr) {
+      return false;
+    }
+
+    action->applyHapticFeedback(
+        this.oxr_->session, action_name, subaction_path, duration, frequency, amplitude);
+
+    return true;
+  }
+
+  void stopHapticAction(const char *action_set_name,
+                        const char *action_name,
+                        const char *subaction_path)
+  {
+    GHOST_XrActionSet *action_set = find_action_set(this.oxr_.get(), action_set_name);
+    if (action_set == nullptr) {
+      return;
+    }
+
+    GHOST_XrAction *action = action_set->findAction(action_name);
+    if (action == nullptr) {
+      return;
+    }
+
+    action->stopHapticFeedback(this.oxr_->session, action_name, subaction_path);
+  }
+
+  /* Custom data (owned by Blender, not GHOST) accessors. */
+  void *getActionSetCustomdata(const char *action_set_name)
+  {
+    GHOST_XrActionSet *action_set = find_action_set(this.oxr_.get(), action_set_name);
+    if (action_set == nullptr) {
+      return nullptr;
+    }
+
+    return action_set->getCustomdata();
+  }
+
+  void *getActionCustomdata(const char *action_set_name, const char *action_name)
+  {
+    GHOST_XrActionSet *action_set = find_action_set(this.oxr_.get(), action_set_name);
+    if (action_set == nullptr) {
+      return nullptr;
+    }
+
+    GHOST_XrAction *action = action_set->findAction(action_name);
+    if (action == nullptr) {
+      return nullptr;
+    }
+
+    return action->getCustomdata();
+  }
+
+  u32 getActionCount(const char *action_set_name)
+  {
+    const GHOST_XrActionSet *action_set = find_action_set(this.oxr_.get(), action_set_name);
+    if (action_set == nullptr) {
+      return 0;
+    }
+
+    return action_set->getActionCount();
+  }
+
+  void getActionCustomdataArray(const char *action_set_name, void **r_customdata_array)
+  {
+    GHOST_XrActionSet *action_set = find_action_set(this.oxr_.get(), action_set_name);
+    if (action_set == nullptr) {
+      return;
+    }
+
+    action_set->getActionCustomdataArray(r_customdata_array);
+  }
+
+  /** Controller model functions. */
+  bool loadControllerModel(const char *subaction_path)
+  {
+    if (!this.context_->isExtensionEnabled("XR_MSFT_controller_model")) {
+      return false;
+    }
+
+    XrSession session = this.oxr_->session;
+    std::Map<std::String, GHOST_XrControllerModel> &controller_models = this.oxr_->controller_models;
+    std::Map<std::String, GHOST_XrControllerModel>::iterator it = controller_models.find(
+        subaction_path);
+
+    if (it == controller_models.end()) {
+      XrInstance instance = this.context_->getInstance();
+      it = controller_models
+               .emplace(std::piecewiseConstruct,
+                        std::makeTuple(subaction_path),
+                        std::makeTuple(instance, subaction_path))
+               .first;
+    }
+
+    it->second.load(session);
+
+    return true;
+  }
+
+  void unloadControllerModel(const char *subaction_path)
+  {
+    std::Map<std::String, GHOST_XrControllerModel> &controller_models = this.oxr_->controller_models;
+    /* It's possible nothing is removed. */
+    controller_models.erase(subaction_path);
+  }
+
+  bool updateControllerModelComponents(const char *subaction_path)
+  {
+    XrSession session = this.oxr_->session;
+    std::Map<std::String, GHOST_XrControllerModel>::iterator it = this.oxr_->controller_models.find(
+        subaction_path);
+    if (it == this.oxr_->controller_models.end()) {
+      return false;
+    }
+
+    it->second.updateComponents(session);
+
+    return true;
+  }
+
+  bool getControllerModelData(const char *subaction_path, GHOST_XrControllerModelData &r_data)
+  {
+    std::Map<std::String, GHOST_XrControllerModel>::iterator it = this.oxr_->controller_models.find(
+        subaction_path);
+    if (it == this.oxr_->controller_models.end()) {
+      return false;
+    }
+
+    it->second.getData(r_data);
+
+    return true;
+  }
+
+ private:
+  /** Pointer back to context managing this session. Would be nice to avoid, but needed to access
+   * custom callbacks set before session start. */
+  class GHOST_XrContext *context_;
+
+  std::UniquePtr<OpenXRSessionData> oxr_; /* Could use stack, but PImpl is preferable. */
+
+  /** Active Ghost graphic context. Owned by Blender, not GHOST. */
+  class GHOST_Context *gpu_ctx_ = nullptr;
+  std::UniquePtr<class GHOST_IXrGraphicsBinding> gpu_binding_;
+
+  /** Rendering information. Set when drawing starts. */
+  std::UniquePtr<GHOST_XrDrawInfo> draw_info_;
+
+  void initSystem()
+  {
+    assert(this.context_->getInstance() != nullptr);
+    assert(this.oxr_->system_id == XR_NULL_SYSTEM_ID);
+
+    XrSystemGetInfo system_info = {};
+    system_info.type = XR_TYPE_SYSTEM_GET_INFO;
+    system_info.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+
+    { XrResult _res = xrGetSystem(this.context_->getInstance(), &system_info, &this.oxr_->system_id); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get device information. Is a device plugged in?", _res); } } (void)0;
+  }
+
+  void beginSession()
+  {
+    XrSessionBeginInfo begin_info = {XR_TYPE_SESSION_BEGIN_INFO};
+    begin_info.primaryViewConfigurationType = this.oxr_->view_type;
+    { XrResult _res = xrBeginSession(this.oxr_->session, &begin_info); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to cleanly begin the VR session.", _res); } } (void)0;
+  }
+
+  void endSession()
+  {
+    assert(this.oxr_->session != nullptr);
+    { XrResult _res = xrEndSession(this.oxr_->session); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to cleanly end the VR session.", _res); } } (void)0;
+  }
+
+  void bindGraphicsContext()
+  {
+    const GHOST_XrCustomFuncs &custom_funcs = this.context_->getCustomFuncs();
+    assert(custom_funcs.gpu_ctx_bind_fn);
+    this.gpu_ctx_ = static_cast<GHOST_Context *>(custom_funcs.gpu_ctx_bind_fn());
+  }
+
+  void prepareDrawing()
+  {
+    assert(this.context_->getInstance() != nullptr);
+
+    std::Vector<XrViewConfigurationView> view_configs;
+    u32 view_count;
+
+    /* Attempt to use quad view if supported. */
+    if (this.context_->isExtensionEnabled("XR_VARJO_quad_views")) {
+      this.oxr_->view_type = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO;
+    }
+
+    this.oxr_->foveation_supported = this.context_->isExtensionEnabled(
+        "XR_VARJO_foveated_rendering");
+
+    { XrResult _res = xrEnumerateViewConfigurationViews(
+                 this.context_->getInstance(), this.oxr_->system_id, this.oxr_->view_type, 0, &view_count, nullptr); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get count of view configurations.", _res); } } (void)0;
+    view_configs.resize(view_count, XrViewConfigurationView{XR_TYPE_VIEW_CONFIGURATION_VIEW});
+    { XrResult _res = xrEnumerateViewConfigurationViews(this.context_->getInstance(),
+                                               this.oxr_->system_id,
+                                               this.oxr_->view_type,
+                                               view_configs.size(),
+                                               &view_count,
+                                               view_configs.data()); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get view configurations.", _res); } } (void)0;
+
+    /* If foveated rendering is used, query the foveated views. */
+    if (this.oxr_->foveation_supported) {
+      std::Vector<XrFoveatedViewConfigurationViewVARJO> request_foveated_config{
+          view_count, {XR_TYPE_FOVEATED_VIEW_CONFIGURATION_VIEW_VARJO, nullptr, XR_TRUE}};
+
+      auto foveated_views = std::Vector<XrViewConfigurationView>(view_count,
+                                                                 XrViewConfigurationView{XR_TYPE_VIEW_CONFIGURATION_VIEW});
+
+      for (u32 i = 0; i < view_count; i++) {
+        foveated_views[i].next = &request_foveated_config[i];
+      }
+      { XrResult _res = xrEnumerateViewConfigurationViews(this.context_->getInstance(),
+                                                 this.oxr_->system_id,
+                                                 this.oxr_->view_type,
+                                                 view_configs.size(),
+                                                 &view_count,
+                                                 foveated_views.data()); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get foveated view configurations.", _res); } } (void)0;
+
+      /* Ensure swapchains have correct size even when foveation is being used. */
+      for (u32 i = 0; i < view_count; i++) {
+        view_configs[i].recommendedImageRectWidth = std::max(
+            view_configs[i].recommendedImageRectWidth, foveated_views[i].recommendedImageRectWidth);
+        view_configs[i].recommendedImageRectHeight = std::max(
+            view_configs[i].recommendedImageRectHeight,
+            foveated_views[i].recommendedImageRectHeight);
+      }
+    }
+
+    for (const XrViewConfigurationView &view_config : view_configs) {
+      this.oxr_->swapchains.emplace_back(*this.gpu_binding_, this.oxr_->session, view_config);
+    }
+
+    this.oxr_->views.resize(view_count, XrView{XR_TYPE_VIEW});
+
+    this.draw_info_ = std::makeUnique<GHOST_XrDrawInfo>();
+  }
+
+  XrCompositionLayerProjection drawLayer(
+      std::Vector<XrCompositionLayerProjectionView> &r_proj_layer_views, void *draw_customdata)
+  {
+    XrViewLocateInfo viewloc_info = {XR_TYPE_VIEW_LOCATE_INFO};
+    XrViewLocateFoveatedRenderingVARJO foveated_info{
+        XR_TYPE_VIEW_LOCATE_FOVEATED_RENDERING_VARJO, nullptr, true};
+    XrViewState view_state = {XR_TYPE_VIEW_STATE};
+    XrCompositionLayerProjection layer = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    XrSpaceLocation view_location{XR_TYPE_SPACE_LOCATION};
+    u32 view_count;
+
+    viewloc_info.viewConfigurationType = this.oxr_->view_type;
+    viewloc_info.displayTime = this.draw_info_->frame_state.predictedDisplayTime;
+    viewloc_info.space = this.oxr_->reference_space;
+
+    if (this.draw_info_->foveation_active) {
+      viewloc_info.next = &foveated_info;
+    }
+
+    { XrResult _res = xrLocateViews(this.oxr_->session,
+                           &viewloc_info,
+                           &view_state,
+                           this.oxr_->views.size(),
+                           &view_count,
+                           this.oxr_->views.data()); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to query frame view and projection state.", _res); } } (void)0;
+
+    assert(this.oxr_->swapchains.size() == view_count);
+
+    { XrResult _res = xrLocateSpace(
+                 this.oxr_->view_space, this.oxr_->reference_space, viewloc_info.displayTime, &view_location); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to query frame view space", _res); } } (void)0;
+
+    r_proj_layer_views.resize(view_count);
+    std::Vector<XrSwapchainImageBaseHeader *> swapchain_images;
+    swapchain_images.resize(view_count);
+
+    for (u32 view_idx = 0; view_idx < view_count; view_idx++) {
+      GHOST_XrSwapchain &swapchain = this.oxr_->swapchains[view_idx];
+      swapchain_images[view_idx] = swapchain.acquireDrawableSwapchainImage();
+    }
+
+    this.gpu_binding_->submitToSwapchainBegin();
+    for (u32 view_idx = 0; view_idx < view_count; view_idx++) {
+      GHOST_XrSwapchain &swapchain = this.oxr_->swapchains[view_idx];
+      XrSwapchainImageBaseHeader &swapchain_image = *swapchain_images[view_idx];
+      this.drawView(swapchain,
+                    swapchain_image,
+                    r_proj_layer_views[view_idx],
+                    view_location,
+               this.oxr_->views[view_idx],
+               view_idx,
+               draw_customdata);
+    }
+    this.gpu_binding_->submitToSwapchainEnd();
+
+    for (u32 view_idx = 0; view_idx < view_count; view_idx++) {
+      GHOST_XrSwapchain &swapchain = this.oxr_->swapchains[view_idx];
+      swapchain.releaseImage();
+      swapchain_images[view_idx] = nullptr;
+    }
+
+    layer.space = this.oxr_->reference_space;
+    layer.viewCount = r_proj_layer_views.size();
+    layer.views = r_proj_layer_views.data();
+
+    return layer;
+  }
+
+  void drawView(GHOST_XrSwapchain &swapchain,
+                XrSwapchainImageBaseHeader &swapchain_image,
+                XrCompositionLayerProjectionView &r_proj_layer_view,
+                const XrSpaceLocation &view_location,
+                const XrView &view,
+                u32 view_idx,
+                void *draw_customdata)
+  {
+    r_proj_layer_view.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+    r_proj_layer_view.pose = view.pose;
+    r_proj_layer_view.fov = view.fov;
+    swapchain.updateCompositionLayerProjectViewSubImage(r_proj_layer_view.subImage);
+
+    assert(view_idx < 256);
+    GHOST_XrDrawViewInfo draw_view_info = {};
+    draw_view_info.view_idx = char(view_idx);
+    draw_view_info.swapchain_format = swapchain.getFormat();
+    draw_view_info.gpu_swapchain_format = swapchain.getGPUFormat();
+    draw_view_info.expects_srgb_buffer = swapchain.isBufferSRGB();
+    draw_view_info.ofsx = r_proj_layer_view.subImage.imageRect.offset.x;
+    draw_view_info.ofsy = r_proj_layer_view.subImage.imageRect.offset.y;
+    draw_view_info.width = r_proj_layer_view.subImage.imageRect.extent.width;
+    draw_view_info.height = r_proj_layer_view.subImage.imageRect.extent.height;
+    copy_openxr_pose_to_ghost_pose(view_location.pose, draw_view_info.local_pose);
+    ghost_xr_draw_view_info_from_view(view, draw_view_info);
+
+    /* Draw! */
+    this.context_->getCustomFuncs().draw_view_fn(&draw_view_info, draw_customdata);
+    this.gpu_binding_->submitToSwapchainImage(swapchain_image, draw_view_info);
+  }
+
+  void beginFrameDrawing()
+  {
+    XrFrameWaitInfo wait_info = {XR_TYPE_FRAME_WAIT_INFO};
+    XrFrameBeginInfo begin_info = {XR_TYPE_FRAME_BEGIN_INFO};
+    XrFrameState frame_state = {XR_TYPE_FRAME_STATE};
+
+    /* TODO Blocking call. Drawing should run on a separate thread to avoid interferences. */
+    { XrResult _res = xrWaitFrame(this.oxr_->session, &wait_info, &frame_state); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to synchronize frame rates between Blender and the device.", _res); } } (void)0;
+
+    /* Check if we have foveation available for the current frame. */
+    this.draw_info_->foveation_active = false;
+    if (this.oxr_->foveation_supported) {
+      XrSpaceLocation render_gaze_location{XR_TYPE_SPACE_LOCATION};
+      { XrResult _res = xrLocateSpace(this.oxr_->combined_eye_space,
+                             this.oxr_->view_space,
+                             frame_state.predictedDisplayTime,
+                             &render_gaze_location); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to locate combined eye space.", _res); } } (void)0;
+
+      this.draw_info_->foveation_active = (render_gaze_location.locationFlags &
+                                           XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT) != 0;
+    }
+
+    { XrResult _res = xrBeginFrame(this.oxr_->session, &begin_info); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to submit frame rendering start state.", _res); } } (void)0;
+
+    this.draw_info_->frame_state = frame_state;
+
+    if (this.context_->isDebugTimeMode()) {
+      this.draw_info_->frame_begin_time = std::HighResolutionClock::now();
+    }
+  }
+
+  void endFrameDrawing(std::Vector<XrCompositionLayerBaseHeader *> &layers)
+  {
+    XrFrameEndInfo end_info = {XR_TYPE_FRAME_END_INFO};
+
+    end_info.displayTime = this.draw_info_->frame_state.predictedDisplayTime;
+    end_info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    end_info.layerCount = layers.size();
+    end_info.layers = layers.data();
+
+    { XrResult _res = xrEndFrame(this.oxr_->session, &end_info); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to submit rendered frame.", _res); } } (void)0;
+
+    if (this.context_->isDebugTimeMode()) {
+      print_debug_timings(*this.draw_info_);
+    }
+  }
+
+  /** Meta Quest Passthrough. */
+  void enablePassthrough()
+  {
+    this.oxr_->passthrough_supported = false;
+
+    if (!this.context_->isExtensionEnabled("XR_FB_passthrough")) {
+      return;
+    }
+
+    if (this.oxr_->passthrough_layer.layerHandle != nullptr) {
+      this.oxr_->passthrough_supported = true;
+      return; /* Already initialized. */
+    }
+
+    init_passthrough_extension_functions(this.context_->getInstance());
+
+    XrPassthroughCreateInfoFB passthrough_create_info = {};
+    passthrough_create_info.type = XR_TYPE_PASSTHROUGH_CREATE_INFO_FB;
+    passthrough_create_info.next = nullptr;
+    passthrough_create_info.flags |= XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
+
+    XrPassthroughFB passthrough_handle;
+    if (XR_FAILED(
+            g_xrCreatePassthroughFB(this.oxr_->session, &passthrough_create_info, &passthrough_handle))) { return; }
+
+    XrPassthroughLayerCreateInfoFB passthrough_layer_create_info = {};
+    passthrough_layer_create_info.type = XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB;
+    passthrough_layer_create_info.next = nullptr;
+    passthrough_layer_create_info.passthrough = passthrough_handle;
+    passthrough_layer_create_info.flags |= XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
+    passthrough_layer_create_info.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
+
+    XrPassthroughLayerFB passthrough_layer_handle;
+    if (XR_FAILED(g_xrCreatePassthroughLayerFB(
+            this.oxr_->session, &passthrough_layer_create_info, &passthrough_layer_handle)))
+    {
+      /* A session can only have one passthrough feature, so a later retry needs this one gone. */
+      { XrResult _res = g_xrDestroyPassthroughFB(passthrough_handle); assert(_res == XR_SUCCESS); (void)_res; } (void)0;
+      return;
+    }
+
+    g_xrPassthroughStartFB(passthrough_handle);
+    g_xrPassthroughLayerResumeFB(passthrough_layer_handle);
+
+    this.oxr_->passthrough_layer.type = XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB;
+    this.oxr_->passthrough_layer.next = nullptr;
+    this.oxr_->passthrough_layer.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    this.oxr_->passthrough_layer.space = nullptr;
+    this.oxr_->passthrough_layer.layerHandle = passthrough_layer_handle;
+
+    this.oxr_->passthrough_supported = true;
+  }
+};
+
+/* SPDX-FileCopyrightText: 2020-2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup GHOST
+ */
+
+struct OpenXRSessionData {
+  XrSystemId system_id = XR_NULL_SYSTEM_ID;
+  XrSession session = nullptr;
+  XrSessionState session_state = XR_SESSION_STATE_UNKNOWN;
+
+  /* Use stereo rendering by default. */
+  XrViewConfigurationType view_type = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+  bool foveation_supported = false;
+
+  XrSpace reference_space;
+  XrSpace view_space;
+  XrSpace combined_eye_space;
+  std::Vector<XrView> views;
+  std::Vector<GHOST_XrSwapchain> swapchains;
+
+  std::Map<std::String, GHOST_XrActionSet> action_sets;
+  /* Controller models identified by subaction path. */
+  std::Map<std::String, GHOST_XrControllerModel> controller_models;
+
+  /* Meta Quest passthrough support. */
+  bool passthrough_supported = false;
+  XrCompositionLayerPassthroughFB passthrough_layer;
+};
+
+struct GHOST_XrDrawInfo {
+  XrFrameState frame_state;
+
+  /** Time at frame start to benchmark frame render durations. */
+  std::HighResolutionClock::time_point frame_begin_time;
+  /* Time previous frames took for rendering (in ms). */
+  std::List<f64> last_frame_times;
+
+  /* Whether foveation is active for the frame. */
+  bool foveation_active;
+};
+
+/* -------------------------------------------------------------------- */
+/** \name Create, Initialize and Destruct
+ * \{ */
+
+/**
+ * A system in OpenXR the combination of some sort of HMD plus controllers and whatever other
+ * devices are managed through OpenXR. So this attempts to init the HMD and the other devices.
+ */
+
+/** \} */ /* Create, Initialize and Destruct */
+
+/* -------------------------------------------------------------------- */
+/** \name State Management
+ * \{ */
+
+private void create_main_reference_space(OpenXRSessionData &oxr,
+                                         const blender::Span<XrReferenceSpaceType> supported_spaces)
+{
+  XrReferenceSpaceCreateInfo create_info = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+  create_info.poseInReferenceSpace.orientation.w = 1.0f;
+
+  /* Use the most suitable space as the main reference space. By order of preference:
+   * - Stage Reference Space
+   * - Local Floor Reference Space
+   * - Local Space
+   * Defaulting to the next one if the prior one is not available.
+   */
+
+  /* Stage Reference Space. */
+  if (supported_spaces.contains(XR_REFERENCE_SPACE_TYPE_STAGE)) {
+    create_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+    { XrResult _res = xrCreateReferenceSpace(oxr.session, &create_info, &oxr.reference_space); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to create stage reference space.", _res); } } (void)0;
+
+    /* Check if tracking bounds are valid. Tracking bounds may be invalid if the user did not
+     * define a tracking space via the XR runtime. */
+    XrExtent2Df extents;
+    { XrResult _res = xrGetReferenceSpaceBoundsRect(oxr.session, XR_REFERENCE_SPACE_TYPE_STAGE, &extents); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get stage reference space bounds.", _res); } } (void)0;
+    if (extents.width != 0.0f && extents.height != 0.0f) {
+      /* Stage Reference Space is valid, return. */
+      return;
+    }
+
+    /* Stage Reference Space is invalid, destroy it and try to create the next available space. */
+    if (oxr.reference_space != nullptr) {
+      { XrResult _res = xrDestroySpace(oxr.reference_space); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to destroy stage reference space.", _res); } } (void)0;
+    }
+
+    { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "GHOST_XrSession.cc" ":" "" "" "161", "create_main_reference_space", "Invalid stage reference space bounds, falling back to local floor reference "
+              "space. To use the stage reference space, please define a tracking space via the "
+              "XR runtime."); } } ((void)0);
+  }
+
+  /* Local Floor Reference Space. */
+  if (supported_spaces.contains(XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT)) {
+    { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "GHOST_XrSession.cc" ":" "" "" "169", "create_main_reference_space", "Stage reference space unavailable, falling back to local floor reference space."); } } ((void)0);
+    create_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT;
+    { XrResult _res = xrCreateReferenceSpace(oxr.session, &create_info, &oxr.reference_space); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to create local floor reference space.", _res); } } (void)0;
+    return;
+  }
+
+  /* Local Reference Space. */
+  { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "GHOST_XrSession.cc" ":" "" "" "178", "create_main_reference_space", "Stage and local floor reference space unavailable, falling back to local "
+            "reference space."); } } ((void)0);
+  create_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+  { XrResult _res = xrCreateReferenceSpace(oxr.session, &create_info, &oxr.reference_space); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to create local reference space.", _res); } } (void)0;
+}
+
+private void create_reference_spaces(OpenXRSessionData &oxr)
+{
+  XrReferenceSpaceCreateInfo create_info = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+  create_info.poseInReferenceSpace.orientation.w = 1.0f;
+
+  /* Enumerate supported reference spaces. */
+  u32 space_count = 0;
+  { XrResult _res = xrEnumerateReferenceSpaces(oxr.session, 0, &space_count, nullptr); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to enumerate available reference space count.", _res); } } (void)0;
+
+  std::Vector<XrReferenceSpaceType> supported_spaces_vec(space_count);
+  { XrResult _res = xrEnumerateReferenceSpaces(
+               oxr.session, space_count, &space_count, supported_spaces_vec.data()); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to enumerate available reference spaces.", _res); } } (void)0;
+
+  const blender::Span supported_spaces(supported_spaces_vec);
+
+  create_main_reference_space(oxr, supported_spaces);
+
+  /* View reference space. */
+  create_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+  { XrResult _res = xrCreateReferenceSpace(oxr.session, &create_info, &oxr.view_space); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to create view reference space.", _res); } } (void)0;
+
+  /* Foveation reference spaces. */
+  if (oxr.foveation_supported) {
+    create_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_COMBINED_EYE_VARJO;
+    { XrResult _res = xrCreateReferenceSpace(oxr.session, &create_info, &oxr.combined_eye_space); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to create combined eye reference space.", _res); } } (void)0;
+  }
+}
+
+/** \} */ /* State Management */
+
+/* -------------------------------------------------------------------- */
+/** \name Drawing
+ * \{ */
+
+private void print_debug_timings(GHOST_XrDrawInfo &draw_info)
+{
+  /** Render time of last 8 frames (in ms) to calculate an average. */
+  std::Duration<f64, std::Milli> duration = std::HighResolutionClock::now() -
+                                                       draw_info.frame_begin_time;
+  const f64 duration_ms = duration.count();
+  const i32 avg_frame_count = 8;
+  f64 avg_ms_tot = 0.0;
+
+  if (draw_info.last_frame_times.size() >= avg_frame_count) {
+    draw_info.last_frame_times.pop_front();
+    assert(draw_info.last_frame_times.size() == avg_frame_count - 1);
+  }
+  draw_info.last_frame_times.push_back(duration_ms);
+  for (f64 ms_iter : draw_info.last_frame_times) {
+    avg_ms_tot += ms_iter;
+  }
+
+  { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "GHOST_XrSession.cc" ":" "" "" "442", "print_debug_timings", "VR frame render time: %.0fms - %.2f FPS (%.2f FPS 8 frames average)", duration_ms, 1000.0 / duration_ms, 1000.0 / (avg_ms_tot / draw_info.last_frame_times.size())); } } ((void)0);
+}
+
+private void ghost_xr_draw_view_info_from_view(const XrView &view, GHOST_XrDrawViewInfo &r_info)
+{
+  /* Set and convert to Blender coordinate space. */
+  copy_openxr_pose_to_ghost_pose(view.pose, r_info.eye_pose);
+
+  r_info.fov.angle_left = view.fov.angleLeft;
+  r_info.fov.angle_right = view.fov.angleRight;
+  r_info.fov.angle_up = view.fov.angleUp;
+  r_info.fov.angle_down = view.fov.angleDown;
+}
+
+/** \} */ /* Drawing */
+
+/* -------------------------------------------------------------------- */
+/** \name State Queries
+ * \{ */
+
+/** \} */ /* State Queries */
+
+/* -------------------------------------------------------------------- */
+/** \name Graphics Context Injection
+ *
+ * Sessions need access to Ghost graphics context information. Additionally, this API allows
+ * creating contexts on the fly (created on start, destructed on end). For this, callbacks to bind
+ * (potentially create) and unbind (potentially destruct) a Ghost graphics context have to be set,
+ * which will be called on session start and end respectively.
+ *
+ * \{ */
+
+/** \} */ /* Graphics Context Injection */
+
+/* -------------------------------------------------------------------- */
+/** \name Actions
+ *
+ * \{ */
+
+private GHOST_XrActionSet *find_action_set(OpenXRSessionData *oxr, const char *action_set_name)
+{
+  std::Map<std::String, GHOST_XrActionSet>::iterator it = oxr->action_sets.find(action_set_name);
+  if (it == oxr->action_sets.end()) {
+    return nullptr;
+  }
+  return &it->second;
+}
+
+/** \} */ /* Actions */
+
+/* -------------------------------------------------------------------- */
+/** \name Controller Model
+ *
+ * \{ */
+
+/** \} */ /* Controller Model */
+
+/* -------------------------------------------------------------------- */
+/** \name Meta Quest Passthrough
+ *
+ * \{ */
+
+private PFN_xrCreatePassthroughFB g_xrCreatePassthroughFB = nullptr;
+private PFN_xrCreatePassthroughLayerFB g_xrCreatePassthroughLayerFB = nullptr;
+private PFN_xrDestroyPassthroughFB g_xrDestroyPassthroughFB = nullptr;
+private PFN_xrPassthroughStartFB g_xrPassthroughStartFB = nullptr;
+private PFN_xrPassthroughLayerResumeFB g_xrPassthroughLayerResumeFB = nullptr;
+
+private void init_passthrough_extension_functions(XrInstance instance)
+{
+  if (g_xrCreatePassthroughFB == nullptr) {
+    { XrResult _res = xrGetInstanceProcAddr(instance, "xrCreatePassthroughFB", reinterpret_cast<PFN_xrVoidFunction *>(&g_xrCreatePassthroughFB)); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get pointer to extension function: " "xrCreatePassthroughFB", _res); } } (void)0;;
+  }
+  if (g_xrCreatePassthroughLayerFB == nullptr) {
+    { XrResult _res = xrGetInstanceProcAddr(instance, "xrCreatePassthroughLayerFB", reinterpret_cast<PFN_xrVoidFunction *>(&g_xrCreatePassthroughLayerFB)); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get pointer to extension function: " "xrCreatePassthroughLayerFB", _res); } } (void)0;;
+  }
+  if (g_xrDestroyPassthroughFB == nullptr) {
+    { XrResult _res = xrGetInstanceProcAddr(instance, "xrDestroyPassthroughFB", reinterpret_cast<PFN_xrVoidFunction *>(&g_xrDestroyPassthroughFB)); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get pointer to extension function: " "xrDestroyPassthroughFB", _res); } } (void)0;;
+  }
+  if (g_xrPassthroughStartFB == nullptr) {
+    { XrResult _res = xrGetInstanceProcAddr(instance, "xrPassthroughStartFB", reinterpret_cast<PFN_xrVoidFunction *>(&g_xrPassthroughStartFB)); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get pointer to extension function: " "xrPassthroughStartFB", _res); } } (void)0;;
+  }
+  if (g_xrPassthroughLayerResumeFB == nullptr) {
+    { XrResult _res = xrGetInstanceProcAddr(instance, "xrPassthroughLayerResumeFB", reinterpret_cast<PFN_xrVoidFunction *>(&g_xrPassthroughLayerResumeFB)); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get pointer to extension function: " "xrPassthroughLayerResumeFB", _res); } } (void)0;;
+  }
+}
+
+/** \} */ /* Meta Quest Passthrough */

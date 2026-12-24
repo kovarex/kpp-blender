@@ -1,0 +1,433 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+namespace OpenImageIO { inline namespace v3_1 {
+class ICOInput final : public ImageInput {
+public:
+    ICOInput() { this.init(); }
+    ~ICOInput() override { this.close(); }
+    const char* format_name(void) const override { return "ico"; }
+    i32 supports(string_view feature) const override { return (feature == "ioproxy" || feature == "multiimage"); }
+
+    bool open(const std::String& name, ImageSpec& newspec) override
+    {
+        ImageSpec emptyconfig;
+        return this.open(name, newspec, emptyconfig);
+    }
+
+    bool open(const std::String& name, ImageSpec& newspec,
+              const ImageSpec& config) override
+    {
+        this.m_filename = name;
+
+        this.ioproxy_retrieve_from_config(config);
+        if (!this.ioproxy_use_or_open(name))
+            return false;
+
+        this.ioseek(0);
+
+        if (!this.ioread(&this.m_ico, 1, sizeof(this.m_ico)))
+            return false;
+
+        if (bigendian()) {
+            // ICOs are little endian
+            //swap_endian (&m_ico.reserved); // no use flipping, it's 0 anyway
+            swap_endian(&this.m_ico.type);
+            swap_endian(&this.m_ico.count);
+        }
+        if (this.m_ico.reserved != 0 || this.m_ico.type != 1) {
+            this.errorfmt("File failed ICO header check");
+            return false;
+        }
+
+        // default to subimage #0, according to convention
+        this.m_subimage = -1;
+        bool ok    = this.seek_subimage(0, 0);
+        if (ok)
+            newspec = this.spec();
+        else
+            this.close();
+        return ok;
+    }
+
+    bool close() override
+    {
+        if (this.m_png && this.m_info)
+            PNG_pvt::destroy_read_struct(this.m_png, this.m_info);
+
+        this.init();  // Reset to initial state
+        return true;
+    }
+
+    i32 current_subimage(void) const override
+    {
+        lock_guard lock(this);
+        return this.m_subimage;
+    }
+
+    bool seek_subimage(i32 subimage, i32 miplevel) override
+    {
+        /*std::cerr << "[ico] seeking subimage " << index << " (current "
+                  << m_subimage << ") out of " << m_ico.count << "\n";*/
+        if (miplevel != 0 || subimage < 0 || subimage >= this.m_ico.count)
+            return false;
+
+        if (subimage == this.m_subimage) {
+            return true;
+        }
+
+        // clear the buffer of previous data
+        this.m_buf.clear();
+
+        // deinitialize PNG structs, in case they were used
+        if (this.m_png && this.m_info)
+            PNG_pvt::destroy_read_struct(this.m_png, this.m_info);
+
+        this.m_subimage = subimage;
+
+        // read subimage header
+        this.ioseek(sizeof(OpenImageIO::v3_1::ICO_pvt::ico_header) + this.m_subimage * sizeof(OpenImageIO::v3_1::ICO_pvt::ico_subimage), SEEK_SET);
+        OpenImageIO::v3_1::ICO_pvt::ico_subimage subimg;
+        if (!this.ioread(&subimg, 1, sizeof(subimg)))
+            return false;
+
+        if (bigendian()) {
+            // ICOs are little endian
+            swap_endian(&subimg.bpp);
+            swap_endian(&subimg.w);
+            swap_endian(&subimg.h);
+            swap_endian(&subimg.len);
+            swap_endian(&subimg.ofs);
+            swap_endian(&subimg.numColours);
+        }
+
+        // some sanity checking
+        if (subimg.bpp != 1 && subimg.bpp != 4 && subimg.bpp != 8
+            && subimg.bpp != 16 && subimg.bpp != 24 && subimg.bpp != 32) {
+            this.errorfmt("Unsupported image color depth, probably corrupt file");
+            return false;
+        }
+        if (subimg.reserved != 0) {
+            this.errorfmt(
+                "Probably corrupt file (clue: header 'reserved' value should always be 0)",
+                subimg.reserved);
+            return false;
+        }
+
+        this.ioseek(subimg.ofs, SEEK_SET);
+
+        // test for a PNG icon
+        char temp[8];
+        if (!this.ioread(temp, 1, sizeof(temp)))
+            return false;
+        if (temp[1] == 'P' && temp[2] == 'N' && temp[3] == 'G') {
+            // standard PNG initialization
+            if (png_sig_cmp((png_bytep)temp, 0, 7)) {
+                this.errorfmt("Subimage failed PNG signature check");
+                return false;
+            }
+
+            //std::cerr << "[ico] creating PNG read struct\n";
+
+            std::String s = PNG_pvt::create_read_struct(this.m_png, this.m_info, &this);
+            if (s.length()) {
+                this.errorfmt("{}", s);
+                return false;
+            }
+
+            //std::cerr << "[ico] reading PNG info\n";
+            // Tell libpng to use our read callback to read from the IOProxy
+            png_set_read_fn(this.m_png, &this, This::PngReadCallback);
+
+            png_set_sig_bytes(this.m_png, 8);  // already read 8 bytes
+
+            bool ok = PNG_pvt::read_info(this.m_png, this.m_info, this.m_bpp, this.m_color_type,
+                                         this.m_interlace_type, this.m_bg, this.m_spec, true);
+            if (!ok || this.m_err
+                || !this.check_open(this.m_spec, OpenImageIO::v3_1::ROI{ 0, 1 << 30, 0, 1 << 30, 0, 1, 0, 4 })) {
+                return false;
+            }
+
+            this.m_spec.attribute("oiio:BitsPerSample", this.m_bpp / this.m_spec.nchannels);
+
+            return true;
+        }
+
+        // otherwise it's a plain, ol' windoze DIB (device-independent bitmap)
+        // roll back to where we began and read in the DIB header
+        this.ioseek(subimg.ofs, SEEK_SET);
+
+        OpenImageIO::v3_1::ICO_pvt::ico_bitmapinfo bmi;
+        if (!this.ioread(&bmi, 1, sizeof(bmi)))
+            return false;
+        if (bigendian()) {
+            // ICOs are little endian
+            // according to MSDN, only these are valid in an ICO DIB header
+            swap_endian(&bmi.size);
+            swap_endian(&bmi.bpp);
+            swap_endian(&bmi.width);
+            swap_endian(&bmi.height);
+            swap_endian(&bmi.len);
+        }
+
+        /*std::cerr << "[ico] " << (int)subimg.width << "x" << (int)subimg.height << "@"
+                  << (int)bmi.bpp << " (subimg len=" << (int)subimg.len << ", bm len="
+                  << (int)bmi.len << ", ofs=" << (int)subimg.ofs << "), c#"
+                  << (int)subimg.numColours << ", p#" << (int)subimg.planes << ":"
+                  << (int)bmi.planes << "\n";*/
+
+        // Note: true ico images (not the ones that are PNG, handled above)
+        // have max resolution of 256, stored in the subimage record as uint8_t,
+        // but where 0 really means 256.
+        this.m_spec = ImageSpec(subimg.width(), subimg.height(), 4 /* always RGBA */,
+                                TypeDesc::UINT8);  // 4- and 16-bit are expanded to 8bpp
+        this.m_spec.default_channel_names();
+        if (!this.check_open(this.m_spec, OpenImageIO::v3_1::ROI{ 0, 256, 0, 256, 0, 1, 0, 4 }))
+            return false;
+
+        // copy off values for later use
+        this.m_bpp = bmi.bpp;
+        // some sanity checking
+        if (this.m_bpp != 1 && this.m_bpp != 4
+                 && this.m_bpp != 8
+                 /*&& m_bpp != 16*/
+                 && this.m_bpp != 24 && this.m_bpp != 32) {
+            this.errorfmt("Unsupported image color depth, probably corrupt file");
+            return false;
+        }
+        this.m_offset        = subimg.ofs;
+        this.m_subimage_size = subimg.len;
+        // palette size of 0 actually indicates 256 colours
+        this.m_palette_size = (subimg.numColours == 0 && this.m_bpp < 16)
+                             ? 256
+                             : (i32)subimg.numColours;
+
+        // add 1 bit for < 32bpp images due to the 1-bit alpha mask
+        this.m_spec.attribute("oiio:BitsPerSample",
+                         this.m_bpp / this.m_spec.nchannels + (this.m_bpp == 32 ? 0 : 1));
+
+        /*std::cerr << "[ico] expected bytes: scanline " << m_spec.scanline_bytes()
+                  << ", image " << m_spec.image_bytes() << "\n";*/
+
+        return true;
+    }
+
+    bool read_native_scanline(i32 subimage, i32 miplevel, i32 y, i32,
+                              void* data) override
+    {
+        lock_guard lock(this);
+        if (!this.seek_subimage(subimage, miplevel))
+            return false;
+
+        if (this.m_buf.empty()) {
+            if (!this.readimg())
+                return false;
+        }
+
+        usize size = this.spec().scanline_bytes();
+        //std::cerr << "[ico] reading scanline " << y << " (" << size << " bytes)\n";
+        memcpy(data, &this.m_buf[y * size], size);
+        return true;
+    }
+
+private:
+    std::String m_filename;            ///< Stash the filename
+    OpenImageIO::v3_1::ICO_pvt::ico_header m_ico;                  ///< ICO header
+    std::Vector<u8> m_buf;  ///< Buffer the image pixels
+    i32 m_subimage;                    ///< What subimage are we looking at?
+    i32 m_bpp;                         ///< Bits per pixel
+    i32 m_offset;                      ///< Offset to image data
+    i32 m_subimage_size;               ///< Length (in bytes) of image data
+    i32 m_palette_size;  ///< Number of colours in palette (0 means 256)
+
+    png_structp m_png;     ///< PNG read structure pointer
+    png_infop m_info;      ///< PNG image info structure pointer
+    i32 m_color_type;      ///< PNG color model type
+    i32 m_interlace_type;  ///< PNG interlace type
+    Imath::Color3f m_bg;   ///< PNG background color
+    bool m_err = false;
+
+    /// Reset everything to initial state
+    ///
+    void init()
+    {
+        this.m_subimage = -1;
+        this.m_png      = nullptr;
+        this.m_info     = nullptr;
+        this.m_err      = false;
+        memset(&this.m_ico, 0, sizeof(this.m_ico));
+        this.m_buf.clear();
+        this.ioproxy_clear();
+    }
+
+    /// Helper function: read the image.
+    ///
+    bool readimg()
+    {
+        if (this.m_png) {
+            // subimage is a PNG
+            std::String s = PNG_pvt::read_into_buffer(this.m_png, this.m_info, this.m_spec, this.m_buf);
+
+            //std::cerr << "[ico] PNG buffer size = " << m_buf.size () << "\n";
+
+            if (s.length() || this.m_err || this.has_error()) {
+                this.errorfmt("{}", s);
+                return false;
+            }
+
+            return true;
+        }
+
+        // otherwise we're dealing with a DIB
+        ((void)sizeof(this.m_spec.scanline_bytes() == ((usize)this.m_spec.width * 4)));
+        this.m_buf.resize(this.m_spec.image_bytes());
+
+        //std::cerr << "[ico] DIB buffer size = " << m_buf.size () << "\n";
+
+        // icons < 16bpp are colour-indexed, so load the palette
+        // a palette consists of 4-byte BGR quads, with the last byte unused (reserved)
+        std::Vector<OpenImageIO::v3_1::ICO_pvt::ico_palette_entry> palette(this.m_palette_size);
+        if (this.m_bpp < 16) {  // >= 16-bit icons are unpaletted
+            for (i32 i = 0; i < this.m_palette_size; i++)
+                if (!this.ioread(&palette[i], 1, sizeof(OpenImageIO::v3_1::ICO_pvt::ico_palette_entry)))
+                    return false;
+        }
+
+        // read the colour data (the 1-bit transparency is added later on)
+        // scanline length in bytes (aligned to a multiple of 32 bits)
+        i32 slb = (this.m_spec.width * this.m_bpp + 7) / 8  // real data bytes
+                  + (4 - ((this.m_spec.width * this.m_bpp + 7) / 8) % 4) % 4;  // padding
+        std::Vector<u8> scanline(slb);
+        for (i64 y = this.m_spec.height - 1; y >= 0; y--) {
+            if (!this.ioread(&scanline[0], 1, slb))
+                return false;
+            for (i64 x = 0; x < this.m_spec.width; x++) {
+                i64 k = y * this.m_spec.width * 4 + x * 4;
+                // fill the buffer
+                switch (this.m_bpp) {
+                case 1: {
+                    i32 index = ((scanline[x / 8] & (1 << (7 - x % 8))) != 0);
+                    if (index >= this.m_palette_size) {
+                        this.errorfmt("Possible corruption: index exceeds palette size");
+                        return false;
+                    }
+                    OpenImageIO::v3_1::ICO_pvt::ico_palette_entry* pe(&palette[index]);
+                    this.m_buf[k + 0] = pe->r;
+                    this.m_buf[k + 1] = pe->g;
+                    this.m_buf[k + 2] = pe->b;
+                }
+                case 4: {
+                    i32 index = ((scanline[x / 2] & 0xF0) >> 4);
+                    if (index >= this.m_palette_size) {
+                        this.errorfmt("Possible corruption: index exceeds palette size");
+                        return false;
+                    }
+                    OpenImageIO::v3_1::ICO_pvt::ico_palette_entry* pe(&palette[index]);
+                    this.m_buf[k + 0] = pe->r;
+                    this.m_buf[k + 1] = pe->g;
+                    this.m_buf[k + 2] = pe->b;
+                    // 2 pixels per byte
+                    index = scanline[x / 2] & 0x0F;
+                    if (index >= this.m_palette_size) {
+                        this.errorfmt("Possible corruption: index exceeds palette size");
+                        return false;
+                    }
+                    pe = &palette[index];
+                    if (x == this.m_spec.width - 1)
+                        break;  // avoid buffer overflows
+                    x++;
+                    this.m_buf[k + 4] = pe->r;
+                    this.m_buf[k + 5] = pe->g;
+                    this.m_buf[k + 6] = pe->b;
+                    /*std::cerr << "[ico] " << y << " 2*4bit pixel: "
+                              << ((int)scanline[x / 2]) << " -> "
+                              << ((int)(scanline[x / 2] & 0xF0) >> 4)
+                              << " & " << ((int)(scanline[x / 2]) & 0x0F)
+                              << "\n";*/
+                }
+                case 8: {
+                    i32 index = scanline[x];
+                    if (index >= this.m_palette_size) {
+                        this.errorfmt("Possible corruption: index exceeds palette size");
+                        return false;
+                    }
+                    OpenImageIO::v3_1::ICO_pvt::ico_palette_entry* pe(&palette[index]);
+                    this.m_buf[k + 0] = pe->r;
+                    this.m_buf[k + 1] = pe->g;
+                    this.m_buf[k + 2] = pe->b;
+                }
+                // bpp values > 8 mean non-indexed BGR(A) images
+                case 24:
+                    this.m_buf[k + 0] = scanline[x * 3 + 2];
+                    this.m_buf[k + 1] = scanline[x * 3 + 1];
+                    this.m_buf[k + 2] = scanline[x * 3 + 0];
+                case 32:
+                    this.m_buf[k + 0] = scanline[x * 4 + 2];
+                    this.m_buf[k + 1] = scanline[x * 4 + 1];
+                    this.m_buf[k + 2] = scanline[x * 4 + 0];
+                    this.m_buf[k + 3] = scanline[x * 4 + 3];
+                }
+            }
+        }
+
+        // read the 1-bit transparency for < 32-bit icons
+        if (this.m_bpp < 32) {
+            // also aligned to a multiple of 32 bits
+            slb = (this.m_spec.width + 7) / 8                     // real data bytes
+                  + (4 - ((this.m_spec.width + 7) / 8) % 4) % 4;  // padding
+            scanline.resize(slb);
+            for (i64 y = this.m_spec.height - 1; y >= 0; y--) {
+                if (!this.ioread(&scanline[0], 1, slb))
+                    return false;
+                for (i64 x = 0; x < this.m_spec.width; x += 8) {
+                    for (i32 b = 0; b < 8; b++) {  // bit
+                        // If width is not a multiple of 8, we must be careful not
+                        // to write out of bounds by looking at bits that don't
+                        // correspond to image pixels.
+                        if (x + 7 - b >= this.m_spec.width)
+                            continue;
+                        i64 k = y * this.m_spec.width * 4 + (x + 7 - b) * 4;
+                        if (scanline[x / 8] & (1 << b))
+                            this.m_buf[k + 3] = 0;
+                        else
+                            this.m_buf[k + 3] = 255;
+                    }
+                }
+            }
+        }
+
+        return true;
+    }
+
+    // Callback for PNG that reads from an IOProxy.
+    static void PngReadCallback(png_structp png_ptr, png_bytep data,
+                                png_size_t length)
+    {
+        ICOInput* icoinput = (ICOInput*)png_get_io_ptr(png_ptr);
+        ((void)sizeof(icoinput));
+        if (!icoinput->ioread(data, length)) {
+            icoinput->m_err = true;
+            // png_chunk_error() does not return -- it longjmps back to
+            // libpng's setjmp point, which skips C++ destructors. Copy the
+            // message into a plain stack buffer so no heap-allocated
+            // std::String is left alive (and leaked) across the longjmp.
+            char msg[256];
+            Strutil::safe_strcpy(msg, icoinput->geterror(false), sizeof(msg));
+            png_chunk_error(png_ptr, msg);
+        }
+    }
+};
+
+// Obligatory material to make this a recognizable imageio plugin:
+
+__attribute__((visibility("default"))) ImageInput*
+ico_input_imageio_create() { return new ICOInput; }
+
+__attribute__((visibility("default"))) i32 ico_imageio_version = OIIO_PLUGIN_VERSION;
+
+__attribute__((visibility("default"))) const char*
+ico_imageio_library_version() { return nullptr; }
+
+__attribute__((visibility("default"))) const char* ico_input_extensions[] = { "ico", nullptr };
+} }

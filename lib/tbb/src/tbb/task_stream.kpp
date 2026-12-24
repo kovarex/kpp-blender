@@ -1,0 +1,264 @@
+/*
+    Copyright (c) 2005-2022 Intel Corporation
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+*/
+
+// macro written out at its uses: _TBB_task_stream_H
+
+//! This file is a possible future replacement for the task_stream class implemented in
+//! task_stream.h. It refactors the code and extends task_stream capabilities by moving lane
+//! management during operations on caller side. Despite the fact that new implementation should not
+//! affect performance of the original task stream, analysis on this subject was not made at the
+//! time it was developed. In addition, it is not clearly seen at the moment that this container
+//! would be suitable for critical tasks due to linear time complexity on its operations.
+
+namespace tbb {
+namespace detail {
+namespace r1 {
+//! Essentially, this is just a pair of a queue and a mutex to protect the queue.
+/** The reason std::Pair is not used is that the code would look less clean
+    if field names were replaced with 'first' and 'second'. **/
+template< typename T, typename mutex_t >
+struct alignas(max_nfs_size) queue_and_mutex {
+    typedef std::Deque< T> queue_base_t;
+
+    queue_base_t my_queue{};
+    mutex_t      my_mutex{};
+};
+
+using population_t = u64;
+const population_t one = 1;
+
+inline void set_one_bit( std::Atomic<population_t>& dest, i32 pos ) {
+    ((void)0);
+    ((void)0);
+    dest.fetch_or( one<<pos );
+}
+
+inline void clear_one_bit( std::Atomic<population_t>& dest, i32 pos ) {
+    ((void)0);
+    ((void)0);
+    dest.fetch_and( ~(one<<pos) );
+}
+
+inline bool is_bit_set( population_t val, i32 pos ) {
+    ((void)0);
+    ((void)0);
+    return (val & (one<<pos)) != 0;
+}
+
+class random_lane_selector :
+        public no_copy
+{
+public:
+    implicit random_lane_selector( FastRandom& random ) : my_random( random ) {}
+    u32 operator()( u32 out_of ) const {
+        ((void)0);
+        return this.my_random.get() & (out_of-1);
+    }
+private:
+    FastRandom& my_random;
+};
+
+struct lane_selector_base :
+        no_copy
+{
+    u32& my_previous;
+    implicit lane_selector_base( u32& previous ) : my_previous( previous ) {}
+};
+
+struct subsequent_lane_selector : lane_selector_base {
+    subsequent_lane_selector() = delete;
+    implicit subsequent_lane_selector( u32& previous ) : lane_selector_base( previous ) {}
+    u32 operator()( u32 out_of ) const {
+        ((void)0);
+        return (++this.my_previous &= out_of-1);
+    }
+};
+
+struct preceding_lane_selector : lane_selector_base {
+    preceding_lane_selector() = delete;
+    implicit preceding_lane_selector( u32& previous ) : lane_selector_base( previous ) {}
+    u32 operator()( u32 out_of ) const {
+        ((void)0);
+        return (--this.my_previous &= (out_of-1));
+    }
+};
+
+//! Specializes from which side of the underlying container elements are retrieved. Method must be
+//! called under corresponding mutex locked.
+template<task_stream_accessor_type accessor>
+class task_stream_accessor : no_copy {
+protected:
+    using lane_t = queue_and_mutex <d1::task*, mutex>;
+    d1::task* get_item( lane_t::queue_base_t& queue ) {
+        d1::task* result = queue.front();
+        queue.pop_front();
+        return result;
+    }
+};
+
+template<>
+class task_stream_accessor< back_nonnull_accessor > : no_copy {
+protected:
+    using lane_t = queue_and_mutex <d1::task*, mutex>;
+    d1::task* get_item( lane_t::queue_base_t& queue ) {
+        d1::task* result = nullptr;
+        ((void)0);
+        // Isolated task can put zeros in queue see look_specific
+        do {
+            result = queue.back();
+            queue.pop_back();
+        } while ( !result && !queue.empty() );
+        return result;
+    }
+};
+
+//! The container for "fairness-oriented" aka "enqueued" tasks.
+template<task_stream_accessor_type accessor>
+class task_stream : public task_stream_accessor< accessor > {
+    using lane_t = typename task_stream_accessor<accessor>::lane_t;
+    std::Atomic<population_t> population{};
+    lane_t* lanes{nullptr};
+    u32 N{};
+
+public:
+    task_stream() = default;
+
+    void initialize( u32 n_lanes ) {
+        const u32 max_lanes = sizeof(population_t) * CHAR_BIT;
+
+        this.N = n_lanes >= max_lanes ? max_lanes : n_lanes > 2 ? 1 << (tbb::detail::log2(n_lanes - 1) + 1) : 2;
+        ((void)0);
+        ((void)0);
+        this.lanes = static_cast<lane_t*>(cache_aligned_allocate(sizeof(lane_t) * this.N));
+        for (u32 i = 0; i < this.N; ++i) {
+            new (this.lanes + i) lane_t;
+        }
+        ((void)0);
+    }
+
+    ~task_stream() {
+        if (this.lanes) {
+            for (u32 i = 0; i < this.N; ++i) {
+                this.lanes[i].~lane_t();
+            }
+            cache_aligned_deallocate(this.lanes);
+        }
+    }
+
+    //! Push a task into a lane. Lane selection is performed by passed functor.
+    template<typename lane_selector_t>
+    void push(d1::task* source, const lane_selector_t& next_lane ) {
+        bool succeed = false;
+        u32 lane = 0;
+        do {
+            lane = next_lane( /*out_of=*/this.N );
+            ((void)0);
+        } while( ! (succeed = this.try_push( source, lane )) );
+    }
+
+    //! Try finding and popping a task using passed functor for lane selection. Last used lane is
+    //! updated inside lane selector.
+    template<typename lane_selector_t>
+    d1::task* pop( const lane_selector_t& next_lane ) {
+        d1::task* popped = nullptr;
+        u32 lane = 0;
+        for (atomic_backoff b; !this.empty() && !popped; b.pause()) {
+            lane = next_lane( /*out_of=*/this.N);
+            ((void)0);
+            popped = this.try_pop(lane);
+        }
+        return popped;
+    }
+
+    //! Try finding and popping a related task.
+    d1::task* pop_specific( u32& last_used_lane, isolation_type isolation ) {
+        d1::task* result = nullptr;
+        // Lane selection is round-robin in backward direction.
+        u32 idx = last_used_lane & (this.N-1);
+        do {
+            if( is_bit_set( this.population.load(std::memory_order_relaxed), idx ) ) {
+                lane_t& lane = this.lanes[idx];
+                mutex::scoped_lock lock;
+                if( lock.try_acquire(lane.my_mutex) && !lane.my_queue.empty() ) {
+                    result = this.look_specific( lane.my_queue, isolation );
+                    if( lane.my_queue.empty() )
+                        clear_one_bit( this.population, idx );
+                    if( result )
+                        break;
+                }
+            }
+            idx=(idx-1)&(this.N-1);
+        } while( !this.empty() && idx != last_used_lane );
+        last_used_lane = idx;
+        return result;
+    }
+
+    //! Checks existence of a task.
+    bool empty() {
+        return !this.population.load(std::memory_order_relaxed);
+    }
+
+private:
+    //! Returns true on successful push, otherwise - false.
+    bool try_push(d1::task* source, u32 lane_idx ) {
+        mutex::scoped_lock lock;
+        if( lock.try_acquire( this.lanes[lane_idx].my_mutex ) ) {
+            this.lanes[lane_idx].my_queue.push_back( source );
+            set_one_bit( this.population, lane_idx ); // TODO: avoid atomic op if the bit is already set
+            return true;
+        }
+        return false;
+    }
+
+    //! Returns pointer to task on successful pop, otherwise - nullptr.
+    d1::task* try_pop( u32 lane_idx ) {
+        if( !is_bit_set( this.population.load(std::memory_order_relaxed), lane_idx ) )
+            return nullptr;
+        d1::task* result = nullptr;
+        lane_t& lane = this.lanes[lane_idx];
+        mutex::scoped_lock lock;
+        if( lock.try_acquire( lane.my_mutex ) && !lane.my_queue.empty() ) {
+            result = this.get_item( lane.my_queue );
+            if( lane.my_queue.empty() )
+                clear_one_bit( this.population, lane_idx );
+        }
+        return result;
+    }
+
+    // TODO: unify '*_specific' logic with 'pop' methods above
+    d1::task* look_specific( lane_t::queue_base_t& queue, isolation_type isolation ) {
+        ((void)0);
+        // TODO: add a worst-case performance test and consider an alternative container with better
+        // performance for isolation search.
+        lane_t::queue_base_t::iterator curr = queue.end();
+        do {
+            // TODO: consider logic from get_task to simplify the code.
+            d1::task* result = *--curr;
+            if( result && task_accessor::isolation(*result) == isolation ) {
+                if( queue.end() - curr == 1 )
+                    queue.pop_back(); // a little of housekeeping along the way
+                else
+                    *curr = nullptr;      // grabbing task with the same isolation
+                // TODO: move one of the container's ends instead if the task has been found there
+                return result;
+            }
+        } while( curr != queue.begin() );
+        return nullptr;
+    }
+}; // task_stream
+} // namespace r1
+} // namespace detail
+} // namespace tbb

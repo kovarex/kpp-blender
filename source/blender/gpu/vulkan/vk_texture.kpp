@@ -1,0 +1,977 @@
+/* SPDX-FileCopyrightText: 2022 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+private using namespace volk;
+
+namespace blender::gpu {
+/** Additional modifiers when requesting image views. */
+enum class VKImageViewFlags {
+  DEFAULT = 0,
+  NO_SWIZZLING = 1 << 0,
+  FOR_STORAGE_IMAGE = 1 << 1,
+};
+
+[[maybe_unused]] [[nodiscard]] inline constexpr VKImageViewFlags operator|(VKImageViewFlags a, VKImageViewFlags b) { return (VKImageViewFlags)(u64(a) | u64(b)); } [[maybe_unused]] [[nodiscard]] inline constexpr VKImageViewFlags operator&(VKImageViewFlags a, VKImageViewFlags b) { return (VKImageViewFlags)(u64(a) & u64(b)); } [[maybe_unused]] [[nodiscard]] inline constexpr VKImageViewFlags operator&( VKImageViewFlags a, ::blender::BitwiseNotEnumValue<VKImageViewFlags> b) { return (VKImageViewFlags)(u64(a) & u64(b.value)); } [[maybe_unused]] [[nodiscard]] inline constexpr ::blender::BitwiseNotEnumValue<VKImageViewFlags> operator~(VKImageViewFlags a) { ::blender::BitwiseNotEnumValue<VKImageViewFlags> result = {~u64(a)}; return result; } [[maybe_unused]] inline VKImageViewFlags &operator|=(VKImageViewFlags &a, VKImageViewFlags b) { return a = (VKImageViewFlags)(u64(a) | u64(b)); } [[maybe_unused]] inline VKImageViewFlags &operator&=(VKImageViewFlags &a, VKImageViewFlags b) { return a = (VKImageViewFlags)(u64(a) & u64(b)); } [[maybe_unused]] inline VKImageViewFlags &operator&=(VKImageViewFlags &a, ::blender::BitwiseNotEnumValue<VKImageViewFlags> b) { return a = (VKImageViewFlags)(u64(a) & u64(b.value)); } [[maybe_unused]] inline VKImageViewFlags &operator^=(VKImageViewFlags &a, VKImageViewFlags b) { return a = (VKImageViewFlags)(u64(a) ^ u64(b)); } [[maybe_unused]] [[nodiscard]] inline constexpr bool flag_is_set(VKImageViewFlags flags, VKImageViewFlags flag_to_test) { return (u64(flags) & u64(flag_to_test)) != 0; } [[maybe_unused]] inline void flag_update( VKImageViewFlags &flags, VKImageViewFlags flag_to_set, bool new_flag_value) { if ((new_flag_value)) { (flags) |= (flag_to_set); } else { (flags) &= ~(flag_to_set); } }
+
+class VKTexture : public Texture {
+  friend class VKDescriptorSetTracker;
+  friend class VKDescriptorSetUpdator;
+  friend class VKContext;
+  friend class VKTexturePool;
+
+  /**
+   * Texture format how the texture is stored on the device.
+   *
+   * This can be a different format then #Texture.format_ in case the texture format isn't natively
+   * supported by the device.
+   */
+  TextureFormat device_format_ = TextureFormat::Invalid;
+
+  /**
+   * Store of source vertex buffer. Related to `GPU_texture_create_from_vertbuf`.
+   *
+   * In vulkan a texel buffer is a buffer and not a texture. Calls will be forwarded to the vertex
+   * buffer in this case. GPU_texture_create_from_vertbuf should be phased out (currently only used
+   * by particle hair).
+   */
+  VKVertexBuffer *source_buffer_ = nullptr;
+  VKResourceWithHandle<VkImage> resource_;
+  VkImageUsageFlags vk_image_usage_ = 0;
+  VmaAllocation allocation_ = VK_NULL_HANDLE;
+  VmaAllocationInfo allocation_info_ = {};
+
+  /**
+   * Image views are owned by VKTexture. When a specific image view is needed it will be created
+   * and stored here. Image view can be requested by calling `image_view_get` method.
+   */
+  Vector<VKImageView> image_views_;
+
+  bool use_stencil_ = false;
+
+  char swizzle_[4] = {'r', 'g', 'b', 'a'};
+
+  /**
+   * \brief Has this texture data.
+   *
+   * Is used to decide if host image copy can be performed to overwrite the data outside the
+   * render-graph.
+   */
+  bool has_data_ = false;
+  bool allow_host_image_copy_ = false;
+
+ public:
+  VKTexture() = delete;
+  implicit VKTexture(const char *name) : Texture(name) {}
+
+  virtual ~VKTexture() override
+  {
+    if (this.resource_.vk_handle != VK_NULL_HANDLE && this.allocation_ != VK_NULL_HANDLE) {
+      /* Release the owner reference; at zero ref count the image becomes discardable. */
+      VKDevice &device = VKBackend::get().device;
+      device.resources.deref_resource(this.resource_.resource_handle);
+    }
+    this.resource_.resource_handle = 0;
+    this.allocation_ = VK_NULL_HANDLE;
+  }
+
+  void generate_mipmap() override
+  {
+    assert(!this.is_texture_view());
+    if (this.mipmaps_ <= 1) {
+      return;
+    }
+    /* Allow users to provide mipmaps stored in compressed textures.
+     * Skip generating mipmaps to avoid overriding the existing ones. */
+    if (this.format_flag_ & GPU_FORMAT_COMPRESSED) {
+      return;
+    }
+
+    VKContext &context = *VKContext::get();
+    render_graph::VKUpdateMipmapsNode::Data update_mipmaps = {};
+    update_mipmaps.vk_image = this.vk_image_handle();
+    update_mipmaps.l0_size = int3(1);
+    this.mip_size_get(0, update_mipmaps.l0_size);
+    if (((this.type_get()) == (GPU_TEXTURE_1D_ARRAY))) {
+      update_mipmaps.l0_size.y = 1;
+      update_mipmaps.l0_size.z = 1;
+    }
+    else if (((this.type_get()) == (GPU_TEXTURE_2D_ARRAY))) {
+      update_mipmaps.l0_size.z = 1;
+    }
+    update_mipmaps.vk_image_aspect = to_vk_image_aspect_flag_bits(this.device_format_);
+    update_mipmaps.mipmaps = this.mipmaps_;
+    update_mipmaps.layer_count = this.layer_count();
+    context.render_graph().add_node(update_mipmaps);
+  }
+
+  void copy_to(Texture *texture, IndexRange mip_levels) override
+  {
+    VKTexture *dst = unwrap(texture);
+    VKTexture *src = &this;
+
+    assert(src->w_ == dst->w_ && std::max(src->h_, 1) == std::max(dst->h_, 1) &&
+               std::max(src->d_, 1) == std::max(dst->d_, 1));
+    assert((src->format_ == dst->format_) ||
+               (src->format_ == TextureFormat::SRGBA_8_8_8_8 &&
+                dst->format_ == TextureFormat::UNORM_8_8_8_8) ||
+               (src->format_ == TextureFormat::UNORM_8_8_8_8 &&
+                dst->format_ == TextureFormat::SRGBA_8_8_8_8));
+    assert((dst->type_ & ~GPU_TEXTURE_ARRAY) & (src->type_ & ~GPU_TEXTURE_ARRAY));
+
+    src->copy_to(*dst, mip_levels, to_vk_image_aspect_flag_bits(this.device_format_));
+  }
+
+  void copy_to(VKTexture &dst_texture, IndexRange mip_levels, VkImageAspectFlags vk_image_aspect)
+  {
+    if (mip_levels.is_empty()) {
+      return;
+    }
+
+    render_graph::VKCopyImageNode::CreateInfo copy_image = {};
+    copy_image.node_data.mip_levels = u32(mip_levels.size());
+    copy_image.node_data.src_image = this.vk_image_handle();
+    copy_image.node_data.dst_image = dst_texture.vk_image_handle();
+    copy_image.node_data.region.srcSubresource.aspectMask = vk_image_aspect;
+    copy_image.node_data.region.srcSubresource.mipLevel = mip_levels.first() + this.mip_min_;
+    copy_image.node_data.region.srcSubresource.layerCount = this.layer_count();
+    copy_image.node_data.region.srcSubresource.baseArrayLayer = this.view_layer_start_;
+    copy_image.node_data.region.dstSubresource.aspectMask = vk_image_aspect;
+    copy_image.node_data.region.dstSubresource.mipLevel = mip_levels.first() + dst_texture.mip_min_;
+    copy_image.node_data.region.dstSubresource.layerCount = dst_texture.layer_count();
+    copy_image.node_data.region.dstSubresource.baseArrayLayer = dst_texture.view_layer_start_;
+    copy_image.node_data.region.extent = this.vk_extent_3d(mip_levels.first());
+    copy_image.vk_image_aspect = vk_image_aspect;
+
+    VKContext &context = *VKContext::get();
+    context.render_graph().add_node(copy_image);
+
+    dst_texture.has_data_ = true;
+  }
+
+  void clear(const double4 data) override
+  {
+    eGPUDataFormat data_format = to_texture_data_format(this.format_);
+
+    /* Relay depth/stencil clearing to clear_depth_stencil. This branch can be used by pyGPU. */
+    if (this.format_flag_ & GPU_FORMAT_DEPTH) {
+      this.clear_depth_stencil(GPU_DEPTH_BIT, data.x, 0u, std::nullopt);
+      return;
+    }
+
+    render_graph::VKClearColorImageNode::CreateInfo clear_color_image = {};
+    clear_color_image.vk_clear_color_value = to_vk_clear_color_value(data_format, data);
+    clear_color_image.vk_image = this.vk_image_handle();
+    clear_color_image.vk_image_subresource_range.aspectMask = to_vk_image_aspect_flag_bits(
+        this.device_format_);
+
+    IndexRange layers = this.layer_range();
+    clear_color_image.vk_image_subresource_range.baseArrayLayer = layers.start();
+    clear_color_image.vk_image_subresource_range.layerCount = layers.size();
+    IndexRange levels = this.mip_map_range();
+    clear_color_image.vk_image_subresource_range.baseMipLevel = levels.start();
+    clear_color_image.vk_image_subresource_range.levelCount = levels.size();
+
+    VKContext &context = *VKContext::get();
+
+    context.render_graph().add_node(clear_color_image);
+
+    this.has_data_ = true;
+  }
+
+  void clear_depth_stencil(const GPUFrameBufferBits buffers,
+                           f32 clear_depth,
+                           uint clear_stencil,
+                           std::Optional<i32> layer)
+  {
+    assert(buffers & (GPU_DEPTH_BIT | GPU_STENCIL_BIT));
+    VkImageAspectFlags vk_image_aspect_device = to_vk_image_aspect_flag_bits(this.device_format_get());
+    VkImageAspectFlags vk_image_aspect = to_vk_image_aspect_flag_bits(
+                                             buffers & (GPU_DEPTH_BIT | GPU_STENCIL_BIT)) &
+                                         vk_image_aspect_device;
+    if (vk_image_aspect == VK_IMAGE_ASPECT_NONE) {
+      /* Early exit: texture doesn't have any aspect that needs to be cleared. */
+      return;
+    }
+
+    render_graph::VKClearDepthStencilImageNode::CreateInfo clear_depth_stencil_image = {};
+    clear_depth_stencil_image.node_data.vk_image = this.vk_image_handle();
+    clear_depth_stencil_image.vk_image_aspects = vk_image_aspect_device;
+    clear_depth_stencil_image.node_data.vk_clear_depth_stencil_value.depth = clear_depth;
+    clear_depth_stencil_image.node_data.vk_clear_depth_stencil_value.stencil = clear_stencil;
+    clear_depth_stencil_image.node_data.vk_image_subresource_range.aspectMask = vk_image_aspect;
+
+    IndexRange layers = this.layer_range();
+    clear_depth_stencil_image.node_data.vk_image_subresource_range.baseArrayLayer = layers.start();
+    clear_depth_stencil_image.node_data.vk_image_subresource_range.layerCount = layers.size();
+    if (layer.has_value()) {
+      clear_depth_stencil_image.node_data.vk_image_subresource_range.baseArrayLayer += *layer;
+      clear_depth_stencil_image.node_data.vk_image_subresource_range.layerCount = 1;
+    }
+
+    IndexRange levels = this.mip_map_range();
+    clear_depth_stencil_image.node_data.vk_image_subresource_range.baseMipLevel = levels.start();
+    clear_depth_stencil_image.node_data.vk_image_subresource_range.levelCount = levels.size();
+
+    VKContext &context = *VKContext::get();
+    context.render_graph().add_node(clear_depth_stencil_image);
+
+    this.has_data_ = true;
+  }
+
+  void swizzle_set(const char swizzle_mask[4]) override { memcpy(this.swizzle_, swizzle_mask, 4); }
+
+  void read(i32 mip, eGPUDataFormat format, void *data) override
+  {
+    assert(!(this.format_flag_ & GPU_FORMAT_COMPRESSED));
+
+    i32 mip_size[3] = {1, 1, 1};
+    VkImageType vk_image_type = to_vk_image_type(this.type_);
+    this.mip_size_get(mip, mip_size);
+    switch (vk_image_type) {
+      case VK_IMAGE_TYPE_1D: {
+        mip_size[1] = 1;
+        mip_size[2] = 1;
+      }
+      case VK_IMAGE_TYPE_2D: {
+        mip_size[2] = 1;
+      }
+      case VK_IMAGE_TYPE_3D:
+        fallthrough;
+      default:
+    }
+    if (mip_size[2] == 0) {
+      mip_size[2] = 1;
+    }
+
+    i32 region[6] = {0, 0, 0, mip_size[0], mip_size[1], mip_size[2]};
+    this.read_sub(mip, format, region, IndexRange(this.layer_count()), data);
+  }
+
+  void read_sub(
+      i32 mip, eGPUDataFormat format, const i32 region[6], IndexRange layers, void *r_data)
+  {
+    const int3 offset = int3(region[0], region[1], region[2]);
+    const int3 extent = int3(region[3] - region[0], region[4] - region[1], region[5] - region[2]);
+    TransferRegion full_transfer_region(blender::gpu::TransferRegion{offset, extent, layers});
+    const VkDeviceSize sample_bytesize = to_bytesize(this.device_format_);
+    const VkDeviceSize host_sample_bytesize = to_bytesize(this.format_, format);
+    /* A texture view that reinterprets the source format stores its raw bytes in the base format,
+     * so they must be read back as the view (#format_) to be numerically correct. A view that keeps
+     * the source format uses #device_format_, which differs from #format_ for emulated formats
+     * (RGB16F and RGB32F are stored as RGBA). Matches the format selection in #image_view_get. */
+    const bool reinterprets_format = this.is_texture_view() &&
+                                     (this.source_texture_->usage_get() &
+                                           GPU_TEXTURE_USAGE_FORMAT_VIEW) &&
+                                     this.format_ != static_cast<VKTexture *>(this.source_texture_)->format_;
+    const TextureFormat data_storage_format = reinterprets_format ? this.format_ : this.device_format_;
+    const u64 x_bytesize = sample_bytesize * extent.x;
+    const u64 xy_bytesize = x_bytesize * extent.y;
+    const u64 xyz_bytesize = xy_bytesize * extent.z;
+    const u64 xyzl_bytesize = xyz_bytesize * layers.size();
+    /* #144887: Using a max transfer size of 2GB. NVIDIA doesn't seem to allocate transfer buffers
+     * larger than 4GB.*/
+    constexpr u64 max_transferbuffer_bytesize = 2ul * 1024ul * 1024ul * 1024ul;
+    assert(x_bytesize < max_transferbuffer_bytesize, "Transfer buffer should at least fit all pixels of a single row.");
+
+    /* Build a list of transfer regions to transfer the data back to the CPU, where the data can
+     * still be read as a continuous stream of data. This will reduce complexity during conversion.
+     */
+    Vector<TransferRegion> transfer_regions;
+    if (xyzl_bytesize <= max_transferbuffer_bytesize) {
+      /* All data fits in a single transfer buffer. */
+      transfer_regions.append(full_transfer_region);
+    }
+    else {
+      /* Always split by layer. */
+      for (i32 layer : layers) {
+        if (xyz_bytesize <= max_transferbuffer_bytesize) {
+          /* xyz data fits in a single transfer buffer. */
+          transfer_regions.append(blender::gpu::TransferRegion{offset, extent, IndexRange(layer, 1)});
+        }
+        else {
+          if (xy_bytesize <= max_transferbuffer_bytesize) {
+            /* Split by depth, transfer multiple depths at a time */
+            i64 xy_in_single_transfer = max_transferbuffer_bytesize / xy_bytesize;
+            i32 depths_added = 0;
+            while (depths_added < extent.z) {
+              int3 offset_region(offset.x, offset.y, offset.z + depths_added);
+              int3 extent_region(
+                  extent.x, extent.y, min_ii(xy_in_single_transfer, extent.z - depths_added));
+              transfer_regions.append(blender::gpu::TransferRegion{offset_region, extent_region, IndexRange(layer, 1)});
+              depths_added += extent_region.z;
+            }
+          }
+          else {
+            /* Split by depth and rows, transfer multiple rows at a time. */
+            i64 x_in_single_transfer = max_transferbuffer_bytesize / x_bytesize;
+            for (i32 z = 0; z < extent.z; z++) {
+              i32 rows_added = 0;
+              while (rows_added < extent.y) {
+                int3 offset_region(offset.x, offset.y + rows_added, offset.z + z);
+                int3 extent_region(extent.x, min_ii(x_in_single_transfer, extent.y - rows_added), 1);
+                transfer_regions.append(blender::gpu::TransferRegion{offset_region, extent_region, IndexRange(layer, 1)});
+                rows_added += extent_region.y;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    /* Create and schedule transfer regions. */
+    Array<VKBuffer> staging_buffers(transfer_regions.size());
+    VKContext &context = *VKContext::get();
+    context.rendering_end();
+    for (i32 index : transfer_regions.index_range()) {
+      const TransferRegion &transfer_region = transfer_regions[index];
+      VKBuffer &staging_buffer = staging_buffers[index];
+      usize sample_len = transfer_region.sample_count();
+      usize device_memory_size = sample_len * to_bytesize(this.device_format_);
+      if (!staging_buffer.create(device_memory_size,
+                                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                 VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                 /* Although we are only reading, we need to set the host access
+                                  * random bit to improve the performance on AMD GPUs. */
+                                 VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+                                     VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                                 0.2f,
+                                 false,
+                                 "VKTexture::read_sub"))
+      {
+        { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "vk_texture.cc" ":" "" "" "302", "read_sub", "Unable to read texture as the staging buffer could not be allocated. The "
+                   "result is filled with zeros."); } } ((void)0);
+        continue;
+      }
+
+      render_graph::VKCopyImageToBufferNode::CreateInfo copy_image_to_buffer = {};
+      render_graph::VKCopyImageToBufferNode::Data &node_data = copy_image_to_buffer.node_data;
+      node_data.src_image = this.vk_image_handle();
+      node_data.dst_buffer = staging_buffer.resource();
+      node_data.region.imageOffset.x = transfer_region.offset.x;
+      node_data.region.imageOffset.y = transfer_region.offset.y;
+      node_data.region.imageOffset.z = transfer_region.offset.z;
+      node_data.region.imageExtent.width = transfer_region.extent.x;
+      node_data.region.imageExtent.height = transfer_region.extent.y;
+      node_data.region.imageExtent.depth = transfer_region.extent.z;
+      VkImageAspectFlags vk_image_aspects = to_vk_image_aspect_flag_bits(this.device_format_);
+      copy_image_to_buffer.vk_image_aspects = vk_image_aspects;
+      node_data.region.imageSubresource.aspectMask = to_vk_image_aspect_single_bit(vk_image_aspects,
+                                                                                   false);
+      node_data.region.imageSubresource.mipLevel = mip + this.mip_min_;
+      node_data.region.imageSubresource.baseArrayLayer = transfer_region.layers.start() +
+                                                         this.view_layer_start_;
+      node_data.region.imageSubresource.layerCount = transfer_region.layers.size();
+
+      context.render_graph().add_node(copy_image_to_buffer);
+      context.render_graph().add_node(
+          render_graph::VKSynchronizeReadbackNode::CreateInfo{staging_buffer.resource()});
+    }
+
+    /* Submit and wait for the transfers to be completed. */
+    context.flush_render_graph(RenderGraphFlushFlags::SUBMIT |
+                               RenderGraphFlushFlags::RENEW_RENDER_GRAPH |
+                               RenderGraphFlushFlags::WAIT_FOR_COMPLETION);
+
+    /* Convert the data to r_data. */
+    for (i32 index : transfer_regions.index_range()) {
+      const TransferRegion &transfer_region = transfer_regions[index];
+      VKBuffer &staging_buffer = staging_buffers[index];
+      usize sample_len = transfer_region.sample_count();
+
+      usize data_offset = full_transfer_region.result_offset(transfer_region.offset,
+                                                             transfer_region.layers.start()) *
+                           host_sample_bytesize;
+      if (!staging_buffer.is_mapped()) {
+        memset(static_cast<u8 *>(r_data) + data_offset, 0, sample_len * host_sample_bytesize);
+        continue;
+      }
+      staging_buffer.invalidate_mapped_memory();
+      convert_device_to_host(static_cast<void *>(static_cast<u8 *>(r_data) + data_offset),
+                             staging_buffer.mapped_memory_get(),
+                             sample_len,
+                             format,
+                             this.format_,
+                             data_storage_format);
+    }
+  }
+
+  void update_sub(i32 mip,
+                  i32 offset[3],
+                  i32 extent[3],
+                  eGPUDataFormat format,
+                  const void *data,
+                  VKPixelBuffer *pixel_buffer,
+                  const uint unpack_row_length = 0);
+
+  void update_sub(i32 mip,
+                  i32 offset[3],
+                  i32 extent[3],
+                  eGPUDataFormat format,
+                  const void *data,
+                  const uint unpack_row_length) override
+  {
+    this.update_sub(mip, offset, extent, format, data, nullptr, unpack_row_length);
+  }
+
+  void update_sub(i32 offset[3],
+                  i32 extent[3],
+                  eGPUDataFormat format,
+                  GPUPixelBuffer *pixbuf) override
+  {
+    VKPixelBuffer &pixel_buffer = *unwrap(unwrap(pixbuf));
+    this.update_sub(0, offset, extent, format, nullptr, &pixel_buffer);
+  }
+
+  /**
+   * Export the memory associated with this texture to be imported by a different
+   * API/Process/Instance.
+   *
+   * Returns the handle + offset of the image inside the handle.
+   */
+  VKMemoryExport export_memory(VkExternalMemoryHandleTypeFlagBits handle_type)
+  {
+    const VKDevice &device = VKBackend::get().device;
+    assert(bool(this.gpu_image_usage_flags_ & GPU_TEXTURE_USAGE_MEMORY_EXPORT), "Can only import external memory when usage flag contains GPU_TEXTURE_USAGE_MEMORY_EXPORT.");
+    assert(this.allocation_ != nullptr, "Cannot export memory when the texture is not backed by any device memory.");
+    assert(device.extensions_get().external_memory, "Requested to export memory, but isn't supported by the device");
+    if (handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) {
+      VkMemoryGetFdInfoKHR vk_memory_get_fd_info = {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+                                                    nullptr,
+                                                    this.allocation_info_.deviceMemory,
+                                                    handle_type};
+      i32 fd_handle = 0;
+      device.functions.vkGetMemoryFdKHR(device.vk_handle(), &vk_memory_get_fd_info, &fd_handle);
+      return {u64(fd_handle), this.allocation_info_.size, this.allocation_info_.offset};
+    }
+
+    { _BLI_assert_unreachable_print("vk_texture.cc", 616, "export_memory"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+    return {};
+  }
+
+  VkImage vk_image_handle() const
+  {
+    if (this.is_texture_view()) {
+      return static_cast<VKTexture *>(this.source_texture_)->vk_image_handle();
+    }
+    assert(this.resource_.vk_handle != VK_NULL_HANDLE);
+    return this.resource_.vk_handle;
+  }
+
+  ResourceHandle resource_handle() const
+  {
+    if (this.is_texture_view()) {
+      return static_cast<VKTexture *>(this.source_texture_)->resource_handle();
+    }
+    return this.resource_.resource_handle;
+  }
+
+  /**
+   * Get the texture format how the texture is stored on the device.
+   */
+  TextureFormat device_format_get() const { return this.device_format_; }
+
+  /** Vulkan usage flags the underlying image was created with. */
+  VkImageUsageFlags vk_image_usage_get() const
+  {
+    return this.is_texture_view() ? static_cast<VKTexture *>(this.source_texture_)->vk_image_usage_get() :
+                               this.vk_image_usage_;
+  }
+
+  /**
+   * Get a specific image view for this texture. The specification of the image view are passed
+   * inside the `info` parameter.
+   */
+  const VKImageView &image_view_get(const VKImageViewInfo &info)
+  {
+    if (this.is_texture_view()) {
+      /* TODO: API should be improved as we don't support image view specialization.
+       * In the current API this is still possible to setup when using attachments. */
+      return this.image_view_get(info.arrayed, VKImageViewFlags::DEFAULT);
+    }
+    for (const VKImageView &image_view : this.image_views_) {
+      if (image_view.info == info) {
+        return image_view;
+      }
+    }
+
+    this.image_views_.append(VKImageView(this, info, this.name_));
+    return this.image_views_.last();
+  }
+
+  /**
+   * Get the current image view for this texture.
+   */
+  const VKImageView &image_view_get(VKImageViewArrayed arrayed, VKImageViewFlags flags)
+  {
+    const VkImageAspectFlags allowed_bits = VK_IMAGE_ASPECT_COLOR_BIT |
+                                            (this.use_stencil_ ? VK_IMAGE_ASPECT_STENCIL_BIT :
+                                                                 VK_IMAGE_ASPECT_DEPTH_BIT);
+    VkFormat vk_format = to_vk_format(this.device_format_);
+    if (this.is_texture_view() && this.source_texture_->usage_get() & GPU_TEXTURE_USAGE_FORMAT_VIEW &&
+        this.format_ != static_cast<VKTexture *>(this.source_texture_)->format_) { vk_format = to_vk_format(this.format_); }
+
+    /* For binding as a storage image, we may need to switch to another format. */
+    if (flag_is_set(flags, VKImageViewFlags::FOR_STORAGE_IMAGE)) {
+      vk_format = vk_extended_usage_storage_image_format(vk_format);
+    }
+
+    VKImageViewInfo image_view_info = {eImageViewUsage::ShaderBinding,
+                                       this.layer_range(),
+                                       this.mip_map_range(),
+                                       {{'r', 'g', 'b', 'a'}},
+                                       arrayed,
+                                       vk_format,
+                                       to_vk_image_aspect_flag_bits(this.format_) & allowed_bits};
+
+    if (arrayed == VKImageViewArrayed::NOT_ARRAYED) {
+      image_view_info.layer_range = image_view_info.layer_range.slice(
+          0, (((this.type_) == (GPU_TEXTURE_CUBE)) || ((this.type_) == (GPU_TEXTURE_CUBE_ARRAY))) ? 6 : 1);
+    }
+
+    if (!flag_is_set(flags, VKImageViewFlags::NO_SWIZZLING)) {
+      image_view_info.swizzle[0] = this.swizzle_[0];
+      image_view_info.swizzle[1] = this.swizzle_[1];
+      image_view_info.swizzle[2] = this.swizzle_[2];
+      image_view_info.swizzle[3] = this.swizzle_[3];
+    }
+
+    if (this.is_texture_view()) {
+      return static_cast<VKTexture *>(this.source_texture_)->image_view_get(image_view_info);
+    }
+    return this.image_view_get(image_view_info);
+  }
+
+ protected:
+  bool init_internal() override
+  {
+    this.device_format_ = this.format_;
+    /* R16G16F16 formats are typically not supported (<1%). */
+    if (this.device_format_ == TextureFormat::SFLOAT_16_16_16) {
+      this.device_format_ = TextureFormat::SFLOAT_16_16_16_16;
+    }
+    if (this.device_format_ == TextureFormat::SFLOAT_32_32_32) {
+      this.device_format_ = TextureFormat::SFLOAT_32_32_32_32;
+    }
+
+    /* Identify if we can use VK_EXT_host_image_copy */
+    const VKDevice &device = VKBackend::get().device;
+    const VKExtensions &extensions = device.extensions_get();
+
+    if (extensions.host_image_copy) {
+      VkFormat vk_format = to_vk_format(this.device_format_);
+      VkFormatProperties3 vk_format_properties3 = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+      VkFormatProperties2 vk_format_properties2 = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+                                                   &vk_format_properties3};
+      vkGetPhysicalDeviceFormatProperties2(
+          device.physical_device_get(), vk_format, &vk_format_properties2);
+      if (bool(vk_format_properties3.optimalTilingFeatures &
+               VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT))
+      {
+        VkImageType vk_image_type = to_vk_image_type(this.type_);
+        VkImageUsageFlags vk_image_usage_flags = to_vk_image_usage(
+            this.gpu_image_usage_flags_, this.format_flag_, true);
+        VkImageCreateFlags vk_image_create_flags = to_vk_image_create(
+            this.type_, this.format_flag_, this.usage_get());
+
+        VkImageFormatProperties image_format = {};
+        VkResult result = vkGetPhysicalDeviceImageFormatProperties(device.physical_device_get(),
+                                                                   vk_format,
+                                                                   vk_image_type,
+                                                                   VK_IMAGE_TILING_OPTIMAL,
+                                                                   vk_image_usage_flags,
+                                                                   vk_image_create_flags,
+                                                                   &image_format);
+        this.allow_host_image_copy_ = result == VK_SUCCESS;
+      }
+    }
+
+    if (!this.allocate()) {
+      return false;
+    }
+
+    this.mip_min_ = 0;
+    this.mip_max_ = this.mipmaps_ - 1;
+
+    return true;
+  }
+
+  bool init_internal(VertBuf *vbo) override
+  {
+    assert(this.source_buffer_ == nullptr);
+    this.device_format_ = this.format_;
+    this.source_buffer_ = unwrap(vbo);
+    this.has_data_ = true;
+    this.allow_host_image_copy_ = false;
+    return true;
+  }
+
+  bool init_internal(gpu::Texture *src, bool use_stencil) override
+  {
+    VKTexture *texture = unwrap(unwrap(src));
+    this.device_format_ = texture->device_format_;
+    this.use_stencil_ = use_stencil;
+    this.has_data_ = true;
+    this.allow_host_image_copy_ = false;
+
+    return true;
+  }
+
+  /* Initialize VKTexture with a swapchain image. */
+  void init_swapchain(VkImage vk_image, ResourceHandle resource_handle, TextureFormat format)
+  {
+    this.device_format_ = this.format_ = format;
+    this.format_flag_ = to_format_flag(format);
+    this.resource_.resource_handle = resource_handle;
+    this.resource_.vk_handle = vk_image;
+    this.type_ = GPU_TEXTURE_2D;
+    this.usage_set(GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_WRITE);
+  }
+
+ private:
+  /**
+   * Allocate the texture of the device. Result is `true` when texture is successfully allocated
+   * on the device.
+   */
+  bool allocate()
+  {
+    assert(this.resource_.vk_handle == VK_NULL_HANDLE);
+    assert(!this.is_texture_view());
+
+    VkExtent3D vk_extent = this.vk_extent_3d(0);
+    const u32 limit = (this.type_ == GPU_TEXTURE_3D) ? GPU_max_texture_3d_size() :
+                                                       GPU_max_texture_size();
+    if (vk_extent.width > limit || vk_extent.height > limit || vk_extent.depth > limit) {
+      return false;
+    }
+
+    const eGPUTextureUsage texture_usage = this.usage_get();
+
+    VKDevice &device = VKBackend::get().device;
+    VkImageCreateInfo image_info = {};
+    image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    image_info.flags = to_vk_image_create(this.type_, this.format_flag_, texture_usage);
+    image_info.imageType = to_vk_image_type(this.type_);
+    image_info.extent = vk_extent;
+    image_info.mipLevels = max_ii(this.mipmaps_, 1);
+    image_info.arrayLayers = this.layer_count();
+    image_info.format = to_vk_format(this.device_format_);
+    /* Some platforms (NVIDIA) requires that attached textures are always tiled optimal.
+     *
+     * As image data are always accessed via an staging buffer we can enable optimal tiling for all
+     * texture. Tilings based on actual usages should be done in `VKFramebuffer`.
+     */
+    image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    image_info.usage = to_vk_image_usage(
+        this.gpu_image_usage_flags_, this.format_flag_, this.allow_host_image_copy_);
+    this.vk_image_usage_ = image_info.usage;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+
+    /* When this texture will be used with multiple formats, we need to provide them up front. */
+    VkFormat view_formats[2];
+    VkImageFormatListCreateInfo format_list_info = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+    if (vk_need_extended_usage_for_storage_image(texture_usage, this.format_flag_)) {
+      view_formats[0] = image_info.format;
+      view_formats[1] = vk_extended_usage_storage_image_format(image_info.format);
+      format_list_info.viewFormatCount = 2;
+      format_list_info.pViewFormats = view_formats;
+      format_list_info.pNext = image_info.pNext;
+      image_info.pNext = &format_list_info;
+    }
+
+    VkResult result;
+    if (G.debug & G_DEBUG_GPU) {
+      VkImageFormatProperties image_format = {};
+      result = vkGetPhysicalDeviceImageFormatProperties(device.physical_device_get(),
+                                                        image_info.format,
+                                                        image_info.imageType,
+                                                        image_info.tiling,
+                                                        image_info.usage,
+                                                        image_info.flags,
+                                                        &image_format);
+      if (result != VK_SUCCESS) {
+        printf("Image type not supported on device.\n");
+        return false;
+      }
+    }
+
+    VkExternalMemoryImageCreateInfo external_memory_create_info = {
+        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr, 0};
+
+    VmaAllocationCreateInfo allocCreateInfo = {};
+    allocCreateInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    allocCreateInfo.priority = memory_priority(texture_usage);
+
+    if (bool(texture_usage & GPU_TEXTURE_USAGE_MEMORY_EXPORT)) {
+      external_memory_create_info.pNext = image_info.pNext;
+      image_info.pNext = &external_memory_create_info;
+      external_memory_create_info.handleTypes = vk_external_memory_handle_type();
+      allocCreateInfo.pool = device.vma_pools.external_memory_image.pool;
+    }
+
+    if (G.debug & G_DEBUG_GPU) {
+      allocCreateInfo.flags |= VMA_ALLOCATION_CREATE_USER_DATA_COPY_STRING_BIT;
+      allocCreateInfo.pUserData = (void *)this.name_.c_str();
+    }
+
+    result = vmaCreateImage(device.mem_allocator_get(),
+                            &image_info,
+                            &allocCreateInfo,
+                            &this.resource_.vk_handle,
+                            &this.allocation_,
+                            &this.allocation_info_);
+    if (result != VK_SUCCESS) {
+      return false;
+    }
+    debug::object_label(this.resource_.vk_handle, this.name_.c_str());
+
+    const bool use_subresource_tracking = image_info.arrayLayers > 1 || image_info.mipLevels > 1;
+    this.resource_.resource_handle = device.resources.add_image(
+        this.resource_.vk_handle, use_subresource_tracking, this.allocation_, this.name_.c_str());
+
+    return result == VK_SUCCESS;
+  }
+
+  /**
+   * Determine the VkExtent3D for the given mip_level.
+   */
+  VkExtent3D vk_extent_3d(i32 mip_level) const
+  {
+    uint3 extent = uint3(this.mip_size_get(mip_level));
+    if (((((this.type_) == (GPU_TEXTURE_CUBE)) || ((this.type_) == (GPU_TEXTURE_CUBE_ARRAY))) || ((this.type_) == (GPU_TEXTURE_2D_ARRAY)))) {
+      extent[2] = 1;
+    }
+    if (((this.type_) == (GPU_TEXTURE_1D_ARRAY))) {
+      extent[1] = 1;
+      extent[2] = 1;
+    }
+    return VkExtent3D{((extent)[0]), ((extent)[1]), ((extent)[2])};
+  }
+};
+
+inline __attribute__((always_inline)) __attribute__((__unused__)) VKTexture *unwrap(Texture *texture)
+{
+  return static_cast<VKTexture *>(texture);
+}
+
+inline __attribute__((always_inline)) __attribute__((__unused__)) Texture *wrap(VKTexture *texture)
+{
+  return static_cast<Texture *>(texture);
+}
+}  // namespace blender::gpu
+
+/* SPDX-FileCopyrightText: 2022 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+/* vk_common needs to be included first to ensure win32 vulkan API is fully initialized, before
+ * working with it. */
+
+namespace blender::gpu {
+private CLG_LogRef LOG = {"gpu.vulkan"};
+
+private VkImageAspectFlags to_vk_image_aspect_single_bit(const VkImageAspectFlags format,
+                                                         bool stencil)
+{
+  switch (format) {
+    case VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT:
+      return (stencil) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    default:
+  }
+  return format;
+}
+
+void VKTexture::update_sub(i32 mip,
+                           i32 offset_[3],
+                           i32 extent_[3],
+                           eGPUDataFormat format,
+                           const void *data,
+                           VKPixelBuffer *pixel_buffer,
+                           const uint unpack_row_length)
+{
+  assert(!this.is_texture_view());
+
+  const bool is_compressed = (this.format_flag_ & GPU_FORMAT_COMPRESSED);
+
+  int3 extent = int3(extent_[0], max_ii(extent_[1], 1), max_ii(extent_[2], 1));
+  int3 offset = int3(offset_[0], offset_[1], offset_[2]);
+  i32 layers = 1;
+  i32 start_layer = 0;
+  if (this.type_ & GPU_TEXTURE_1D) {
+    layers = extent.y;
+    start_layer = offset.y;
+    extent.y = 1;
+    extent.z = 1;
+    offset.y = 0;
+    offset.z = 0;
+  }
+  if (this.type_ & (GPU_TEXTURE_2D | GPU_TEXTURE_CUBE)) {
+    layers = extent.z;
+    start_layer = offset.z;
+    extent.z = 1;
+    offset.z = 0;
+  }
+  assert(offset.x + extent.x <= this.width_get());
+  assert(offset.y + extent.y <= max_ii(this.height_get(), 1));
+  assert(offset.z + extent.z <= max_ii(this.depth_get(), 1));
+
+  /* Vulkan images cannot be directly mapped to host memory and requires a staging buffer. */
+  VKContext &context = *VKContext::get();
+  usize sample_len = usize(extent.x) * extent.y * extent.z * layers;
+  usize device_memory_size = sample_len * to_bytesize(this.device_format_);
+
+  if (is_compressed) {
+    assert(extent.z == 1, "Compressed 3D textures are not supported");
+    usize block_size = to_block_size(this.device_format_);
+    usize blocks_x = divide_ceil_u(extent.x, 4);
+    usize blocks_y = divide_ceil_u(extent.y, 4);
+    device_memory_size = blocks_x * blocks_y * block_size;
+    /* `convert_buffer` later on will use `sample_len * to_bytesize(device_format_)`
+     * as total memory size calculation. Make that work for compressed case. */
+    sample_len = device_memory_size / to_bytesize(this.device_format_);
+  }
+
+  VKDevice &device = VKBackend::get().device;
+
+  const bool is_sequential_packed = (((unpack_row_length) == (0u)) || ((unpack_row_length) == (uint(extent.x))));
+  /* Do conversion on CPU side. Allocating a staging buffer for these cases is less effective as
+   * it has overhead of the render graph, pipeline barriers and layout transitions.  Staging
+   * buffers are optimized for sequential access which adds overhead when using multi-threading. */
+  const bool needs_data_conversion = needs_conversion(format, this.format_, this.device_format_);
+  Vector<u8> device_compatible_data;
+  if (needs_data_conversion && is_sequential_packed) {
+    device_compatible_data.resize(device_memory_size);
+    convert_host_to_device(
+        device_compatible_data.data(), data, sample_len, format, this.format_, this.device_format_);
+    data = device_compatible_data.data();
+  }
+
+  const bool use_host_image_copy = !this.has_data_ && data != nullptr && this.allow_host_image_copy_;
+  if (use_host_image_copy) {
+    VkImageAspectFlags vk_image_aspects = to_vk_image_aspect_single_bit(
+        to_vk_image_aspect_flag_bits(this.device_format_), false);
+    VkHostImageLayoutTransitionInfoEXT image_layout_transition = {
+        VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT,
+        nullptr,
+        this.vk_image_handle(),
+        VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        {vk_image_aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS},
+    };
+    device.functions.vkTransitionImageLayoutEXT(device.vk_handle(), 1, &image_layout_transition);
+    device.resources.update_image_layout(this.resource_.resource_handle,
+                                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    /* TODO: Add support for VK_HOST_IMAGE_COPY_MEMCPY_EXT flag. It would theoretically allow
+     * faster uploading, but requires sub resource to match our CPU layout. */
+    VkMemoryToImageCopyEXT vk_memory_to_image_copy = {
+        VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
+        nullptr,
+        data,
+        unpack_row_length,
+        0,
+        {vk_image_aspects, u32(mip), u32(start_layer), u32(layers)},
+        {offset.x, offset.y, offset.z},
+        {u32(extent.x), u32(extent.y), u32(extent.z)}};
+
+    VkCopyMemoryToImageInfoEXT vk_copy_memory_to_image = {
+        VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
+        nullptr,
+        VkHostImageCopyFlagsEXT(0),
+        this.vk_image_handle(),
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        1,
+        &vk_memory_to_image_copy};
+    device.functions.vkCopyMemoryToImageEXT(device.vk_handle(), &vk_copy_memory_to_image);
+
+    this.has_data_ = true;
+    return;
+  }
+
+  VKBuffer staging_buffer;
+  VKResourceWithHandle<VkBuffer> buffer = {};
+  if (data) {
+    if (!staging_buffer.create(device_memory_size,
+                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                               VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                                   VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+                               0.4f,
+                               false,
+                               "VKTexture::update_sub"))
+    {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "vk_texture.cc" ":" "" "" "505", "update_sub", "Unable to update texture as the staging buffer could not be allocated. The "
+                 "previous contents are kept."); } } ((void)0);
+      return;
+    }
+    buffer = staging_buffer.resource();
+    /* Rows are sequentially stored, when unpack row length is 0, or equal to the extent width. In
+     * other cases we unpack the rows to reduce the size of the staging buffer and data transfer.
+     */
+    if (is_sequential_packed) {
+      /* Data has already been converted, only need to copy.
+       * NOTE: Don't use multi-threaded copy as staging buffer is optimized for sequential access.
+       */
+      memcpy(staging_buffer.mapped_memory_get(), data, device_memory_size);
+    }
+    else {
+      assert(!is_compressed, "Compressed data with unpack_row_length != 0 is not supported.");
+      assert(extent[2] <= 1, "3D texture data with unpack_row_length != 0 is not supported.");
+      usize dst_row_stride = extent.x * to_bytesize(this.device_format_);
+      usize src_row_stride = unpack_row_length * to_bytesize(this.format_, format);
+      u8 *dst_ptr = static_cast<u8 *>(staging_buffer.mapped_memory_get());
+      const u8 *src_ptr = static_cast<const u8 *>(data);
+      for (i32 y = 0; y < extent.y; y++) {
+        convert_host_to_device(dst_ptr, src_ptr, extent.x, format, this.format_, this.device_format_);
+        src_ptr += src_row_stride;
+        dst_ptr += dst_row_stride;
+      }
+    }
+    staging_buffer.flush_mapped_memory();
+  }
+  else {
+    assert(pixel_buffer);
+    buffer = pixel_buffer->buffer_get().resource();
+  }
+
+  render_graph::VKCopyBufferToImageNode::CreateInfo copy_buffer_to_image = {};
+  render_graph::VKCopyBufferToImageNode::Data &node_data = copy_buffer_to_image.node_data;
+  node_data.src_buffer = buffer;
+  node_data.dst_image = this.vk_image_handle();
+  node_data.region.imageExtent.width = extent.x;
+  node_data.region.imageExtent.height = extent.y;
+  node_data.region.imageExtent.depth = extent.z;
+  node_data.region.imageOffset.x = offset.x;
+  node_data.region.imageOffset.y = offset.y;
+  node_data.region.imageOffset.z = offset.z;
+  VkImageAspectFlags vk_image_aspects = to_vk_image_aspect_flag_bits(this.device_format_);
+  copy_buffer_to_image.vk_image_aspects = vk_image_aspects;
+  node_data.region.imageSubresource.aspectMask = to_vk_image_aspect_single_bit(vk_image_aspects,
+                                                                               false);
+  node_data.region.imageSubresource.mipLevel = mip + this.mip_min_;
+  node_data.region.imageSubresource.baseArrayLayer = start_layer + this.view_layer_start_;
+  node_data.region.imageSubresource.layerCount = layers;
+
+  context.render_graph().add_node(copy_buffer_to_image);
+  this.has_data_ = true;
+}
+
+private f32 memory_priority(const eGPUTextureUsage texture_usage)
+{
+  if (bool(texture_usage & GPU_TEXTURE_USAGE_MEMORY_EXPORT)) {
+    return 0.8f;
+  }
+  if (bool(texture_usage & GPU_TEXTURE_USAGE_ATTACHMENT)) {
+    return 1.0f;
+  }
+  return 0.5f;
+}
+}  // namespace blender::gpu

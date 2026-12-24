@@ -1,0 +1,438 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bli
+ */
+
+namespace blender::offset_indices {
+OffsetIndices<i32> accumulate_counts_to_offsets(MutableSpan<i32> counts_to_offsets,
+                                                const i32 start_offset = 0)
+{
+  i32 offset = start_offset;
+  i64 offset_i64 = start_offset;
+
+  for (const i32 i : counts_to_offsets.index_range().drop_back(1)) {
+    const i32 count = counts_to_offsets[i];
+    assert(count >= 0);
+    counts_to_offsets[i] = offset;
+    offset += count;
+    if constexpr (config::debug)
+      offset_i64 += count;
+  }
+  counts_to_offsets.last() = offset;
+
+  assert(offset == offset_i64, "Integer overflow occurred");
+  ((void)(offset_i64));
+
+  return OffsetIndices<i32>(counts_to_offsets);
+}
+
+std::Optional<OffsetIndices<i32>> accumulate_counts_to_offsets_with_overflow_check(
+    MutableSpan<i32> counts_to_offsets, i32 start_offset = 0)
+{
+  /* This variant was measured to be about ~8% slower than the version without overflow check.
+   * Since this function is often a serial bottleneck, we use a separate code path for when an
+   * overflow check is requested. */
+  i64 offset = start_offset;
+  for (const i32 i : counts_to_offsets.index_range().drop_back(1)) {
+    const i32 count = counts_to_offsets[i];
+    assert(count >= 0);
+    counts_to_offsets[i] = offset;
+    offset += count;
+  }
+  counts_to_offsets.last() = offset;
+  const bool has_overflow = offset >= std::Limits<i32>::max();
+  if (has_overflow) {
+    return std::nullopt;
+  }
+  return OffsetIndices<i32>(counts_to_offsets);
+}
+
+void fill_constant_group_size(const i32 size, const i32 start_offset, MutableSpan<i32> offsets)
+{
+  threading::memory_bandwidth_bound_task(offsets.size_in_bytes(), [&]() {
+    threading::parallel_for(offsets.index_range(), 1024, [&](const IndexRange range) {
+      for (const i64 i : range) {
+        offsets[i] = size * i + start_offset;
+      }
+    });
+  });
+}
+
+void copy_group_sizes(const OffsetIndices<i32> offsets,
+                      const IndexMask &mask,
+                      MutableSpan<i32> sizes)
+{
+  mask.foreach_index_optimized<i64>([&](const i64 i) { sizes[i] = offsets[i].size(); },
+                                    exec_mode::grain_size(4096));
+}
+
+void gather_group_sizes(const OffsetIndices<i32> offsets,
+                        const IndexMask &mask,
+                        MutableSpan<i32> sizes)
+{
+  mask.foreach_index_optimized<i64>(
+      [&](const i64 i, const i64 pos) { sizes[pos] = offsets[i].size(); },
+      exec_mode::grain_size(4096));
+}
+
+void gather_group_sizes(const OffsetIndices<i32> offsets,
+                        const Span<i32> indices,
+                        MutableSpan<i32> sizes)
+{
+  threading::memory_bandwidth_bound_task(
+      sizes.size_in_bytes() + offsets.data().size_in_bytes() + indices.size_in_bytes(), [&]() {
+        threading::parallel_for(indices.index_range(), 4096, [&](const IndexRange range) {
+          for (const i32 i : range) {
+            sizes[i] = offsets[indices[i]].size();
+          }
+        });
+      });
+}
+
+i32 sum_group_sizes(const OffsetIndices<i32> offsets, const Span<i32> indices)
+{
+  i32 count = 0;
+  for (const i32 i : indices) {
+    count += offsets[i].size();
+  }
+  return count;
+}
+
+i32 sum_group_sizes(const OffsetIndices<i32> offsets, const IndexMask &mask)
+{
+  i32 count = 0;
+  mask.foreach_segment_optimized([&](const auto segment) {
+    if constexpr (std::isSame<std::Decay<decltype(segment)>, IndexRange>) {
+      count += offsets[segment].size();
+    }
+    else {
+      for (const i64 i : segment) {
+        count += offsets[i].size();
+      }
+    }
+  });
+  return count;
+}
+
+OffsetIndices<i32> gather_selected_offsets(const OffsetIndices<i32> src_offsets,
+                                           const IndexMask &selection,
+                                           const i32 start_offset,
+                                           MutableSpan<i32> dst_offsets)
+{
+  if (selection.is_empty()) {
+    return {};
+  }
+  i32 offset = start_offset;
+  selection.foreach_index_optimized<i32>([&](const i32 i, const i32 pos) {
+    dst_offsets[pos] = offset;
+    offset += src_offsets[i].size();
+  });
+  dst_offsets.last() = offset;
+  return OffsetIndices<i32>(dst_offsets);
+}
+
+OffsetIndices<i32> gather_selected_offsets(const OffsetIndices<i32> src_offsets,
+                                           const Span<i32> selection,
+                                           const i32 start_offset,
+                                           MutableSpan<i32> dst_offsets)
+{
+  if (selection.is_empty()) {
+    return {};
+  }
+  i32 offset = start_offset;
+  for (const i32 i : selection.index_range()) {
+    dst_offsets[i] = offset;
+    offset += src_offsets[selection[i]].size();
+  }
+  dst_offsets.last() = offset;
+  return OffsetIndices<i32>(dst_offsets);
+}
+
+void build_reverse_map(OffsetIndices<i32> offsets, MutableSpan<i32> r_map)
+{
+  threading::parallel_for(offsets.index_range(), 1024, [&](const IndexRange range) {
+    for (const i64 i : range) {
+      r_map.slice(offsets[i]).fill(i);
+    }
+  });
+}
+
+OffsetIndices<i32> build_reverse_offsets(const Span<i32> indices, MutableSpan<i32> offsets)
+{
+  assert(std::allOf(offsets.begin(), offsets.end(), [](i32 value) { return value == 0; }));
+  array_utils::count_indices(indices, offsets);
+  return offset_indices::accumulate_counts_to_offsets(offsets);
+}
+
+void sort_groups(const OffsetIndices<i32> groups, MutableSpan<i32> indices)
+{
+  threading::parallel_for(
+      groups.index_range(),
+      1024,
+      [&](const IndexRange range) {
+        for (const i64 index : range) {
+          MutableSpan<i32> group = indices.slice(groups[index]);
+          parallel_sort(group);
+        }
+      },
+      threading::accumulated_task_sizes(
+          [&](const IndexRange range) { return groups[range].size(); }));
+}
+
+/**
+ * Number of indices per chunk when counting. An offset is stored for every group in every
+ * chunk, so the number of chunks is limited to a small multiple of the number of threads.
+ * More chunks than threads still helps load balancing.
+ */
+private i64 counting_chunk_size(const i64 indices_num)
+{
+  const i64 max_chunks = BLI_system_thread_count() * 4;
+  const i64 min_counting_chunk_size = 1 << 15;
+  return std::max(min_counting_chunk_size, i64(divide_ceil_ul(indices_num, max_chunks)));
+}
+
+/**
+ * Fill the groups by first counting, for every chunk of indices, how many of its indices fall
+ * into each group. Every chunk then knows where it can write in each group, so no atomics are
+ * needed and the indices in each group end up sorted.
+ *
+ * This needs an offset for each group in each chunk, so it is only suitable while the number of
+ * groups is small relative to the number of indices.
+ */
+private template<typename ValueSourceForeach>
+void reverse_indices_in_groups_counting(const Span<i32> group_indices,
+                                        const OffsetIndices<i32> offsets,
+                                        const ValueSourceForeach &value_source_foreach,
+                                        MutableSpan<i32> results)
+{
+  const i64 groups_num = offsets.size();
+  const i64 chunk_size = counting_chunk_size(group_indices.size());
+  const i64 chunks_num = divide_ceil_ul(group_indices.size(), chunk_size);
+
+  /* Count how many indices of each chunk fall into each group. */
+  Array<i32> chunk_offsets(chunks_num * groups_num);
+  threading::parallel_for(IndexRange(chunks_num), 1, [&](const IndexRange range) {
+    for (const i64 chunk : range) {
+      MutableSpan<i32> counts = chunk_offsets.as_mutable_span().slice(chunk * groups_num,
+                                                                      groups_num);
+      counts.fill(0);
+      for (const i32 group : group_indices.slice_safe(chunk * chunk_size, chunk_size)) {
+        counts[group]++;
+      }
+    }
+  });
+
+  /* Accumulate into the offset where each chunk starts writing in each group. */
+  Array<i32> current_offsets(groups_num);
+  for (const i64 group : IndexRange(groups_num)) {
+    current_offsets[group] = i32(offsets[group].start());
+  }
+  for (const i64 chunk : IndexRange(chunks_num)) {
+    MutableSpan<i32> counts = chunk_offsets.as_mutable_span().slice(chunk * groups_num,
+                                                                    groups_num);
+    for (const i64 group : IndexRange(groups_num)) {
+      const i32 count = counts[group];
+      counts[group] = current_offsets[group];
+      current_offsets[group] += count;
+    }
+  }
+
+  /* Write the index of every element into its group. */
+  threading::parallel_for(IndexRange(chunks_num), 1, [&](const IndexRange range) {
+    for (const i64 chunk : range) {
+      MutableSpan<i32> group_offsets = chunk_offsets.as_mutable_span().slice(chunk * groups_num,
+                                                                             groups_num);
+      const i64 begin = chunk * chunk_size;
+      const i64 size = std::min(chunk_size, group_indices.size() - begin);
+      value_source_foreach(IndexRange(begin, size), [&](const i64 pos, const i32 value) {
+        const i32 position = group_offsets[group_indices[pos]]++;
+        results[position] = value;
+      });
+    }
+  });
+}
+
+/**
+ * Fill the groups in parallel, using atomics to find the position to write to in each group. The
+ * order within each group is non-deterministic.
+ */
+private template<typename ValueSourceForeach>
+void reverse_indices_in_groups_atomic(const Span<i32> group_indices,
+                                      const OffsetIndices<i32> offsets,
+                                      const ValueSourceForeach &value_source_foreach,
+                                      MutableSpan<i32> results)
+{
+  Array<i32> counts(offsets.size(), 0);
+  threading::parallel_for(group_indices.index_range(), 1024, [&](const IndexRange range) {
+    value_source_foreach(range, [&](const i64 pos, const i32 value) {
+      const i32 group_index = group_indices[pos];
+      const i32 index_in_group = std::AtomicRef(counts[group_index]).fetch_add(1);
+      results[offsets[group_index][index_in_group]] = value;
+    });
+  });
+}
+
+/**
+ * Fill the groups with the value of every element that maps to them. The values must not decrease
+ * with the position in #group_indices, so that sorting them orders each group by position.
+ */
+private template<typename ValueSourceForeach>
+void fill_groups(const Span<i32> group_indices,
+                 const OffsetIndices<i32> offsets,
+                 const ValueSourceForeach &value_source_foreach,
+                 const bool sort,
+                 MutableSpan<i32> results)
+{
+  /* Counting avoids both the atomic contention of filling the groups in parallel and the
+   * sorting afterwards, but needs an offset per group for every chunk of indices. Use it while
+   * that stays small, when there are many indices and few groups. */
+  constexpr i64 min_parallel_indices = 1 << 16;
+  const i64 chunks_num = divide_ceil_ul(group_indices.size(),
+                                        counting_chunk_size(group_indices.size()));
+  if (group_indices.size() >= min_parallel_indices && BLI_system_thread_count() >= 4 &&
+      chunks_num * offsets.size() <= group_indices.size() / 2)
+  {
+    reverse_indices_in_groups_counting(group_indices, offsets, value_source_foreach, results);
+    return;
+  }
+  reverse_indices_in_groups_atomic(group_indices, offsets, value_source_foreach, results);
+  if (sort) {
+    sort_groups(offsets, results);
+  }
+}
+
+/** Check that every group index has a corresponding group in #offsets. */
+private void assert_group_indices_valid(const Span<i32> group_indices,
+                                        const OffsetIndices<i32> offsets)
+{
+  assert(*std::maxElement(group_indices.begin(), group_indices.end()) < offsets.size());
+  assert(*std::minElement(group_indices.begin(), group_indices.end()) >= 0);
+  ((void)(group_indices), ((void)(offsets)));
+}
+
+void reverse_indices_in_groups(const Span<i32> group_indices,
+                               const OffsetIndices<i32> offsets,
+                               MutableSpan<i32> results,
+                               const bool sort = true)
+{
+  if (group_indices.is_empty()) {
+    return;
+  }
+  assert(results.size() == group_indices.size());
+  assert(results.size() == offsets.total_size());
+  assert_group_indices_valid(group_indices, offsets);
+
+  /* The value stored for a position is the position itself. */
+  const auto position_values = [](const IndexRange range, const auto &fn) {
+    for (const i64 pos : range) {
+      fn(pos, i32(pos));
+    }
+  };
+
+  fill_groups(group_indices, offsets, position_values, sort, results);
+}
+
+void reverse_indices_in_groups(const Span<i32> group_indices,
+                               const OffsetIndices<i32> offsets,
+                               MutableSpan<i32> results,
+                               const OffsetIndices<i32> value_groups)
+{
+  if (group_indices.is_empty()) {
+    return;
+  }
+  assert(results.size() == group_indices.size());
+  assert(results.size() == offsets.total_size());
+  assert(value_groups.total_size() == group_indices.size());
+  assert_group_indices_valid(group_indices, offsets);
+
+  /* The value stored is the index of the group containing it. */
+  const auto grouped_values = [&](const IndexRange range, const auto &fn) {
+    const Span<i32> value_group_offsets = value_groups.data();
+    i64 group = std::ranges::upperBound(value_group_offsets, i32(range.start())) -
+                    value_group_offsets.begin() - 1;
+    i64 pos = range.start();
+    while (pos < range.one_after_last()) {
+      const i64 group_end = std::min(range.one_after_last(),
+                                     value_groups[group].one_after_last());
+      for (; pos < group_end; pos++) {
+        fn(pos, i32(group));
+      }
+      group++;
+    }
+  };
+
+  /* Counting per chunk is not used here, since these relations always have many groups relative
+   * to the number of indices. */
+  reverse_indices_in_groups_atomic(group_indices, offsets, grouped_values, results);
+  sort_groups(offsets, results);
+}
+
+void reverse_indices_in_groups(const Span<i32> group_indices,
+                               const OffsetIndices<i32> offsets,
+                               MutableSpan<i32> results,
+                               const i32 value_group_size)
+{
+  if (group_indices.is_empty()) {
+    return;
+  }
+  assert(results.size() == group_indices.size());
+  assert(results.size() == offsets.total_size());
+  assert(group_indices.size() % value_group_size == 0);
+  assert_group_indices_valid(group_indices, offsets);
+
+  /* The value stored is the index of the group containing it. */
+  const auto uniform_grouped_values = [&](const IndexRange range, const auto &fn) {
+    i64 group = range.start() / value_group_size;
+    i64 pos = range.start();
+    while (pos < range.one_after_last()) {
+      const i64 group_end = std::min(range.one_after_last(), (group + 1) * value_group_size);
+      for (; pos < group_end; pos++) {
+        fn(pos, i32(group));
+      }
+      group++;
+    }
+  };
+
+  reverse_indices_in_groups_atomic(group_indices, offsets, uniform_grouped_values, results);
+  sort_groups(offsets, results);
+}
+
+GroupedSpan<i32> build_groups_from_indices(const Span<i32> indices,
+                                           const i32 groups_num,
+                                           Array<i32> &offset_data,
+                                           Array<i32> &index_data)
+{
+  offset_data = Array<i32>(groups_num + 1, 0);
+  const OffsetIndices offsets = build_reverse_offsets(indices, offset_data.as_mutable_span());
+  index_data.reinitialize(offsets.total_size());
+  reverse_indices_in_groups(indices, offsets, index_data);
+  return {OffsetIndices<i32>(offsets), index_data};
+}
+
+GroupedSpan<i32> build_groups_from_indices(const Span<i32> indices,
+                                           const i32 groups_num,
+                                           Array<i32> &offset_data,
+                                           Array<i32> &index_data,
+                                           const IndexMask &values)
+{
+  offset_data = Array<i32>(groups_num + 1, 0);
+  const OffsetIndices offsets = build_reverse_offsets(indices, offset_data.as_mutable_span());
+  index_data.reinitialize(offsets.total_size());
+  if (!indices.is_empty()) {
+    assert(values.size() == indices.size());
+    assert_group_indices_valid(indices, offsets);
+
+    /* The value stored is the index at that position in the mask. */
+    const auto mask_values = [&](const IndexRange range, const auto &fn) {
+      values.slice(range).foreach_index_optimized<i32>(
+          [&](const i32 index, const i64 pos) { fn(range.start() + pos, index); });
+    };
+
+    fill_groups(indices, offsets, mask_values, true, index_data);
+  }
+  return {OffsetIndices<i32>(offsets), index_data};
+}
+}  // namespace blender::offset_indices

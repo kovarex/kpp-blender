@@ -1,0 +1,789 @@
+/* SPDX-FileCopyrightText: 2005 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup modifiers
+ *
+ * Method of smoothing deformation, also known as 'delta-mush'.
+ */
+
+// #define DEBUG_TIME
+
+namespace blender {
+private void init_data(ModifierData *md)
+{
+  CorrectiveSmoothModifierData *csmd = reinterpret_cast<CorrectiveSmoothModifierData *>(md);
+  { const typename std::RemoveReference<decltype(*(csmd))> struct_src; assert((memory_is_zero((const char *)(csmd) + ((usize)(((const char *)&((csmd)->modifier)) - ((const char *)(csmd))) + sizeof((csmd)->modifier)), sizeof(*(csmd)) - ((usize)(((const char *)&((csmd)->modifier)) - ((const char *)(csmd))) + sizeof((csmd)->modifier))) || (memcmp((const char *)(csmd) + ((usize)(((const char *)&((csmd)->modifier)) - ((const char *)(csmd))) + sizeof((csmd)->modifier)), (const char *)(&struct_src) + ((usize)(((const char *)&((&struct_src)->modifier)) - ((const char *)(&struct_src))) + sizeof((&struct_src)->modifier)), sizeof(*(csmd)) - ((usize)(((const char *)&((csmd)->modifier)) - ((const char *)(csmd))) + sizeof((csmd)->modifier))) == 0))); { (void)(0 ? ((void)(csmd), 1) : 0); ((void)(csmd == &struct_src), memcpy((char *)(csmd) + ((usize)(((const char *)&((csmd)->modifier)) - ((const char *)(csmd))) + sizeof((csmd)->modifier)), (const char *)(&struct_src) + ((usize)(((const char *)&((csmd)->modifier)) - ((const char *)(csmd))) + sizeof((csmd)->modifier)), sizeof(*(csmd)) - ((usize)(((const char *)&((csmd)->modifier)) - ((const char *)(csmd))) + sizeof((csmd)->modifier)))); } ((void)0); };
+
+  csmd->delta_cache.deltas = nullptr;
+}
+
+private void copy_data(const ModifierData *md, ModifierData *target, const i32 flag)
+{
+  const CorrectiveSmoothModifierData *csmd =
+      reinterpret_cast<const CorrectiveSmoothModifierData *>(md);
+  CorrectiveSmoothModifierData *tcsmd = reinterpret_cast<CorrectiveSmoothModifierData *>(target);
+
+  BKE_modifier_copydata_generic(md, target, flag);
+
+  implicit_sharing::copy_shared_pointer(csmd->bind_coords,
+                                        csmd->bind_coords_sharing_info,
+                                        &tcsmd->bind_coords,
+                                        &tcsmd->bind_coords_sharing_info);
+
+  tcsmd->delta_cache.deltas = nullptr;
+  tcsmd->delta_cache.deltas_num = 0;
+}
+
+private void freeBind(CorrectiveSmoothModifierData *csmd)
+{
+  implicit_sharing::free_shared_data(&csmd->bind_coords, &csmd->bind_coords_sharing_info);
+  if (csmd->delta_cache.deltas) { MEM_delete(csmd->delta_cache.deltas); (csmd->delta_cache.deltas) = nullptr; }
+
+  csmd->bind_coords_num = 0;
+}
+
+private void free_data(ModifierData *md)
+{
+  CorrectiveSmoothModifierData *csmd = reinterpret_cast<CorrectiveSmoothModifierData *>(md);
+  freeBind(csmd);
+}
+
+private void required_data_mask(ModifierData *md, CustomData_MeshMasks *r_cddata_masks)
+{
+  CorrectiveSmoothModifierData *csmd = reinterpret_cast<CorrectiveSmoothModifierData *>(md);
+
+  /* ask for vertex groups if we need them */
+  if (csmd->defgrp_name[0] != '\0') {
+    r_cddata_masks->vmask |= CD_MASK_MDEFORMVERT;
+  }
+}
+
+/* check individual weights for changes and cache values */
+private void mesh_get_weights(const MDeformVert *dvert,
+                              const i32 defgrp_index,
+                              const uint verts_num,
+                              const bool use_invert_vgroup,
+                              f32 *smooth_weights)
+{
+  uint i;
+
+  for (i = 0; i < verts_num; i++, dvert++) {
+    const f32 w = BKE_defvert_find_weight(dvert, defgrp_index);
+
+    if (use_invert_vgroup == false) {
+      smooth_weights[i] = w;
+    }
+    else {
+      smooth_weights[i] = 1.0f - w;
+    }
+  }
+}
+
+private void mesh_get_boundaries(Mesh *mesh, f32 *smooth_weights)
+{
+  const Span<int2> edges = mesh->edges();
+  const OffsetIndices faces = mesh->faces();
+  const Span<i32> corner_edges = mesh->corner_edges();
+
+  /* Flag boundary edges so only boundaries are set to 1. */
+  u8 *boundaries = MEM_new_array_zeroed<u8>(usize(edges.size()), "mesh_get_boundaries");
+
+  for (const i64 i : faces.index_range()) {
+    for (const i32 edge : corner_edges.slice(faces[i])) {
+      u8 *e_value = &boundaries[edge];
+      *e_value |= u8((*e_value) + 1);
+    }
+  }
+
+  for (const i64 i : edges.index_range()) {
+    if (boundaries[i] == 1) {
+      smooth_weights[edges[i][0]] = 0.0f;
+      smooth_weights[edges[i][1]] = 0.0f;
+    }
+  }
+
+  MEM_delete(boundaries);
+}
+
+/* -------------------------------------------------------------------- */
+/* Simple Weighted Smoothing
+ *
+ * (average of surrounding verts)
+ */
+private void smooth_iter__simple(CorrectiveSmoothModifierData *csmd,
+                                 Mesh *mesh,
+                                 MutableSpan<float3> vertexCos,
+                                 const f32 *smooth_weights,
+                                 uint iterations)
+{
+  const f32 lambda = csmd->lambda;
+  i32 i;
+
+  const i32 edges_num = mesh->edges_num;
+  const Span<int2> edges = mesh->edges();
+
+  struct SmoothingData_Simple {
+    f32 delta[3];
+  };
+  SmoothingData_Simple *smooth_data = MEM_new_array_zeroed<SmoothingData_Simple>(
+      usize(vertexCos.size()), "smooth_iter__simple");
+
+  f32 *vertex_edge_count_div = MEM_new_array_zeroed<f32>(usize(vertexCos.size()), "smooth_iter__simple");
+
+  /* calculate as floats to avoid int->float conversion in #smooth_iter */
+  for (i = 0; i < edges_num; i++) {
+    vertex_edge_count_div[edges[i][0]] += 1.0f;
+    vertex_edge_count_div[edges[i][1]] += 1.0f;
+  }
+
+  /* a little confusing, but we can include 'lambda' and smoothing weight
+   * here to avoid multiplying for every iteration */
+  if (smooth_weights == nullptr) {
+    for (i = 0; i < vertexCos.size(); i++) {
+      vertex_edge_count_div[i] = lambda * (vertex_edge_count_div[i] ?
+                                               (1.0f / vertex_edge_count_div[i]) :
+                                               1.0f);
+    }
+  }
+  else {
+    for (i = 0; i < vertexCos.size(); i++) {
+      vertex_edge_count_div[i] = smooth_weights[i] * lambda *
+                                 (vertex_edge_count_div[i] ? (1.0f / vertex_edge_count_div[i]) :
+                                                             1.0f);
+    }
+  }
+
+  /* -------------------------------------------------------------------- */
+  /* Main Smoothing Loop */
+
+  while (iterations--) {
+    for (i = 0; i < edges_num; i++) {
+      SmoothingData_Simple *sd_v1;
+      SmoothingData_Simple *sd_v2;
+      f32 edge_dir[3];
+
+      sub_v3_v3v3(edge_dir, vertexCos[edges[i][1]], vertexCos[edges[i][0]]);
+
+      sd_v1 = &smooth_data[edges[i][0]];
+      sd_v2 = &smooth_data[edges[i][1]];
+
+      add_v3_v3(sd_v1->delta, edge_dir);
+      sub_v3_v3(sd_v2->delta, edge_dir);
+    }
+
+    for (i = 0; i < vertexCos.size(); i++) {
+      SmoothingData_Simple *sd = &smooth_data[i];
+      madd_v3_v3fl(vertexCos[i], sd->delta, vertex_edge_count_div[i]);
+      /* zero for the next iteration (saves memset on entire array) */
+      memset(sd, 0, sizeof(*sd));
+    }
+  }
+
+  MEM_delete(vertex_edge_count_div);
+  MEM_delete(smooth_data);
+}
+
+/* -------------------------------------------------------------------- */
+/* Edge-Length Weighted Smoothing
+ */
+private void smooth_iter__length_weight(CorrectiveSmoothModifierData *csmd,
+                                        Mesh *mesh,
+                                        MutableSpan<float3> vertexCos,
+                                        const f32 *smooth_weights,
+                                        uint iterations)
+{
+  const f32 eps = FLT_EPSILON * 10.0f;
+  const uint edges_num = uint(mesh->edges_num);
+  /* NOTE: the way this smoothing method works, its approx half as strong as the simple-smooth,
+   * and 2.0 rarely spikes, double the value for consistent behavior. */
+  const f32 lambda = csmd->lambda * 2.0f;
+  const Span<int2> edges = mesh->edges();
+  uint i;
+
+  struct SmoothingData_Weighted {
+    f32 delta[3];
+    f32 edge_length_sum;
+  };
+  SmoothingData_Weighted *smooth_data = MEM_new_array_zeroed<SmoothingData_Weighted>(
+      usize(vertexCos.size()), "smooth_iter__length_weight");
+
+  /* calculate as floats to avoid int->float conversion in #smooth_iter */
+  f32 *vertex_edge_count = MEM_new_array_zeroed<f32>(usize(vertexCos.size()), "smooth_iter__length_weight");
+  for (i = 0; i < edges_num; i++) {
+    vertex_edge_count[edges[i][0]] += 1.0f;
+    vertex_edge_count[edges[i][1]] += 1.0f;
+  }
+
+  /* -------------------------------------------------------------------- */
+  /* Main Smoothing Loop */
+
+  while (iterations--) {
+    for (i = 0; i < edges_num; i++) {
+      SmoothingData_Weighted *sd_v1;
+      SmoothingData_Weighted *sd_v2;
+      f32 edge_dir[3];
+      f32 edge_dist;
+
+      sub_v3_v3v3(edge_dir, vertexCos[edges[i][1]], vertexCos[edges[i][0]]);
+      edge_dist = len_v3(edge_dir);
+
+      /* weight by distance */
+      mul_v3_fl(edge_dir, edge_dist);
+
+      sd_v1 = &smooth_data[edges[i][0]];
+      sd_v2 = &smooth_data[edges[i][1]];
+
+      add_v3_v3(sd_v1->delta, edge_dir);
+      sub_v3_v3(sd_v2->delta, edge_dir);
+
+      sd_v1->edge_length_sum += edge_dist;
+      sd_v2->edge_length_sum += edge_dist;
+    }
+
+    if (smooth_weights == nullptr) {
+      /* fast-path */
+      for (i = 0; i < vertexCos.size(); i++) {
+        SmoothingData_Weighted *sd = &smooth_data[i];
+        /* Divide by sum of all neighbor distances (weighted) and amount of neighbors,
+         * (mean average). */
+        const f32 div = sd->edge_length_sum * vertex_edge_count[i];
+        if (div > eps) {
+          /* do this in one step */
+          madd_v3_v3fl(vertexCos[i], sd->delta, lambda / div);
+        }
+        /* zero for the next iteration (saves memset on entire array) */
+        memset(sd, 0, sizeof(*sd));
+      }
+    }
+    else {
+      for (i = 0; i < vertexCos.size(); i++) {
+        SmoothingData_Weighted *sd = &smooth_data[i];
+        const f32 div = sd->edge_length_sum * vertex_edge_count[i];
+        if (div > eps) {
+          const f32 lambda_w = lambda * smooth_weights[i];
+          madd_v3_v3fl(vertexCos[i], sd->delta, lambda_w / div);
+        }
+
+        memset(sd, 0, sizeof(*sd));
+      }
+    }
+  }
+
+  MEM_delete(vertex_edge_count);
+  MEM_delete(smooth_data);
+}
+
+private void smooth_iter(CorrectiveSmoothModifierData *csmd,
+                         Mesh *mesh,
+                         MutableSpan<float3> vertexCos,
+                         const f32 *smooth_weights,
+                         uint iterations)
+{
+  switch (csmd->smooth_type) {
+    case MOD_CORRECTIVESMOOTH_SMOOTH_LENGTH_WEIGHT:
+      smooth_iter__length_weight(csmd, mesh, vertexCos, smooth_weights, iterations);
+
+    /* case MOD_CORRECTIVESMOOTH_SMOOTH_SIMPLE: */
+    default:
+      smooth_iter__simple(csmd, mesh, vertexCos, smooth_weights, iterations);
+  }
+}
+
+private void smooth_verts(CorrectiveSmoothModifierData *csmd,
+                          Mesh *mesh,
+                          const MDeformVert *dvert,
+                          const i32 defgrp_index,
+                          MutableSpan<float3> vertexCos)
+{
+  f32 *smooth_weights = nullptr;
+
+  if (dvert || (csmd->flag & MOD_CORRECTIVESMOOTH_PIN_BOUNDARY)) {
+    smooth_weights = MEM_new_array_uninitialized<f32>(usize(vertexCos.size()), "smooth_verts");
+
+    if (dvert) {
+      mesh_get_weights(dvert,
+                       defgrp_index,
+                       uint(vertexCos.size()),
+                       (csmd->flag & MOD_CORRECTIVESMOOTH_INVERT_VGROUP) != 0,
+                       smooth_weights);
+    }
+    else {
+      std::fillN(smooth_weights, i32(vertexCos.size()), 1.0f);
+    }
+
+    if (csmd->flag & MOD_CORRECTIVESMOOTH_PIN_BOUNDARY) {
+      mesh_get_boundaries(mesh, smooth_weights);
+    }
+  }
+
+  smooth_iter(csmd, mesh, vertexCos, smooth_weights, uint(csmd->repeat));
+
+  if (smooth_weights) {
+    MEM_delete(smooth_weights);
+  }
+}
+
+/**
+ * Calculate an orthogonal 3x3 matrix from 2 edge vectors.
+ * \return false if this loop should be ignored (have zero influence).
+ */
+private bool calc_tangent_loop(const f32 v_dir_prev[3],
+                               const f32 v_dir_next[3],
+                               f32 r_tspace[3][3])
+{
+  if (compare_v3v3(v_dir_prev, v_dir_next, FLT_EPSILON * 10.0f)) [[unlikely]] {
+    /* As there are no weights, the value doesn't matter just initialize it. */
+    unit_m3(r_tspace);
+    return false;
+  }
+
+  copy_v3_v3(r_tspace[0], v_dir_prev);
+  copy_v3_v3(r_tspace[1], v_dir_next);
+
+  cross_v3_v3v3(r_tspace[2], v_dir_prev, v_dir_next);
+  normalize_v3(r_tspace[2]);
+
+  /* Make orthogonal using `r_tspace[2]` as a basis.
+   *
+   * NOTE: while it seems more logical to use `v_dir_prev` & `v_dir_next` as separate X/Y axis
+   * (instead of combining them as is done here). It's not necessary as the directions of the
+   * axis aren't important as long as the difference between tangent matrices is equivalent.
+   * Some computations can be skipped by combining the two directions,
+   * using the cross product for the 3rd axes. */
+  add_v3_v3(r_tspace[0], r_tspace[1]);
+  normalize_v3(r_tspace[0]);
+  cross_v3_v3v3(r_tspace[1], r_tspace[2], r_tspace[0]);
+
+  return true;
+}
+
+/**
+ * \param r_tangent_spaces: Loop aligned array of tangents.
+ * \param r_tangent_weights: Loop aligned array of weights (may be nullptr).
+ * \param r_tangent_weights_per_vertex: Vertex aligned array, accumulating weights for each loop
+ * (may be nullptr).
+ */
+private void calc_tangent_spaces(const Mesh *mesh,
+                                 Span<float3> vertexCos,
+                                 f32 (*r_tangent_spaces)[3][3],
+                                 f32 *r_tangent_weights,
+                                 f32 *r_tangent_weights_per_vertex)
+{
+  const uint mvert_num = uint(mesh->verts_num);
+  const OffsetIndices faces = mesh->faces();
+  Span<i32> corner_verts = mesh->corner_verts();
+
+  if (r_tangent_weights_per_vertex != nullptr) {
+    std::fillN(r_tangent_weights_per_vertex, i32(mvert_num), 0.0f);
+  }
+
+  for (const i64 i : faces.index_range()) {
+    const IndexRange face = faces[i];
+    i32 next_corner = i32(face.start());
+    i32 term_corner = next_corner + i32(face.size());
+    i32 prev_corner = term_corner - 2;
+    i32 curr_corner = term_corner - 1;
+
+    /* loop directions */
+    f32 v_dir_prev[3], v_dir_next[3];
+
+    /* needed entering the loop */
+    sub_v3_v3v3(
+        v_dir_prev, vertexCos[corner_verts[prev_corner]], vertexCos[corner_verts[curr_corner]]);
+    normalize_v3(v_dir_prev);
+
+    for (; next_corner != term_corner;
+         prev_corner = curr_corner, curr_corner = next_corner, next_corner++)
+    {
+      f32 (*ts)[3] = r_tangent_spaces[curr_corner];
+
+      /* re-use the previous value */
+      sub_v3_v3v3(
+          v_dir_next, vertexCos[corner_verts[curr_corner]], vertexCos[corner_verts[next_corner]]);
+      normalize_v3(v_dir_next);
+
+      if (calc_tangent_loop(v_dir_prev, v_dir_next, ts)) {
+        if (r_tangent_weights != nullptr) {
+          const f32 weight = fabsf(math::safe_acos_approx(dot_v3v3(v_dir_next, v_dir_prev)));
+          r_tangent_weights[curr_corner] = weight;
+          r_tangent_weights_per_vertex[corner_verts[curr_corner]] += weight;
+        }
+      }
+      else {
+        if (r_tangent_weights != nullptr) {
+          r_tangent_weights[curr_corner] = 0;
+        }
+      }
+
+      copy_v3_v3(v_dir_prev, v_dir_next);
+    }
+  }
+}
+
+private void store_cache_settings(CorrectiveSmoothModifierData *csmd)
+{
+  csmd->delta_cache.lambda = csmd->lambda;
+  csmd->delta_cache.repeat = csmd->repeat;
+  csmd->delta_cache.flag = csmd->flag;
+  csmd->delta_cache.smooth_type = csmd->smooth_type;
+  csmd->delta_cache.rest_source = csmd->rest_source;
+}
+
+private bool cache_settings_equal(CorrectiveSmoothModifierData *csmd)
+{
+  return (csmd->delta_cache.lambda == csmd->lambda && csmd->delta_cache.repeat == csmd->repeat &&
+          csmd->delta_cache.flag == csmd->flag &&
+          csmd->delta_cache.smooth_type == csmd->smooth_type &&
+          csmd->delta_cache.rest_source == csmd->rest_source);
+}
+
+/**
+ * This calculates #CorrectiveSmoothModifierData.delta_cache
+ * It's not run on every update (during animation for example).
+ */
+private void calc_deltas(CorrectiveSmoothModifierData *csmd,
+                         Mesh *mesh,
+                         const MDeformVert *dvert,
+                         const i32 defgrp_index,
+                         const Span<float3> rest_coords)
+{
+  const Span<i32> corner_verts = mesh->corner_verts();
+
+  Array<float3> smooth_vertex_coords(rest_coords);
+
+  uint l_index;
+
+  f32 (*tangent_spaces)[3][3] = MEM_new_array_uninitialized<f32[3][3]>(
+      usize(corner_verts.size()), "calc_deltas");
+
+  if (csmd->delta_cache.deltas_num != uint(corner_verts.size())) {
+    if (csmd->delta_cache.deltas) { MEM_delete(csmd->delta_cache.deltas); (csmd->delta_cache.deltas) = nullptr; }
+  }
+
+  /* allocate deltas if they have not yet been allocated, otherwise we will just write over them */
+  if (!csmd->delta_cache.deltas) {
+    csmd->delta_cache.deltas_num = uint(corner_verts.size());
+    csmd->delta_cache.deltas = MEM_new_array_uninitialized<f32[3]>(usize(corner_verts.size()),
+                                                                   "calc_deltas");
+  }
+
+  smooth_verts(csmd, mesh, dvert, defgrp_index, smooth_vertex_coords);
+
+  calc_tangent_spaces(mesh, smooth_vertex_coords, tangent_spaces, nullptr, nullptr);
+
+  std::fillN(&csmd->delta_cache.deltas[0][0], i32(corner_verts.size()) * 3, 0.0f);
+
+  for (l_index = 0; l_index < corner_verts.size(); l_index++) {
+    const i32 v_index = corner_verts[l_index];
+    f32 delta[3];
+    sub_v3_v3v3(delta, rest_coords[v_index], smooth_vertex_coords[v_index]);
+
+    f32 imat[3][3];
+    if (!invert_m3_m3(imat, tangent_spaces[l_index])) [[unlikely]] {
+      transpose_m3_m3(imat, tangent_spaces[l_index]);
+    }
+    mul_v3_m3v3(csmd->delta_cache.deltas[l_index], imat, delta);
+  }
+
+  if (tangent_spaces) { MEM_delete(tangent_spaces); (tangent_spaces) = nullptr; }
+}
+
+private void correctivesmooth_modifier_do(
+    ModifierData *md, Depsgraph *depsgraph, Object *ob, Mesh *mesh, MutableSpan<float3> vertexCos)
+{
+  CorrectiveSmoothModifierData *csmd = reinterpret_cast<CorrectiveSmoothModifierData *>(md);
+
+  const bool force_delta_cache_update =
+      /* XXX, take care! if mesh data itself changes we need to forcefully recalculate deltas */
+      !cache_settings_equal(csmd) ||
+      ((csmd->rest_source == MOD_CORRECTIVESMOOTH_RESTSOURCE_ORCO) &&
+       (ob->data->recalc & ID_RECALC_ALL));
+
+  Span<i32> corner_verts = mesh->corner_verts();
+
+  bool use_only_smooth = (csmd->flag & MOD_CORRECTIVESMOOTH_ONLY_SMOOTH) != 0;
+  const MDeformVert *dvert = nullptr;
+  i32 defgrp_index;
+
+  MOD_get_vgroup(ob, mesh, csmd->defgrp_name, &dvert, &defgrp_index);
+
+  /* if rest bind_coords not are defined, set them (only run during bind) */
+  if ((csmd->rest_source == MOD_CORRECTIVESMOOTH_RESTSOURCE_BIND) &&
+      /* signal to recalculate, whoever sets MUST also free bind coords */
+      (csmd->bind_coords_num == uint(-1)))
+  {
+    if (DEG_is_active(depsgraph)) {
+      assert(csmd->bind_coords == nullptr);
+      csmd->bind_coords = MEM_new_array_uninitialized<f32[3]>(usize(vertexCos.size()),
+                                                              "correctivesmooth_modifier_do");
+      csmd->bind_coords_sharing_info = implicit_sharing::info_for_mem_free(csmd->bind_coords);
+      memcpy(csmd->bind_coords, vertexCos.data(), usize(vertexCos.size_in_bytes()));
+      csmd->bind_coords_num = uint(vertexCos.size());
+      assert(csmd->bind_coords != nullptr);
+
+      /* Copy bound data to the original modifier. */
+      CorrectiveSmoothModifierData *csmd_orig = reinterpret_cast<CorrectiveSmoothModifierData *>(
+          BKE_modifier_get_original(ob, &csmd->modifier));
+      implicit_sharing::copy_shared_pointer(csmd->bind_coords,
+                                            csmd->bind_coords_sharing_info,
+                                            &csmd_orig->bind_coords,
+                                            &csmd_orig->bind_coords_sharing_info);
+
+      csmd_orig->bind_coords_num = csmd->bind_coords_num;
+    }
+    else {
+      BKE_modifier_set_error(ob, md, "Attempt to bind from inactive dependency graph");
+    }
+  }
+
+  if (use_only_smooth) [[unlikely]] {
+    smooth_verts(csmd, mesh, dvert, defgrp_index, vertexCos);
+    return;
+  }
+
+  if ((csmd->rest_source == MOD_CORRECTIVESMOOTH_RESTSOURCE_BIND) &&
+      (csmd->bind_coords == nullptr))
+  {
+    BKE_modifier_set_error(ob, md, "Bind data required");
+    goto error;
+  }
+
+  /* If the number of verts has changed, the bind is invalid, so we do nothing */
+  if (csmd->rest_source == MOD_CORRECTIVESMOOTH_RESTSOURCE_BIND) {
+    if (csmd->bind_coords_num != vertexCos.size()) {
+      BKE_modifier_set_error(ob,
+                             md,
+                             "Bind vertex count mismatch: %u to %u",
+                             csmd->bind_coords_num,
+                             uint(vertexCos.size()));
+      goto error;
+    }
+  }
+  else {
+    /* MOD_CORRECTIVESMOOTH_RESTSOURCE_ORCO */
+    if (ob->type != OB_MESH) {
+      BKE_modifier_set_error(ob, md, "Object is not a mesh");
+      goto error;
+    }
+    else {
+      const Mesh *orig_mesh = id_cast<const Mesh *>(ob->data);
+      const BMesh *orig_bm = BKE_editmesh_bmesh_get(orig_mesh);
+      const i32 orig_verts_num = orig_bm ? orig_bm->totvert : orig_mesh->verts_num;
+
+      if (orig_verts_num != vertexCos.size()) {
+        BKE_modifier_set_error(ob,
+                               md,
+                               "Original vertex count mismatch: %u to %u",
+                               uint(orig_verts_num),
+                               uint(vertexCos.size()));
+        goto error;
+      }
+    }
+  }
+
+  /* check to see if our deltas are still valid */
+  if (!csmd->delta_cache.deltas || (csmd->delta_cache.deltas_num != corner_verts.size()) ||
+      force_delta_cache_update)
+  {
+    Array<float3> rest_coords_alloc;
+    Span<float3> rest_coords;
+
+    store_cache_settings(csmd);
+
+    if (csmd->rest_source == MOD_CORRECTIVESMOOTH_RESTSOURCE_BIND) {
+      /* caller needs to do sanity check here */
+      csmd->bind_coords_num = uint(vertexCos.size());
+      rest_coords = {reinterpret_cast<const float3 *>(csmd->bind_coords), csmd->bind_coords_num};
+    }
+    else {
+      const Mesh *orig_mesh = id_cast<const Mesh *>(ob->data);
+      if (const BMesh *bm = BKE_editmesh_bmesh_get(orig_mesh)) {
+        rest_coords_alloc = BKE_editmesh_vert_coords_alloc_orco(bm);
+        rest_coords = rest_coords_alloc;
+      }
+      else {
+        rest_coords = orig_mesh->vert_positions();
+      }
+    }
+
+    calc_deltas(csmd, mesh, dvert, defgrp_index, rest_coords);
+  }
+
+  if (csmd->rest_source == MOD_CORRECTIVESMOOTH_RESTSOURCE_BIND) {
+    /* this could be a check, but at this point it _must_ be valid */
+    assert(csmd->bind_coords_num == vertexCos.size() && csmd->delta_cache.deltas);
+  }
+
+  /* do the actual delta mush */
+  smooth_verts(csmd, mesh, dvert, defgrp_index, vertexCos);
+
+  {
+    const f32 scale = csmd->scale;
+
+    f32 (*tangent_spaces)[3][3] = MEM_new_array_uninitialized<f32[3][3]>(
+        usize(corner_verts.size()), "correctivesmooth_modifier_do");
+    f32 *tangent_weights = MEM_new_array_uninitialized<f32>(usize(corner_verts.size()),
+                                                            "correctivesmooth_modifier_do");
+    f32 *tangent_weights_per_vertex = MEM_new_array_uninitialized<f32>(
+        usize(vertexCos.size()), "correctivesmooth_modifier_do");
+
+    calc_tangent_spaces(
+        mesh, vertexCos, tangent_spaces, tangent_weights, tangent_weights_per_vertex);
+
+    for (const i64 l_index : corner_verts.index_range()) {
+      const i32 v_index = corner_verts[l_index];
+      const f32 weight = tangent_weights[l_index] / tangent_weights_per_vertex[v_index];
+      if (!(weight > 0.0f)) [[unlikely]] {
+        /* Catches zero & divide by zero. */
+        continue;
+      }
+
+      f32 delta[3];
+      mul_v3_m3v3(delta, tangent_spaces[l_index], csmd->delta_cache.deltas[l_index]);
+      mul_v3_fl(delta, weight);
+      madd_v3_v3fl(vertexCos[v_index], delta, scale);
+    }
+
+    MEM_delete(tangent_spaces);
+    MEM_delete(tangent_weights);
+    MEM_delete(tangent_weights_per_vertex);
+  }
+
+  return;
+
+  /* when the modifier fails to execute */
+error:
+  if (csmd->delta_cache.deltas) { MEM_delete(csmd->delta_cache.deltas); (csmd->delta_cache.deltas) = nullptr; }
+  csmd->delta_cache.deltas_num = 0;
+}
+
+private void deform_verts(ModifierData *md,
+                          const ModifierEvalContext *ctx,
+                          Mesh *mesh,
+                          MutableSpan<float3> positions)
+{
+  correctivesmooth_modifier_do(md, ctx->depsgraph, ctx->object, mesh, positions);
+}
+
+private void panel_draw(const bContext * /*C*/, Panel *panel)
+{
+  ui::Layout &layout = *panel->layout;
+
+  PointerRNA ob_ptr;
+  PointerRNA *ptr = modifier_panel_get_property_pointers(panel, &ob_ptr);
+
+  layout.use_property_split_set(true);
+
+  layout.prop(ptr, "factor", ui::eUI_Item_Flag(0), BLT_translate_do_iface(nullptr, "Factor"), ICON_NONE);
+  layout.prop(ptr, "iterations", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+  layout.prop(ptr, "scale", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+  layout.prop(ptr, "smooth_type", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+
+  modifier_vgroup_ui(layout, ptr, &ob_ptr, "vertex_group", "invert_vertex_group", std::nullopt);
+
+  layout.prop(ptr, "use_only_smooth", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+  layout.prop(ptr, "use_pin_boundary", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+
+  layout.prop(ptr, "rest_source", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+  if (RNA_enum_get(ptr, "rest_source") == MOD_CORRECTIVESMOOTH_RESTSOURCE_BIND) {
+    layout.op("OBJECT_OT_correctivesmooth_bind",
+              (RNA_boolean_get(ptr, "is_bind") ? BLT_translate_do_iface(nullptr, "Unbind") : BLT_translate_do_iface(nullptr, "Bind")),
+              ICON_NONE);
+  }
+
+  modifier_error_message_draw(layout, ptr);
+}
+
+private void panel_register(ARegionType *region_type)
+{
+  modifier_panel_register(region_type, eModifierType_CorrectiveSmooth, panel_draw);
+}
+
+private void blend_write(BlendWriter *writer, const ID *id_owner, const ModifierData *md)
+{
+  const CorrectiveSmoothModifierData *csmd =
+      reinterpret_cast<const CorrectiveSmoothModifierData *>(md);
+  const bool is_undo = writer->is_undo();
+  const bool without_bind_data = (((id_cast<const ID *>(id_owner)->flag & ID_FLAG_LIB_OVERRIDE_REAL) != 0 && id_cast<const ID *>(id_owner)->override_library != nullptr && id_cast<const ID *>(id_owner)->override_library->reference != nullptr) || ((id_cast<const ID *>(id_owner)->flag & ID_FLAG_EMBEDDED_DATA_LIB_OVERRIDE) != 0 && id_cast<const ID *>(id_owner)->override_library == nullptr)) && !is_undo &&
+                                 (md->flag & eModifierFlag_OverrideLibrary_Local) == 0;
+  if (without_bind_data) {
+    /* Modifier coming from linked data cannot be bound from an override, so we can remove all
+     * binding data, can save a significant amount of memory. */
+    assert(!(id_cast<const ID *>(id_owner)->lib != nullptr));
+    writer->write_struct(csmd, [](BlendStructWriter<CorrectiveSmoothModifierData> &struct_writer) {
+      struct_writer.shallow_data.bind_coords_num = 0;
+      struct_writer.shallow_data.bind_coords = nullptr;
+      struct_writer.shallow_data.bind_coords_sharing_info = nullptr;
+    });
+    return;
+  }
+
+  if (csmd->bind_coords != nullptr) {
+    writer->write_shared(csmd->bind_coords,
+                         sizeof(f32[3]) * csmd->bind_coords_num,
+                         csmd->bind_coords_sharing_info,
+                         [&]() {
+                           writer->write_float3_array(
+                               csmd->bind_coords_num,
+                               reinterpret_cast<const f32 *>(csmd->bind_coords));
+                         });
+  }
+
+  writer->write_struct(csmd);
+}
+
+private void blend_read(BlendDataReader *reader, ModifierData *md)
+{
+  CorrectiveSmoothModifierData *csmd = reinterpret_cast<CorrectiveSmoothModifierData *>(md);
+
+  if (csmd->bind_coords) {
+    csmd->bind_coords_sharing_info = BLO_read_shared(reader, &csmd->bind_coords, [&]() {
+      BLO_read_array_and_validate_size(
+          reader, reinterpret_cast<f32 **>(&csmd->bind_coords), &csmd->bind_coords_num, 3);
+      return csmd->bind_coords ? implicit_sharing::info_for_mem_free(csmd->bind_coords) : nullptr;
+    });
+  }
+
+  /* runtime only */
+  csmd->delta_cache.deltas = nullptr;
+  csmd->delta_cache.deltas_num = 0;
+}
+
+ModifierTypeInfo modifierType_CorrectiveSmooth = {
+    /*idname*/ "CorrectiveSmooth",
+    /*name*/ "CorrectiveSmooth",
+    /*struct_name*/ "CorrectiveSmoothModifierData",
+    /*struct_size*/ sizeof(CorrectiveSmoothModifierData),
+    /*srna*/ &RNA_CorrectiveSmoothModifier,
+    /*type*/ ModifierTypeType::OnlyDeform,
+    /*flags*/ eModifierTypeFlag_AcceptsMesh | eModifierTypeFlag_SupportsEditmode,
+    /*icon*/ ICON_MOD_SMOOTH,
+
+    /*copy_data*/ copy_data,
+
+    /*deform_verts*/ deform_verts,
+    /*deform_matrices*/ nullptr,
+    /*deform_verts_EM*/ nullptr,
+    /*deform_matrices_EM*/ nullptr,
+    /*modify_mesh*/ nullptr,
+    /*modify_geometry_set*/ nullptr,
+
+    /*init_data*/ init_data,
+    /*required_data_mask*/ required_data_mask,
+    /*free_data*/ free_data,
+    /*is_disabled*/ nullptr,
+    /*update_depsgraph*/ nullptr,
+    /*depends_on_time*/ nullptr,
+    /*depends_on_normals*/ nullptr,
+    /*foreach_ID_link*/ nullptr,
+    /*foreach_tex_link*/ nullptr,
+    /*free_runtime_data*/ nullptr,
+    /*panel_register*/ panel_register,
+    /*blend_write*/ blend_write,
+    /*blend_read*/ blend_read,
+    /*foreach_cache*/ nullptr,
+    /*foreach_working_space_color*/ nullptr,
+};
+}  // namespace blender

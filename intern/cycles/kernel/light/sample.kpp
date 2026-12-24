@@ -1,0 +1,575 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Evaluate constant factors for a direct light sample. */
+inline bool light_sample_shader_eval_nee_constant(KernelGlobals kg,
+                                                         const i32 shader_id,
+                                                         const i32 prim,
+                                                         const bool is_light,
+                                                       Spectrum &eval)
+{
+  eval = one_float3();
+  const bool is_constant = surface_shader_constant_emission(kg, shader_id, &eval);
+
+  if (is_light) {
+    const  KernelLight *klight = &(kg->lights.fetch(prim));
+    eval *= rgb_to_spectrum(
+        make_float3(klight->strength[0], klight->strength[1], klight->strength[2]));
+  }
+
+  return is_constant;
+}
+
+/* Evaluate shader on light. Not supported for background and triangle lights, that happens
+ * in shade_surface and shader_background. */
+inline ShaderEvalResult
+light_sample_shader_eval_forward(KernelGlobals kg,
+                                 IntegratorState state,
+                                 const i32 light_id,
+                                 const float3 ray_P,
+                                 const float3 ray_D,
+                                 const f32 t,
+                                 const f32 time,
+                                  Spectrum &r_eval)
+{
+  const  KernelLight *klight = &(kg->lights.fetch(light_id));
+
+  /* setup shading at emitter */
+  Spectrum eval = zero_float3();
+
+  if (!surface_shader_constant_emission(kg, klight->shader_id, &eval)) {
+    /* Setup shader data and call surface_shader_eval once, better
+     * for GPU coherence and compile times. */
+    ProfilingWithShaderHelper profiling_helper((ProfilingState *)&kg->profiler, PROFILING_SHADE_LIGHT_SETUP);
+
+    ShaderDataTinyStorage emission_sd_storage;
+     ShaderData *emission_sd = (( ShaderData *)&emission_sd_storage);
+
+    const float3 P = (t == FLT_MAX) ? -ray_D : ray_P + ray_D * t;
+    float3 Ng = zero_float3();
+    float2 uv = zero_float2();
+    light_normal_uv_from_position(kg, klight, P, ray_D, Ng, uv);
+
+    shader_setup_from_sample(kg,
+                             emission_sd,
+                             P,
+                             Ng,
+                             -ray_D,
+                             klight->shader_id,
+                             klight->object_id,
+                             light_id,
+                             uv.x,
+                             uv.y,
+                             t,
+                             time,
+                             false,
+                             true);
+
+    profiling_helper.set_shader(emission_sd->object, (emission_sd->shader) & SHADER_MASK);;
+    profiling_helper.set_event(PROFILING_SHADE_LIGHT_EVAL);
+
+    /* No proper path flag, we're evaluating this for all closures. that's
+     * weak but we'd have to do multiple evaluations otherwise. */
+    surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE_LIGHT>(
+        kg, state, emission_sd, nullptr, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION);
+    if (emission_sd->runtime_flag & SR_CACHE_MISS) {
+      return SHADER_EVAL_CACHE_MISS;
+    }
+
+    /* Evaluate closures. */
+    eval = surface_shader_emission(emission_sd);
+  }
+
+  {
+    const  KernelLight *klight = &(kg->lights.fetch(light_id));
+    eval *= rgb_to_spectrum(
+        make_float3(klight->strength[0], klight->strength[1], klight->strength[2]));
+  }
+
+  r_eval = eval;
+
+  return SHADER_EVAL_OK;
+}
+
+/* Early path termination of shadow rays. */
+inline __attribute__((always_inline)) f32 light_sample_terminate_probability(KernelGlobals kg,
+                                                            Spectrum eval)
+{
+  return ((kg->data).integrator.light_inv_rr_threshold > 0.0f) ?
+             reduce_max(fabs(eval)) * (kg->data).integrator.light_inv_rr_threshold :
+             1.0f;
+}
+
+inline __attribute__((always_inline)) bool light_sample_terminate(KernelGlobals kg,
+                                               BsdfEval *__restrict eval,
+                                              const f32 rand_terminate)
+{
+  if (bsdf_eval_is_zero(eval)) {
+    return true;
+  }
+
+  const f32 probability = light_sample_terminate_probability(kg, bsdf_eval_sum(eval));
+  if (probability < 1.0f) {
+    if (rand_terminate >= probability) {
+      return true;
+    }
+    bsdf_eval_mul(eval, 1.0f / probability);
+  }
+
+  return false;
+}
+
+inline __attribute__((always_inline)) bool light_sample_terminate(KernelGlobals kg,
+                                               Spectrum &light_eval,
+                                              const f32 bsdf_eval,
+                                              const f32 rand_terminate)
+{
+  /* Same logic as above, but where bsdf_eval is already part of the throughput so
+   * we only need to modify the light eval while still taking into account bsdf eval
+   * for the termination probability. */
+  if (is_zero(light_eval)) {
+    return true;
+  }
+
+  const f32 probability = light_sample_terminate_probability(kg, light_eval * bsdf_eval);
+  if (probability < 1.0f) {
+    if (rand_terminate >= probability) {
+      return true;
+    }
+    light_eval /= probability;
+  }
+
+  return false;
+}
+
+/* This function should be used to compute a modified ray start position for
+ * rays leaving from a surface. The algorithm slightly distorts flat surface
+ * of a triangle. Surface is lifted by amount h along normal n in the incident
+ * point. */
+
+inline __attribute__((always_inline)) float3 shadow_ray_smooth_surface_offset(
+    KernelGlobals kg, const  ShaderData *__restrict sd, const float3 Ng)
+{
+  float3 V[3];
+  float3 N[3];
+
+  if (sd->type == PRIMITIVE_MOTION_TRIANGLE) {
+    motion_triangle_vertices_and_normals(kg, sd, V, N);
+  }
+  else {
+    assert(sd->type == PRIMITIVE_TRIANGLE);
+    triangle_vertices_and_normals(kg, sd, V, N);
+  }
+
+  const f32 u = 1.0f - sd->u - sd->v;
+  const f32 v = sd->u;
+  const f32 w = sd->v;
+  const float3 P = V[0] * u + V[1] * v + V[2] * w; /* Local space */
+  float3 n = N[0] * u + N[1] * v + N[2] * w;       /* We get away without normalization */
+
+  if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+    object_dir_transform(kg, sd, &n); /* Normal x scale, to world space */
+  }
+
+  /* Parabolic approximation */
+  const f32 a = dot(N[2] - N[0], V[0] - V[2]);
+  const f32 b = dot(N[2] - N[1], V[1] - V[2]);
+  const f32 c = dot(N[1] - N[0], V[1] - V[0]);
+  f32 h = a * u * (u - 1) + (a + b + c) * u * v + b * v * (v - 1);
+
+  /* Check flipped normals */
+  if (dot(n, Ng) > 0) {
+    /* Local linear envelope */
+    f32 h0 = max(max(dot(V[1] - V[0], N[0]), dot(V[2] - V[0], N[0])), 0.0f);
+    f32 h1 = max(max(dot(V[0] - V[1], N[1]), dot(V[2] - V[1], N[1])), 0.0f);
+    f32 h2 = max(max(dot(V[0] - V[2], N[2]), dot(V[1] - V[2], N[2])), 0.0f);
+    h0 = max(dot(V[0] - P, N[0]) + h0, 0.0f);
+    h1 = max(dot(V[1] - P, N[1]) + h1, 0.0f);
+    h2 = max(dot(V[2] - P, N[2]) + h2, 0.0f);
+    h = max(min(min(h0, h1), h2), h * 0.5f);
+  }
+  else {
+    f32 h0 = max(max(dot(V[0] - V[1], N[0]), dot(V[0] - V[2], N[0])), 0.0f);
+    f32 h1 = max(max(dot(V[1] - V[0], N[1]), dot(V[1] - V[2], N[1])), 0.0f);
+    f32 h2 = max(max(dot(V[2] - V[0], N[2]), dot(V[2] - V[1], N[2])), 0.0f);
+    h0 = max(dot(P - V[0], N[0]) + h0, 0.0f);
+    h1 = max(dot(P - V[1], N[1]) + h1, 0.0f);
+    h2 = max(dot(P - V[2], N[2]) + h2, 0.0f);
+    h = min(-min(min(h0, h1), h2), h * 0.5f);
+  }
+
+  return n * h;
+}
+
+/* Ray offset to avoid shadow terminator artifact. */
+
+inline __attribute__((always_inline)) float3 shadow_ray_offset(KernelGlobals kg,
+                                                                      const  ShaderData *__restrict sd,
+                                                                      const float3 L,
+                                            bool *r_skip_self)
+{
+  float3 P = sd->P;
+
+  if ((sd->type & PRIMITIVE_TRIANGLE) && (sd->shader & SHADER_SMOOTH_NORMAL)) {
+    const f32 offset_cutoff =
+        (kg->objects.fetch(sd->object)).shadow_terminator_geometry_offset;
+    /* Do ray offset (heavy stuff) only for close to be terminated triangles:
+     * offset_cutoff = 0.1f means that 10-20% of rays will be affected. Also
+     * make a smooth transition near the threshold. */
+    if (offset_cutoff > 0.0f) {
+      f32 NL = dot(sd->N, L);
+      const bool transmit = (NL < 0.0f);
+      if (NL < 0) {
+        NL = -NL;
+      }
+
+      const float3 Ng = (transmit ? -sd->Ng : sd->Ng);
+      const f32 NgL = dot(Ng, L);
+
+      const f32 offset_amount = (NL < offset_cutoff) ?
+                                      clamp(2.0f - (NgL + NL) / offset_cutoff, 0.0f, 1.0f) :
+                                      clamp(1.0f - NgL / offset_cutoff, 0.0f, 1.0f);
+
+      if (offset_amount > 0.0f) {
+        P += shadow_ray_smooth_surface_offset(kg, sd, Ng) * offset_amount;
+
+        /* Only skip self intersections if light direction and geometric normal point in the same
+         * direction, otherwise we're meant to hit this surface. */
+        *r_skip_self = (NgL > 0.0f);
+      }
+    }
+  }
+
+  return P;
+}
+
+inline __attribute__((always_inline)) void shadow_ray_setup(const  ShaderData *__restrict sd,
+                                                                   const  LightSample *__restrict ls,
+                                                                   const float3 P,
+                                         Ray *ray,
+                                        const bool skip_self)
+{
+  /* Setup ray. */
+  ray->P = P;
+  ray->tmin = 0.0f;
+
+  if (ls->t == FLT_MAX) {
+    /* Distant light. */
+    ray->D = ls->D;
+    ray->tmax = ls->t;
+  }
+  else {
+    /* Other lights, avoid self-intersection. */
+    ray->D = ls->P - P;
+    ray->D = safe_normalize_len(ray->D, &ray->tmax);
+  }
+
+  if ((ls->shader & SHADER_CAST_SHADOW) == 0) {
+    /* Result in invalid shadow ray. */
+    ray->tmin = ray->tmax;
+  }
+
+  ray->dP = differential_make_compact(sd->dP);
+  ray->dD = differential_zero_compact();
+  ray->time = sd->time;
+
+  /* Fill in intersection surface and light details. */
+  ray->self.object = (skip_self) ? sd->object : OBJECT_NONE;
+  ray->self.prim = (skip_self) ? sd->prim : PRIM_NONE;
+  ray->self.light_object = ls->object;
+  ray->self.light_prim = ls->prim;
+}
+
+/* Create shadow ray towards light sample. */
+inline __attribute__((always_inline)) void light_sample_to_surface_shadow_ray(
+    KernelGlobals kg,
+    const  ShaderData *__restrict sd,
+    const  LightSample *__restrict ls,
+     Ray *ray)
+{
+  bool skip_self = true;
+  const float3 P = shadow_ray_offset(kg, sd, ls->D, &skip_self);
+  shadow_ray_setup(sd, ls, P, ray, skip_self);
+}
+
+/* Create shadow ray towards light sample. */
+inline __attribute__((always_inline)) void light_sample_to_volume_shadow_ray(
+    const  ShaderData *__restrict sd,
+    const  LightSample *__restrict ls,
+    const float3 P,
+     Ray *ray) { shadow_ray_setup(sd, ls, P, ray, false); }
+
+/* Multiple importance sampling weights. */
+
+inline __attribute__((always_inline)) f32 light_sample_mis_weight_forward(KernelGlobals kg,
+                                                                                 const f32 forward_pdf,
+                                                                                 const f32 nee_pdf)
+{
+  if ((kg->data).integrator.direct_light_sampling_type == DIRECT_LIGHT_SAMPLING_FORWARD) {
+    return 1.0f;
+  }
+  if ((kg->data).integrator.direct_light_sampling_type == DIRECT_LIGHT_SAMPLING_NEE) {
+    return 0.0f;
+  }
+  return power_heuristic(forward_pdf, nee_pdf);
+}
+
+inline __attribute__((always_inline)) f32 light_sample_mis_weight_nee(KernelGlobals kg,
+                                                                             const f32 nee_pdf,
+                                                                             const f32 forward_pdf)
+{
+  if ((kg->data).integrator.direct_light_sampling_type == DIRECT_LIGHT_SAMPLING_FORWARD) {
+    /* Return 0.0f to only account for the contribution in forward path tracing, unless when the
+     * light can not be forward sampled, in which case return 1.0f so it converges to the same
+     * result. */
+    return (forward_pdf == 0.0f);
+  }
+  if ((kg->data).integrator.direct_light_sampling_type == DIRECT_LIGHT_SAMPLING_NEE) {
+    return 1.0f;
+  }
+  return power_heuristic(nee_pdf, forward_pdf);
+}
+
+/* Next event estimation sampling.
+ *
+ * Sample a position on a light in the scene, from a position on a surface or
+ * from a volume segment.
+ *
+ * Uses either a flat distribution or light tree. */
+
+inline __attribute__((always_inline)) bool light_sample_from_volume_segment(KernelGlobals kg,
+                                                                                   const float3 rand,
+                                                                                   const f32 time,
+                                                                                   const float3 P,
+                                                                                   const float3 D,
+                                                                                   const f32 t,
+                                                                                   const i32 object_receiver,
+                                                                                   const i32 bounce,
+                                                                                   const u32 path_flag,
+                                                         LightSample *ls)
+{
+  const i32 runtime_flags = SR_BSDF_HAS_TRANSMISSION;
+
+  if ((kg->data).integrator.use_light_tree) {
+    if (!light_tree_sample<true>(kg, rand.z, P, D, t, object_receiver, runtime_flags, ls)) {
+      return false;
+    }
+  }
+  else
+  {
+    if (!light_distribution_sample(kg, rand.z, ls)) {
+      return false;
+    }
+  }
+
+  /* Sample position on the selected light. */
+  return light_sample<true>(
+      kg, rand, time, P, D, object_receiver, runtime_flags, bounce, path_flag, ls);
+}
+
+inline bool light_sample_from_position(KernelGlobals kg,
+                                              const float3 rand,
+                                              const f32 time,
+                                              const float3 P,
+                                              const float3 N,
+                                              const i32 object_receiver,
+                                              const i32 runtime_flags,
+                                              const i32 bounce,
+                                              const u32 path_flag,
+                                            LightSample *ls)
+{
+  /* Randomly select a light. */
+  if ((kg->data).integrator.use_light_tree) {
+    if (!light_tree_sample<false>(kg, rand.z, P, N, 0.0f, object_receiver, runtime_flags, ls)) {
+      return false;
+    }
+  }
+  else
+  {
+    if (!light_distribution_sample(kg, rand.z, ls)) {
+      return false;
+    }
+  }
+
+  /* Sample position on the selected light. */
+  return light_sample<false>(
+      kg, rand, time, P, N, object_receiver, runtime_flags, bounce, path_flag, ls);
+}
+
+/* Update light sample with new shading point position for MNEE. The position on the light is fixed
+ * except for directional light. */
+inline __attribute__((always_inline)) void light_sample_update(KernelGlobals kg,
+                                                 LightSample *ls,
+                                                const float3 P,
+                                                const float3 N,
+                                                const u32 path_flag)
+{
+  const  KernelLight *klight = &(kg->lights.fetch(ls->prim));
+
+  if (ls->type == LIGHT_POINT) {
+    point_light_mnee_sample_update(klight, ls, P, N, path_flag);
+  }
+  else if (ls->type == LIGHT_SPOT) {
+    spot_light_mnee_sample_update(kg, klight, ls, P, N, path_flag);
+  }
+  else if (ls->type == LIGHT_AREA) {
+    area_light_mnee_sample_update(klight, ls, P);
+  }
+  else {
+    /* Keep previous values. */
+  }
+
+  /* Re-apply already computed selection pdf. */
+  ls->pdf *= ls->pdf_selection;
+}
+
+/* Forward sampling.
+ *
+ * Multiple importance sampling weights for hitting surface, light or background
+ * through indirect light ray.
+ *
+ * The BSDF or phase pdf from the previous bounce was stored in mis_ray_pdf and
+ * is used for balancing with the light sampling pdf. */
+
+inline __attribute__((always_inline)) f32 light_sample_mis_weight_forward_surface(
+    KernelGlobals kg,
+    IntegratorState state,
+    const PathRayVisibility path_visibility,
+    const u32 path_flag,
+    const  ShaderData *sd)
+{
+  bool has_mis = !(path_flag & PATH_RAY_MIS_SKIP) &&
+                 (sd->shader_flag &
+                  ((sd->runtime_flag & SR_BACKFACING) ? SD_MIS_BACK : SD_MIS_FRONT));
+
+  has_mis &= (sd->type & PRIMITIVE_TRIANGLE);
+
+  if (!has_mis) {
+    return 1.0f;
+  }
+
+  const f32 bsdf_pdf = ((state)->path.mis_ray_pdf);
+  const f32 t = sd->ray_length;
+  f32 pdf = triangle_light_pdf(kg, sd, t);
+
+  /* Light selection pdf. */
+  if ((kg->data).integrator.use_light_tree) {
+    const float3 ray_P = ((state)->ray.P);
+    const f32 dt = ((state)->ray.previous_dt);
+    const float3 N = ((state)->path.mis_origin_n);
+
+    const uint lookup_offset = (kg->object_lookup_offset.fetch(sd->object));
+    const uint prim_offset = (kg->object_prim_offset.fetch(sd->object));
+    const uint triangle = (kg->triangle_to_tree.fetch(sd->prim - prim_offset + lookup_offset));
+
+    pdf *= light_tree_pdf(kg,
+                          ray_P,
+                          N,
+                          dt,
+                          path_visibility,
+                          path_flag,
+                          sd->object,
+                          triangle,
+                          light_link_receiver_forward(kg, state));
+  }
+  else
+  {
+    /* Handled in triangle_light_pdf for efficiency. */
+  }
+
+  return light_sample_mis_weight_forward(kg, bsdf_pdf, pdf);
+}
+
+inline __attribute__((always_inline)) f32 light_sample_mis_weight_forward_lamp(
+    KernelGlobals kg,
+    IntegratorState state,
+    const PathRayVisibility path_visibility,
+    const u32 path_flag,
+    const i32 object_id,
+    const f32 light_sample_pdf,
+    const float3 P)
+{
+  if (path_flag & PATH_RAY_MIS_SKIP) {
+    return 1.0f;
+  }
+
+  const f32 mis_ray_pdf = ((state)->path.mis_ray_pdf);
+  f32 pdf = light_sample_pdf;
+
+  /* Light selection pdf. */
+  if ((kg->data).integrator.use_light_tree) {
+    const float3 N = ((state)->path.mis_origin_n);
+    const f32 dt = ((state)->ray.previous_dt);
+    pdf *= light_tree_pdf(kg,
+                          P,
+                          N,
+                          dt,
+                          path_visibility,
+                          path_flag,
+                          0,
+                          (kg->light_to_tree.fetch(object_id)),
+                          light_link_receiver_forward(kg, state));
+  }
+  else
+  {
+    pdf *= light_distribution_pdf_lamp(kg);
+  }
+
+  return light_sample_mis_weight_forward(kg, mis_ray_pdf, pdf);
+}
+
+inline __attribute__((always_inline)) f32 light_sample_mis_weight_forward_distant(
+    KernelGlobals kg,
+    IntegratorState state,
+    const PathRayVisibility path_visibility,
+    const u32 path_flag,
+    const i32 object_id,
+    const f32 light_sample_pdf)
+{
+  const float3 ray_P = ((state)->ray.P);
+  return light_sample_mis_weight_forward_lamp(
+      kg, state, path_visibility, path_flag, object_id, light_sample_pdf, ray_P);
+}
+
+inline __attribute__((always_inline)) f32 light_sample_mis_weight_forward_background(
+    KernelGlobals kg,
+    IntegratorState state,
+    const PathRayVisibility path_visibility,
+    const u32 path_flag)
+{
+  /* Check if background light exists or if we should skip PDF. */
+  if (!(kg->data).background.use_mis || (path_flag & PATH_RAY_MIS_SKIP)) {
+    return 1.0f;
+  }
+
+  const float3 ray_P = ((state)->ray.P);
+  const float3 ray_D = ((state)->ray.D);
+  const f32 mis_ray_pdf = ((state)->path.mis_ray_pdf);
+
+  f32 pdf = background_light_pdf(kg, ray_P, ray_D);
+
+  /* Light selection pdf. */
+  if ((kg->data).integrator.use_light_tree) {
+    const float3 N = ((state)->path.mis_origin_n);
+    const f32 dt = ((state)->ray.previous_dt);
+    const uint light = (kg->light_to_tree.fetch((kg->data).background.object_index));
+    pdf *= light_tree_pdf(kg,
+                          ray_P,
+                          N,
+                          dt,
+                          path_visibility,
+                          path_flag,
+                          0,
+                          light,
+                          light_link_receiver_forward(kg, state));
+  }
+  else
+  {
+    pdf *= light_distribution_pdf_lamp(kg);
+  }
+
+  return light_sample_mis_weight_forward(kg, mis_ray_pdf, pdf);
+}
+}

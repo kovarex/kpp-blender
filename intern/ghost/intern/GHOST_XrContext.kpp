@@ -1,0 +1,677 @@
+/* SPDX-FileCopyrightText: 2020-2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup GHOST
+ */
+
+struct GHOST_XrCustomFuncs {
+  /** Function to retrieve (possibly create) a graphics context. */
+  GHOST_XrGraphicsContextBindFn gpu_ctx_bind_fn = nullptr;
+  /** Function to release (possibly free) a graphics context. */
+  GHOST_XrGraphicsContextUnbindFn gpu_ctx_unbind_fn = nullptr;
+
+  GHOST_XrSessionCreateFn session_create_fn = nullptr;
+  GHOST_XrSessionExitFn session_exit_fn = nullptr;
+  void *session_exit_customdata = nullptr;
+
+  /** Custom per-view draw function for Blender side drawing. */
+  GHOST_XrDrawViewFn draw_view_fn = nullptr;
+
+  /** Function to check if passthrough is enabled. */
+  GHOST_XrPassthroughEnabledFn passthrough_enabled_fn = nullptr;
+
+  /** Function to force disable passthrough if not supported. */
+  GHOST_XrDisablePassthroughFn disable_passthrough_fn = nullptr;
+};
+
+/**
+ * In some occasions, runtime specific handling is needed, e.g. to work around runtime bugs.
+ */
+enum GHOST_TXrOpenXRRuntimeID {
+  OPENXR_RUNTIME_MONADO,
+  OPENXR_RUNTIME_OCULUS,
+  OPENXR_RUNTIME_STEAMVR,
+  OPENXR_RUNTIME_WMR, /* Windows Mixed Reality */
+  OPENXR_RUNTIME_VARJO,
+
+  OPENXR_RUNTIME_UNKNOWN
+};
+
+/**
+ * \brief Main GHOST container to manage OpenXR through.
+ *
+ * Creating a context using #GHOST_XrContextCreate involves dynamically connecting to the OpenXR
+ * runtime, likely reading the OS OpenXR configuration (i.e. active_runtime.json). So this is
+ * something that should better be done using lazy-initialization.
+ */
+class GHOST_XrContext : public GHOST_IXrContext {
+ public:
+  GHOST_XrContext() = delete;
+
+  implicit GHOST_XrContext(const GHOST_XrContextCreateInfo *create_info)
+      : oxr_(std::makeUnique<OpenXRInstanceData>()),
+        debug_(create_info->context_flag & GHOST_kXrContextDebug),
+        debug_time_(create_info->context_flag & GHOST_kXrContextDebugTime)
+  {
+  }
+
+  ~GHOST_XrContext()
+  {
+    /* Destroy session data first. Otherwise xrDestroyInstance will implicitly do it, before the
+     * session had a chance to do so explicitly. */
+    this.session_ = nullptr;
+
+    if (this.oxr_->debug_messenger != nullptr) {
+      assert(this.oxr_->s_xrDestroyDebugUtilsMessengerEXT_fn != nullptr);
+      this.oxr_->s_xrDestroyDebugUtilsMessengerEXT_fn(this.oxr_->debug_messenger);
+    }
+    if (this.oxr_->instance != nullptr) {
+      { XrResult _res = xrDestroyInstance(this.oxr_->instance); assert(_res == XR_SUCCESS); (void)_res; } (void)0;
+      this.oxr_->instance = nullptr;
+    }
+  }
+
+  void initialize(const GHOST_XrContextCreateInfo *create_info)
+  {
+    this.initApiLayers();
+    this.initExtensions();
+    this.printSDKVersion();
+    this.printAvailableAPILayersAndExtensionsInfo();
+
+    /* Multiple graphics binding extensions can be enabled, but only one will actually be used
+     * (determined later on). */
+    const std::Vector<GHOST_TXrGraphicsBinding> graphics_binding_types =
+        this.determineGraphicsBindingTypesToEnable(create_info);
+
+    assert(this.oxr_->instance == nullptr);
+    this.createOpenXRInstance(graphics_binding_types);
+    this.storeInstanceProperties();
+
+    /* Multiple bindings may be enabled. Now that we know the runtime in use, settle for one. */
+    this.gpu_binding_type_ = this.determineGraphicsBindingTypeToUse(graphics_binding_types, create_info);
+
+    this.printInstanceInfo();
+    this.initDebugMessenger();
+  }
+
+  void startSession(const GHOST_XrSessionBeginInfo *begin_info) override
+  {
+    this.custom_funcs_.session_create_fn = begin_info->create_fn;
+    this.custom_funcs_.session_exit_fn = begin_info->exit_fn;
+    this.custom_funcs_.session_exit_customdata = begin_info->exit_customdata;
+
+    if (this.session_ == nullptr) {
+      this.session_ = std::makeUnique<GHOST_XrSession>(this);
+    }
+    this.session_->start();
+  }
+
+  void endSession() override
+  {
+    if (this.session_) {
+      if (this.session_->isRunning()) {
+        this.session_->requestEnd();
+      }
+      else {
+        this.session_ = nullptr;
+      }
+    }
+  }
+
+  bool isSessionRunning() const override { return this.session_ && this.session_->isRunning(); }
+  void drawSessionViews(void *draw_customdata) override { this.session_->draw(draw_customdata); }
+
+  /** Needed for the GHOST C api. */
+  GHOST_XrSession *getSession() override { return this.session_.get(); }
+  const GHOST_XrSession *getSession() const override { return this.session_.get(); }
+
+  static void setErrorHandler(GHOST_XrErrorHandlerFn handler_fn, void *customdata)
+  {
+    This::s_error_handler = handler_fn;
+    This::s_error_handler_customdata = customdata;
+  }
+
+  void dispatchErrorMessage(const class GHOST_XrException *exception) const override
+  {
+    GHOST_XrError error;
+
+    error.user_message = exception->msg_.data();
+    error.customdata = This::s_error_handler_customdata;
+
+    XrInstance instance = this.getInstance();
+    if (instance) {
+      char error_string_buf[XR_MAX_RESULT_STRING_SIZE];
+      xrResultToString(instance, static_cast<XrResult>(exception->result_), error_string_buf);
+      { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "GHOST_XrContext.cc" ":" "" "" "264", "dispatchErrorMessage", "%s (OpenXR error: %s, value: %i)", error.user_message, error_string_buf, exception->result_); } } ((void)0);
+    }
+    else {
+      { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "GHOST_XrContext.cc" ":" "" "" "271", "dispatchErrorMessage", "%s (OpenXR error value: %i)", error.user_message, exception->result_); } } ((void)0);
+    }
+
+    /* Potentially destroys GHOST_XrContext */
+    This::s_error_handler(&error);
+  }
+
+  void setGraphicsContextBindFuncs(GHOST_XrGraphicsContextBindFn bind_fn,
+                                   GHOST_XrGraphicsContextUnbindFn unbind_fn) override
+  {
+    if (this.session_) {
+      this.session_->unbindGraphicsContext();
+    }
+    this.custom_funcs_.gpu_ctx_bind_fn = bind_fn;
+    this.custom_funcs_.gpu_ctx_unbind_fn = unbind_fn;
+  }
+
+  void setDrawViewFunc(GHOST_XrDrawViewFn draw_view_fn) override { this.custom_funcs_.draw_view_fn = draw_view_fn; }
+
+  void setPassthroughEnabledFunc(GHOST_XrPassthroughEnabledFn passthrough_enabled_fn) override
+  {
+    this.custom_funcs_.passthrough_enabled_fn = passthrough_enabled_fn;
+  }
+
+  void setDisablePassthroughFunc(GHOST_XrDisablePassthroughFn disable_passthrough_fn) override
+  {
+    this.custom_funcs_.disable_passthrough_fn = disable_passthrough_fn;
+  }
+
+  bool needsUpsideDownDrawing() const override
+  {
+    /* Must only be called after the session was started */
+    assert(this.session_);
+    return this.session_->needsUpsideDownDrawing();
+  }
+
+  void handleSessionStateChange(const XrEventDataSessionStateChanged &lifecycle)
+  {
+    if (this.session_ && this.session_->handleStateChangeEvent(lifecycle) == GHOST_XrSession::SESSION_DESTROY)
+    {
+      this.session_ = nullptr;
+    }
+  }
+
+  GHOST_TXrOpenXRRuntimeID getOpenXRRuntimeID() const { return this.runtime_id_; }
+  const GHOST_XrCustomFuncs &getCustomFuncs() const { return this.custom_funcs_; }
+  GHOST_TXrGraphicsBinding getGraphicsBindingType() const { return this.gpu_binding_type_; }
+  XrInstance getInstance() const { return this.oxr_->instance; }
+  XrInstanceProperties getInstanceProperties() const { return this.oxr_->instance_properties; }
+  bool isDebugMode() const { return this.debug_; }
+  bool isDebugTimeMode() const { return this.debug_time_; }
+
+  bool isExtensionEnabled(const char *ext) const
+  {
+    bool contains = std::find(this.enabled_extensions_.begin(), this.enabled_extensions_.end(), ext) !=
+                    this.enabled_extensions_.end();
+    return contains;
+  }
+
+ private:
+  static GHOST_XrErrorHandlerFn s_error_handler;
+  static void *s_error_handler_customdata;
+
+  std::UniquePtr<OpenXRInstanceData> oxr_;
+
+  GHOST_TXrOpenXRRuntimeID runtime_id_ = OPENXR_RUNTIME_UNKNOWN;
+
+  /* The active GHOST XR Session. Null while no session runs. */
+  std::UniquePtr<class GHOST_XrSession> session_;
+
+  /** Active graphics binding type. */
+  GHOST_TXrGraphicsBinding gpu_binding_type_ = GHOST_kXrGraphicsUnknown;
+
+  /** Names of enabled extensions. */
+  std::Vector<const char *> enabled_extensions_;
+  /** Names of enabled API-layers. */
+  std::Vector<const char *> enabled_layers_;
+
+  GHOST_XrCustomFuncs custom_funcs_;
+
+  /** Enable debug message prints and OpenXR API validation layers. */
+  bool debug_ = false;
+  bool debug_time_ = false;
+
+  void createOpenXRInstance(const std::Vector<GHOST_TXrGraphicsBinding> &graphics_binding_types)
+  {
+    XrInstanceCreateInfo create_info = {XR_TYPE_INSTANCE_CREATE_INFO};
+
+    blender::STRNCPY(create_info.applicationInfo.applicationName, "Blender");
+
+    /* Explicitly target OpenXR API version 1.0. Note that the API_VERSION_1_0 macro is only
+     * available in 1.1+ SDKs. For 1.0 SDKs, target the current SDK version. */
+    create_info.applicationInfo.apiVersion = XR_API_VERSION_1_0;
+
+    this.getAPILayersToEnable(this.enabled_layers_);
+    this.getExtensionsToEnable(graphics_binding_types, this.enabled_extensions_);
+    create_info.enabledApiLayerCount = this.enabled_layers_.size();
+    create_info.enabledApiLayerNames = this.enabled_layers_.data();
+    create_info.enabledExtensionCount = this.enabled_extensions_.size();
+    create_info.enabledExtensionNames = this.enabled_extensions_.data();
+    this.printExtensionsAndAPILayersToEnable();
+
+    { XrResult _res = xrCreateInstance(&create_info, &this.oxr_->instance); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to create OpenXR instance, check active OpenXR runtime.", _res); } } (void)0;
+  }
+
+  void storeInstanceProperties()
+  {
+    const std::Map<std::String, GHOST_TXrOpenXRRuntimeID> runtime_map = {
+        {"Monado(XRT) by Collabora et al", OPENXR_RUNTIME_MONADO},
+        {"Oculus", OPENXR_RUNTIME_OCULUS},
+        {"SteamVR/OpenXR", OPENXR_RUNTIME_STEAMVR},
+        {"Windows Mixed Reality Runtime", OPENXR_RUNTIME_WMR},
+        {"Varjo OpenXR Runtime", OPENXR_RUNTIME_VARJO}};
+    decltype(runtime_map)::const_iterator runtime_map_iter;
+
+    this.oxr_->instance_properties.type = XR_TYPE_INSTANCE_PROPERTIES;
+    { XrResult _res = xrGetInstanceProperties(this.oxr_->instance, &this.oxr_->instance_properties); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to get OpenXR runtime information. Do you have an active runtime set up?", _res); } } (void)0;
+
+    runtime_map_iter = runtime_map.find(this.oxr_->instance_properties.runtimeName);
+    if (runtime_map_iter != runtime_map.end()) {
+      this.runtime_id_ = runtime_map_iter->second;
+    }
+  }
+
+  void initDebugMessenger()
+  {
+    XrDebugUtilsMessengerCreateInfoEXT create_info = {XR_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+
+    /* Extension functions need to be obtained through xrGetInstanceProcAddr(). */
+    if (XR_FAILED(xrGetInstanceProcAddr(
+            this.oxr_->instance,
+            "xrCreateDebugUtilsMessengerEXT",
+            (PFN_xrVoidFunction *)&this.oxr_->s_xrCreateDebugUtilsMessengerEXT_fn)) ||
+        XR_FAILED(xrGetInstanceProcAddr(
+            this.oxr_->instance,
+            "xrDestroyDebugUtilsMessengerEXT",
+            (PFN_xrVoidFunction *)&this.oxr_->s_xrDestroyDebugUtilsMessengerEXT_fn)))
+    {
+      this.oxr_->s_xrCreateDebugUtilsMessengerEXT_fn = nullptr;
+      this.oxr_->s_xrDestroyDebugUtilsMessengerEXT_fn = nullptr;
+
+      { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "GHOST_XrContext.cc" ":" "" "" "222", "initDebugMessenger", "Could not use XR_EXT_debug_utils to enable debug prints. Not a fatal error, "
+                "continuing without the messenger."); } } ((void)0);
+      return;
+    }
+
+    create_info.messageSeverities = XR_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT |
+                                    XR_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT |
+                                    XR_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+                                    XR_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    create_info.messageTypes = XR_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                               XR_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                               XR_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+    create_info.userCallback = debug_messenger_func;
+
+    if (XR_FAILED(this.oxr_->s_xrCreateDebugUtilsMessengerEXT_fn(
+            this.oxr_->instance, &create_info, &this.oxr_->debug_messenger)))
+    {
+      { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "GHOST_XrContext.cc" ":" "" "" "240", "initDebugMessenger", "Failed to create OpenXR debug messenger. Not a fatal error, continuing without the "
+                "messenger."); } } ((void)0);
+      return;
+    }
+  }
+
+  void printSDKVersion()
+  {
+    const XrVersion sdk_version = XR_CURRENT_API_VERSION;
+
+    { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "GHOST_XrContext.cc" ":" "" "" "156", "printSDKVersion", "OpenXR SDK Version: %u.%u.%u", XR_VERSION_MAJOR(sdk_version), XR_VERSION_MINOR(sdk_version), XR_VERSION_PATCH(sdk_version)); } } ((void)0);
+  }
+
+  void printInstanceInfo()
+  {
+    assert(this.oxr_->instance != nullptr);
+
+    { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "GHOST_XrContext.cc" ":" "" "" "167", "printInstanceInfo", "Connected to OpenXR runtime: %s (Version %u.%u.%u)", this.oxr_->instance_properties.runtimeName, XR_VERSION_MAJOR(this.oxr_->instance_properties.runtimeVersion), XR_VERSION_MINOR(this.oxr_->instance_properties.runtimeVersion), XR_VERSION_PATCH(this.oxr_->instance_properties.runtimeVersion)); } } ((void)0);
+  }
+
+  void printAvailableAPILayersAndExtensionsInfo()
+  {
+    { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "GHOST_XrContext.cc" ":" "" "" "177", "printAvailableAPILayersAndExtensionsInfo", "Available OpenXR API-layers/extensions:"); } } ((void)0);
+    for (const XrApiLayerProperties &layer_info : this.oxr_->layers) {
+      { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "GHOST_XrContext.cc" ":" "" "" "179", "printAvailableAPILayersAndExtensionsInfo", "Layer: %s", layer_info.layerName); } } ((void)0);
+    }
+    for (const XrExtensionProperties &ext_info : this.oxr_->extensions) {
+      { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "GHOST_XrContext.cc" ":" "" "" "182", "printAvailableAPILayersAndExtensionsInfo", "Extension: %s", ext_info.extensionName); } } ((void)0);
+    }
+  }
+
+  void printExtensionsAndAPILayersToEnable()
+  {
+    for (const char *layer_name : this.enabled_layers_) {
+      { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "GHOST_XrContext.cc" ":" "" "" "189", "printExtensionsAndAPILayersToEnable", "Enabling OpenXR API-Layer: %s", layer_name); } } ((void)0);
+    }
+    for (const char *ext_name : this.enabled_extensions_) {
+      { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "GHOST_XrContext.cc" ":" "" "" "192", "printExtensionsAndAPILayersToEnable", "Enabling OpenXR Extension: %s", ext_name); } } ((void)0);
+    }
+  }
+
+  void initApiLayers()
+  {
+    u32 layer_count = 0;
+
+    /* Get count for array creation/init first. */
+    { XrResult _res = xrEnumerateApiLayerProperties(0, &layer_count, nullptr); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to query OpenXR runtime information. Do you have an active runtime set up?", _res); } } (void)0;
+
+    if (layer_count == 0) {
+      /* Layers are optional, can safely exit. */
+      return;
+    }
+
+    this.oxr_->layers = std::Vector<XrApiLayerProperties>(layer_count);
+    for (XrApiLayerProperties &layer : this.oxr_->layers) {
+      layer.type = XR_TYPE_API_LAYER_PROPERTIES;
+    }
+
+    /* Actually get the layers. */
+    { XrResult _res = xrEnumerateApiLayerProperties(layer_count, &layer_count, this.oxr_->layers.data()); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to query OpenXR runtime information. Do you have an active runtime set up?", _res); } } (void)0;
+    for (const XrApiLayerProperties &layer : this.oxr_->layers) {
+      /* Each layer may have own extensions. */
+      this.initExtensionsEx(this.oxr_->extensions, layer.layerName);
+    }
+  }
+
+  void initExtensions() { this.initExtensionsEx(this.oxr_->extensions, nullptr); }
+
+  void initExtensionsEx(std::Vector<XrExtensionProperties> &extensions, const char *layer_name)
+  {
+    u32 extension_count = 0;
+
+    /* Get count for array creation/init first. */
+    { XrResult _res = xrEnumerateInstanceExtensionProperties(layer_name, 0, &extension_count, nullptr); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to query OpenXR runtime information. Do you have an active runtime set up?", _res); } } (void)0;
+
+    if (extension_count == 0) {
+      /* Extensions are optional, can successfully exit. */
+      return;
+    }
+
+    for (u32 i = 0; i < extension_count; i++) {
+      XrExtensionProperties ext = {XR_TYPE_EXTENSION_PROPERTIES};
+      extensions.push_back(ext);
+    }
+
+    /* Actually get the extensions. */
+    { XrResult _res = xrEnumerateInstanceExtensionProperties(
+                 layer_name, extension_count, &extension_count, extensions.data()); if (XR_FAILED(_res)) { throw GHOST_XrException("Failed to query OpenXR runtime information. Do you have an active runtime set up?", _res); } } (void)0;
+  }
+
+  void getAPILayersToEnable(std::Vector<const char *> &r_ext_names)
+  {
+    static std::Vector<std::String> try_layers;
+
+    try_layers.clear();
+
+    if (this.isDebugMode()) {
+      try_layers.push_back("XR_APILAYER_LUNARG_core_validation");
+    }
+
+    r_ext_names.reserve(try_layers.size());
+
+    for (const std::String &layer : try_layers) {
+      if (openxr_layer_is_available(this.oxr_->layers, layer)) {
+        r_ext_names.push_back(layer.data());
+      }
+    }
+  }
+
+  void getExtensionsToEnable(const std::Vector<GHOST_TXrGraphicsBinding> &graphics_binding_types,
+                             std::Vector<const char *> &r_ext_names)
+  {
+    std::Vector<std::StringView> try_ext;
+
+    /* Try enabling debug extension. */
+    if (this.isDebugMode()) {
+      try_ext.push_back("XR_EXT_debug_utils");
+    }
+
+    /* Interaction profile extensions. */
+    try_ext.push_back("XR_EXT_hp_mixed_reality_controller");
+    try_ext.push_back("XR_HTC_vive_cosmos_controller_interaction");
+    try_ext.push_back("XR_HTC_vive_focus3_controller_interaction");
+    try_ext.push_back("XR_HTCX_vive_tracker_interaction");
+    try_ext.push_back("XR_HUAWEI_controller_interaction");
+
+    /* Controller model extension. */
+    try_ext.push_back("XR_MSFT_controller_model");
+
+    /* Varjo quad view extension. */
+    try_ext.push_back("XR_VARJO_quad_views");
+
+    /* Varjo foveated extension. */
+    try_ext.push_back("XR_VARJO_foveated_rendering");
+
+    /* Meta/Facebook passthrough extension. */
+    try_ext.push_back("XR_FB_passthrough");
+
+    /* Multi-vendor local floor extension. */
+    try_ext.push_back("XR_EXT_local_floor");
+
+    r_ext_names.reserve(try_ext.size() + graphics_binding_types.size());
+
+    /* Add graphics binding extensions (may be multiple ones, we'll settle for one to use later, once
+     * we have more info about the runtime). */
+    for (GHOST_TXrGraphicsBinding type : graphics_binding_types) {
+      blender::Vector<blender::StringRefNull> extension_names = openxr_ext_names_from_wm_gpu_binding(
+          type);
+      if (extension_names.size() == 1) {
+        r_ext_names.push_back(extension_names.first().c_str());
+      }
+      else {
+        for (blender::StringRefNull extension_name : extension_names) {
+          try_ext.push_back(extension_name);
+        }
+      }
+    }
+
+    if (openxr_extension_is_available(this.oxr_->extensions, "XR_MNDX_egl_enable")) {
+      /* Use EGL if that backend is available. */
+      r_ext_names.push_back("XR_MNDX_egl_enable");
+    }
+
+    for (const std::StringView &ext : try_ext) {
+      if (openxr_extension_is_available(this.oxr_->extensions, ext)) {
+        r_ext_names.push_back(ext.data());
+      }
+    }
+  }
+
+  std::Vector<GHOST_TXrGraphicsBinding> determineGraphicsBindingTypesToEnable(
+      const GHOST_XrContextCreateInfo *create_info)
+  {
+    std::Vector<GHOST_TXrGraphicsBinding> result;
+    assert(create_info->gpu_binding_candidates != nullptr);
+    assert(create_info->gpu_binding_candidates_count > 0);
+
+    for (u32 i = 0; i < create_info->gpu_binding_candidates_count; i++) {
+      assert(create_info->gpu_binding_candidates[i] != GHOST_kXrGraphicsUnknown);
+      blender::Vector<blender::StringRefNull> extension_names = openxr_ext_names_from_wm_gpu_binding(
+          create_info->gpu_binding_candidates[i]);
+      /* Vulkan has 2 extensions if any of these are available we should select the binding. */
+      for (blender::StringRefNull extension_name : extension_names) {
+        if (openxr_extension_is_available(this.oxr_->extensions, extension_name)) {
+          result.push_back(create_info->gpu_binding_candidates[i]);
+          break;
+        }
+      }
+    }
+
+    if (result.empty()) {
+      throw GHOST_XrException("No supported graphics binding found.");
+    }
+
+    return result;
+  }
+
+  GHOST_TXrGraphicsBinding determineGraphicsBindingTypeToUse(
+      const std::Vector<GHOST_TXrGraphicsBinding> &enabled_types,
+      const GHOST_XrContextCreateInfo *create_info)
+  {
+    /* Return the first working type. */
+    for (GHOST_TXrGraphicsBinding type : enabled_types) {
+      ((void)create_info);
+
+      assert(type != GHOST_kXrGraphicsUnknown);
+      return type;
+    }
+
+    throw GHOST_XrException("Failed to determine a graphics binding to use.");
+  }
+};
+
+/* SPDX-FileCopyrightText: 2020-2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup GHOST
+ *
+ * Abstraction for XR (VR, AR, MR, ..) access via OpenXR.
+ */
+
+struct OpenXRInstanceData {
+  XrInstance instance = nullptr;
+  XrInstanceProperties instance_properties = {};
+
+  std::Vector<XrExtensionProperties> extensions;
+  std::Vector<XrApiLayerProperties> layers;
+
+  static PFN_xrCreateDebugUtilsMessengerEXT s_xrCreateDebugUtilsMessengerEXT_fn;
+  static PFN_xrDestroyDebugUtilsMessengerEXT s_xrDestroyDebugUtilsMessengerEXT_fn;
+
+  XrDebugUtilsMessengerEXT debug_messenger = nullptr;
+};
+
+PFN_xrCreateDebugUtilsMessengerEXT OpenXRInstanceData::s_xrCreateDebugUtilsMessengerEXT_fn =
+    nullptr;
+PFN_xrDestroyDebugUtilsMessengerEXT OpenXRInstanceData::s_xrDestroyDebugUtilsMessengerEXT_fn =
+    nullptr;
+
+GHOST_XrErrorHandlerFn GHOST_XrContext::s_error_handler = nullptr;
+void *GHOST_XrContext::s_error_handler_customdata = nullptr;
+
+/* -------------------------------------------------------------------- */
+/** \name Create, Initialize and Destruct
+ * \{ */
+
+/** \} */ /* Create, Initialize and Destruct */
+
+/* -------------------------------------------------------------------- */
+/** \name Debug Printing
+ * \{ */
+
+private XrBool32 debug_messenger_func(XrDebugUtilsMessageSeverityFlagsEXT /*messageSeverity*/,
+                                      XrDebugUtilsMessageTypeFlagsEXT /*messageTypes*/,
+                                      const XrDebugUtilsMessengerCallbackDataEXT *callbackData,
+                                      void * /*user_data*/)
+{
+  { const CLG_LogType *_lg_ty = ((LOG_GHOST_XR)->type ? (LOG_GHOST_XR)->type : (CLG_logref_init(LOG_GHOST_XR), (LOG_GHOST_XR)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "GHOST_XrContext.cc" ":" "" "" "201", "debug_messenger_func", "OpenXR Debug Message: %s", callbackData->message); } } ((void)0);
+  return XR_FALSE; /* OpenXR spec suggests always returning false. */
+}
+
+/** \} */ /* Debug Printing */
+
+/* -------------------------------------------------------------------- */
+/** \name Error handling
+ * \{ */
+
+/** \} */ /* Error handling */
+
+/* -------------------------------------------------------------------- */
+/** \name OpenXR API-Layers and Extensions
+ * \{ */
+
+/**
+ * \param layer_name: May be nullptr for extensions not belonging to a specific layer.
+ */
+
+private bool openxr_layer_is_available(const std::Vector<XrApiLayerProperties> &layers_info,
+                                       const std::String &layer_name)
+{
+  for (const XrApiLayerProperties &layer_info : layers_info) {
+    if (layer_info.layerName == layer_name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+private bool openxr_extension_is_available(
+    const std::Vector<XrExtensionProperties> &extensions_info,
+    const std::StringView &extension_name)
+{
+  for (const XrExtensionProperties &ext_info : extensions_info) {
+    if (ext_info.extensionName == extension_name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Gather an array of names for the API-layers to enable.
+ */
+
+/**
+ * \brief Return a list of extension names where at least one must be available to use a graphics
+ * binding.
+ */
+private blender::Vector<blender::StringRefNull> openxr_ext_names_from_wm_gpu_binding(
+    GHOST_TXrGraphicsBinding binding)
+{
+  blender::Vector<blender::StringRefNull> extension_names;
+
+  switch (binding) {
+    case GHOST_kXrGraphicsOpenGL:
+      extension_names.append("XR_KHR_opengl_enable");
+
+    case GHOST_kXrGraphicsVulkan:
+      extension_names.append("XR_KHR_vulkan_enable");
+      extension_names.append("XR_KHR_vulkan_enable2");
+
+    case GHOST_kXrGraphicsMetal:
+
+    case GHOST_kXrGraphicsUnknown:
+      assert(!"Could not identify graphics binding to choose.");
+  }
+
+  return extension_names;
+}
+
+/**
+ * Gather an array of names for the extensions to enable.
+ */
+
+/**
+ * Decide which graphics binding extension to use based on
+ * #GHOST_XrContextCreateInfo.gpu_binding_candidates and available extensions.
+ */
+
+/** \} */ /* OpenXR API-Layers and Extensions */
+
+/* -------------------------------------------------------------------- */
+/** \name Session management
+ *
+ * Manage session lifetime and delegate public calls to #GHOST_XrSession.
+ * \{ */
+
+/**
+ * Delegates event to session, allowing context to destruct the session if needed.
+ */
+
+/** \} */ /* Session Management */
+
+/* -------------------------------------------------------------------- */
+/** \name Public Accessors and Mutators
+ *
+ * Public as in, exposed in the Ghost API.
+ * \{ */
+
+/** \} */ /* Public Accessors and Mutators */
+
+/* -------------------------------------------------------------------- */
+/** \name Ghost Internal Accessors and Mutators
+ * \{ */
+
+/** \} */ /* Ghost Internal Accessors and Mutators */

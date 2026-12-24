@@ -1,0 +1,1502 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender::gpu {
+using LexerBaseOfgpu_shader_preprocessor = shader::parser::LexerBase;
+using NullParserOfgpu_shader_preprocessor = shader::parser::NullParser;
+
+template<typename IToken> struct TokenRange {
+  IToken begin, end;
+};
+
+/* -------------------------------------------------------------------- */
+/** \name Parser / Lexer classes.
+ * \{ */
+
+class TokenPastingBuffer : public lexit::TokenBuffer {
+public:
+ private:
+  /**
+   * WORKAROUND: We need the string to be immutable since the atomization_map_ contains StringRef.
+   * But we also need the pasted token to be in a continuous string buffer for the TokenBuffer.
+   * So we keep the old string around when we need to grow the buffer.
+   */
+  Vector<std::UniquePtr<std::String>> pasted_tokens_str;
+
+ public:
+  TokenPastingBuffer()
+  {
+    this.pasted_tokens_str.append(std::makeUnique<std::String>());
+    this.pasted_tokens_str.last()->resize(1024 * 2);
+    this.reserve(512);
+    this.offsets_[0] = 0;
+    this.offsets_end_[0] = 0;
+  }
+
+  /**
+   * tok_str is the final token string with the optional added space at the end.
+   */
+  inline __attribute__((always_inline)) __attribute__((__unused__)) lexit::TokenMut paste_token(const std::String &tok_str,
+                                                                                                const lexit::TokenType type,
+                                                                                                const bool followed_by_space)
+  {
+    std::String *str_ptr = this.pasted_tokens_str.last().get();
+    i32 occupied = this.str_.length();
+
+    i32 token_size = tok_str.size();
+
+    while (occupied + token_size > str_ptr->size()) {
+      /* Create new larger buffer and copy current content.
+       * Do not free old string to not invalidate the StringRefs inside the atomization map.
+       * Cost is relatively small. */
+      this.pasted_tokens_str.append(std::makeUnique<std::String>());
+      std::String *new_str_ptr = this.pasted_tokens_str.last().get();
+      new_str_ptr->resize(str_ptr->size() * 2);
+      std::memcpy(new_str_ptr->data(), str_ptr->data(), str_ptr->size());
+      /* Continue logic with new string buffer. */
+      str_ptr = new_str_ptr;
+    }
+
+    /* Copy token string. */
+    std::memcpy(str_ptr->data() + occupied, tok_str.data(), token_size);
+    /* Update buffer string_ref. */
+    this.str_ = {str_ptr->data(), usize(occupied + token_size)};
+    /* Add token to buffer. */
+    this.append(type, 0, token_size - followed_by_space, token_size);
+
+    return lexit::TokenMut(&this, this.size_ - 1);
+  }
+};
+
+/**
+ * Lexer variant for very fast tokenization for the preprocessor.
+ * Does not merge newlines and spaces together.
+ * Convert all identifier strings (words) into unique identifiers (TokenAtom) for fast comparison.
+ */
+class AtomicLexer : public lexit::TokenBuffer {
+public:
+  /* Line index to token range. */
+  blender::OffsetIndices<i32> line_offsets;
+
+  /* Preprocessor directive to line index. */
+  Vector<i32> directive_lines;
+
+ public:
+  AtomicLexer() = delete;
+  implicit AtomicLexer(StringRef str) { this.lexical_analysis(str); }
+  Line line(i32 index) const { return Line(&this, index); }
+  Directive directive(i32 index) const { return Directive(&this, index); }
+
+  inline __attribute__((always_inline)) __attribute__((__unused__)) lexit::TokenAtom hash(StringRef tok_str)
+  {
+    return this.identifier_map.lookup_or_add(tok_str);
+  }
+
+  TokenPastingBuffer pasting_buf;
+
+  inline __attribute__((always_inline)) __attribute__((__unused__)) lexit::Token paste_token(const std::String &tok_str,
+                                                                                             const lexit::TokenType type,
+                                                                                             const bool followed_by_space)
+  {
+    lexit::TokenMut tok = this.pasting_buf.paste_token(tok_str, type, followed_by_space);
+    /* IMPORTANT: The hash function need to store a StringRef of the string. We have to make sure
+     * to feed it the final stored string to avoid referencing freed memory. */
+    tok.atom() = this.hash(tok.str());
+    return tok;
+  }
+
+  lexit::TokenAtom max_atom_value() const { return this.identifier_map.max_atom_value(); }
+
+ protected:
+  void lexical_analysis(std::StringView input)
+  {
+    this.process(input, lexit::char_class_table);
+    this.lex_pass();
+  }
+
+  /* Backing buffer for line_offsets. */
+  Vector<i32> line_offsets_buf_;
+
+  lexit::IdentifierMap identifier_map;
+
+  /**
+   * All-in-one lexing pass.
+   * - Keywords identification.
+   * - Identifiers atomization.
+   * - Line structure building.
+   */
+  __attribute__((noinline)) void lex_pass()
+  {
+    this.identifier_map.reserve(this.size());
+
+    std::memset(this.atoms_.get(), 0, this.size() * sizeof(lexit::TokenAtom));
+
+    /* Reserved 0 atom (invalid). */
+    this.hash(" ");
+
+    lexit::KeywordTable keywords({
+        this.identifier_map.make_keyword("line", lexit::TokenType::Line),
+        this.identifier_map.make_keyword("define", lexit::Define),
+        this.identifier_map.make_keyword("if", lexit::If),
+        this.identifier_map.make_keyword("ifdef", lexit::Ifdef),
+        this.identifier_map.make_keyword("ifndef", lexit::Ifndef),
+        this.identifier_map.make_keyword("else", lexit::Else),
+        this.identifier_map.make_keyword("elif", lexit::Elif),
+        this.identifier_map.make_keyword("endif", lexit::Endif),
+        this.identifier_map.make_keyword("pragma", lexit::Pragma),
+        this.identifier_map.make_keyword("undef", lexit::Undef),
+           });
+
+    /* Not keywords, but warm the identifier map with common identifiers. */
+    this.identifier_map.lookup_or_add("r");
+    this.identifier_map.lookup_or_add("a");
+    this.identifier_map.lookup_or_add("void");
+    this.identifier_map.lookup_or_add("return");
+    this.identifier_map.lookup_or_add("x");
+    this.identifier_map.lookup_or_add("y");
+    this.identifier_map.lookup_or_add("texture");
+    this.identifier_map.lookup_or_add("coord");
+    this.identifier_map.lookup_or_add("struct");
+    this.identifier_map.lookup_or_add("int");
+    this.identifier_map.lookup_or_add("uint");
+    this.identifier_map.lookup_or_add("float");
+
+    this.atomize_words(this.identifier_map, keywords);
+
+    /* Create line structure. */
+    this.line_offsets_buf_.resize(this.size_);
+    this.line_offsets_buf_[0] = 0;
+    i32 line_id = 1;
+    for (i32 i = 0; i < this.size_; ++i) {
+      this.line_offsets_buf_[line_id] = i + 1;
+      line_id += this.types_[i] == lexit::NewLine;
+    }
+    this.line_offsets_buf_.resize(line_id);
+    /* Finish last line. But only do so if it contains at least one character. */
+    if (this.line_offsets_buf_.last() != this.size_) {
+      this.line_offsets_buf_.append(this.size_);
+    }
+
+    /* Create directive structure. */
+    this.directive_lines.reserve(this.line_offsets_buf_.size());
+    for (i32 i = 0; i < this.line_offsets_buf_.size(); ++i) {
+      if (this.types_[this.line_offsets_buf_[i]] == '#') {
+        this.directive_lines.append(i);
+      }
+    }
+
+    this.line_offsets = this.line_offsets_buf_.as_span();
+  }
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Type-safe identifier management.
+ * \{ */
+
+/* Has quite a performance hit in debug. Enable if needed. */
+// #define DEBUG_ID_STRING
+
+class Line {
+  friend Directive;
+  friend AtomicLexer;
+
+ private:
+  const AtomicLexer *lex_;
+  i32 index_;
+
+  Line() : lex_(nullptr), index_(-1) {};
+
+  Line(const AtomicLexer *lex, i32 index) : lex_(lex), index_(index)
+  {
+    assert(this.is_valid());
+  };
+
+ public:
+  static Line invalid() { return Line(); }
+  operator i32() const { return this.index_; }
+  lexit::Token first() const { return (*this.lex_)[this.lex_->line_offsets[this.index_].first()]; }
+
+  /* Return the end element. Return the token before \n or \n if line is empty. */
+  lexit::Token last() const
+  {
+    blender::IndexRange range = this.lex_->line_offsets[this.index_];
+    return (*this.lex_)[range.size() > 1 ? range.last(1) : range.last()];
+  }
+
+  /* NOTE: Return the end of line character '\n'. */
+  lexit::Token end() const { return (*this.lex_)[this.lex_->line_offsets[this.index_].last()]; }
+
+  StringRef str() const
+  {
+    IndexRange range = this.lex_->line_offsets[this.index_];
+    return this.lex_->substr((*this.lex_)[range.first()], (*this.lex_)[range.last()]);
+  }
+
+  bool is_last() const { return (this.lex_->line_offsets.size() - 1) == this.index_; }
+  bool is_valid() const { return this.index_ >= 0 && this.index_ < this.lex_->line_offsets.size(); }
+
+  /* Return next token. Result in undefined behavior if id is last. */
+  Line next() const { return Line(this.lex_, this.index_ + 1); }
+  /* Return previous token. Result in undefined behavior if id is first. */
+  Line prev() const { return Line(this.lex_, this.index_ - 1); }
+  friend bool operator==(const Line &a, const Line &b) { return a.index_ == b.index_; }
+  u64 hash() const { return this.index_; }
+};
+
+enum class DirectiveType : char {
+  Define = lexit::TokenType::Define,
+  Undef = lexit::TokenType::Undef,
+  Line = lexit::TokenType::Line,
+  If = lexit::TokenType::If,
+  Ifdef = lexit::TokenType::Ifdef,
+  Ifndef = lexit::TokenType::Ifndef,
+  Elif = lexit::TokenType::Elif,
+  Else = lexit::TokenType::Else,
+  Endif = lexit::TokenType::Endif,
+  Pragma = lexit::TokenType::Pragma,
+  /* Any other unhandled directives (warnings / errors / pragma etc...). */
+  Other = lexit::TokenType::Word,
+};
+
+/* Simple integer identifier with a debug string view.
+ * Allow type safety and function overload. */
+class Directive {
+  friend AtomicLexer;
+
+ private:
+  const AtomicLexer *lex_;
+  i32 index_;
+
+  Directive() : lex_(nullptr), index_(-1) {};
+
+  Directive(const AtomicLexer *lex, i32 index) : lex_(lex), index_(index)
+  {
+    assert(this.is_valid());
+  };
+
+ public:
+  static Directive invalid() { return Directive(); }
+  operator i32() const { return this.index_; }
+  Line first() const { return this.lex_->line(this.lex_->directive_lines[this.index_]); }
+
+  Line last() const
+  {
+    /* Could be precomputed if becoming a bottleneck. */
+    Line line = this.first();
+    while (line.last() == lexit::Backslash) {
+      line = line.next();
+    }
+    return line;
+  }
+
+  DirectiveType type() const { return DirectiveType(this.identifier().type()); }
+
+  /* Return token defining the directive type (e.g. define, undef, if ...). */
+  lexit::Token identifier() const
+  {
+    Line line = this.first();
+    lexit::Token hash_tok = line.first();
+    assert(hash_tok == lexit::Hash);
+    lexit::Token dir_tok = hash_tok.next();
+    return dir_tok;
+  }
+
+  bool is_valid() const { return this.index_ >= 0 && this.index_ < this.lex_->directive_lines.size(); }
+  bool is_last() const { return (this.lex_->directive_lines.size() - 1) == this.index_; }
+  Directive next() const { return Directive(this.lex_, this.index_ + 1); }
+  Directive prev() const { return Directive(this.lex_, this.index_ - 1); }
+
+  StringRef str() const
+  {
+    Line start = this.first();
+    Line end = this.last();
+    lexit::Token tok_start = start.first();
+    lexit::Token tok_end = end.last();
+    return this.lex_->substr(tok_start, tok_end);
+  }
+
+  StringRef str_with_whitespace() const
+  {
+    Line start = this.first();
+    Line end = this.last();
+    lexit::Token tok_start = start.first();
+    lexit::Token tok_end = end.end();
+    return this.lex_->substr(tok_start, tok_end);
+  }
+
+  friend bool operator==(const Directive &a, const Directive &b) { return a.index_ == b.index_; }
+  u64 hash() const { return this.index_; }
+};
+
+/* Returns the type of conditional. */
+private DirectiveType increment_to_next_conditional(Directive &dir)
+{
+  dir = dir.next();
+  while (dir.is_valid()) {
+    DirectiveType type = dir.type();
+    if ((((((((type) == (DirectiveType::If)) || ((type) == (DirectiveType::Ifdef))) || ((type) == (DirectiveType::Ifndef))) || ((type) == (DirectiveType::Else))) || ((type) == (DirectiveType::Elif))) || ((type) == (DirectiveType::Endif))))
+    {
+      return type;
+    }
+    dir = dir.next();
+  }
+  /* Missing matching #endif. */
+  // TODO exception?
+  { _BLI_assert_unreachable_print("gpu_shader_preprocessor.cc", 458, "increment_to_next_conditional"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+  return DirectiveType::Other;
+}
+
+private Directive find_next_matching_conditional(Directive dir)
+{
+  i32 stack = 1;
+  while (dir.is_valid()) {
+    DirectiveType type = increment_to_next_conditional(dir);
+    if (((((type) == (DirectiveType::If)) || ((type) == (DirectiveType::Ifdef))) || ((type) == (DirectiveType::Ifndef)))) {
+      stack++;
+    }
+    else if (((type) == (DirectiveType::Endif))) {
+      stack--;
+    }
+
+    if (stack == 0) {
+      return dir; /* Endif. */
+    }
+    if (stack == 1 && (((type) == (DirectiveType::Else)) || ((type) == (DirectiveType::Elif)))) {
+      return dir;
+    }
+  }
+  { _BLI_assert_unreachable_print("gpu_shader_preprocessor.cc", 481, "find_next_matching_conditional"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+  return Directive::invalid();
+}
+
+class TokenStream {
+public:
+  /* Ensure to add a Space after the previous token. */
+  struct Space {};
+  /* Will paste a "1" token in the stream. */
+  struct True {};
+  /* Will paste a "0" token in the stream. */
+  struct False {};
+  /* Concatenate the previous token with the next one. */
+  struct Concatenate {};
+
+  /* Data container. The tokens can be from different lexers.
+   * We can't iterate using tok.next(). */
+  Vector<lexit::Token> tokens;
+
+ private:
+  /* Needed for token pasting. */
+  AtomicLexer &lex_;
+  /* State tracking. */
+  bool concat_next_ = false;
+  /* Cached output buffer to avoid reallocations. */
+  std::String result_buf_;
+
+ public:
+  TokenStream(AtomicLexer &lex) : lex_(lex) {};
+
+  /* Set size to 0. Doesn't reallocate. */
+  void clear() { this.tokens.clear(); }
+
+  TokenStream &operator<<(const TokenStream &stream)
+  {
+    this.tokens.extend(stream.tokens);
+    return this;
+  }
+
+  TokenStream &operator<<(lexit::Token tok)
+  {
+    bool followed_by_space = tok.followed_by_whitespace();
+    if (this.concat_next_) [[unlikely]] {
+      tok = this.paste_token(this.tokens.last().str(), tok.str(), followed_by_space);
+      tok.flag = followed_by_space;
+      this.tokens.last() = tok;
+      this.concat_next_ = false;
+    }
+    else {
+      tok.flag = followed_by_space;
+      this.tokens.append(tok);
+    }
+    return this;
+  }
+
+  /* NOTE: Not compatible with concatenation. */
+  TokenStream &operator<<(True /*tok*/)
+  {
+    this.tokens.append(this.paste_token("1", "", false));
+    return this;
+  }
+
+  /* NOTE: Not compatible with concatenation. */
+  TokenStream &operator<<(False /*tok*/)
+  {
+    this.tokens.append(this.paste_token("0", "", false));
+    return this;
+  }
+
+  template<typename IToken> TokenStream &operator<<(const TokenRange<IToken> &stream)
+  {
+    for (IToken tok = stream.begin; tok != stream.end; tok = tok.next()) {
+      this << tok;
+    }
+    /* "Cancel" concatenation in case range is empty. */
+    this.concat_next_ = false;
+    return this;
+  }
+
+  TokenStream &operator<<(const Concatenate /*concat*/)
+  {
+    /* Don't concat if there is nothing to concatenate. */
+    this.concat_next_ = !this.tokens.is_empty();
+    return this;
+  }
+
+  TokenStream &operator<<(Space /*space*/)
+  {
+    if (!this.tokens.is_empty()) {
+      this.tokens.last().flag = true;
+    }
+    return this;
+  }
+
+  /* TODO(fclem): Remove this. Only there for expansion parser. */
+  std::String str()
+  {
+    this.result_buf_.clear();
+    this.result_buf_.reserve(this.tokens.size() * 7);
+    for (const auto stream_tok : this.tokens) {
+      this.result_buf_ << stream_tok.str();
+      if (stream_tok.flag) {
+        this.result_buf_ << ' ';
+      }
+    }
+    return this.result_buf_;
+  }
+
+  /* Wrapper to allow the same interface as a Token on a Token pointer. */
+  struct Iterator {
+    const TokenStream *stream;
+    const lexit::Token *tok;
+
+    Iterator() = delete;
+    Iterator(const TokenStream &stream, const lexit::Token *tok) : stream(&stream), tok(tok) {}
+    Iterator(const Iterator &other) = default;
+
+    bool is_valid() const { return this.tok != nullptr; }
+    lexit::TokenType type() const { return this.tok ? this.tok->type() : lexit::Invalid; }
+    lexit::TokenAtom atom() const { return this.tok ? this.tok->atom() : 0; }
+    std::StringView str() const { return this.tok ? this.tok->str() : ""; }
+    bool followed_by_whitespace() const { return this.tok ? this.tok->flag : false; }
+
+    Iterator next() const
+    {
+      if (this.tok == nullptr || this.tok + 1 >= this.stream->tokens.end()) {
+        return Iterator(*this.stream, nullptr);
+      }
+      return Iterator(*this.stream, this.tok + 1);
+    }
+
+    Iterator prev() const
+    {
+      if (this.tok == nullptr || this.tok - 1 < this.stream->tokens.begin()) {
+        return Iterator(*this.stream, nullptr);
+      }
+      return Iterator(*this.stream, this.tok - 1);
+    }
+
+    friend bool operator==(const Iterator &a, const Iterator &b) { return a.tok == b.tok; }
+    friend bool operator==(const Iterator &a, lexit::TokenType b) { return a.type() == b; }
+
+    /* For iterator compatibility. */
+    Iterator &operator++()
+    {
+      if (this.tok == nullptr || this.tok + 1 >= this.stream->tokens.end()) {
+        this.tok = nullptr;
+      }
+      else {
+        ++this.tok;
+      }
+      return this;
+    }
+
+    const Iterator &operator*() { return this; }
+  };
+
+  TokenStream &operator<<(const Iterator &it)
+  {
+    this << *it.tok;
+    this.tokens.last().flag = it.followed_by_whitespace();
+    return this;
+  }
+
+  Iterator begin() const
+  {
+    if (this.tokens.is_empty()) {
+      return this.end();
+    }
+    return Iterator(this, this.tokens.begin());
+  }
+
+  Iterator end() const { return Iterator(this, nullptr); }
+
+ private:
+  lexit::Token paste_token(const StringRef &a, const StringRef &b, bool followed_by_space)
+  {
+    std::String pasted;
+    pasted.reserve(a.size() + b.size() + followed_by_space);
+    pasted.append(a);
+    pasted.append(b);
+    if (followed_by_space) {
+      pasted << ' ';
+    }
+    return this.lex_.paste_token(pasted, lexit::Word, followed_by_space);
+  }
+};
+
+inline PruningStream &operator<<(PruningStream &dst, const TokenStream &src)
+{
+  for (const auto tok : src.tokens) {
+    dst.parse_token(tok);
+    dst << tok.str();
+    if (tok.flag) {
+      dst << " ";
+    }
+  }
+  return dst;
+}
+
+inline PruningStream &operator<<(PruningStream &dst, const TokenRange<lexit::Token> &range)
+{
+  dst.parse_token_range(range.begin, range.end);
+  dst << range.begin.buf_->substr(range.begin, range.end, true);
+  return dst;
+}
+
+inline PruningStream &operator<<(PruningStream &dst, const lexit::Token &tok)
+{
+  dst.parse_token(tok);
+  dst << tok.str_with_whitespace();
+  return dst;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Preprocessor.
+ * \{ */
+
+/**
+ * Fast C preprocessor implementation.
+ *
+ * This is not a compliant implementation, but it supports most common features.
+ *
+ * What is not supported:
+ * - Trigraphs.
+ * - Backslash at end of a line does not continue a token.
+ * - Error checking is incomplete.
+ *
+ * Unsupported preprocessor directive (like #warning and #error) are left untouched.
+ */
+class Preprocessor {
+public:
+ private:
+  AtomicLexer lex_;
+
+  PruningStream out_stream_;
+
+  /* Cache the expression lexer to avoid memory allocations. */
+  shader::parser::ExpressionParser expression_parser;
+
+  struct TokenStreamPool {
+    /* Reference to lexer only for atom value lookups. */
+    AtomicLexer &lex_;
+    i32 allocated = 0;
+    i32 used = 0;
+    std::Deque<TokenStream> pool;
+    std::Vector<i32> free_indices;
+
+    struct Deleter {
+      TokenStreamPool *stack;
+      i32 index;
+
+      void operator()(TokenStream * /*stream*/)
+      {
+        this.stack->free_indices.push_back(this.index);
+      }
+    };
+
+    using Ptr = std::UniquePtr<TokenStream, Deleter>;
+
+    Ptr alloc()
+    {
+      i32 target_idx;
+      if (this.free_indices.empty()) {
+        target_idx = this.pool.size();
+        this.pool.emplace_back(this.lex_);
+      }
+      else {
+        target_idx = this.free_indices.back();
+        this.free_indices.pop_back();
+      }
+
+      TokenStream &s = this.pool[target_idx];
+      s.clear();
+      return Ptr(&s, Deleter{&this, target_idx});
+    }
+  };
+
+  using TokenStreamPtr = TokenStreamPool::Ptr;
+
+  struct Macro {
+    Directive id;
+    TokenStreamPtr definition;
+    Vector<lexit::TokenAtom> params;
+    bool is_function = false;
+    bool contains_concat = false;
+
+    Macro() = delete;
+    implicit Macro(Directive id) : id(id) {}
+    bool is_empty() const { return this.definition->tokens.is_empty(); }
+  };
+
+  /* When evaluating a condition directive inside this stack, disregard the directive and jump to
+   * the matching #endif. */
+  Vector<Directive, 8> jump_stack;
+  /* Own stack to avoid memory allocation during recursive expansion parsing. */
+  TokenStreamPool stream_pool = {this.lex_};
+  /* Set of visited macros during recursion (blue painting stack). Using a vector for speed. */
+  Vector<Directive> visited_macros;
+
+  /* Maps containing currently active macros. Map their keyword to their definition. */
+  Map<lexit::TokenAtom, Directive> defines;
+  /* Cached parsed data for each Macro. Allow lazy parsing. Indexed by Directive. */
+  Vector<std::UniquePtr<Macro>> parsed_macro;
+  /* Allows fast checking of tokens not matching any declared macro. One bit per TokenAtom. */
+  bits::BitVector<> enabled_macros;
+
+  /**
+   * State Tracking.
+   */
+
+  /* Next preprocessor directive to evaluate. Might be overwritten by conditional evaluation. */
+  Directive next_directive = Directive::invalid();
+  /* End of the last evaluated directive. Might be overwritten by conditional evaluation.
+   * Used to resume token expansion after this line. */
+  Line last_directive_end = Line::invalid();
+
+  /* Cached keyword identifier. */
+  lexit::TokenAtom defined_atom;
+  lexit::TokenAtom va_args_atom;
+
+ public:
+  Preprocessor() = delete;
+  implicit Preprocessor(const std::StringView str)
+      : lex_(str),
+        out_stream_(lexit::Token::invalid(&this.lex_),
+                    this.lex_.hash("return"),
+                    this.lex_.hash("thread"),
+                    this.lex_.hash("device"),
+                    /* In order to avoid too many false positive edges in the DCE graph, pass a
+                     * list of common symbols that are builtin and shouldn't be considered as a
+                     * function. */
+                    Vector<lexit::TokenAtom>{
+                        this.lex_.hash("layout"),
+                        this.lex_.hash("float"),
+                        this.lex_.hash("float2"),
+                        this.lex_.hash("float3"),
+                        this.lex_.hash("float4"),
+                        this.lex_.hash("float2x2"),
+                        this.lex_.hash("float3x2"),
+                        this.lex_.hash("float4x2"),
+                        this.lex_.hash("float2x3"),
+                        this.lex_.hash("float3x3"),
+                        this.lex_.hash("float4x3"),
+                        this.lex_.hash("float2x4"),
+                        this.lex_.hash("float3x4"),
+                        this.lex_.hash("float4x4"),
+                        this.lex_.hash("packed_float3"),
+                        this.lex_.hash("packed_int3"),
+                        this.lex_.hash("int"),
+                        this.lex_.hash("int2"),
+                        this.lex_.hash("int3"),
+                        this.lex_.hash("int4"),
+                        this.lex_.hash("uint"),
+                        this.lex_.hash("uint2"),
+                        this.lex_.hash("uint3"),
+                        this.lex_.hash("uint4"),
+                        this.lex_.hash("bool"),
+                        this.lex_.hash("bool2"),
+                        this.lex_.hash("bool3"),
+                        this.lex_.hash("bool4"),
+                        this.lex_.hash("int32_t"),
+                        this.lex_.hash("uint32_t"),
+                        this.lex_.hash("bool32_t"),
+
+                        /* Builtin functions. */
+                        this.lex_.hash("any"),
+                        this.lex_.hash("all"),
+                        this.lex_.hash("texelFetch"),
+                        this.lex_.hash("texture"),
+                        this.lex_.hash("textureLod"),
+                        this.lex_.hash("textureSize"),
+                        this.lex_.hash("imageLoad"),
+                        this.lex_.hash("imageStore"),
+                        this.lex_.hash("imageSize"),
+                        this.lex_.hash("clamp"),
+                        this.lex_.hash("mix"),
+                        this.lex_.hash("dot"),
+                        this.lex_.hash("abs"),
+                        this.lex_.hash("min"),
+                        this.lex_.hash("max"),
+                        this.lex_.hash("for"),
+                        this.lex_.hash("if"),
+                        this.lex_.hash("while"),
+                        this.lex_.hash("cos"),
+                        this.lex_.hash("sin"),
+                        this.lex_.hash("tan"),
+                        this.lex_.hash("atan"),
+                        this.lex_.hash("acos"),
+                        this.lex_.hash("asin"),
+                        this.lex_.hash("exp"),
+                        this.lex_.hash("exp2"),
+                        this.lex_.hash("log"),
+                        this.lex_.hash("pow"),
+                        this.lex_.hash("length"),
+                        this.lex_.hash("floor"),
+                        this.lex_.hash("ceil"),
+                        this.lex_.hash("fract"),
+                        this.lex_.hash("sqrt"),
+                        this.lex_.hash("sign"),
+                        this.lex_.hash("return"),
+                        this.lex_.hash("intBitsToFloat"),
+                        this.lex_.hash("floatBitsToInt"),
+                        this.lex_.hash("uintBitsToFloat"),
+                        this.lex_.hash("floatBitsToUint"),
+                    }),
+        enabled_macros(this.lex_.max_atom_value()),
+        defined_atom(this.lex_.hash("defined")),
+        va_args_atom(this.lex_.hash("__VA_ARGS__"))
+  {
+    /* From our stats. Should be enough for 100% of our cases. */
+    this.defines.reserve(1000);
+    /* Ensure one slot for each directive. */
+    this.parsed_macro.resize(this.lex_.directive_lines.size());
+  }
+
+  void preprocess()
+  {
+    if (this.lex_.directive_lines.is_empty()) {
+      this.out_stream_ << TokenRange<lexit::Token>{.begin = this.lex_.front(), .end = this.lex_.back()};
+      return;
+    }
+
+    this.last_directive_end = this.lex_.line(0);
+    this.next_directive = this.lex_.directive(0);
+    /* Expand until the first directive. */
+    if (this.lex_.line(0) != this.next_directive.first()) {
+      this.expand_macros_in_range(this.lex_.line(0), this.next_directive.first().prev());
+    }
+
+    while (!this.next_directive.is_last()) {
+      Directive id = this.next_directive;
+      /* The next directive might be overwritten by evaluate_directive. Increment before call. */
+      this.next_directive = id.next();
+      this.evaluate_directive(id);
+
+      this.expand_macros_in_range(this.last_directive_end.next(), this.next_directive.first().prev());
+    }
+    /* Evaluate last directive without calling next and creating an invalid ID. */
+    this.evaluate_directive(this.next_directive);
+
+    if (!this.last_directive_end.is_last()) {
+      Line last_line = this.lex_.line(this.lex_.line_offsets.size() - 1);
+      this.expand_macros_in_range(this.last_directive_end.next(), last_line);
+    }
+  }
+
+  void optimize()
+  {
+    Vector<lexit::TokenAtom> entry_points;
+    entry_points.append(this.lex_.hash("main"));
+
+    this.out_stream_.optimize(entry_points.as_span());
+  }
+
+  std::String result_get() { return this.out_stream_.str(); }
+
+ private:
+  /* Return valid value if hash is a known string. Is full hash lookup + hashing. */
+  lexit::TokenAtom get_atom(StringRef str) { return this.lex_.hash(str); }
+
+  void evaluate_directive(Directive dir)
+  {
+    DirectiveType dir_type = dir.type();
+
+    /* Note: gets overwritten by conditional processing. */
+    this.last_directive_end = dir.last();
+
+    switch (dir_type) {
+      case DirectiveType::Define:
+        this.define_macro(dir);
+      case DirectiveType::Undef:
+        this.undefine_macro(dir);
+      case DirectiveType::If, DirectiveType::Ifdef, DirectiveType::Ifndef, DirectiveType::Elif, DirectiveType::Else:
+        this.process_conditional(dir, dir_type);
+      case DirectiveType::Line:
+        this.erase_lines(dir.first(), dir.last());
+      case DirectiveType::Endif:
+        this.erase_lines(dir.first(), dir.last());
+      case DirectiveType::Pragma:
+        this.process_pragma(dir);
+        fallthrough;
+      case DirectiveType::Other:
+        this.out_stream_ << dir.str_with_whitespace();
+    }
+  }
+
+  /**
+   * Pragmas.
+   */
+
+  lexit::TokenAtom blender_atom = this.lex_.hash("blender");
+  lexit::TokenAtom dce_atom = this.lex_.hash("dead_code_elimination");
+  lexit::TokenAtom off_atom = this.lex_.hash("off");
+  lexit::TokenAtom on_atom = this.lex_.hash("on");
+
+  __attribute__((noinline)) void process_pragma(Directive dir)
+  {
+    lexit::Token tok = dir.identifier().next();
+    if (tok.atom() == this.blender_atom) {
+      tok = tok.next();
+      if (tok.atom() == this.dce_atom) {
+        tok = tok.next();
+        if (tok.atom() == this.off_atom) {
+          this.out_stream_.set_enabled_parsing(false);
+        }
+        else if (tok.atom() == this.on_atom) {
+          this.out_stream_.set_enabled_parsing(true);
+        }
+        else {
+          assert(false, "Invalid dead_code_elimination pragma. Expecting on or off.");
+        }
+      }
+    }
+  }
+
+  /**
+   * Macro Management.
+   */
+
+  /**
+   * Parse macro parameters and advance the token cursor.
+   */
+  __attribute__((noinline)) Vector<lexit::TokenAtom> parse_macro_params(lexit::Token &tok)
+  {
+    Vector<lexit::TokenAtom> macro_parameters;
+    while (true) {
+      /* Continue to the next name. */
+      tok = tok.next();
+      if (tok == lexit::Backslash && tok.next() == lexit::NewLine) {
+        /* Preprocessor new line. Skip and continue. */
+        tok = tok.next(2);
+        continue;
+      }
+      if (tok == lexit::ParClose) {
+        break;
+      }
+      macro_parameters.append(tok.str() == "..." ? this.va_args_atom : tok.atom());
+      /* Continue to the next separator. */
+      tok = tok.next();
+      if (tok == lexit::Backslash && tok.next() == lexit::NewLine) {
+        /* Preprocessor new line. Skip and continue. */
+        tok = tok.next(2);
+        continue;
+      }
+      if (tok == lexit::ParClose) {
+        break;
+      }
+    }
+    /* Skip closing parenthesis. */
+    tok = tok.next();
+
+    return macro_parameters;
+  }
+
+  __attribute__((noinline)) TokenStreamPtr parse_macro_definition(lexit::Token definition_start_tok,
+                                                                         bool &contains_concat)
+  {
+    TokenStreamPtr definition = this.stream_pool.alloc();
+
+    lexit::Token tok = definition_start_tok;
+    while (true) {
+      lexit::Token tok_next = tok.next();
+      if ((((tok) == (lexit::NewLine)) || ((tok) == (lexit::EndOfFile)))) {
+        break;
+      }
+      if (tok == lexit::Backslash && tok_next == lexit::NewLine) {
+        /* Preprocessor new line. Skip and continue. */
+        tok = tok.next(2);
+        /* Still insert a space to avoid merging tokens. */
+        *definition << TokenStream::Space{};
+        continue;
+      }
+      if (tok == lexit::Hash && tok_next == lexit::Hash) {
+        /* Token Pasting operator. Emit a single Hash token. */
+        *definition << tok;
+        contains_concat = true;
+        tok = tok.next(2);
+        continue;
+      }
+      assert(tok != lexit::Hash, "Stringify operator is not supported");
+      *definition << tok;
+      tok = tok_next;
+    }
+    return definition;
+  }
+
+  __attribute__((noinline)) void define_macro(Directive dir)
+  {
+    const lexit::Token name = dir.identifier().next();
+    assert(name == lexit::Word);
+    this.defines.add_overwrite(name.atom(), dir);
+    this.enabled_macros[name.atom()].set(true);
+    this.erase_lines(dir.first(), dir.last());
+  }
+
+  __attribute__((noinline)) Macro &get_macro(Directive dir)
+  {
+    if (this.parsed_macro[i32(dir)] == nullptr) {
+      const lexit::Token name = dir.identifier().next();
+      const lexit::Token after_name = name.next();
+      lexit::Token cursor = after_name;
+
+      auto macro = std::makeUnique<Macro>(dir);
+      macro->is_function = (after_name == lexit::ParOpen) && !name.followed_by_whitespace();
+      if (macro->is_function) {
+        macro->params = this.parse_macro_params(cursor);
+      }
+      macro->definition = this.parse_macro_definition(cursor, macro->contains_concat);
+
+      this.parsed_macro[i32(dir)] = std::move(macro);
+    }
+    return *this.parsed_macro[i32(dir)];
+  }
+
+  void undefine_macro(Directive dir)
+  {
+    const lexit::Token name = dir.identifier().next();
+    assert(name == lexit::Word);
+    this.enabled_macros[name.atom()].set(false);
+    this.defines.remove(name.atom());
+    this.erase_lines(dir.first(), dir.last());
+  }
+
+  /**
+   * Condition directives.
+   */
+
+  __attribute__((noinline)) void process_conditional(const Directive dir, const DirectiveType dir_type)
+  {
+    /* If this is part of an already evaluated statement. */
+    if (!this.jump_stack.is_empty() && this.jump_stack.last() == dir) {
+      this.jump_stack.pop_last();
+      /* Find matching endif. */
+      Directive endif = find_next_matching_conditional(dir);
+      while (endif.type() != DirectiveType::Endif) {
+        endif = find_next_matching_conditional(endif);
+      }
+      if (endif.is_last()) {
+        /* Erase everything this and the last directive. */
+        Line last_before_endif = endif.first().prev();
+        this.erase_lines(dir.first(), last_before_endif);
+        this.next_directive = endif;
+        /* Don't expand inside this section. */
+        this.last_directive_end = last_before_endif;
+      }
+      else {
+        /* Erase everything between this directive and the #endif (inclusive). */
+        Line endif_end = endif.last();
+        this.erase_lines(dir.first(), endif_end);
+        /* Evaluate after the endif. */
+        this.next_directive = endif.next();
+        /* Don't expand inside this section. */
+        this.last_directive_end = endif_end;
+      }
+      return;
+    }
+
+    const Line dir_line_start = dir.first();
+    const Line dir_line_end = dir.last();
+    const lexit::Token dir_tok = dir.identifier();
+    /* Evaluate condition. */
+    const lexit::Token cond_start = dir_tok.next();
+    const lexit::Token cond_end = dir_line_end.last();
+    const bool condition_result = this.evaluate_condition(dir_type, cond_start, cond_end);
+
+    /* Find matching endif or else. */
+    const Directive next_condition = find_next_matching_conditional(dir);
+
+    if (condition_result) {
+      /* If is followed by else statement. */
+      DirectiveType next_dir_type = next_condition.type();
+      if ((((next_dir_type) == (DirectiveType::Elif)) || ((next_dir_type) == (DirectiveType::Else)))) {
+        /* Record a jump statement at the next #else statement to jump & erase to the #endif. */
+        this.jump_stack.append(next_condition);
+      }
+      /* Erase condition and continue parsing content.
+       * The #endif will just be erased later. */
+      this.erase_lines(dir_line_start, dir_line_end);
+    }
+    else {
+      Line last_before_next_cond = next_condition.first().prev();
+      /* Erase everything until next condition (this directive included). */
+      this.erase_lines(dir_line_start, last_before_next_cond);
+      /* Jump to next condition. */
+      this.next_directive = next_condition;
+      /* Don't expand inside this section. */
+      this.last_directive_end = last_before_next_cond;
+    }
+  }
+
+  bool evaluate_condition(const DirectiveType dir_type, lexit::Token start, lexit::Token end)
+  {
+    switch (dir_type) {
+      case DirectiveType::Else:
+        return true;
+      case DirectiveType::Ifdef:
+        return this.defines.contains(start.atom());
+      case DirectiveType::Ifndef:
+        return !this.defines.contains(start.atom());
+      case DirectiveType::If, DirectiveType::Elif:
+        return this.evaluate_expression(start, end);
+      default:
+        { _BLI_assert_unreachable_print("gpu_shader_preprocessor.cc", 1249, "evaluate_condition"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+        return true;
+    }
+  }
+
+  bool evaluate_expression(const lexit::Token start, const lexit::Token end)
+  {
+    /* Expand expression into integer ops string. */
+    TokenStreamPtr expand = this.expand_expression(start, end);
+
+    /* Early out simple cases. */
+    if (expand->tokens.size() == 1) {
+      const auto &token = expand->tokens.first();
+      StringRef str = token.str();
+      if (str == "0") {
+        return false;
+      }
+      if (str == "1") {
+        return true;
+      }
+    }
+
+    try {
+      /* TODO(fclem): Do not parse again. Simply use the token stream. */
+      std::String str = expand->str();
+      this.expression_parser.lexical_analysis(str);
+      return this.expression_parser.eval() != 0;
+    }
+    catch (const std::Exception &e) {
+      std::cout << "\"" << this.lex_.substr(start, end) << "\" > \"" << expand->str() << "\" ";
+      std::cerr << "Error: " << e.what() << "\n";
+      return false;
+    }
+  }
+
+  /**
+   * Macro Expansion.
+   */
+
+  __attribute__((noinline)) void expand_macros_in_range(const Line start_line, const Line end_line)
+  {
+    i32 start = i32(start_line.first());
+    i32 end = i32(end_line.end());
+    if (start > end) {
+      return;
+    }
+    if (start == end) {
+      this.out_stream_ << this.lex_[start];
+      return;
+    }
+
+    const Vector<i32> &candidates = this.gather_candidate_in_range(start, end);
+
+    lexit::Token after_last_emitted = this.lex_[start];
+
+    for (const auto *it = candidates.begin(); it != candidates.end();) {
+      const lexit::Token tok = this.lex_[*it];
+      const Directive macro_id = this.defines.lookup(tok.atom());
+      /* Emit tokens between the last emitted token and this one. */
+      if (i32(after_last_emitted) < *it) {
+        this.out_stream_ << TokenRange<lexit::Token>{after_last_emitted, tok.prev()};
+      }
+
+      if (macro_id == Directive::invalid()) {
+        this.out_stream_ << tok;
+        after_last_emitted = tok.next();
+        ++it;
+        continue;
+      }
+
+      const lexit::Token end_tok = this.expand_and_replace(tok, macro_id);
+      after_last_emitted = end_tok.next();
+      /* Skip candidates already expanded. */
+      while (it != candidates.end() && *it <= i32(end_tok)) {
+        ++it;
+      }
+    }
+
+    const lexit::Token last_tok = this.lex_[end];
+    this.out_stream_ << TokenRange<lexit::Token>{after_last_emitted, last_tok};
+  }
+
+  /* Cached vector to avoid reallocation. */
+  Vector<i32> expand_candidates_;
+
+  /* Perform coarse check using small cache table of defined macros.
+   * Returns a vector of token index that can potentially expand.
+   * This avoid costly hash table lookups for every token. */
+  __attribute__((noinline)) const Vector<i32> &gather_candidate_in_range(i32 start, i32 end)
+  {
+    this.expand_candidates_.clear();
+    this.expand_candidates_.resize(end - start + 1);
+    i32 candidates_count = 0;
+    /* TODO(fclem): This is the major bottleneck after the actual expansion.
+     * Can be sped up using SIMD. */
+    for (i32 i : blender::IndexRange::from_begin_end(start, end)) {
+      /* Branchless insertion. Faster than. */
+      this.expand_candidates_[candidates_count] = i;
+      candidates_count += this.enabled_macros[this.lex_.atoms_[i]];
+    }
+    this.expand_candidates_.resize(candidates_count);
+    return this.expand_candidates_;
+  }
+
+  __attribute__((noinline)) lexit::Token expand_and_replace(const lexit::Token tok, const Directive macro_id)
+  {
+    auto [replacement, end] = this.expand_macro(tok, this.get_macro(macro_id));
+    this.out_stream_ << *replacement;
+    return end;
+  }
+
+  /* Parse and expand with the current set of macro identifier. */
+  __attribute__((noinline)) TokenStreamPtr parse_and_expand(const TokenStream &tok_stream)
+  {
+    auto result = this.stream_pool.alloc();
+
+    for (auto tok = tok_stream.begin(), end = tok_stream.end(); tok != end; ++tok) {
+      if (tok == lexit::Word) {
+        /* Try to match the token pointed at by cursor with a defined macro. If that happen advance
+         * the cursor to the end of the macro (in case of functional macro). */
+        Directive macro_id = this.defines.lookup_default(tok.atom(), Directive::invalid());
+        if (macro_id != Directive::invalid()) {
+          auto [replacement, end] = this.expand_macro(tok, this.get_macro(macro_id));
+          *result << *replacement;
+          tok = end;
+          continue;
+        }
+      }
+      *result << tok;
+    }
+    return result;
+  }
+
+  template<typename IToken> struct ExpandedResult {
+    /* Replacement content. */
+    TokenStreamPtr output;
+    /* End of range to replace. */
+    IToken end_of_expansion;
+  };
+
+  /**
+   * \arg tok : Opening parenthesis token of the argument list.
+   */
+  template<typename IToken>
+  __attribute__((noinline)) Vector<TokenRange<IToken>> parse_macro_args(const Vector<lexit::TokenAtom> &params,
+                                                                        IToken &tok)
+  {
+    Vector<TokenRange<IToken>> args;
+    for (const lexit::TokenAtom param_atom : params) {
+      IToken param_start = tok;
+      IToken param_end = This::get_end_of_parameter(param_start);
+
+      if (param_atom == this.va_args_atom) {
+        /* Seek end of argument list for variadic arguments. */
+        param_end = This::get_end_of_parameter(param_start, true);
+      }
+
+      args.append(TokenRange<IToken>{param_start.next(), param_end});
+      /* Continue to the next separator. */
+      tok = param_end;
+      if (tok == lexit::Invalid) {
+        break;
+      }
+    }
+    /* No parameter case. */
+    if (params.is_empty()) {
+      /* Continue to end parenthesis. */
+      tok = tok.next();
+    }
+    if (tok == lexit::Invalid) {
+      /* Error: missing closing parenthesis. */
+      /* Cancel expansion. */
+      return {};
+    }
+    if (tok != lexit::ParClose) {
+      /* Error: too many arguments provided to function-like macro invocation. */
+      /* Cancel expansion. */
+      return {};
+    }
+    return args;
+  }
+
+  template<typename IToken>
+  __attribute__((noinline)) TokenStreamPtr expand_macro_args(const Macro &macro,
+                                                             const Vector<TokenRange<IToken>> &macro_args)
+  {
+    TokenStreamPtr ts = this.stream_pool.alloc();
+    for (const auto &def_tok : *macro.definition) {
+      if (def_tok.type() == lexit::Hash) {
+        *ts << TokenStream::Concatenate{};
+        continue;
+      }
+      if (def_tok.type() == lexit::Word && !macro_args.is_empty()) {
+        /* Lookup macro arguments. */
+        i32 arg_id = macro.params.first_index_of_try(def_tok.atom());
+        if (arg_id != -1) {
+          const TokenRange<IToken> &macro_value = macro_args[arg_id];
+
+          if (def_tok.prev() == lexit::Hash || def_tok.next() == lexit::Hash) {
+            /* Token pasting. Do not expand now. */
+            *ts << macro_value;
+          }
+          else {
+            /* Expand argument. Can expand to the same macro (finite recursion). */
+            TokenStreamPtr stream = this.stream_pool.alloc();
+            *stream << macro_value;
+            *ts << *this.parse_and_expand(*stream);
+          }
+
+          if (def_tok.followed_by_whitespace()) {
+            /* Don't lose whitespace after macro token. */
+            *ts << TokenStream::Space{};
+          }
+          continue;
+        }
+      }
+      *ts << def_tok;
+    }
+    return ts;
+  }
+
+  template<typename IToken>
+  __attribute__((noinline)) ExpandedResult<IToken> expand_macro(const IToken expanded_tok, const Macro &macro)
+  {
+    if (this.visited_macros.contains(macro.id)) {
+      /* Recursion. Do not expand. */
+      /* Currently still replace by the original token (noop).
+       * Would be better to not bypass replacement altogether. */
+      TokenStreamPtr expanded = this.stream_pool.alloc();
+      *expanded << expanded_tok;
+      return {std::move(expanded), expanded_tok};
+    }
+
+    IToken end_of_expansion = expanded_tok;
+
+    Vector<TokenRange<IToken>> fn_arguments;
+    if (macro.is_function) {
+      IToken tok = expanded_tok;
+      tok = tok.next();
+      if (tok != lexit::ParOpen) {
+        /* Macro doesn't have parameters. It should not expand. */
+        /* Currently still replace by the original token (noop).
+         * Would be better to bypass replacement altogether. */
+        TokenStreamPtr expanded = this.stream_pool.alloc();
+        *expanded << expanded_tok;
+        return {std::move(expanded), expanded_tok};
+      }
+
+      fn_arguments = this.parse_macro_args(macro.params, tok);
+      /* Make sure to replace the whole call. */
+      end_of_expansion = tok;
+    }
+
+    if (macro.is_empty()) {
+      /* Empty definition. */
+      TokenStreamPtr expanded = this.stream_pool.alloc();
+      return {std::move(expanded), end_of_expansion};
+    }
+
+    TokenStreamPtr result;
+
+    if (!macro.is_function && !macro.contains_concat) {
+      /* Fast Path. */
+      this.visited_macros.append(macro.id);
+      result = this.parse_and_expand(*macro.definition);
+      this.visited_macros.pop_last();
+    }
+    else {
+      TokenStreamPtr expanded = this.expand_macro_args(macro, fn_arguments);
+      /* Add to the set to avoid infinite recursion. */
+      this.visited_macros.append(macro.id);
+      result = this.parse_and_expand(*expanded);
+      this.visited_macros.pop_last();
+    }
+
+    if (end_of_expansion.followed_by_whitespace()) {
+      *result << TokenStream::Space{};
+    }
+
+    return {std::move(result), end_of_expansion};
+  }
+
+  /* Expand token range for condition evaluation (e.g. '#if'). */
+  TokenStreamPtr expand_expression(const lexit::Token start, const lexit::Token end)
+  {
+    TokenStreamPtr result = this.stream_pool.alloc();
+
+    lexit::Token tok = start;
+    while (true) {
+      assert(tok.is_valid());
+      lexit::TokenAtom tok_atom = tok == lexit::Word ? tok.atom() : lexit::TokenAtom(0);
+
+      Directive macro_id = this.defines.lookup_default(tok.atom(), Directive::invalid());
+
+      if (tok_atom == lexit::TokenAtom(0)) {
+        /* Non word. */
+        *result << this.lex_[i32(tok)];
+      }
+      else if (macro_id != Directive::invalid()) {
+        Macro &macro = this.get_macro(macro_id);
+        auto [replacement, macro_end] = this.expand_macro(lexit::Token(this.lex_[i32(tok)]), macro);
+        *result << *replacement;
+        tok = this.lex_[i32(macro_end)];
+      }
+      else if (tok_atom == this.defined_atom) {
+        /* Parenthesis or space */
+        tok = tok.next();
+        const bool is_function = (tok == lexit::ParOpen);
+        /* Token to search. */
+        if (is_function) {
+          tok = tok.next();
+        }
+        else {
+          assert(tok == lexit::Word);
+        }
+        if (this.defines.contains(tok.atom())) {
+          *result << TokenStream::True{};
+        }
+        else {
+          *result << TokenStream::False{};
+        }
+        if (is_function) {
+          /* End parenthesis. */
+          tok = tok.next();
+        }
+      }
+      else {
+        /* Substitution failure. */
+        *result << this.lex_[i32(tok)];
+      }
+      if (tok == end) {
+        break;
+      }
+      tok = this.skip_directive_newlines(tok.next());
+    }
+
+    return result;
+  }
+
+  /**
+   * Utilities.
+   */
+
+  void erase_lines(Line start, Line end)
+  {
+    if (i32(end) > i32(start)) {
+      this.out_stream_ << this.new_lines(start, end);
+    }
+    this.out_stream_ << end.end().str_with_whitespace();
+  }
+
+  /* Buffer of newlines since the StringRef must stay valid until result string is built.
+   * Since this is only to replace content, we cannot have more lines than there is.
+   * Avoid reallocation and persistent storage logic for a few KB of memory. */
+  std::String new_lines_buf = std::String(this.lex_.line_offsets.size(), '\n');
+
+  /* Return a string with the amount of newline character between line_start and line_end. */
+  StringRef new_lines(Line line_start, Line line_end)
+  {
+    return StringRef(this.new_lines_buf).substr(0, i32(line_end) - i32(line_start));
+  }
+
+  lexit::Token skip_directive_newlines(lexit::Token tok)
+  {
+    while (tok == lexit::Backslash && tok.next() == lexit::NewLine) {
+      tok = tok.next().next();
+    }
+    return tok;
+  }
+
+  /**
+   * Return next `,` or `)` skipping occurrences contained in parenthesis.
+   * Return invalid token on failure.
+   */
+  template<typename IToken>
+  static IToken get_end_of_parameter(IToken tok, bool skip_to_end = false)
+  {
+    /* Avoid matching comma inside parameter function calls. */
+    i32 stack = 1;
+    tok = tok.next();
+    while (tok.is_valid()) {
+      if (tok == lexit::ParOpen) {
+        stack++;
+      }
+      else if (tok == lexit::ParClose) {
+        stack--;
+      }
+      if (stack == 0) {
+        return tok;
+      }
+      if (stack == 1 && tok == lexit::Comma && !skip_to_end) {
+        return tok;
+      }
+      tok = tok.next();
+    }
+    return tok;
+  }
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Interface.
+ * \{ */
+
+std::String Shader::run_preprocessor(StringRef source, bool no_dead_code_elimination)
+{
+  assert(source.find("//") == std::String::npos && source.find("/*") == std::String::npos, "Input source to the preprocessor should have no comments.");
+
+  if (G.debug & G_DEBUG_GPU_SHADER_NO_PREPROCESSOR) {
+    return source;
+  }
+
+  Preprocessor processor(source);
+  processor.preprocess();
+  if (!no_dead_code_elimination) {
+    processor.optimize();
+  }
+  return processor.result_get();
+}
+
+/** \} */
+}  // namespace blender::gpu

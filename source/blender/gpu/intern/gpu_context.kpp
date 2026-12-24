@@ -1,0 +1,650 @@
+/* SPDX-FileCopyrightText: 2016 by Mike Erwin. All rights reserved.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ *
+ * Manage GL vertex array IDs in a thread-safe way
+ * Use these instead of glGenBuffers & its friends
+ * - alloc must be called from a thread that is bound
+ *   to the context that will be used for drawing with
+ *   this VAO.
+ * - free can be called from any thread
+ */
+
+private using namespace volk;
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender {
+private thread_local blender::gpu::Context *active_ctx = nullptr;
+
+private Mutex backend_users_mutex;
+private i32 num_backend_users = 0;
+
+/* -------------------------------------------------------------------- */
+/** \name gpu::Context methods
+ * \{ */
+
+namespace gpu {
+Context::Context()
+{
+  this.thread_ = pthread_self();
+  this.is_active_ = false;
+  this.matrix_state = GPU_matrix_state_create();
+  this.texture_pool = GPUBackend::get()->texturepool_alloc();
+
+  this.context_id = Context::context_counter++;
+}
+
+Context::~Context()
+{
+  /* Derived class should have called free_resources already. */
+  assert(this.front_left == nullptr);
+  assert(this.back_left == nullptr);
+  assert(this.front_right == nullptr);
+  assert(this.back_right == nullptr);
+  assert(this.texture_pool == nullptr);
+
+  /**
+   * IMPORTANT: Do not free resources (texture, batch, buffers) in this function. These objects
+   * are likely to reference the GL/VK/MTLContext which is already destroyed at this point.
+   */
+  GPU_matrix_state_discard(this.matrix_state);
+  delete this.state_manager;
+  delete this.imm;
+}
+
+void Context::free_resources()
+{
+  delete this.front_left;
+  delete this.back_left;
+  delete this.front_right;
+  delete this.back_right;
+  this.front_left = nullptr;
+  this.back_left = nullptr;
+  this.front_right = nullptr;
+  this.back_right = nullptr;
+
+  if (this.procedural_points_batch != nullptr) { GPU_batch_discard(this.procedural_points_batch); this.procedural_points_batch = nullptr; }
+  if (this.procedural_lines_batch != nullptr) { GPU_batch_discard(this.procedural_lines_batch); this.procedural_lines_batch = nullptr; }
+  if (this.procedural_triangles_batch != nullptr) { GPU_batch_discard(this.procedural_triangles_batch); this.procedural_triangles_batch = nullptr; }
+  if (this.procedural_triangle_strips_batch != nullptr) { GPU_batch_discard(this.procedural_triangle_strips_batch); this.procedural_triangle_strips_batch = nullptr; }
+  if (this.dummy_vbo != nullptr) { GPU_vertbuf_discard(this.dummy_vbo); this.dummy_vbo = nullptr; }
+
+  delete this.texture_pool;
+  this.texture_pool = nullptr;
+}
+
+bool Context::is_active_on_thread() { return (&this == active_ctx) && pthread_equal(pthread_self(), this.thread_); }
+Context *Context::get() { return active_ctx; }
+
+VertBuf *Context::dummy_vbo_get()
+{
+  if (this.dummy_vbo) {
+    return this.dummy_vbo;
+  }
+
+  /* TODO(fclem): get rid of this dummy VBO. */
+  GPUVertFormat format = {0};
+  GPU_vertformat_attr_add(&format, "dummy", gpu::VertAttrType::SFLOAT_32);
+  this.dummy_vbo = GPU_vertbuf_create_with_format(format);
+  GPU_vertbuf_data_alloc(*this.dummy_vbo, 1);
+  return this.dummy_vbo;
+}
+
+Batch *Context::procedural_points_batch_get()
+{
+  if (this.procedural_points_batch) {
+    return this.procedural_points_batch;
+  }
+
+  this.procedural_points_batch = GPU_batch_create_ex(GPU_PRIM_POINTS, this.dummy_vbo_get(), nullptr, (GPUBatchFlag)0);
+  return this.procedural_points_batch;
+}
+
+Batch *Context::procedural_lines_batch_get()
+{
+  if (this.procedural_lines_batch) {
+    return this.procedural_lines_batch;
+  }
+
+  this.procedural_lines_batch = GPU_batch_create_ex(GPU_PRIM_LINES, this.dummy_vbo_get(), nullptr, (GPUBatchFlag)0);
+  return this.procedural_lines_batch;
+}
+
+Batch *Context::procedural_triangles_batch_get()
+{
+  if (this.procedural_triangles_batch) {
+    return this.procedural_triangles_batch;
+  }
+
+  this.procedural_triangles_batch = GPU_batch_create_ex(GPU_PRIM_TRIS, this.dummy_vbo_get(), nullptr, (GPUBatchFlag)0);
+  return this.procedural_triangles_batch;
+}
+
+Batch *Context::procedural_triangle_strips_batch_get()
+{
+  if (this.procedural_triangle_strips_batch) {
+    return this.procedural_triangle_strips_batch;
+  }
+
+  this.procedural_triangle_strips_batch = GPU_batch_create_ex(GPU_PRIM_TRI_STRIP, this.dummy_vbo_get(), nullptr, (GPUBatchFlag)0);
+  return this.procedural_triangle_strips_batch;
+}
+}  // namespace gpu
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+
+GPUContext *GPU_context_create(GHOST_IWindow *ghost_window, GHOST_IContext *ghost_context)
+{
+  {
+    std::ScopedLock lock(backend_users_mutex);
+    if (num_backend_users == 0) {
+      /* Automatically create backend when first context is created. */
+      gpu_backend_create();
+    }
+    num_backend_users++;
+  }
+
+  assert(ghost_context);
+  if (ghost_window) {
+    assert(ghost_context == ghost_window->getDrawingContext());
+  }
+  blender::gpu::Context *ctx = blender::gpu::GPUBackend::get()->context_alloc(ghost_window, ghost_context);
+
+  GPU_context_active_set(blender::gpu::wrap(ctx));
+
+  draw::DebugDraw::get().acquire();
+
+  return blender::gpu::wrap(ctx);
+}
+
+void GPU_context_discard(GPUContext *ctx_)
+{
+  blender::gpu::Context *ctx = blender::gpu::unwrap(ctx_);
+  assert(active_ctx == ctx);
+
+  draw::DebugDraw::get().release();
+
+  blender::gpu::GPUBackend *backend = blender::gpu::GPUBackend::get();
+  /* Flush any remaining printf while making sure we are inside render boundaries. */
+  backend->render_begin();
+  blender::gpu::printf_end(ctx);
+  backend->render_end();
+
+  delete ctx;
+  active_ctx = nullptr;
+
+  {
+    std::ScopedLock lock(backend_users_mutex);
+    num_backend_users--;
+    assert(num_backend_users >= 0);
+    if (num_backend_users == 0) {
+      /* Discard backend when last context is discarded. */
+      gpu_backend_discard();
+    }
+  }
+}
+
+void GPU_context_active_set(GPUContext *ctx_)
+{
+  blender::gpu::Context *ctx = blender::gpu::unwrap(ctx_);
+
+  if (active_ctx) {
+    GPU_shader_unbind();
+    active_ctx->deactivate();
+  }
+
+  active_ctx = ctx;
+
+  if (ctx) {
+    ctx->activate();
+    /* It can happen that the previous context drew with a different color-space.
+     * In the case where the new context is drawing with the same shader that was previously bound
+     * (shader binding optimization), the uniform would not be set again because the dirty flag
+     * would not have been set (since the color space of this new context never changed). The
+     * shader would reuse the same color-space as the previous context frame-buffer (see #137855).
+     */
+    ctx->shader_builtin_srgb_is_dirty = true;
+  }
+}
+
+GPUContext *GPU_context_active_get() { return blender::gpu::wrap(blender::gpu::Context::get()); }
+
+void GPU_context_begin_frame(GPUContext *ctx)
+{
+  gpu::Context *_ctx = blender::gpu::unwrap(ctx);
+  if (_ctx) {
+    _ctx->begin_frame();
+  }
+}
+
+void GPU_context_end_frame(GPUContext *ctx)
+{
+  gpu::Context *_ctx = blender::gpu::unwrap(ctx);
+  if (_ctx) {
+    _ctx->end_frame();
+  }
+}
+
+void GPU_context_debug_pipeline_creation(GPUContext *ctx, bool enable)
+{
+  gpu::Context *_ctx = blender::gpu::unwrap(ctx);
+  if (_ctx) {
+    _ctx->debug_pipeline_creation = enable;
+  }
+}
+
+/* -------------------------------------------------------------------- */
+/** \name Main context global mutex
+ *
+ * Used to avoid crash on some old drivers.
+ * \{ */
+
+private Mutex main_context_mutex;
+
+void GPU_context_main_lock() { main_context_mutex.lock(); }
+void GPU_context_main_unlock() { main_context_mutex.unlock(); }
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name GPU Begin/end work blocks
+ *
+ * Used to explicitly define a per-frame block within which GPU work will happen.
+ * Used for global autoreleasepool flushing in Metal
+ * \{ */
+
+void GPU_render_begin()
+{
+  blender::gpu::GPUBackend *backend = blender::gpu::GPUBackend::get();
+  assert(backend);
+  /* WORKAROUND: Currently a band-aid for the heist production. Has no side effect for GL backend
+   * but should be fixed for Metal. */
+  if (backend) {
+    backend->render_begin();
+    blender::gpu::printf_begin(active_ctx);
+  }
+}
+
+void GPU_render_end()
+{
+  blender::gpu::GPUBackend *backend = blender::gpu::GPUBackend::get();
+  assert(backend);
+  if (backend) {
+    blender::gpu::printf_end(active_ctx);
+    backend->render_end();
+  }
+}
+
+void GPU_render_step(bool force_resource_release = false)
+{
+  blender::gpu::GPUBackend *backend = blender::gpu::GPUBackend::get();
+  assert(backend);
+  if (backend) {
+    blender::gpu::printf_end(active_ctx);
+    backend->render_step(force_resource_release);
+    blender::gpu::printf_begin(active_ctx);
+  }
+
+  GPU_pass_cache_update();
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Backend selection
+ * \{ */
+
+private GPUBackendType g_backend_type = GPU_BACKEND_OPENGL;
+private std::Optional<GPUBackendType> g_backend_type_override = std::nullopt;
+private std::Optional<bool> g_backend_type_supported = std::nullopt;
+private std::Optional<GHOST_GPUDevice> g_preferred_device_override = std::nullopt;
+private std::Optional<i32> g_vsync_override = std::nullopt;
+private blender::gpu::GPUBackend *g_backend = nullptr;
+private GHOST_ISystem *g_ghost_system = nullptr;
+
+void GPU_backend_ghost_system_set(GHOST_ISystem *ghost_system_handle) { g_ghost_system = ghost_system_handle; }
+GHOST_ISystem *GPU_backend_ghost_system_get() { return g_ghost_system; }
+
+void GPU_backend_type_selection_set(const GPUBackendType backend)
+{
+  g_backend_type = backend;
+  g_backend_type_supported = std::nullopt;
+}
+
+i32 GPU_backend_vsync_get() { return g_vsync_override.value(); }
+void GPU_backend_vsync_set_override(const i32 vsync) { g_vsync_override = vsync; }
+bool GPU_backend_vsync_is_overridden() { return g_vsync_override.has_value(); }
+GPUBackendType GPU_backend_type_selection_get() { return g_backend_type; }
+void GPU_backend_type_selection_set_override(const GPUBackendType backend_type) { g_backend_type_override = backend_type; }
+bool GPU_backend_type_selection_is_overridden() { return g_backend_type_override.has_value(); }
+
+void GPU_backend_preferred_device_set_override(const i32 index,
+                                               const u32 vendor_id,
+                                               const u32 device_id)
+{
+  assert(index >= 0);
+
+  GHOST_GPUDevice device = {};
+  device.is_override = true;
+  device.fail_on_invalid_override = false;
+  device.index = index;
+  device.vendor_id = vendor_id;
+  device.device_id = device_id;
+  g_preferred_device_override = device;
+}
+
+GHOST_GPUDevice GPU_backend_preferred_device_get()
+{
+  if (g_preferred_device_override.has_value()) {
+    GHOST_GPUDevice device = g_preferred_device_override.value();
+    device.fail_on_invalid_override = (G.debug & G_DEBUG_GPU_DEVICE_NO_FALLBACK) != 0;
+    device.fallback_index = U.gpu_preferred_index;
+    device.fallback_vendor_id = U.gpu_preferred_vendor_id;
+    device.fallback_device_id = U.gpu_preferred_device_id;
+    return device;
+  }
+
+  GHOST_GPUDevice device = {};
+  device.is_override = false;
+  device.fail_on_invalid_override = false;
+  device.index = U.gpu_preferred_index;
+  device.vendor_id = U.gpu_preferred_vendor_id;
+  device.device_id = U.gpu_preferred_device_id;
+  device.fallback_index = device.index;
+  device.fallback_vendor_id = device.vendor_id;
+  device.fallback_device_id = device.device_id;
+  return device;
+}
+
+private const char *gpu_backend_type_name(const GPUBackendType backend_type)
+{
+  switch (backend_type) {
+    case GPU_BACKEND_OPENGL:
+      return "OpenGL";
+    case GPU_BACKEND_VULKAN:
+      return "Vulkan";
+    case GPU_BACKEND_METAL:
+      return "Metal";
+    case GPU_BACKEND_NONE:
+      return "None";
+    case GPU_BACKEND_ANY:
+  }
+
+  return "Unknown";
+}
+
+void GPU_vulkan_supported_devices_print(FILE *fp) { blender::gpu::VKBackend::supported_devices_print(fp); }
+
+bool GPU_backend_type_selection_detect()
+{
+  /* Only detect once, can't switch backend until Blender restart. */
+  static bool backend_type_detected = false;
+  if (backend_type_detected) {
+    return GPU_backend_type_selection_get() != GPU_BACKEND_NONE;
+  }
+  backend_type_detected = true;
+
+  VectorSet<GPUBackendType> backends_to_check;
+  if (g_backend_type_override.has_value()) {
+    backends_to_check.add(*g_backend_type_override);
+  }
+  backends_to_check.add(GPU_BACKEND_OPENGL);
+
+  backends_to_check.add(GPU_BACKEND_VULKAN);
+
+  for (const GPUBackendType backend_type : backends_to_check) {
+    GPU_backend_type_selection_set(backend_type);
+    if (GPU_backend_supported()) {
+      if (g_preferred_device_override.has_value() && backend_type != GPU_BACKEND_VULKAN) {
+        std::print(stderr,
+                "Warning: '--gpu-device' is only supported for the Vulkan backend. Ignoring the device override for the selected ", gpu_backend_type_name(backend_type), " backend and falling back to the stored GPU preference.\n");
+        g_preferred_device_override.reset();
+      }
+      return true;
+    }
+    G.f |= G_FLAG_GPU_BACKEND_FALLBACK;
+  }
+
+  GPU_backend_type_selection_set(GPU_BACKEND_NONE);
+  return false;
+}
+
+private bool gpu_backend_supported()
+{
+  /* Skip the support check if "--debug-gpu-backend-no-fallback" is used. */
+  if (G.debug & G_DEBUG_GPU_BACKEND_NO_FALLBACK) {
+    return true;
+  }
+
+  switch (g_backend_type) {
+    case GPU_BACKEND_OPENGL:
+      return true;
+    case GPU_BACKEND_VULKAN:
+      return blender::gpu::VKBackend::is_supported();
+    case GPU_BACKEND_METAL:
+      return false;
+    case GPU_BACKEND_NONE:
+      return true;
+    default:
+      assert(false && "No backend specified");
+      return false;
+  }
+}
+
+bool GPU_backend_supported()
+{
+  if (!g_backend_type_supported.has_value()) {
+    g_backend_type_supported = gpu_backend_supported();
+  }
+  return *g_backend_type_supported;
+}
+
+private void gpu_backend_create()
+{
+  assert(g_backend == nullptr);
+  assert(GPU_backend_supported());
+
+  switch (g_backend_type) {
+    case GPU_BACKEND_OPENGL:
+      g_backend = MEM_new<blender::gpu::GLBackend>("gpu_backend_create");
+    case GPU_BACKEND_VULKAN:
+      g_backend = MEM_new<blender::gpu::VKBackend>("gpu_backend_create");
+    case GPU_BACKEND_NONE:
+      g_backend = MEM_new<blender::gpu::DummyBackend>("gpu_backend_create");
+    default:
+      assert(0);
+  }
+}
+
+void gpu_backend_init_resources()
+{
+  assert(g_backend);
+  g_backend->init_resources();
+}
+
+void gpu_backend_delete_resources()
+{
+  assert(g_backend);
+  g_backend->delete_resources();
+}
+
+void gpu_backend_discard()
+{
+  /* TODO: assert no resource left. */
+  MEM_delete(g_backend);
+  g_backend = nullptr;
+}
+
+GPUBackendType GPU_backend_get_type()
+{
+  if (g_backend && dynamic_cast<blender::gpu::GLBackend *>(g_backend) != nullptr) {
+    return GPU_BACKEND_OPENGL;
+  }
+
+  if (g_backend && dynamic_cast<blender::gpu::VKBackend *>(g_backend) != nullptr) {
+    return GPU_BACKEND_VULKAN;
+  }
+
+  return GPU_BACKEND_NONE;
+}
+
+const char *GPU_backend_get_name() { return gpu_backend_type_name(GPU_backend_get_type()); }
+blender::gpu::GPUBackend *blender::gpu::GPUBackend::get() { return g_backend; }
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name GPUSecondaryContext
+ * \{ */
+
+namespace gpu {
+private GHOST_TDrawingContextType ghost_context_type()
+{
+  switch (GPU_backend_type_selection_get()) {
+    case GPU_BACKEND_OPENGL:
+      return GHOST_kDrawingContextTypeOpenGL;
+    case GPU_BACKEND_VULKAN:
+      return GHOST_kDrawingContextTypeVulkan;
+    default:
+      { _BLI_assert_unreachable_print("gpu_context.cc", 671, "ghost_context_type"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+      return GHOST_kDrawingContextTypeNone;
+  }
+}
+
+GPUSecondaryContextData GPU_create_secondary_context()
+{
+  /* Contexts can only be created on the main thread. */
+  assert(BLI_thread_is_main());
+
+  GHOST_IContext *main_thread_ghost_context = GHOST_IContext::getActiveDrawingContext();
+  GPUContext *main_thread_gpu_context = GPU_context_active_get();
+
+  /* GPU settings for context creation. */
+  GHOST_GPUSettings gpu_settings = {0};
+  gpu_settings.context_type = ghost_context_type();
+  if (G.debug & G_DEBUG_GPU) {
+    gpu_settings.flags |= GHOST_gpuDebugContext;
+  }
+  if (G.debug & G_DEBUG_GPU_NO_HW_RAYTRACING) {
+    gpu_settings.flags |= GHOST_gpuNoHWRaytracing;
+  }
+  gpu_settings.preferred_device = GPU_backend_preferred_device_get();
+
+  /* Grab the system handle. */
+  GHOST_ISystem *ghost_system = GPU_backend_ghost_system_get();
+  assert(ghost_system);
+
+  /* Create a Ghost GPU Context using the system handle. */
+  GHOST_IContext *ghost_context = ghost_system->createOffscreenContext(gpu_settings);
+  assert(ghost_context);
+
+  /* Activate it so GPU_context_create has a valid device for info queries. */
+  ghost_context->activateDrawingContext();
+
+  /* Create a GPU context for the secondary thread to use. */
+  GPUContext *gpu_context = GPU_context_create(nullptr, ghost_context);
+  assert(gpu_context);
+
+  /* Release the Ghost GPU Context from this thread. */
+  const GHOST_TSuccess success = ghost_context->releaseDrawingContext();
+  assert(success);
+  ((void)(success));
+
+  /* Restore the main thread contexts.
+   * (required as the above context creation also makes it active).
+   * Contexts can be unset when called from the event system (#157456)  */
+  if (main_thread_ghost_context) {
+    main_thread_ghost_context->activateDrawingContext();
+  }
+  if (main_thread_gpu_context) {
+    GPU_context_active_set(main_thread_gpu_context);
+  }
+
+  return GPUSecondaryContextData{.ghost_context = ghost_context, .gpu_context = gpu_context};
+}
+
+void GPU_activate_secondary_context(const GPUSecondaryContextData &data)
+{
+  data.ghost_context->activateDrawingContext();
+  GPU_context_active_set(data.gpu_context);
+}
+
+void GPU_deactivate_secondary_context(const GPUSecondaryContextData &data)
+{
+  GPU_context_active_set(nullptr);
+  data.ghost_context->releaseDrawingContext();
+}
+
+void GPU_destroy_secondary_context(GPUSecondaryContextData &data)
+{
+  GHOST_IContext *cur_ghost_context = GHOST_IContext::getActiveDrawingContext();
+  GPUContext *cur_gpu_context = GPU_context_active_get();
+
+  GPU_activate_secondary_context(data);
+
+  GPU_context_discard(data.gpu_context);
+
+  data.ghost_context->releaseDrawingContext();
+
+  GHOST_ISystem *ghost_system = GPU_backend_ghost_system_get();
+  ghost_system->disposeContext(data.ghost_context);
+
+  /* Restore previous GHOST/GPU contexts, unless they are the same
+   * as what is being destroyed. */
+  if (cur_ghost_context && cur_ghost_context != data.ghost_context) {
+    cur_ghost_context->activateDrawingContext();
+  }
+  if (cur_gpu_context != data.gpu_context) {
+    GPU_context_active_set(cur_gpu_context);
+  }
+
+  data.ghost_context = nullptr;
+  data.gpu_context = nullptr;
+}
+
+GPUSecondaryContext::GPUSecondaryContext() { this.data_ = GPU_create_secondary_context(); }
+
+GPUSecondaryContext::~GPUSecondaryContext()
+{
+  /* Contexts should be destructed on the thread they were activated. */
+  assert(!BLI_thread_is_main());
+
+  GPU_context_discard(this.data_.gpu_context);
+
+  this.data_.ghost_context->releaseDrawingContext();
+
+  GHOST_ISystem *ghost_system = GPU_backend_ghost_system_get();
+  assert(ghost_system);
+  ghost_system->disposeContext(this.data_.ghost_context);
+}
+
+void GPUSecondaryContext::activate()
+{
+  /* Contexts need to be activated in the thread they're going to be used. */
+  assert(!BLI_thread_is_main());
+
+  this.data_.ghost_context->activateDrawingContext();
+  GPU_context_active_set(this.data_.gpu_context);
+}
+
+/** \} */
+}  // namespace gpu
+}  // namespace blender

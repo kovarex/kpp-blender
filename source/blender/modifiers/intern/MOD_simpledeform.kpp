@@ -1,0 +1,506 @@
+/* SPDX-FileCopyrightText: 2005 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup modifiers
+ */
+
+namespace blender {
+private const auto BEND_EPS = 0.000001f;
+
+ struct DeformUserData {
+  bool invert_vgroup;
+  char mode;
+  char deform_axis;
+  i32 lock_axis;
+  i32 vgroup;
+  i32 limit_axis;
+  f32 smd_factor;
+  f32 smd_limit[2];
+  f32 (*vertexCos)[3];
+  const SpaceTransform *transf;
+  const MDeformVert *dvert;
+};
+
+/* Re-maps the indices for X Y Z by shifting them up and wrapping, such that
+ * X = Y, Y = Z, Z = X (for X axis), and X = Z, Y = X, Z = Y (for Y axis). This
+ * exists because the deformations (excluding bend) are based on the Z axis.
+ * Having this helps avoid long, drawn out switches. */
+private const uint axis_map_table[3][3] = {
+    {1, 2, 0},
+    {2, 0, 1},
+    {0, 1, 2},
+};
+
+private inline __attribute__((always_inline)) __attribute__((__unused__)) void copy_v3_v3_map(f32 a[3], const f32 b[3], const uint map[3])
+{
+  a[0] = b[map[0]];
+  a[1] = b[map[1]];
+  a[2] = b[map[2]];
+}
+
+private inline __attribute__((always_inline)) __attribute__((__unused__)) void copy_v3_v3_unmap(f32 a[3], const f32 b[3], const uint map[3])
+{
+  a[map[0]] = b[0];
+  a[map[1]] = b[1];
+  a[map[2]] = b[2];
+}
+
+/**
+ * Clamps/Limits the given coordinate to: limits[0] <= co[axis] <= limits[1]
+ * The amount of clamp is saved on `dcut`.
+ */
+private void axis_limit(const i32 axis, const f32 limits[2], f32 co[3], f32 dcut[3])
+{
+  f32 val = co[axis];
+  val = std::max(limits[0], val);
+  val = std::min(limits[1], val);
+
+  dcut[axis] = co[axis] - val;
+  co[axis] = val;
+}
+
+private void simpleDeform_taper(const f32 factor,
+                                const i32 /*axis*/,
+                                const f32 dcut[3],
+                                f32 r_co[3])
+{
+  f32 x = r_co[0], y = r_co[1], z = r_co[2];
+  f32 scale = z * factor;
+
+  r_co[0] = x + x * scale;
+  r_co[1] = y + y * scale;
+  r_co[2] = z;
+
+  add_v3_v3(r_co, dcut);
+}
+
+private void simpleDeform_stretch(const f32 factor,
+                                  const i32 /*axis*/,
+                                  const f32 dcut[3],
+                                  f32 r_co[3])
+{
+  f32 x = r_co[0], y = r_co[1], z = r_co[2];
+  f32 scale;
+
+  scale = (z * z * factor - factor + 1.0f);
+
+  r_co[0] = x * scale;
+  r_co[1] = y * scale;
+  r_co[2] = z * (1.0f + factor);
+
+  add_v3_v3(r_co, dcut);
+}
+
+private void simpleDeform_twist(const f32 factor,
+                                const i32 /*axis*/,
+                                const f32 *dcut,
+                                f32 r_co[3])
+{
+  f32 x = r_co[0], y = r_co[1], z = r_co[2];
+  f32 theta, sint, cost;
+
+  theta = z * factor;
+  sint = sinf(theta);
+  cost = cosf(theta);
+
+  r_co[0] = x * cost - y * sint;
+  r_co[1] = x * sint + y * cost;
+  r_co[2] = z;
+
+  add_v3_v3(r_co, dcut);
+}
+
+private void simpleDeform_bend(const f32 factor,
+                               const i32 axis,
+                               const f32 dcut[3],
+                               f32 r_co[3])
+{
+  f32 x = r_co[0], y = r_co[1], z = r_co[2];
+  f32 theta, sint, cost;
+
+  assert(!(fabsf(factor) < BEND_EPS));
+
+  switch (axis) {
+    case 0, 1:
+      theta = z * factor;
+    default:
+      theta = x * factor;
+  }
+  sint = sinf(theta);
+  cost = cosf(theta);
+
+  /* NOTE: the operations below a susceptible to float precision errors
+   * regarding the order of operations, take care when changing, see: #85470 */
+  switch (axis) {
+    case 0:
+      r_co[0] = x;
+      r_co[1] = y * cost + (1.0f - cost) / factor;
+      r_co[2] = -(y - 1.0f / factor) * sint;
+      {
+        r_co[0] += dcut[0];
+        r_co[1] += sint * dcut[2];
+        r_co[2] += cost * dcut[2];
+      }
+    case 1:
+      r_co[0] = x * cost + (1.0f - cost) / factor;
+      r_co[1] = y;
+      r_co[2] = -(x - 1.0f / factor) * sint;
+      {
+        r_co[0] += sint * dcut[2];
+        r_co[1] += dcut[1];
+        r_co[2] += cost * dcut[2];
+      }
+    default:
+      r_co[0] = -(y - 1.0f / factor) * sint;
+      r_co[1] = y * cost + (1.0f - cost) / factor;
+      r_co[2] = z;
+      {
+        r_co[0] += cost * dcut[0];
+        r_co[1] += sint * dcut[0];
+        r_co[2] += dcut[2];
+      }
+  }
+}
+
+private void simple_helper(void *__restrict userdata,
+                           const i32 iter,
+                           const TaskParallelTLS *__restrict /*tls*/)
+{
+  const DeformUserData *curr_deform_data = static_cast<const DeformUserData *>(userdata);
+  f32 weight = BKE_defvert_array_find_weight_safe(
+      curr_deform_data->dvert, iter, curr_deform_data->vgroup, curr_deform_data->invert_vgroup);
+  const uint *axis_map = axis_map_table[(curr_deform_data->mode != MOD_SIMPLEDEFORM_MODE_BEND) ?
+                                            curr_deform_data->deform_axis :
+                                            2];
+  const f32 base_limit[2] = {0.0f, 0.0f};
+
+  if (weight != 0.0f) {
+    f32 co[3], dcut[3] = {0.0f, 0.0f, 0.0f};
+
+    if (curr_deform_data->transf) {
+      BLI_space_transform_apply(curr_deform_data->transf, curr_deform_data->vertexCos[iter]);
+    }
+
+    copy_v3_v3(co, curr_deform_data->vertexCos[iter]);
+
+    /* Apply axis limits, and axis mappings */
+    if (curr_deform_data->lock_axis & MOD_SIMPLEDEFORM_LOCK_AXIS_X) {
+      axis_limit(0, base_limit, co, dcut);
+    }
+    if (curr_deform_data->lock_axis & MOD_SIMPLEDEFORM_LOCK_AXIS_Y) {
+      axis_limit(1, base_limit, co, dcut);
+    }
+    if (curr_deform_data->lock_axis & MOD_SIMPLEDEFORM_LOCK_AXIS_Z) {
+      axis_limit(2, base_limit, co, dcut);
+    }
+    axis_limit(curr_deform_data->limit_axis, curr_deform_data->smd_limit, co, dcut);
+
+    /* apply the deform to a mapped copy of the vertex, and then re-map it back. */
+    f32 co_remap[3];
+    f32 dcut_remap[3];
+    copy_v3_v3_map(co_remap, co, axis_map);
+    copy_v3_v3_map(dcut_remap, dcut, axis_map);
+    switch (curr_deform_data->mode) {
+      case MOD_SIMPLEDEFORM_MODE_TWIST:
+        /* Apply deform. */
+        simpleDeform_twist(
+            curr_deform_data->smd_factor, curr_deform_data->deform_axis, dcut_remap, co_remap);
+      case MOD_SIMPLEDEFORM_MODE_BEND:
+        /* Apply deform. */
+        simpleDeform_bend(
+            curr_deform_data->smd_factor, curr_deform_data->deform_axis, dcut_remap, co_remap);
+      case MOD_SIMPLEDEFORM_MODE_TAPER:
+        /* Apply deform. */
+        simpleDeform_taper(
+            curr_deform_data->smd_factor, curr_deform_data->deform_axis, dcut_remap, co_remap);
+      case MOD_SIMPLEDEFORM_MODE_STRETCH:
+        /* Apply deform. */
+        simpleDeform_stretch(
+            curr_deform_data->smd_factor, curr_deform_data->deform_axis, dcut_remap, co_remap);
+      default:
+        return; /* No simple-deform mode? */
+    }
+    copy_v3_v3_unmap(co, co_remap, axis_map);
+
+    /* Use vertex weight coefficient of the linear interpolation. */
+    interp_v3_v3v3(
+        curr_deform_data->vertexCos[iter], curr_deform_data->vertexCos[iter], co, weight);
+
+    if (curr_deform_data->transf) {
+      BLI_space_transform_invert(curr_deform_data->transf, curr_deform_data->vertexCos[iter]);
+    }
+  }
+}
+
+/* simple deform modifier */
+private void SimpleDeformModifier_do(SimpleDeformModifierData *smd,
+                                     const ModifierEvalContext * /*ctx*/,
+                                     Object *ob,
+                                     Mesh *mesh,
+                                     f32 (*vertexCos)[3],
+                                     i32 verts_num)
+{
+  i32 i;
+  f32 smd_limit[2], smd_factor;
+  SpaceTransform *transf = nullptr, tmp_transf;
+  i32 vgroup;
+  const MDeformVert *dvert;
+
+  /* This is historically the lock axis, _not_ the deform axis as the name would imply */
+  const i32 deform_axis = std::clamp(i32(smd->deform_axis), 0, 2);
+  i32 lock_axis = smd->axis;
+  if (smd->mode == MOD_SIMPLEDEFORM_MODE_BEND) { /* Bend mode shouldn't have any lock axis */
+    lock_axis = 0;
+  }
+  else {
+    /* Don't lock axis if it is the chosen deform axis, as this flattens
+     * the geometry */
+    if (deform_axis == 0) {
+      lock_axis &= ~MOD_SIMPLEDEFORM_LOCK_AXIS_X;
+    }
+    if (deform_axis == 1) {
+      lock_axis &= ~MOD_SIMPLEDEFORM_LOCK_AXIS_Y;
+    }
+    if (deform_axis == 2) {
+      lock_axis &= ~MOD_SIMPLEDEFORM_LOCK_AXIS_Z;
+    }
+  }
+
+  /* Safe-check */
+  if (smd->origin == ob) {
+    smd->origin = nullptr; /* No self references */
+  }
+
+  smd->limit[0] = std::max(smd->limit[0], 0.0f);
+  smd->limit[0] = std::min(smd->limit[0], 1.0f);
+
+  smd->limit[0] = min_ff(smd->limit[0], smd->limit[1]); /* Upper limit >= than lower limit */
+
+  /* Calculate matrix to convert between coordinate spaces. */
+  if (smd->origin != nullptr) {
+    transf = &tmp_transf;
+    BLI_space_transform_from_matrices( (transf), (ob)->object_to_world().ptr(), (smd->origin)->object_to_world().ptr());
+  }
+
+  /* Update limits if needed */
+  i32 limit_axis = deform_axis;
+  if (smd->mode == MOD_SIMPLEDEFORM_MODE_BEND) {
+    /* Bend is a special case. */
+    switch (deform_axis) {
+      case 0, 1:
+        limit_axis = 2;
+      default:
+        limit_axis = 0;
+    }
+  }
+
+  {
+    f32 lower = FLT_MAX;
+    f32 upper = -FLT_MAX;
+
+    for (i = 0; i < verts_num; i++) {
+      f32 tmp[3];
+      copy_v3_v3(tmp, vertexCos[i]);
+
+      if (transf) {
+        BLI_space_transform_apply(transf, tmp);
+      }
+
+      lower = min_ff(lower, tmp[limit_axis]);
+      upper = max_ff(upper, tmp[limit_axis]);
+    }
+
+    /* SMD values are normalized to the BV, calculate the absolute values */
+    smd_limit[1] = lower + (upper - lower) * smd->limit[1];
+    smd_limit[0] = lower + (upper - lower) * smd->limit[0];
+
+    smd_factor = smd->factor / max_ff(FLT_EPSILON, smd_limit[1] - smd_limit[0]);
+  }
+
+  if (smd->mode == MOD_SIMPLEDEFORM_MODE_BEND) {
+    if (fabsf(smd_factor) < BEND_EPS) {
+      return;
+    }
+  }
+
+  MOD_get_vgroup(ob, mesh, smd->vgroup_name, &dvert, &vgroup);
+  const bool invert_vgroup = (smd->flag & MOD_SIMPLEDEFORM_FLAG_INVERT_VGROUP) != 0;
+
+  /* Build our data. */
+  DeformUserData deform_pool_data{};
+  deform_pool_data.mode = smd->mode;
+  deform_pool_data.smd_factor = smd_factor;
+  deform_pool_data.deform_axis = deform_axis;
+  deform_pool_data.transf = transf;
+  deform_pool_data.vertexCos = vertexCos;
+  deform_pool_data.invert_vgroup = invert_vgroup;
+  deform_pool_data.lock_axis = lock_axis;
+  deform_pool_data.vgroup = vgroup;
+  deform_pool_data.smd_limit[0] = smd_limit[0];
+  deform_pool_data.smd_limit[1] = smd_limit[1];
+  deform_pool_data.dvert = dvert;
+  deform_pool_data.limit_axis = limit_axis;
+
+  /* Do deformation. */
+  TaskParallelSettings settings;
+  BLI_parallel_range_settings_defaults(&settings);
+  BLI_task_parallel_range(
+      0, verts_num, static_cast<void *>(&deform_pool_data), simple_helper, &settings);
+}
+
+/* SimpleDeform */
+private void init_data(ModifierData *md)
+{
+  SimpleDeformModifierData *smd = reinterpret_cast<SimpleDeformModifierData *>(md);
+  { const typename std::RemoveReference<decltype(*(smd))> struct_src; assert((memory_is_zero((const char *)(smd) + ((usize)(((const char *)&((smd)->modifier)) - ((const char *)(smd))) + sizeof((smd)->modifier)), sizeof(*(smd)) - ((usize)(((const char *)&((smd)->modifier)) - ((const char *)(smd))) + sizeof((smd)->modifier))) || (memcmp((const char *)(smd) + ((usize)(((const char *)&((smd)->modifier)) - ((const char *)(smd))) + sizeof((smd)->modifier)), (const char *)(&struct_src) + ((usize)(((const char *)&((&struct_src)->modifier)) - ((const char *)(&struct_src))) + sizeof((&struct_src)->modifier)), sizeof(*(smd)) - ((usize)(((const char *)&((smd)->modifier)) - ((const char *)(smd))) + sizeof((smd)->modifier))) == 0))); { (void)(0 ? ((void)(smd), 1) : 0); ((void)(smd == &struct_src), memcpy((char *)(smd) + ((usize)(((const char *)&((smd)->modifier)) - ((const char *)(smd))) + sizeof((smd)->modifier)), (const char *)(&struct_src) + ((usize)(((const char *)&((smd)->modifier)) - ((const char *)(smd))) + sizeof((smd)->modifier)), sizeof(*(smd)) - ((usize)(((const char *)&((smd)->modifier)) - ((const char *)(smd))) + sizeof((smd)->modifier)))); } ((void)0); };
+}
+
+private void required_data_mask(ModifierData *md, CustomData_MeshMasks *r_cddata_masks)
+{
+  SimpleDeformModifierData *smd = reinterpret_cast<SimpleDeformModifierData *>(md);
+
+  /* Ask for vertex-groups if we need them. */
+  if (smd->vgroup_name[0] != '\0') {
+    r_cddata_masks->vmask |= CD_MASK_MDEFORMVERT;
+  }
+}
+
+private void foreach_ID_link(ModifierData *md, Object *ob, IDWalkFunc walk, void *user_data)
+{
+  SimpleDeformModifierData *smd = reinterpret_cast<SimpleDeformModifierData *>(md);
+  walk(user_data, ob, reinterpret_cast<ID **>(&smd->origin), IDWALK_CB_NOP);
+}
+
+private void update_depsgraph(ModifierData *md, const ModifierUpdateDepsgraphContext *ctx)
+{
+  SimpleDeformModifierData *smd = reinterpret_cast<SimpleDeformModifierData *>(md);
+  if (smd->origin != nullptr) {
+    DEG_add_object_relation(
+        ctx->node, smd->origin, DEG_OB_COMP_TRANSFORM, "SimpleDeform Modifier");
+    DEG_add_depends_on_transform_relation(ctx->node, "SimpleDeform Modifier");
+  }
+}
+
+private void deform_verts(ModifierData *md,
+                          const ModifierEvalContext *ctx,
+                          Mesh *mesh,
+                          MutableSpan<float3> positions)
+{
+  SimpleDeformModifierData *sdmd = reinterpret_cast<SimpleDeformModifierData *>(md);
+  SimpleDeformModifier_do(sdmd,
+                          ctx,
+                          ctx->object,
+                          mesh,
+                          reinterpret_cast<f32 (*)[3]>(positions.data()),
+                          positions.size());
+}
+
+private void panel_draw(const bContext * /*C*/, Panel *panel)
+{
+  ui::Layout &layout = *panel->layout;
+
+  PointerRNA ob_ptr;
+  PointerRNA *ptr = modifier_panel_get_property_pointers(panel, &ob_ptr);
+
+  i32 deform_method = RNA_enum_get(ptr, "deform_method");
+
+  ui::Layout &row = layout.row(false);
+  row.prop(ptr, "deform_method", ui::ITEM_R_EXPAND, std::nullopt, ICON_NONE);
+
+  layout.use_property_split_set(true);
+
+  if ((((deform_method) == (MOD_SIMPLEDEFORM_MODE_TAPER)) || ((deform_method) == (MOD_SIMPLEDEFORM_MODE_STRETCH)))) {
+    layout.prop(ptr, "factor", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+  }
+  else {
+    layout.prop(ptr, "angle", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+  }
+
+  layout.prop(ptr, "origin", ui::eUI_Item_Flag(0), std::nullopt, ICON_NONE);
+  layout.prop(ptr, "deform_axis", ui::ITEM_R_EXPAND, std::nullopt, ICON_NONE);
+
+  modifier_error_message_draw(layout, ptr);
+}
+
+private void restrictions_panel_draw(const bContext * /*C*/, Panel *panel)
+{
+  ui::Layout &layout = *panel->layout;
+  const ui::eUI_Item_Flag toggles_flag = ui::ITEM_R_TOGGLE | ui::ITEM_R_FORCE_BLANK_DECORATE;
+
+  PointerRNA ob_ptr;
+  PointerRNA *ptr = modifier_panel_get_property_pointers(panel, &ob_ptr);
+
+  i32 deform_method = RNA_enum_get(ptr, "deform_method");
+
+  layout.use_property_split_set(true);
+
+  layout.prop(ptr, "limits", ui::ITEM_R_SLIDER, std::nullopt, ICON_NONE);
+
+  if (((((deform_method) == (MOD_SIMPLEDEFORM_MODE_TAPER)) || ((deform_method) == (MOD_SIMPLEDEFORM_MODE_STRETCH))) || ((deform_method) == (MOD_SIMPLEDEFORM_MODE_TWIST))))
+  {
+    i32 deform_axis = RNA_enum_get(ptr, "deform_axis");
+
+    ui::Layout &row = layout.row(true, BLT_translate_do_iface(nullptr, "Lock"));
+    if (deform_axis != 0) {
+      row.prop(ptr, "lock_x", toggles_flag, std::nullopt, ICON_NONE);
+    }
+    if (deform_axis != 1) {
+      row.prop(ptr, "lock_y", toggles_flag, std::nullopt, ICON_NONE);
+    }
+    if (deform_axis != 2) {
+      row.prop(ptr, "lock_z", toggles_flag, std::nullopt, ICON_NONE);
+    }
+  }
+
+  modifier_vgroup_ui(layout, ptr, &ob_ptr, "vertex_group", "invert_vertex_group", std::nullopt);
+}
+
+private void panel_register(ARegionType *region_type)
+{
+  PanelType *panel_type = modifier_panel_register(
+      region_type, eModifierType_SimpleDeform, panel_draw);
+  modifier_subpanel_register(
+      region_type, "restrictions", "Restrictions", nullptr, restrictions_panel_draw, panel_type);
+}
+
+ModifierTypeInfo modifierType_SimpleDeform = {
+    /*idname*/ "SimpleDeform",
+    /*name*/ "SimpleDeform",
+    /*struct_name*/ "SimpleDeformModifierData",
+    /*struct_size*/ sizeof(SimpleDeformModifierData),
+    /*srna*/ &RNA_SimpleDeformModifier,
+    /*type*/ ModifierTypeType::OnlyDeform,
+
+    /*flags*/ eModifierTypeFlag_AcceptsMesh | eModifierTypeFlag_AcceptsCVs |
+        eModifierTypeFlag_AcceptsVertexCosOnly | eModifierTypeFlag_SupportsEditmode |
+        eModifierTypeFlag_EnableInEditmode,
+    /*icon*/ ICON_MOD_SIMPLEDEFORM,
+
+    /*copy_data*/ BKE_modifier_copydata_generic,
+
+    /*deform_verts*/ deform_verts,
+    /*deform_matrices*/ nullptr,
+    /*deform_verts_EM*/ nullptr,
+    /*deform_matrices_EM*/ nullptr,
+    /*modify_mesh*/ nullptr,
+    /*modify_geometry_set*/ nullptr,
+
+    /*init_data*/ init_data,
+    /*required_data_mask*/ required_data_mask,
+    /*free_data*/ nullptr,
+    /*is_disabled*/ nullptr,
+    /*update_depsgraph*/ update_depsgraph,
+    /*depends_on_time*/ nullptr,
+    /*depends_on_normals*/ nullptr,
+    /*foreach_ID_link*/ foreach_ID_link,
+    /*foreach_tex_link*/ nullptr,
+    /*free_runtime_data*/ nullptr,
+    /*panel_register*/ panel_register,
+    /*blend_write*/ nullptr,
+    /*blend_read*/ nullptr,
+    /*foreach_cache*/ nullptr,
+    /*foreach_working_space_color*/ nullptr,
+};
+}  // namespace blender

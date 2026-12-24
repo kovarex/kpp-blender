@@ -1,0 +1,127 @@
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup draw
+ */
+
+namespace blender::draw {
+private gpu::IndexBufPtr extract_tris_mesh(const MeshRenderData &mr,
+                                           const SortedFaceData &face_sorted)
+{
+  const Span<int3> corner_tris = mr.mesh->corner_tris();
+  if (!face_sorted.face_tri_offsets) {
+    /* There are no hidden faces and no reordering is necessary to group triangles with the same
+     * material. The corner indices from #Mesh::corner_tris() can be copied directly to the GPU. */
+    assert(face_sorted.visible_tris_num == corner_tris.size());
+    return gpu::IndexBufPtr(GPU_indexbuf_build_from_memory(GPU_PRIM_TRIS,
+                                                           corner_tris.cast<u32>().data(),
+                                                           corner_tris.size(),
+                                                           0,
+                                                           mr.corners_num,
+                                                           false));
+  }
+
+  const OffsetIndices faces = mr.faces;
+  const Span<bool> hide_poly = mr.hide_poly;
+
+  GPUIndexBufBuilder builder;
+  GPU_indexbuf_init(&builder, GPU_PRIM_TRIS, face_sorted.visible_tris_num, mr.corners_num);
+  MutableSpan<uint3> data = GPU_indexbuf_get_data(&builder).cast<uint3>();
+
+  const Span<i32> face_tri_offsets = face_sorted.face_tri_offsets->as_span();
+  threading::parallel_for(faces.index_range(), 2048, [&](const IndexRange range) {
+    for (const i32 face : range) {
+      if (!hide_poly.is_empty() && hide_poly[face]) {
+        continue;
+      }
+      const IndexRange mesh_range = bke::mesh::face_triangles_range(faces, face);
+      const Span<uint3> mesh_tris = corner_tris.slice(mesh_range).cast<uint3>();
+      MutableSpan<uint3> ibo_tris = data.slice(face_tri_offsets[face], mesh_tris.size());
+      ibo_tris.copy_from(mesh_tris);
+    }
+  });
+
+  return gpu::IndexBufPtr(GPU_indexbuf_build_ex(&builder, 0, mr.corners_num, false));
+}
+
+private gpu::IndexBufPtr extract_tris_bmesh(const MeshRenderData &mr,
+                                            const SortedFaceData &face_sorted)
+{
+  GPUIndexBufBuilder builder;
+  GPU_indexbuf_init(&builder, GPU_PRIM_TRIS, face_sorted.visible_tris_num, mr.corners_num);
+  MutableSpan<uint3> data = GPU_indexbuf_get_data(&builder).cast<uint3>();
+
+  BMesh &bm = *mr.bm;
+  const Span<std::Array<BMLoop *, 3>> looptris = mr.edit_mesh->looptris;
+  const Span<i32> face_tri_offsets = *face_sorted.face_tri_offsets;
+  threading::parallel_for(IndexRange(bm.totface), 1024, [&](const IndexRange range) {
+    for (const i32 face_index : range) {
+      const BMFace &face = *BM_face_at_index(&bm, face_index);
+      if (_bm_elem_flag_test(&(&face)->head, BM_ELEM_HIDDEN)) {
+        continue;
+      }
+      const i32 corner_index = _bm_elem_index_get(&(((&face)->l_first))->head);
+      const IndexRange bm_tris(blender::poly_to_tri_count(face_index, corner_index),
+                                        bke::mesh::face_triangles_num(face.len));
+      const IndexRange ibo_tris(face_tri_offsets[face_index], bm_tris.size());
+      for (const i32 i : bm_tris.index_range()) {
+        data[ibo_tris[i]] = uint3(_bm_elem_index_get(&(looptris[bm_tris[i]][0])->head),
+                                  _bm_elem_index_get(&(looptris[bm_tris[i]][1])->head),
+                                  _bm_elem_index_get(&(looptris[bm_tris[i]][2])->head));
+      }
+    }
+  });
+
+  return gpu::IndexBufPtr(GPU_indexbuf_build_ex(&builder, 0, bm.totloop, false));
+}
+
+void create_material_subranges(const SortedFaceData &face_sorted,
+                               gpu::IndexBuf &tris_ibo,
+                               MutableSpan<gpu::IndexBufPtr> ibos)
+{
+  /* Create ibo sub-ranges. Always do this to avoid error when the standard surface batch
+   * is created before the surfaces-per-material. */
+  i32 mat_start = 0;
+  for (const i32 i : face_sorted.tris_num_by_material.index_range()) {
+    /* These IBOs have not been queried yet but we create them just in case they are needed
+     * later since they are not tracked by mesh_buffer_cache_create_requested(). */
+
+    const i32 mat_tri_len = face_sorted.tris_num_by_material[i];
+    /* Multiply by 3 because these are triangle indices. */
+    const i32 start = mat_start * 3;
+    const i32 len = mat_tri_len * 3;
+    ibos[i] = gpu::IndexBufPtr(GPU_indexbuf_create_subrange(&tris_ibo, start, len));
+    mat_start += mat_tri_len;
+  }
+}
+
+gpu::IndexBufPtr extract_tris(const MeshRenderData &mr, const SortedFaceData &face_sorted)
+{
+  if (mr.extract_type == MeshExtractType::Mesh) {
+    return extract_tris_mesh(mr, face_sorted);
+  }
+  return extract_tris_bmesh(mr, face_sorted);
+}
+
+gpu::IndexBufPtr extract_tris_subdiv(const DRWSubdivCache &subdiv_cache, MeshBatchCache &cache)
+{
+  /* Initialize the index buffer, it was already allocated, it will be filled on the device. */
+  gpu::IndexBufPtr ibo = gpu::IndexBufPtr(
+      GPU_indexbuf_build_on_device(subdiv_cache.num_subdiv_triangles * 3));
+
+  if (!cache.tris_per_mat.is_empty()) {
+    for (i32 i = 0; i < cache.mat_len; i++) {
+      /* Multiply by 6 since we have 2 triangles per quad. */
+      const i32 start = subdiv_cache.mat_start[i] * 6;
+      const i32 len = (subdiv_cache.mat_end[i] - subdiv_cache.mat_start[i]) * 6;
+      cache.tris_per_mat[i] = gpu::IndexBufPtr(
+          GPU_indexbuf_create_subrange(ibo.get(), start, len));
+    }
+  }
+
+  draw_subdiv_build_tris_buffer(subdiv_cache, ibo.get(), cache.mat_len);
+  return ibo;
+}
+}  // namespace blender::draw

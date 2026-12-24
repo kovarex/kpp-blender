@@ -1,0 +1,356 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup spz
+ */
+
+namespace blender::io::spz {
+namespace internal {
+template<class ReaderType>
+[[nodiscard]] inline bool read_single_position_as_fixed(ReaderType &reader, int3 &fixed)
+{
+  using PackedFloat = std::Array<u8, 3>;
+  using PackedFloat3 = std::Array<PackedFloat, 3>;
+  PackedFloat3 packed;
+  if (!reader.read(packed)) {
+    return false;
+  }
+
+  unroll<3>([&](auto i) {
+    fixed[i] = packed[i][0];
+    fixed[i] |= packed[i][1] << 8;
+    fixed[i] |= packed[i][2] << 16;
+    fixed[i] |= (fixed[i] & 0x800000) ? 0xff000000 : 0;
+  });
+
+  return true;
+}
+
+inline f32 inv_sigmoid(const f32 x) { return std::log(x / (1.0f - x)); }
+}  // namespace internal
+
+template<class ReaderType>
+[[nodiscard]] inline bool read_positions(ReaderType &reader,
+                                         const i32 fractional_bits,
+                                         const MutableSpan<float3> positions)
+{
+  /* From documentation:
+   *
+   *   Positions are represented as (x, y, z) coordinates, each as a 24-bit fixed point signed
+   *   integer. The number of fractional bits is determined by the fractionalBits field in the
+   *   header. */
+  assert(fractional_bits >= 0 && fractional_bits < 24);
+  const f32 scale = 1.0f / (1 << fractional_bits);
+  for (float3 &position : positions) {
+    int3 fixed;
+    if (!internal::read_single_position_as_fixed(reader, fixed)) {
+      return false;
+    }
+    position = float3(fixed) * scale;
+  }
+  return true;
+}
+
+template<class ReaderType>
+[[nodiscard]] inline bool read_alphas(ReaderType &reader, const MutableSpan<float4> radiance_base)
+{
+  for (float4 &base : radiance_base) {
+    u8 alpha;
+    if (!reader.read(alpha)) {
+      return false;
+    }
+    if (false) {
+      /* The naive implementation.
+       * The inv_sigmoid() and decode_opacity() are actually canceling each other.
+       * Code kept for the reference and possible situation when other activation functions are
+       * used in the future. */
+      base.w = internal::inv_sigmoid(f32(alpha) / 255.0f);
+      base.w = gsplat::OriginalActivationFunctions::decode_opacity(base.w);
+    }
+    else {
+      base.w = f32(alpha) / 255.0f;
+    }
+  }
+  return true;
+}
+
+template<class ReaderType>
+[[nodiscard]] inline bool read_colors(ReaderType &reader, const MutableSpan<float4> radiance_base)
+{
+  /* From SPZ:
+   *   Scale factor for DC color components. To convert to RGB, we should multiply by 0.282, but it
+   *   can be useful to represent base colors that are out of range if the higher spherical
+   *   harmonics bands bring them back into range so we multiply by a smaller value. */
+  constexpr f32 COLOR_SCALE = 0.15f;
+  const f32 INV_COLOR_SCALE = 1.0f / COLOR_SCALE;
+
+  for (float4 &base : radiance_base) {
+    std::Array<u8, 3> color_buffer;
+    if (!reader.read_buffer(color_buffer)) {
+      return false;
+    }
+    base.x = ((color_buffer[0] / 255.0f) - 0.5f) * INV_COLOR_SCALE;
+    base.y = ((color_buffer[1] / 255.0f) - 0.5f) * INV_COLOR_SCALE;
+    base.z = ((color_buffer[2] / 255.0f) - 0.5f) * INV_COLOR_SCALE;
+  }
+
+  return true;
+}
+
+template<class ReaderType>
+[[nodiscard]] inline bool read_scales(ReaderType &reader, const MutableSpan<float3> scales)
+{
+  /* From documentation:
+   *
+   *   Scales are represented as (x, y, z) components, each represented as an 8-bit log-encoded
+   *   integer. */
+  for (float3 &scale : scales) {
+    std::Array<u8, 3> encoded;
+    if (!reader.read_buffer(encoded)) {
+      return false;
+    }
+    scale = float3(encoded[0], encoded[1], encoded[2]) / 16.0f - 10.0f;
+    scale = gsplat::OriginalActivationFunctions::decode_scale(scale);
+  }
+  return true;
+}
+
+template<class ReaderType>
+[[nodiscard]] inline bool read_rotations(ReaderType &reader,
+                                         const i32 version,
+                                         const MutableSpan<math::Quaternion> rotations)
+{
+  if (version == 2) {
+    /* From documentation:
+     *
+     *   In version 2, rotations are represented as the (x, y, z) components of the normalized
+     *   rotation quaternion. The w component can be derived from the others and is not stored.
+     *   Each component is encoded as an 8-bit signed integer. */
+    for (math::Quaternion &rotation : rotations) {
+      std::Array<u8, 3> packed;
+      if (!reader.read_buffer(packed)) {
+        return false;
+      }
+
+      const float3 first3 = float3(packed[0], packed[1], packed[2]) / 127.5f - 1.0f;
+      rotation.w = std::sqrt(std::max(0.0f, 1.0f - math::dot(first3, first3)));
+      rotation.x = first3.x;
+      rotation.y = first3.y;
+      rotation.z = first3.z;
+    }
+
+    return true;
+  }
+
+  if (version >= 3) {
+    /* From documentation:
+     *
+     *   In version 3, rotations are represented as the smallest three components of the normalized
+     *   rotation quaternion, for optimal rotation accuracy. The largest component can be derived
+     *   from the others and is not stored. Its index is stored on 2 bits and each of the smallest
+     *   three components is encoded as a 10-bit signed integer. */
+    constexpr u32 COMPONENT_MASK = (1 << 9) - 1;
+    for (math::Quaternion &rotation : rotations) {
+      using std::sqrt;
+      /* Read as individual bytes and re-pack to integer to ensure endianess. */
+      std::Array<u8, 4> packed_bytes;
+      if (!reader.read_buffer(packed_bytes)) {
+        return false;
+      }
+      f32 spz_rotation[4];
+      u32 packed = packed_bytes[0] + (packed_bytes[1] << 8) + (packed_bytes[2] << 16) +
+                        (packed_bytes[3] << 24);
+      const i32 largest_index = packed >> 30;
+      f32 sum_sq = 0.0f;
+      for (i32 i = 3; i >= 0; --i) {
+        if (i == largest_index) {
+          continue;
+        }
+        const u32 mag = packed & COMPONENT_MASK;
+        const f32 sign = ((packed >> 9) & 0x1) == 1 ? -1.0f : 1.0f;
+        spz_rotation[i] = M_SQRT1_2 * ((f32)mag) / f32(COMPONENT_MASK) * sign;
+        sum_sq += spz_rotation[i] * spz_rotation[i];
+        packed = packed >> 10;
+      }
+      spz_rotation[largest_index] = sqrt(math::max(1.0f - sum_sq, 0.0f));
+      /* Convert to Blender's (w, x, y, z). */
+      rotation = math::Quaternion(
+          spz_rotation[3], spz_rotation[0], spz_rotation[1], spz_rotation[2]);
+    }
+    return true;
+  }
+
+  return false;
+}
+
+template<class ReaderType>
+[[nodiscard]] inline bool read_sh(ReaderType &reader, const Span<MutableSpan<float3>> sh)
+{
+  /* From documentation:
+   *
+   *   The coefficients for a gaussian are organized such that the color channel is the inner
+   *   (faster varying) axis, and the coefficient is the outer (slower varying) axis
+   *   Each coefficient is represented as an 8-bit signed integer. Additional quantization can be
+   *   performed to attain a higher compression ratio */
+
+  if (sh.is_empty()) {
+    return true;
+  }
+
+  const i64 num_points = sh[0].size();
+  const i32 num_coefficients = sh.size();
+
+  Array<u8> packed_coefficients(3 * num_coefficients);
+
+  for (i64 i = 0; i < num_points; ++i) {
+    if (!reader.read_buffer(packed_coefficients)) {
+      return false;
+    }
+    for (i32 j = 0; j < num_coefficients; ++j) {
+      const float3 coefficients(packed_coefficients[3 * j + 0],
+                                packed_coefficients[3 * j + 1],
+                                packed_coefficients[3 * j + 2]);
+      sh[j][i] = (coefficients - 128.0f) / 128.0f;
+    }
+  }
+
+  return true;
+}
+}  // namespace blender::io::spz
+
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+namespace blender::io::spz {
+/* Spherical harmonics rotation matrices for R_x(+pi/2).
+ * Each entry operates on the 2l+1 coefficients of band l (l = 1..4).
+ *
+ * The table is adopted from the SPZ Library project:
+ *
+ *   MIT License
+ *   Copyright (c) 2024 Niantic Labs
+ *
+ * There are modifications in the code to use Blender utilities, and also to operate on float3
+ * elements rather than on scalars.
+ *
+ * The matrices structure seems to match description given in the
+ *
+ *   Didier Pinchon1 and Philip E. Hoggan
+ *   "Rotation matrices for real spherical harmonics:  general rotations of atomic orbitals in
+ *   space-fixed axes" (2007)
+ *   Journal of Physics A: Mathematical and Theoretical.
+ *   DOI:10.1088/1751-8113/40/7/011
+ *
+ * This could also be confirmed by checking against a naive implementation of the Wigner D-matrix
+ * [WignerDMatrix]. When doing so a basis conversion needs to be applied to convert complex
+ * spherical harmonics to real [SphericalRealForm].
+ *
+ * References:
+ *   [WignerDMatrix]     https://en.wikipedia.org/wiki/Wigner_D-matrix
+ *   [SphericalRealForm] https://en.wikipedia.org/wiki/Spherical_harmonics#Real_form */
+private inline constexpr std::Array<void (*)(MutableSpan<float3>), 4>
+    ANALYTIC_ROTATE_PLUS_PI_HALF_ABOUT_X_TABLE = {
+        [](const MutableSpan<float3> p) {
+          assert(p.size() == 3);
+          const float3 t0 = p[0], t1 = p[1], t2 = p[2];
+          p[0] = t1;
+          p[1] = -t0;
+          p[2] = t2;
+        },
+        [](const MutableSpan<float3> p) {
+          assert(p.size() == 5);
+          std::Array<float3, 5> s;
+          MutableSpan(s).copy_from(p);
+          const f32 s3 = std::sqrt(3.0f);
+          p[0] = s[3];
+          p[1] = -s[1];
+          p[2] = -0.5f * s[2] - (s3 / 2.0f) * s[4];
+          p[3] = -s[0];
+          p[4] = -(s3 / 2.0f) * s[2] + 0.5f * s[4];
+        },
+        [](const MutableSpan<float3> p) {
+          assert(p.size() == 7);
+          std::Array<float3, 7> s{};
+          MutableSpan(s).copy_from(p);
+          const f32 s15 = std::sqrt(15.0f);
+          p[0] = -std::sqrt(5.0f / 8.0f) * s[3] + std::sqrt(3.0f / 8.0f) * s[5];
+          p[1] = -s[1];
+          p[2] = -std::sqrt(3.0f / 8.0f) * s[3] - std::sqrt(5.0f / 8.0f) * s[5];
+          p[3] = std::sqrt(5.0f / 8.0f) * s[0] + std::sqrt(3.0f / 8.0f) * s[2];
+          p[4] = -0.25f * s[4] - (s15 / 4.0f) * s[6];
+          p[5] = -std::sqrt(3.0f / 8.0f) * s[0] + std::sqrt(5.0f / 8.0f) * s[2];
+          p[6] = -(s15 / 4.0f) * s[4] + 0.25f * s[6];
+        },
+        [](const MutableSpan<float3> p) {
+          assert(p.size() == 9);
+          std::Array<float3, 9> s{};
+          MutableSpan(s).copy_from(p);
+          const f32 s2 = std::sqrt(2.0f);
+          const f32 s5 = std::sqrt(5.0f);
+          const f32 s7 = std::sqrt(7.0f);
+          const f32 s14 = std::sqrt(14.0f);
+          const f32 s35 = std::sqrt(35.0f);
+          p[0] = -(s14 / 4.0f) * s[5] + (s2 / 4.0f) * s[7];
+          p[1] = -0.75f * s[1] + (s7 / 4.0f) * s[3];
+          p[2] = -(s2 / 4.0f) * s[5] - (s14 / 4.0f) * s[7];
+          p[3] = (s7 / 4.0f) * s[1] + 0.75f * s[3];
+          p[4] = (3.0f / 8.0f) * s[4] + (s5 / 4.0f) * s[6] + (s35 / 8.0f) * s[8];
+          p[5] = (s14 / 4.0f) * s[0] + (s2 / 4.0f) * s[2];
+          p[6] = (s5 / 4.0f) * s[4] + 0.5f * s[6] - (s7 / 4.0f) * s[8];
+          p[7] = -(s2 / 4.0f) * s[0] + (s14 / 4.0f) * s[2];
+          p[8] = (s35 / 8.0f) * s[4] - (s7 / 4.0f) * s[6] + 0.125f * s[8];
+        },
+};
+
+  // namespace
+
+void convert_axis_to_blender(const MutableSpan<float3> positions,
+                             const MutableSpan<math::Quaternion> rotations,
+                             const Span<MutableSpan<float3>> sh_attrs)
+{
+  /* By default, SPZ stores data in an RUB (Right, Up, Back) coordinate system following the OpenGL
+   * and three.js convention. Blender is RFU (Right, Forward, Up). */
+
+  /* TODO(sergey): Handle extensions that define coordinate system. */
+  /* Example: SPZ_ADOBE_coordinate_system. */
+
+  const i32 sh_degrees = gsplat::degree_for_dimension(sh_attrs.size());
+
+  struct LocalData {
+    Array<float3> sh_data;
+  };
+  threading::EnumerableThreadSpecific<LocalData> all_tls;
+  threading::parallel_for(IndexRange(positions.size()), 32, [&](const IndexRange range) {
+    LocalData &tls = all_tls.local();
+    for (const i32 i : range) {
+      positions[i] = {positions[i].x, -positions[i].z, positions[i].y};
+
+      /* Simplified expression for the following:
+       * math::to_quaternion(math::AxisAngle(math::AxisSigned::X_POS, M_PI_2)) * rotations[i]. */
+      rotations[i] = math::Quaternion(M_SQRT1_2 * (rotations[i].w - rotations[i].x),
+                                      M_SQRT1_2 * (rotations[i].x + rotations[i].w),
+                                      M_SQRT1_2 * (rotations[i].y - rotations[i].z),
+                                      M_SQRT1_2 * (rotations[i].z + rotations[i].y));
+
+      if (sh_degrees == 0) {
+        continue;
+      }
+
+      if (tls.sh_data.is_empty()) {
+        tls.sh_data.reinitialize(sh_attrs.size());
+      }
+
+      MutableSpan<float3> sh_data = tls.sh_data;
+      gsplat::get_spherical_harmonics(sh_attrs, i, sh_data);
+      for (i32 band = 0; band < sh_degrees; ++band) {
+        ANALYTIC_ROTATE_PLUS_PI_HALF_ABOUT_X_TABLE[band](
+            sh_data.slice(band * (band + 2), 2 * (band + 1) + 1));
+      }
+      gsplat::set_spherical_harmonics(sh_attrs, i, sh_data);
+    }
+  });
+}
+}  // namespace blender::io::spz

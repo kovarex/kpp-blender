@@ -1,0 +1,693 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup draw_engine
+ *
+ * Volumetric effects rendering using Frostbite's Physically-based & Unified Volumetric Rendering
+ * approach.
+ * https://www.ea.com/frostbite/news/physically-based-unified-volumetric-rendering-in-frostbite
+ *
+ * The rendering is separated in 4 stages:
+ *
+ * - Material Parameters : we collect volume properties of
+ *   all participating media in the scene and store them in
+ *   a 3D texture aligned with the 3D frustum.
+ *   This is done in 2 passes, one that clear the texture
+ *   and/or evaluate the world volumes, and the 2nd one that
+ *   additively render object volumes.
+ *
+ * - Light Scattering : the volume properties then are sampled
+ *   and light scattering is evaluated for each froxel of the
+ *   volume texture. Temporal super-sampling (if enabled) occurs here.
+ *
+ * - Volume Integration : the scattered light and extinction is
+ *   integrated (accumulated) along the view-rays. The result is stored
+ *   for every froxel in another texture.
+ *
+ * - Full-screen Resolve : From the previous stage, we get two
+ *   3D textures that contains integrated scattered light and extinction
+ *   for "every" positions in the frustum. We only need to sample
+ *   them and blend the scene color with those factors. This also
+ *   work for alpha blended materials.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::eevee {
+class VolumeModule {
+  friend VolumePipeline;
+  friend WorldVolumePipeline;
+
+ private:
+  Instance &inst_;
+
+  bool enabled_;
+  bool viewport_sampling_is_reset_ = false;
+  bool use_reprojection_;
+  bool use_lights_;
+
+  /* Track added/removed volume objects to reset the accumulation history. */
+  Set<ObjectKey> previous_objects_;
+  Set<ObjectKey> current_objects_;
+
+  VolumesInfoData &data_;
+
+  /**
+   * Occupancy map that allows to fill froxels that are inside the geometry.
+   * It is filled during a pre-pass using atomic operations.
+   * Using a 3D bit-field, we only allocate one bit per froxel.
+   */
+  Texture occupancy_tx_ = {"occupancy_tx"};
+  /**
+   * List of surface hit for correct occupancy determination.
+   * One texture holds the number of hit count and the other the depth and
+   * the facing of each hit.
+   */
+  Texture hit_count_tx_ = {"hit_count_tx"};
+  Texture hit_depth_tx_ = {"hit_depth_tx"};
+  Texture front_depth_tx_ = {"front_depth_tx"};
+  Framebuffer occupancy_fb_ = {"occupancy_fb"};
+
+  /* Material Parameters */
+  Texture prop_scattering_tx_;
+  Texture prop_extinction_tx_;
+  Texture prop_emission_tx_;
+  Texture prop_phase_tx_;
+  Texture prop_phase_weight_tx_;
+
+  /* Light Scattering. */
+  PassSimple scatter_ps_ = {"Volumes.Scatter"};
+  SwapChain<Texture, 2> scatter_tx_;
+  SwapChain<Texture, 2> extinction_tx_;
+
+  /* Volume Integration */
+  PassSimple integration_ps_ = {"Volumes.Integration"};
+  Texture integrated_scatter_tx_;
+  Texture integrated_transmit_tx_;
+
+  /* Full-screen Resolve */
+  PassSimple resolve_ps_ = {"Volumes.Resolve"};
+  Framebuffer resolve_fb_;
+
+  Texture dummy_scatter_tx_;
+  Texture dummy_transmit_tx_;
+
+  View volume_view = {"Volume View"};
+
+  float4x4 history_viewmat_ = float4x4::zero();
+  /* Number of re-projected frame into the volume history.
+   * Allows continuous integration between interactive and static mode. */
+  i32 history_frame_count_ = 0;
+  /* Used to detect change in camera projection type. */
+  bool history_camera_is_perspective_ = false;
+  /* Must be set to false on every event that makes the history invalid to sample. */
+  bool valid_history_ = false;
+
+  BatchPtr cube_batch_ = make_batch(GPU_batch_unit_cube());
+
+ public:
+  VolumeModule(Instance &inst, VolumesInfoData &data) : inst_(inst), data_(data)
+  {
+    this.dummy_scatter_tx_.ensure_3d(
+        gpu::TextureFormat::UNORM_8_8_8_8, int3(1), GPU_TEXTURE_USAGE_SHADER_READ, float4(0.0f));
+    this.dummy_transmit_tx_.ensure_3d(
+        gpu::TextureFormat::UNORM_8_8_8_8, int3(1), GPU_TEXTURE_USAGE_SHADER_READ, float4(1.0f));
+  };
+
+  bool needs_shadow_tagging() const { return this.enabled_ && this.use_lights_; }
+
+  /* Return the future value of enabled() that will only be available after end_sync(). */
+  bool will_enable() const
+  {
+    return this.inst_.world.has_volume() || !this.current_objects_.is_empty() ||
+           this.inst_.film.get_data().volume_light_id != -1;
+  }
+
+  /* Returns the state of the module. */
+  bool enabled() const { return this.enabled_; }
+  int3 grid_size() { return this.data_.tex_size; }
+  draw::Batch *unit_cube_batch_get() { return this.cube_batch_.get(); }
+
+  void init()
+  {
+    this.enabled_ = false;
+
+    const Scene *scene_eval = this.inst_.scene;
+
+    /* The froxel grid's aspect ratio must match the view it will be sampled against in
+     * `VolumeModule::set_view`, otherwise `coord_scale` ends up sampling outside the valid tile
+     * range. */
+    const int2 extent = this.inst_.film.render_extent_get();
+    i32 tile_size = clamp_i(scene_eval->eevee.volumetric_tile_size, 1, 16);
+
+    int3 tex_size;
+    /* Try to match resolution setting but fall back to lower resolution
+     * if it doesn't fit the hardware limits. */
+    for (; tile_size <= 16; tile_size *= 2) {
+      /* Find Froxel Texture resolution. */
+      tex_size = int3(math::divide_ceil(extent, int2(tile_size)), 0);
+      tex_size.z = std::max(1, scene_eval->eevee.volumetric_samples);
+
+      if (math::reduce_max(tex_size) < GPU_max_texture_3d_size()) {
+        /* Fits hardware limits. */
+        break;
+      }
+    }
+
+    if (tile_size != scene_eval->eevee.volumetric_tile_size) {
+      this.inst_.info_append_i18n(
+          "Warning: Volume rendering data could not be allocated. Now using a resolution of 1:{} "
+          "instead of 1:{}.",
+          tile_size,
+          scene_eval->eevee.volumetric_tile_size);
+    }
+
+    this.data_.tile_size = tile_size;
+    this.data_.tile_size_lod = i32(log2(tile_size));
+    this.data_.tex_size = tex_size;
+    this.data_.inv_tex_size = 1.0f / float3(tex_size);
+
+    const bool shadow_enabled = (scene_eval->eevee.flag & SCE_EEVEE_VOLUMETRIC_SHADOWS) != 0;
+    this.data_.shadow_steps = (shadow_enabled) ? scene_eval->eevee.volumetric_shadow_samples : 0;
+
+    this.data_.light_clamp = scene_eval->eevee.volumetric_light_clamp;
+    this.data_.light_clamp = (this.data_.light_clamp > 0.0) ? this.data_.light_clamp : 1e20;
+
+    this.use_reprojection_ = (scene_eval->eevee.flag & SCE_EEVEE_TAA_REPROJECTION) != 0;
+  }
+
+  void begin_sync()
+  {
+    this.previous_objects_ = this.current_objects_;
+    this.current_objects_.clear();
+  }
+
+  void world_sync(const WorldHandle &world_handle)
+  {
+    if (!this.use_reprojection_) {
+      return;
+    }
+
+    if (world_handle.recalc && !this.inst_.is_playback) {
+      this.valid_history_ = false;
+    }
+  }
+
+  void object_sync(const ObjectHandle &ob_handle)
+  {
+    for (i32 i : IndexRange(ob_handle.instances_count())) {
+      this.current_objects_.add(ObjectKey(ob_handle, i));
+    }
+
+    if (!this.use_reprojection_) {
+      return;
+    }
+
+    if (ob_handle.recalc && !this.inst_.is_playback) {
+      this.valid_history_ = false;
+    }
+  }
+
+  void end_sync()
+  {
+    this.enabled_ = this.will_enable();
+    /* Save reset state. */
+    this.viewport_sampling_is_reset_ = this.inst_.is_viewport() && this.inst_.sampling.is_reset();
+
+    const Scene *scene_eval = this.inst_.scene;
+
+    const bool custom_range = scene_eval->eevee.flag & SCE_EEVEE_VOLUME_CUSTOM_RANGE;
+    const f32 camera_clip_start = this.inst_.camera.data_get().clip_near;
+    const f32 camera_clip_end = this.inst_.camera.data_get().clip_far;
+    f32 integration_start = custom_range ? scene_eval->eevee.volumetric_start : camera_clip_start;
+    f32 integration_end = custom_range ? scene_eval->eevee.volumetric_end : camera_clip_end;
+
+    if (!this.inst_.camera.is_camera_object() && this.inst_.camera.is_orthographic()) {
+      integration_start = -integration_end;
+    }
+
+    std::Optional<Bounds<f32>> volume_bounds = this.inst_.pipelines.volume.object_integration_range();
+    if (volume_bounds && !this.inst_.world.has_volume() && !this.inst_.camera.is_panoramic()) {
+      /* Restrict integration range to the object volume range. This increases precision.
+       * Panoramic cameras render several views and `volume_bounds` is currently derived from only
+       * the main camera transform, therefore is not a valid shared range for their radial froxels.
+       */
+      integration_start = math::max(integration_start, -volume_bounds.value().max);
+      integration_end = math::min(integration_end, -volume_bounds.value().min);
+    }
+
+    /* Negate clip values (View matrix forward vector is -Z). */
+    f32 near = -math::max(integration_start, camera_clip_start - 1e-4f);
+    f32 far = -math::min(integration_end, camera_clip_end + 1e-4f);
+
+    if (assign_if_different(this.history_camera_is_perspective_, this.inst_.camera.is_perspective())) {
+      /* Currently, the re-projection uses the same path for volume_z_to_view_z conversion for both
+       * the current view and the history view. Moreover, re-projecting in this huge change is more
+       * detrimental than anything. */
+      this.valid_history_ = false;
+    }
+
+    if (this.valid_history_) {
+      /* Avoid the (potentially expensive) check if valid_history_ is already false. */
+      if (this.current_objects_ != this.previous_objects_) {
+        this.valid_history_ = false;
+      }
+    }
+
+    if (!this.inst_.camera.is_orthographic()) {
+      /* Must match GPU's `ViewMatrices::is_perspective()`, true for panoramic subviews too. */
+      f32 sample_distribution = scene_eval->eevee.volumetric_sample_distribution;
+      sample_distribution = 4.0f * math::max(1.0f - sample_distribution, 1e-2f);
+
+      this.data_.depth_near = (far - near * exp2(1.0f / sample_distribution)) / (far - near);
+      this.data_.depth_far = (1.0f - this.data_.depth_near) / near;
+      this.data_.depth_distribution = sample_distribution;
+    }
+    else {
+      this.data_.depth_near = near;
+      this.data_.depth_far = far;
+      this.data_.depth_distribution = 0.0f; /* Unused. */
+    }
+
+    if (!this.enabled_) {
+      this.occupancy_tx_.free();
+      this.prop_scattering_tx_.free();
+      this.prop_extinction_tx_.free();
+      this.prop_emission_tx_.free();
+      this.prop_phase_tx_.free();
+      this.prop_phase_weight_tx_.free();
+      this.scatter_tx_.current().free();
+      this.scatter_tx_.previous().free();
+      this.extinction_tx_.current().free();
+      this.extinction_tx_.previous().free();
+      this.integrated_scatter_tx_.free();
+      this.integrated_transmit_tx_.free();
+
+      /* Update references for bindings. */
+      this.result.scattering_tx_ = this.dummy_scatter_tx_;
+      this.result.transmittance_tx_ = this.dummy_transmit_tx_;
+      /* These shouldn't be used. */
+      this.properties.scattering_tx_ = nullptr;
+      this.properties.extinction_tx_ = nullptr;
+      this.properties.emission_tx_ = nullptr;
+      this.properties.phase_tx_ = nullptr;
+      this.properties.phase_weight_tx_ = nullptr;
+      this.properties.occupancy_tx_ = nullptr;
+      this.occupancy.occupancy_tx_ = nullptr;
+      this.occupancy.hit_depth_tx_ = nullptr;
+      this.occupancy.hit_count_tx_ = nullptr;
+
+      /* Avoid undefined re-projection behavior. */
+      this.valid_history_ = false;
+      return;
+    }
+
+    bool has_scatter = this.inst_.world.has_volume_scatter() || this.inst_.pipelines.volume.has_scatter();
+    bool has_absorption = this.inst_.world.has_volume_absorption() ||
+                          this.inst_.pipelines.volume.has_absorption();
+    this.use_lights_ = has_scatter;
+    /* TODO(fclem): Allocate extinction texture as dummy (1px^3) if has_absorption are false. */
+    ((void)(has_absorption));
+
+    eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE |
+                             GPU_TEXTURE_USAGE_ATTACHMENT;
+
+    this.prop_scattering_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, this.data_.tex_size, usage);
+    this.prop_extinction_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, this.data_.tex_size, usage);
+    this.prop_emission_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, this.data_.tex_size, usage);
+    /* We need 2 separate images to prevent bugs in Nvidia drivers (See #122454). */
+    this.prop_phase_tx_.ensure_3d(gpu::TextureFormat::SFLOAT_16, this.data_.tex_size, usage);
+    this.prop_phase_weight_tx_.ensure_3d(gpu::TextureFormat::SFLOAT_16, this.data_.tex_size, usage);
+
+    i32 occupancy_layers = divide_ceil_u(this.data_.tex_size.z, 32u);
+    eGPUTextureUsage occupancy_usage = GPU_TEXTURE_USAGE_SHADER_READ |
+                                       GPU_TEXTURE_USAGE_SHADER_WRITE | GPU_TEXTURE_USAGE_ATOMIC;
+    this.occupancy_tx_.ensure_3d(
+        gpu::TextureFormat::UINT_32, int3(this.data_.tex_size.xy(), occupancy_layers), occupancy_usage);
+
+    {
+      eGPUTextureUsage hit_count_usage = GPU_TEXTURE_USAGE_SHADER_READ |
+                                         GPU_TEXTURE_USAGE_SHADER_WRITE | GPU_TEXTURE_USAGE_ATOMIC;
+      eGPUTextureUsage hit_depth_usage = GPU_TEXTURE_USAGE_SHADER_READ |
+                                         GPU_TEXTURE_USAGE_SHADER_WRITE;
+      int2 hit_list_size = int2(1);
+      i32 hit_list_layer = 1;
+      if (this.inst_.pipelines.volume.use_hit_list()) {
+        hit_list_layer = clamp_i(this.inst_.scene->eevee.volumetric_ray_depth, 1, 16);
+        hit_list_size = this.data_.tex_size.xy();
+      }
+      this.hit_depth_tx_.ensure_3d(
+          gpu::TextureFormat::SFLOAT_32, int3(hit_list_size, hit_list_layer), hit_depth_usage);
+      if (this.hit_count_tx_.ensure_2d(gpu::TextureFormat::UINT_32, hit_list_size, hit_count_usage)) {
+        this.hit_count_tx_.clear(uint4(0u));
+      }
+    }
+
+    eGPUTextureUsage front_depth_usage = GPU_TEXTURE_USAGE_SHADER_READ |
+                                         GPU_TEXTURE_USAGE_ATTACHMENT;
+    this.front_depth_tx_.ensure_2d(
+        gpu::TextureFormat::SFLOAT_32_DEPTH_UINT_8, this.data_.tex_size.xy(), front_depth_usage);
+    this.occupancy_fb_.ensure(GPUAttachment { this.front_depth_tx_, -1, 0, });
+
+    bool created = false;
+    created |= this.scatter_tx_.current().ensure_3d(
+        gpu::TextureFormat::UFLOAT_11_11_10, this.data_.tex_size, usage);
+    created |= this.extinction_tx_.current().ensure_3d(
+        gpu::TextureFormat::UFLOAT_11_11_10, this.data_.tex_size, usage);
+    created |= this.scatter_tx_.previous().ensure_3d(
+        gpu::TextureFormat::UFLOAT_11_11_10, this.data_.tex_size, usage);
+    created |= this.extinction_tx_.previous().ensure_3d(
+        gpu::TextureFormat::UFLOAT_11_11_10, this.data_.tex_size, usage);
+
+    if (created) {
+      this.valid_history_ = false;
+    }
+
+    this.integrated_scatter_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, this.data_.tex_size, usage);
+    this.integrated_transmit_tx_.ensure_3d(gpu::TextureFormat::UFLOAT_11_11_10, this.data_.tex_size, usage);
+
+    /* Update references for bindings. */
+    this.result.scattering_tx_ = this.integrated_scatter_tx_;
+    this.result.transmittance_tx_ = this.integrated_transmit_tx_;
+    this.properties.scattering_tx_ = this.prop_scattering_tx_;
+    this.properties.extinction_tx_ = this.prop_extinction_tx_;
+    this.properties.emission_tx_ = this.prop_emission_tx_;
+    this.properties.phase_tx_ = this.prop_phase_tx_;
+    this.properties.phase_weight_tx_ = this.prop_phase_weight_tx_;
+    this.properties.occupancy_tx_ = this.occupancy_tx_;
+    this.occupancy.occupancy_tx_ = this.occupancy_tx_;
+    this.occupancy.hit_depth_tx_ = this.hit_depth_tx_;
+    this.occupancy.hit_count_tx_ = this.hit_count_tx_;
+
+    /* Set extend mode to extend and reject invalid samples in the shader.
+     * This avoids some black rim artifacts near the edge of the re-projected volume.
+     * Filter linear to avoid sharp artifacts during re-projection. */
+    const GPUSamplerState history_sampler = {GPU_SAMPLER_FILTERING_LINEAR,
+                                             GPU_SAMPLER_EXTEND_MODE_EXTEND,
+                                             GPU_SAMPLER_EXTEND_MODE_EXTEND};
+    this.scatter_ps_.init();
+    this.scatter_ps_.shader_set(
+        this.inst_.shaders.static_shader_get(this.use_lights_ ? VOLUME_SCATTER_WITH_LIGHTS : VOLUME_SCATTER));
+    this.scatter_ps_.bind_resources(this.inst_.hiz_buffer.front);
+    this.scatter_ps_.bind_resources(this.inst_.lights);
+    this.scatter_ps_.bind_resources(this.inst_.sphere_probes);
+    this.scatter_ps_.bind_resources(this.inst_.volume_probes);
+    this.scatter_ps_.bind_resources(this.inst_.shadows);
+    this.scatter_ps_.bind_resources(this.inst_.uniform_data);
+    this.scatter_ps_.bind_resources(this.inst_.sampling);
+    this.scatter_ps_.bind_image("in_scattering_img", &this.prop_scattering_tx_);
+    this.scatter_ps_.bind_image("in_extinction_img", &this.prop_extinction_tx_);
+    this.scatter_ps_.bind_texture("extinction_tx", &this.prop_extinction_tx_);
+    this.scatter_ps_.bind_image("in_emission_img", &this.prop_emission_tx_);
+    this.scatter_ps_.bind_image("in_phase_img", &this.prop_phase_tx_);
+    this.scatter_ps_.bind_image("in_phase_weight_img", &this.prop_phase_weight_tx_);
+    this.scatter_ps_.bind_texture("scattering_history_tx", &this.scatter_tx_.previous(), history_sampler);
+    this.scatter_ps_.bind_texture("extinction_history_tx", &this.extinction_tx_.previous(), history_sampler);
+    this.scatter_ps_.bind_image("out_scattering_img", &this.scatter_tx_.current());
+    this.scatter_ps_.bind_image("out_extinction_img", &this.extinction_tx_.current());
+    this.scatter_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, this.inst_.pipelines.utility_tx);
+    /* Sync with the property pass. */
+    this.scatter_ps_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+    this.scatter_ps_.dispatch(math::divide_ceil(this.data_.tex_size, int3(VOLUME_GROUP_SIZE)));
+
+    this.integration_ps_.init();
+    this.integration_ps_.shader_set(this.inst_.shaders.static_shader_get(VOLUME_INTEGRATION));
+    this.integration_ps_.bind_resources(this.inst_.uniform_data);
+    this.integration_ps_.bind_resources(this.inst_.sampling);
+    this.integration_ps_.bind_texture("in_scattering_tx", &this.scatter_tx_.current());
+    this.integration_ps_.bind_texture("in_extinction_tx", &this.extinction_tx_.current());
+    this.integration_ps_.bind_image("out_scattering_img", &this.integrated_scatter_tx_);
+    this.integration_ps_.bind_image("out_transmittance_img", &this.integrated_transmit_tx_);
+    /* Sync with the scatter pass. */
+    this.integration_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    this.integration_ps_.dispatch(
+        math::divide_ceil(int2(this.data_.tex_size), int2(VOLUME_INTEGRATION_GROUP_SIZE)));
+
+    this.resolve_ps_.init();
+    this.resolve_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_BLEND_CUSTOM);
+    this.resolve_ps_.shader_set(this.inst_.shaders.static_shader_get(VOLUME_RESOLVE));
+    this.resolve_ps_.bind_resources(this.inst_.uniform_data);
+    this.resolve_ps_.bind_resources(this.result);
+    this.resolve_ps_.bind_resources(this.inst_.hiz_buffer.front);
+    this.resolve_ps_.bind_image(RBUFS_COLOR_SLOT, &this.inst_.render_buffers.rp_color_tx);
+    this.resolve_ps_.bind_image(RBUFS_VALUE_SLOT, &this.inst_.render_buffers.rp_value_tx);
+    /* Sync with the integration pass. */
+    this.resolve_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    this.resolve_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+  }
+
+  void set_view(View &main_view, int2 render_extent)
+  {
+    this.data_.main_view_extent = float2(render_extent);
+    this.data_.main_view_extent_inv = 1.0f / float2(render_extent);
+    this.data_.coord_scale = float2(render_extent) / float2(this.data_.tile_size * this.data_.tex_size.xy());
+
+    /* Number of frame to consider for blending with exponential (infinite) average. */
+    i32 exponential_frame_count = 16;
+    if (this.inst_.is_image_render) {
+      /* Disable reprojection for rendering. */
+      exponential_frame_count = 0;
+    }
+    else if (!this.use_reprojection_) {
+      /* No re-projection if TAA is disabled. */
+      exponential_frame_count = 0;
+    }
+    else if (this.inst_.camera.is_panoramic()) {
+      /* Disable reprojection until the volume module supports per view history. */
+      exponential_frame_count = 0;
+    }
+    else if (this.inst_.is_playback) {
+      /* For now, we assume we want responsiveness for volume animation.
+       * But this makes general animation inside uniform volumes less stable.
+       * When we introduce updated volume tagging, we will be able to increase this for general
+       * playback. */
+      exponential_frame_count = 3;
+    }
+    else if (this.inst_.is_transforming) {
+      /* Improve responsiveness of volume if we are transforming objects. */
+      /* TODO(fclem): This is too general as it will be triggered even for non volume object.
+       * Instead, we should tag which areas of the volume that need increased responsiveness. */
+      exponential_frame_count = 3;
+    }
+    else if (this.inst_.is_navigating) {
+      /* Navigation is usually smooth because of the re-projection but we can get ghosting
+       * artifacts on lights because of voxels stretched in Z or anisotropy. */
+      exponential_frame_count = 8;
+    }
+    else if (this.viewport_sampling_is_reset_) {
+      /* If we are not falling in any cases above, this usually means there is a scene or object
+       * parameter update. Reset accumulation completely. */
+      exponential_frame_count = 0;
+    }
+
+    if (!this.valid_history_) {
+      this.history_frame_count_ = 0;
+    }
+    /* Interactive mode accumulate samples using exponential average.
+     * We still reuse the history when we go into static mode.
+     * However, using re-projection for static mode will show the precision limit of RG11B10 format.
+     * So we clamp it to the exponential frame count in any case. */
+    this.history_frame_count_ = math::min(this.history_frame_count_, exponential_frame_count);
+
+    /* In interactive mode, use exponential average (fixed ratio).
+     * For static / render mode use simple average (moving ratio). */
+    f32 history_opacity = this.history_frame_count_ / (this.history_frame_count_ + 1.0f);
+
+    /* Setting opacity to 0.0 will bypass any sampling of history buffer.
+     * Allowing us to skip the 3D texture clear. */
+    this.data_.history_opacity = (this.valid_history_) ? history_opacity : 0.0f;
+
+    f32 left, right, bottom, top, near, far;
+    projmat_dimensions(main_view.winmat().ptr(), &left, &right, &bottom, &top, &near, &far);
+
+    /* Just like up-sampling matrix computation, we have to be careful to where to put the bounds of
+     * our froxel volume so that a 2D pixel covers exactly the number of pixel in a tile. */
+    float2 render_size = float2(right - left, top - bottom);
+    float2 volume_size = render_size * float2(this.data_.tex_size.xy() * this.data_.tile_size) /
+                         float2(render_extent);
+    /* Change to the padded extends. */
+    right = left + volume_size.x;
+    top = bottom + volume_size.y;
+
+    float4x4 winmat_infinite, winmat_finite;
+    /* Create an infinite projection matrix to avoid far clipping plane clipping the object. This
+     * way, surfaces that are further away than the far clip plane will still be voxelized. */
+    winmat_infinite = main_view.is_persp() ?
+                          math::projection::perspective_infinite(left, right, bottom, top, near) :
+                          math::projection::orthographic_infinite(left, right, bottom, top, near);
+    /* We still need a bounded projection matrix to get correct froxel location. */
+    winmat_finite = main_view.is_persp() ?
+                        math::projection::perspective(left, right, bottom, top, near, far) :
+                        math::projection::orthographic(left, right, bottom, top, near, far);
+    /* Save non-jittered finite matrix for re-projection. */
+    this.data_.winmat_stable = winmat_finite;
+    this.data_.wininv_stable = math::invert(winmat_finite);
+
+    /* Anti-Aliasing / Super-Sampling jitter. */
+    float2 jitter = this.inst_.sampling.rng_2d_get(SAMPLING_VOLUME_U);
+    /* Wrap to keep first sample centered (0,0) and scale to convert to NDC. */
+    jitter = math::fract(jitter + 0.5f) * 2.0f - 1.0f;
+    /* Convert to pixel size. */
+    jitter *= this.data_.inv_tex_size.xy();
+    /* Apply jitter to both matrices. */
+    winmat_infinite = math::projection::translate(winmat_infinite, jitter);
+    winmat_finite = math::projection::translate(winmat_finite, jitter);
+
+    this.data_.winmat_finite = winmat_finite;
+    this.data_.wininv_finite = math::invert(winmat_finite);
+
+    /* Compute re-projection matrix. */
+    this.data_.curr_view_to_past_view = this.history_viewmat_ * main_view.viewinv();
+
+    this.volume_view.sync(main_view.viewmat(), winmat_infinite);
+  }
+
+  /* Render material properties. Needs to be called after `set_view`. */
+  void draw_prepass(View &main_view)
+  {
+    if (!this.enabled_) {
+      return;
+    }
+
+    GPU_debug_group_begin("Volumes");
+    this.occupancy_fb_.bind();
+    this.inst_.pipelines.world_volume.render(main_view);
+
+    /* TODO(fclem): The infinite projection matrix makes the culling test unreliable (see #115595).
+     * We need custom culling for these but that's not implemented yet. */
+    this.volume_view.visibility_test(false);
+
+    if (!this.current_objects_.is_empty()) {
+      this.inst_.pipelines.volume.render(this.volume_view, this.occupancy_tx_);
+    }
+    GPU_debug_group_end();
+  }
+
+  /* Compute scattering and integration. */
+  void draw_compute(View &main_view, int2 extent)
+  {
+    if (!this.enabled_) {
+      return;
+    }
+
+    if (this.inst_.pipelines.deferred.is_empty()) {
+      /* This assume the volume are computed after deferred passes. This is needed to avoid broken
+       * lighting and shadowing as the lights are not setup otherwise (see #121971). */
+      this.inst_.hiz_buffer.swap_layer();
+      this.inst_.hiz_buffer.update();
+      this.inst_.volume_probes.set_view(main_view);
+      this.inst_.sphere_probes.set_view(main_view);
+      this.inst_.shadows.render(main_view, extent);
+    }
+
+    this.scatter_tx_.swap();
+    this.extinction_tx_.swap();
+
+    this.inst_.manager->submit(this.scatter_ps_, main_view);
+    this.inst_.manager->submit(this.integration_ps_, main_view);
+
+    /* Copy history data. */
+    this.history_viewmat_ = main_view.viewmat();
+    this.data_.history_depth_near = this.data_.depth_near;
+    this.data_.history_depth_far = this.data_.depth_far;
+    this.data_.history_depth_distribution = this.data_.depth_distribution;
+    this.data_.history_winmat_stable = this.data_.winmat_stable;
+    this.valid_history_ = true;
+    this.history_frame_count_ += 1;
+  }
+
+  /* Final image compositing. */
+  void draw_resolve(View &view)
+  {
+    if (!this.enabled_) {
+      return;
+    }
+
+    this.inst_.hiz_buffer.update();
+
+    this.resolve_fb_.ensure(GPUAttachment    {      nullptr, -1, 0,    },
+                       GPUAttachment { this.inst_.render_buffers.combined_tx, -1, 0, });
+    this.resolve_fb_.bind();
+    this.inst_.manager->submit(this.resolve_ps_, view);
+  }
+
+  /* Final occupancy after resolve. Used by object volume material evaluation. */
+  struct {
+    /** References to the textures in the module. */
+    gpu::Texture *scattering_tx_ = nullptr;
+    gpu::Texture *transmittance_tx_ = nullptr;
+
+    template<typename PassType> void bind_resources(PassType &pass)
+    {
+      pass.bind_texture(VOLUME_SCATTERING_TEX_SLOT, &this.scattering_tx_);
+      pass.bind_texture(VOLUME_TRANSMITTANCE_TEX_SLOT, &this.transmittance_tx_);
+    }
+  } result;
+
+  /* Volume property buffers that are populated by objects or world volume shaders. */
+  struct {
+    /** References to the textures in the module. */
+    gpu::Texture *scattering_tx_ = nullptr;
+    gpu::Texture *extinction_tx_ = nullptr;
+    gpu::Texture *emission_tx_ = nullptr;
+    gpu::Texture *phase_tx_ = nullptr;
+    gpu::Texture *phase_weight_tx_ = nullptr;
+    gpu::Texture *occupancy_tx_ = nullptr;
+
+    template<typename PassType> void bind_resources(PassType &pass)
+    {
+      pass.bind_image(VOLUME_PROP_SCATTERING_IMG_SLOT, &this.scattering_tx_);
+      pass.bind_image(VOLUME_PROP_EXTINCTION_IMG_SLOT, &this.extinction_tx_);
+      pass.bind_image(VOLUME_PROP_EMISSION_IMG_SLOT, &this.emission_tx_);
+      pass.bind_image(VOLUME_PROP_PHASE_IMG_SLOT, &this.phase_tx_);
+      pass.bind_image(VOLUME_PROP_PHASE_WEIGHT_IMG_SLOT, &this.phase_weight_tx_);
+      pass.bind_image(VOLUME_OCCUPANCY_SLOT, &this.occupancy_tx_);
+    }
+  } properties;
+
+  /* Textures used for object volume occupancy computation. */
+  struct {
+    /** References to the textures in the module. */
+    gpu::Texture *occupancy_tx_ = nullptr;
+    gpu::Texture *hit_depth_tx_ = nullptr;
+    gpu::Texture *hit_count_tx_ = nullptr;
+
+    template<typename PassType> void bind_resources(PassType &pass)
+    {
+      pass.bind_image(VOLUME_OCCUPANCY_SLOT, &this.occupancy_tx_);
+      pass.bind_image(VOLUME_HIT_DEPTH_SLOT, &this.hit_depth_tx_);
+      pass.bind_image(VOLUME_HIT_COUNT_SLOT, &this.hit_count_tx_);
+    }
+  } occupancy;
+};
+}  // namespace blender::eevee
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup draw_engine
+ *
+ * Volumetric effects rendering using Frostbite's Physically-based & Unified Volumetric Rendering
+ * approach.
+ * https://www.ea.com/frostbite/news/physically-based-unified-volumetric-rendering-in-frostbite
+ */
+
+namespace blender::eevee {
+}  // namespace blender::eevee

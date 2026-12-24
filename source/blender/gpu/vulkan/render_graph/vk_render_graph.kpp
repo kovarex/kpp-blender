@@ -1,0 +1,446 @@
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ *
+ * The render graph primarily is a a graph of GPU commands that are then serialized into command
+ * buffers. The submission order can be altered and barriers are added for resource sync.
+ *
+ * # Building render graph
+ *
+ * The graph contains nodes that refers to resources it reads from, or modifies.
+ * The resources that are read from are linked to the node inputs. The resources that are written
+ * to are linked to the node outputs.
+ *
+ * Resources needs to be tracked as usage can alter the content of the resource. For example an
+ * image can be optimized for data transfer, or optimized for sampling which can use a different
+ * pixel layout on the device.
+ *
+ * When adding a node to the render graph the input and output links are extracted from the
+ * See `VKNodeInfo::build_links`.
+ *
+ * # Executing render graph
+ *
+ * Executing a render graph is done by calling `submit_for_read` or `submit_for_present`. When
+ * called the nodes that are needed to render the resource are determined by a `VKScheduler`. The
+ * nodes are converted to `vkCmd*` and recorded in the command buffer by `VKCommandBuilder`.
+ *
+ * # Thread safety
+ *
+ * When the render graph is called the device will be locked. Nodes inside the render graph relies
+ * on the resources which are device specific. The locked time is tiny when adding new nodes.
+ * During execution this takes a longer time, but the lock can be released when the commands have
+ * been queued. So other threads can continue.
+ */
+
+private using namespace volk;
+
+namespace blender::gpu::render_graph {
+/**
+ * Holds a reference to a node data allocated via VKRenderGraph::alloc_node.
+ *
+ * Stores the node handle (for finalization) and a direct reference to the
+ * in-place data stored inside the render graph.
+ */
+template<typename NodeInfo> struct VKNodeData {
+  NodeHandle node_handle;
+  NodeInfo::Data &data;
+
+  void finalize(VKRenderGraph &render_graph, const NodeInfo::CreateInfo &create_info);
+};
+
+class VKRenderGraph : public NonCopyable {
+  friend class VKCommandBuilder;
+  friend class VKScheduler;
+  using DebugGroupNameID = i64;
+  using DebugGroupID = i64;
+
+  /** All nodes inside the graph indexable via NodeHandle. */
+  Vector<VKRenderGraphNode, 1024> nodes_;
+  /**
+   * Node read/write links to buffer and image resources.
+   */
+  VKRenderGraphLinks links_;
+  /** Storage for large node data to improve CPU cache pre-loading. */
+  VKRenderGraphStorage storage_;
+
+  /**
+   * Not owning pointer to device resources.
+   *
+   * To improve testability the render graph doesn't access VKDevice or VKBackend directly.
+   * resources_ can be replaced by a local variable. This way test cases don't need to create a
+   * fully working context in order to test something render graph specific. Is marked optional as
+   * device could
+   */
+  VKResourceStateTracker &resources_;
+  /**
+   * One bit per tracked resource. Set when this render graph holds a reference to the resource
+   */
+  BitVector<> resource_usages_;
+
+  struct DebugGroup {
+    std::String name;
+    ColorTheme4f color;
+
+    friend bool operator==(const DebugGroup &a, const DebugGroup &b) = default;
+
+    u64 hash() const { return get_default_hash<std::String, ColorTheme4f>(this.name, this.color); }
+  };
+
+  struct {
+    VectorSet<DebugGroup> groups;
+
+    /** Current stack of debug group names. */
+    Vector<DebugGroupNameID> group_stack;
+
+    /**
+     * Has a node been added to the current stack? If not the group stack will be added to
+     * used_groups.
+     */
+    bool group_used = false;
+
+    /** All used debug groups. */
+    Vector<Vector<DebugGroupNameID>> used_groups;
+
+    /**
+     * Map of a node_handle to an index of debug group in used_groups.
+     *
+     * \code{.cc}
+     * int used_group_id = node_group_map[node_handle];
+     * const Vector<DebugGroupNameID> &used_group = used_groups[used_group_id];
+     * \endcode
+     */
+    Vector<DebugGroupID> node_group_map;
+  } debug_;
+
+ public:
+  /**
+   * Construct a new render graph instance.
+   *
+   * To improve testability the command buffer and resources they work on are provided as a
+   * parameter.
+   */
+  implicit VKRenderGraph(VKResourceStateTracker &resources) : resources_(resources) {}
+
+  /**
+   * Allocate a draw node in the render graph.
+   *
+   * Returns a reference to the in-place storage data that the caller can fill
+   * before calling finalize_node.
+   */
+  template<typename NodeInfo> VKNodeData<NodeInfo> alloc_node()
+  {
+    static VKRenderGraphNode node_template = {};
+    NodeHandle node_handle = this.nodes_.append_and_get_index(node_template);
+    VKRenderGraphNode &node = this.nodes_[node_handle];
+    NodeInfo::Data &data = node.alloc_node_data<NodeInfo>(this.storage_);
+    return {node_handle, data};
+  }
+
+  /**
+   * Finalize a draw node that was previously allocated via alloc_node.
+   *
+   * Builds resource links, records debug groups, etc.
+   */
+  template<typename NodeInfo>
+  void finalize_node(NodeHandle node_handle, const NodeInfo::CreateInfo &create_info)
+  {
+    std::ScopedLock lock(this.resources_.mutex);
+    VKRenderGraphNode &node = this.nodes_[node_handle];
+    assert(node.type == NodeInfo::node_type);
+
+    if (G.debug & G_DEBUG_GPU) {
+      if (!this.debug_.group_used) {
+        this.debug_.group_used = true;
+        this.debug_.used_groups.append(this.debug_.group_stack);
+      }
+      if (this.nodes_.size() > this.debug_.node_group_map.size()) {
+        this.debug_.node_group_map.resize(this.nodes_.size());
+      }
+      this.debug_.node_group_map[node_handle] = this.debug_.used_groups.size() - 1;
+    }
+
+    node.finalize_node<NodeInfo>(this.storage_, this.resources_, this.links_, create_info);
+    this.ref_resources(node);
+  }
+
+ private:
+  /**
+   * Add a node to the render graph.
+   */
+  template<typename NodeInfo> NodeHandle add_node(const NodeInfo::CreateInfo &create_info)
+  {
+    std::ScopedLock lock(this.resources_.mutex);
+    static VKRenderGraphNode node_template = {};
+    NodeHandle node_handle = this.nodes_.append_and_get_index(node_template);
+    VKRenderGraphNode &node = this.nodes_[node_handle];
+    node.set_node_data<NodeInfo>(this.storage_, create_info);
+    node.build_links<NodeInfo>(this.resources_, this.links_, create_info);
+    this.ref_resources(node);
+
+    if (G.debug & G_DEBUG_GPU) {
+      if (!this.debug_.group_used) {
+        this.debug_.group_used = true;
+        this.debug_.used_groups.append(this.debug_.group_stack);
+      }
+      if (this.nodes_.size() > this.debug_.node_group_map.size()) {
+        this.debug_.node_group_map.resize(this.nodes_.size());
+      }
+      this.debug_.node_group_map[node_handle] = this.debug_.used_groups.size() - 1;
+    }
+    return node_handle;
+  }
+
+  /**
+   * Add a graph reference to each resource of the node that is not yet referenced by this
+   * render graph.
+   */
+  void ref_resources(const VKRenderGraphNode &node)
+  {
+    assert(this.resource_usages_.size() <= this.resources_.resources_.size(), "State tracker resources can only grow.");
+    this.resource_usages_.resize(this.resources_.resources_.size());
+    for (const VKRenderGraphBuffer &buffer : this.links_.buffers.as_span().slice(node.links.buffers)) {
+      ResourceHandle handle = buffer.resource.handle;
+      if (this.resource_usages_[handle]) {
+        continue;
+      }
+      this.resource_usages_[handle].set();
+      this.resources_.ref_resource_impl(handle);
+    }
+    for (const VKRenderGraphImage &image : this.links_.images.as_span().slice(node.links.images)) {
+      ResourceHandle handle = image.resource.handle;
+      if (this.resource_usages_[handle]) {
+        continue;
+      }
+      this.resource_usages_[handle].set();
+      this.resources_.ref_resource_impl(handle);
+    }
+  }
+
+ public:
+  NodeHandle add_node(const VKBeginQueryNode::CreateInfo &create_info) { return this.add_node<VKBeginQueryNode>(create_info); }
+  NodeHandle add_node(const VKBeginRenderingNode::CreateInfo &create_info) { return this.add_node<VKBeginRenderingNode>(create_info); }
+  NodeHandle add_node(const VKBuildAccelerationStructureNode::CreateInfo &create_info) { return this.add_node<VKBuildAccelerationStructureNode>(create_info); }
+  NodeHandle add_node(const VKEndQueryNode::CreateInfo &create_info) { return this.add_node<VKEndQueryNode>(create_info); }
+  NodeHandle add_node(const VKEndRenderingNode::CreateInfo &create_info) { return this.add_node<VKEndRenderingNode>(create_info); }
+  NodeHandle add_node(const VKClearAttachmentsNode::CreateInfo &create_info) { return this.add_node<VKClearAttachmentsNode>(create_info); }
+  NodeHandle add_node(const VKClearColorImageNode::CreateInfo &create_info) { return this.add_node<VKClearColorImageNode>(create_info); }
+  NodeHandle add_node(const VKClearDepthStencilImageNode::CreateInfo &create_info) { return this.add_node<VKClearDepthStencilImageNode>(create_info); }
+  NodeHandle add_node(const VKFillBufferNode::CreateInfo &create_info) { return this.add_node<VKFillBufferNode>(create_info); }
+  NodeHandle add_node(const VKCopyBufferToImageNode::CreateInfo &create_info) { return this.add_node<VKCopyBufferToImageNode>(create_info); }
+  NodeHandle add_node(const VKCopyImageNode::CreateInfo &create_info) { return this.add_node<VKCopyImageNode>(create_info); }
+  NodeHandle add_node(const VKCopyImageToBufferNode::CreateInfo &create_info) { return this.add_node<VKCopyImageToBufferNode>(create_info); }
+  NodeHandle add_node(const VKBlitImageNode::CreateInfo &create_info) { return this.add_node<VKBlitImageNode>(create_info); }
+  NodeHandle add_node(const VKDispatchNode::CreateInfo &create_info) { return this.add_node<VKDispatchNode>(create_info); }
+  NodeHandle add_node(const VKDispatchIndirectNode::CreateInfo &create_info) { return this.add_node<VKDispatchIndirectNode>(create_info); }
+  NodeHandle add_node(const VKResetQueryPoolNode::CreateInfo &create_info) { return this.add_node<VKResetQueryPoolNode>(create_info); }
+  NodeHandle add_node(const VKUpdateBufferNode::CreateInfo &create_info) { return this.add_node<VKUpdateBufferNode>(create_info); }
+  NodeHandle add_node(const VKUpdateMipmapsNode::CreateInfo &create_info) { return this.add_node<VKUpdateMipmapsNode>(create_info); }
+  NodeHandle add_node(const VKSynchronizationNode::CreateInfo &create_info) { return this.add_node<VKSynchronizationNode>(create_info); }
+  NodeHandle add_node(const VKSynchronizeReadbackNode::CreateInfo &create_info) { return this.add_node<VKSynchronizeReadbackNode>(create_info); }
+
+  /**
+   * Get the reference to the node data for a VKCopyBufferNode.
+   *
+   * Allows altering a previous added node. Is useful to reduce barriers when a streaming buffer
+   * requires data that can still fit in the previous copy command.
+   */
+  VKCopyBufferNode::Data &get_node_data(NodeHandle node_handle)
+  {
+    VKRenderGraphNode &node = this.nodes_[node_handle];
+    assert(node.type == VKNodeType::COPY_BUFFER);
+    return this.storage_.copy_buffer[node.storage_index];
+  }
+
+  /**
+   * To reduce small allocations the caller can copy push constants inside the render graph.
+   * The returned index range can than be used by the command builder to retrieve the push
+   * constants.
+   */
+  IndexRange copy_push_constants(Span<u8> push_constants)
+  {
+    i64 start = this.storage_.push_constants.size();
+    this.storage_.push_constants.extend(push_constants);
+    return IndexRange::from_begin_size(start, push_constants.size());
+  }
+
+  /**
+   * Push a new debugging group to the stack with the given name.
+   *
+   * New nodes added to the render graph will be associated with this debug group.
+   */
+  void debug_group_begin(const char *name, const ColorTheme4f &color)
+  {
+    ColorTheme4f useColor = color;
+    if ((color == gpu::debug::GPU_DEBUG_GROUP_COLOR_DEFAULT) && (this.debug_.group_stack.size() > 0)) {
+      useColor = this.debug_.groups[this.debug_.group_stack.last()].color;
+    }
+    DebugGroupNameID name_id = this.debug_.groups.index_of_or_add(blender::gpu::render_graph::VKRenderGraph::DebugGroup{std::String(name), useColor});
+    this.debug_.group_stack.append(name_id);
+    this.debug_.group_used = false;
+  }
+
+  /**
+   * Pop the top of the debugging group stack.
+   *
+   * New nodes added to the render graph will be associated with the parent of the current debug
+   * group.
+   */
+  void debug_group_end()
+  {
+    this.debug_.group_stack.pop_last();
+    this.debug_.group_used = false;
+  }
+
+  /**
+   * Return the full debug group of the given node_handle. Returns an empty string when debug
+   * groups are not enabled (`--debug-gpu`).
+   */
+  std::String full_debug_group(NodeHandle node_handle) const
+  {
+    if ((G.debug & G_DEBUG_GPU) == 0) {
+      return std::String();
+    }
+
+    DebugGroupID debug_group = this.debug_.node_group_map[node_handle];
+    if (debug_group == -1) {
+      return std::String();
+    }
+
+    std::StringStream ss;
+    for (const VKRenderGraph::DebugGroupNameID &name_id : this.debug_.used_groups[debug_group]) {
+      ss << "/" << this.debug_.groups[name_id].name;
+    }
+
+    return ss.str();
+  }
+
+  /**
+   * Utility function that is used during debugging.
+   *
+   * When debugging most of the time know the node_handle that is needed after the node has been
+   * constructed. When haunting a bug it is more useful to query what the next node handle will be
+   * so you can step through the node building process.
+   */
+  NodeHandle next_node_handle() { return this.nodes_.size(); }
+  bool is_empty() { return this.nodes_.is_empty(); }
+
+  void debug_print(NodeHandle node_handle) const
+  {
+    std::OutStream &os = std::cout;
+    os << "NODE:\n";
+    const VKRenderGraphNode &node = this.nodes_[node_handle];
+    os << "  type:" << node.type << "\n";
+  }
+
+  /**
+   * Reset the render graph.
+   *
+   * Clears the nodes, links and storage, and releases the graph's resource references.
+   */
+  void reset()
+  {
+    this.deref_resources();
+
+    this.links_.clear();
+    for (VKRenderGraphNode &node : this.nodes_) {
+      node.free_data();
+    }
+    this.nodes_.clear();
+    this.storage_.reset();
+
+    this.debug_.node_group_map.clear();
+    this.debug_.used_groups.clear();
+    this.debug_.group_stack.clear();
+    this.debug_.groups.clear();
+  }
+
+  /**
+   * Release the graph's reference to each in-use resource.
+   *
+   * Call once after the graph's work has been submitted; zero-ref resources become discardable.
+   */
+  void deref_resources()
+  {
+    this.resources_.deref_resources(this.resource_usages_);
+    this.resource_usages_.fill(false);
+  }
+
+  void memstats() const
+  {
+    std::cout << "memstats" << " nodes: (" << this.nodes_.size() << "/" << this.nodes_.capacity() << "), "
+              << "links(buffer): (" << this.links_.buffers.size() << "/" << this.links_.buffers.capacity()
+              << "), "
+              << "links(images): (" << this.links_.images.size() << "/" << this.links_.images.capacity()
+              << ")\n";
+
+    std::cout << " " "begin_rendering" " : (" << this.storage_.begin_rendering.size() << " / " << this.storage_.begin_rendering.capacity() << ")\n ";
+    std::cout << " " "clear_attachments" " : (" << this.storage_.clear_attachments.size() << " / " << this.storage_.clear_attachments.capacity() << ")\n ";
+    std::cout << " " "blit_image" " : (" << this.storage_.blit_image.size() << " / " << this.storage_.blit_image.capacity() << ")\n ";
+    std::cout << " " "copy_buffer_to_image" " : (" << this.storage_.copy_buffer_to_image.size() << " / " << this.storage_.copy_buffer_to_image.capacity() << ")\n ";
+    std::cout << " " "copy_image" " : (" << this.storage_.copy_image.size() << " / " << this.storage_.copy_image.capacity() << ")\n ";
+    std::cout << " " "copy_image_to_buffer" " : (" << this.storage_.copy_image_to_buffer.size() << " / " << this.storage_.copy_image_to_buffer.capacity() << ")\n ";
+    std::cout << " " "draw" " : (" << this.storage_.draw.size() << " / " << this.storage_.draw.capacity() << ")\n ";
+    std::cout << " " "draw_indexed" " : (" << this.storage_.draw_indexed.size() << " / " << this.storage_.draw_indexed.capacity() << ")\n ";
+    std::cout << " " "draw_indexed_indirect" " : (" << this.storage_.draw_indexed_indirect.size() << " / " << this.storage_.draw_indexed_indirect.capacity() << ")\n ";
+    std::cout << " " "draw_indirect" " : (" << this.storage_.draw_indirect.size() << " / " << this.storage_.draw_indirect.capacity() << ")\n ";
+  }
+
+  /** Get the images that are linked by the given node. */
+  inline Span<VKRenderGraphImage> linked_images(const VKRenderGraphNode &node) const
+  {
+    return this.links_.images.as_span().slice(node.links.images);
+  }
+
+  /** Get the images that are linked by the given node_handle. */
+  inline Span<VKRenderGraphImage> linked_images(const NodeHandle node_handle) const
+  {
+    return this.linked_images(this.nodes_[node_handle]);
+  }
+
+  /** Get the buffers that are linked by the given node. */
+  inline Span<VKRenderGraphBuffer> linked_buffers(const VKRenderGraphNode &node) const
+  {
+    return this.links_.buffers.as_span().slice(node.links.buffers);
+  }
+
+  /** Get the buffers that are linked by the given node_handle. */
+  inline Span<VKRenderGraphBuffer> linked_buffers(const NodeHandle node_handle) const
+  {
+    return this.linked_buffers(this.nodes_[node_handle]);
+  }
+
+ private:
+};
+
+template<typename NodeInfo>
+void VKNodeData<NodeInfo>::finalize(VKRenderGraph &render_graph,
+                                    const NodeInfo::CreateInfo &create_info)
+{
+  render_graph.finalize_node<NodeInfo>(this.node_handle, create_info);
+}
+}  // namespace blender::gpu::render_graph
+
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender::gpu::render_graph {
+/* -------------------------------------------------------------------- */
+/** \name Render Graph
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Debug
+ * \{ */
+
+/** \} */
+}  // namespace blender::gpu::render_graph

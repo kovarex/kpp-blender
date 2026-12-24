@@ -1,0 +1,407 @@
+/* SPDX-FileCopyrightText: 2022 Fernando García Liñán
+ * SPDX-FileCopyrightText: 2011-2025 Blender Authors
+ *
+ * SPDX-License-Identifier: MIT */
+
+/** \file
+ * \ingroup intern_sky_modal
+ */
+
+/*
+ * This code is a converted version of the ShaderToy written by Fernando García Liñán.
+ *
+ * This shader is the final result of my Master's Thesis.
+ * The main contributions are:
+ *
+ * 1. A spectral rendering technique that only requires 4 wavelength samples to
+ *    get accurate results.
+ * 2. A multiple scattering approximation.
+ *
+ * Both of these approximations rely on an analytical fit, so they only work for
+ * Earth's atmosphere. We make up for it by using a very flexible atmosphere
+ * model that is able to represent a wide variety of atmospheric conditions.
+ *
+ * A brief description of this spectral rendering technique can be found in the
+ * following article:
+ * https://fgarlin.com/posts/2024-12-06-spectral_sky/
+ *
+ * The path tracer that has been used as a ground truth can be found at:
+ * https://github.com/fgarlin/skytracer
+ */
+
+private using sky::clamp;
+private using sky::float2;
+private using sky::float3;
+private using sky::float4;
+private using sky::make_float2;
+private using sky::make_float3;
+private using sky::make_float4;
+private using sky::mix;
+private using sky::safe_sqrtf;
+private using sky::saturate;
+private using sky::sqr;
+private using sky::sun_direction;
+private using sky::SKY_parallel_for;
+
+/* Earth's atmosphere parameters. */
+/* Ground reflectance. */
+private const float4 GROUND_ALBEDO = make_float4(0.3f, 0.3f, 0.3f, 0.3f);
+private const f32 PHASE_ISOTROPIC = M_1_4PI_F;
+private const f32 RAYLEIGH_PHASE_SCALE = (3.0f / 16.0f) * M_1_PI_F;
+/* Aerosols anisotropy. */
+private const f32 G = 0.8f;
+private const f32 SQR_G = G * G;
+/* Earth radius (km). */
+private const f32 EARTH_RADIUS = 6371.0f;
+/* Atmosphere thickness (km). */
+private const f32 ATMOSPHERE_THICKNESS = 100.0f;
+private const f32 ATMOSPHERE_RADIUS = EARTH_RADIUS + ATMOSPHERE_THICKNESS;
+/* Ray marching steps. Higher steps means increased accuracy but worse performance. */
+private const i32 TRANSMITTANCE_STEPS = 64;
+private const i32 IN_SCATTERING_STEPS = 64;
+
+/* LUTs. */
+private const i32 TRANSMITTANCE_RES_X = 256;
+private const i32 TRANSMITTANCE_RES_Y = 64;
+
+/* Spectral data sampled at 630, 560, 490, 430 nm for urban area. */
+private const float4 SUN_SPECTRAL_IRRADIANCE = make_float4(1.679f, 1.828f, 1.986f, 1.307f);
+private const float4 MOLECULAR_SCATTERING_COEFFICIENT_BASE = make_float4(
+    6.605e-3f, 1.067e-2f, 1.842e-2f, 3.156e-2f);
+private const float4 OZONE_ABSORPTION_CROSS_SECTION = make_float4(
+    3.472e-25f, 3.914e-25f, 1.349e-25f, 11.03e-27f);
+/* Average ozone dobson of monthly mean values. */
+private const f32 OZONE_MEAN_DOBSON = 334.5f;
+private const float4 AEROSOL_ABSORPTION_CROSS_SECTION = make_float4(
+    2.8722e-24f, 4.6168e-24f, 7.9706e-24f, 1.3578e-23f);
+private const float4 AEROSOL_SCATTERING_CROSS_SECTION = make_float4(
+    1.5908e-22f, 1.7711e-22f, 2.0942e-22f, 2.4033e-22f);
+private const f32 AEROSOL_BASE_DENSITY = 1.3681e20f;
+private const f32 AEROSOL_BACKGROUND_DENSITY = 2e6f;
+private const f32 AEROSOL_HEIGHT_SCALE = 0.73f;
+/* Spectral to XYZ space conversion matrix. */
+private const float3 SPECTRAL_XYZ[4] = {
+    make_float3(53.386917738564668023f, 22.981337506691024754f, 0.0f),
+    make_float3(43.904844466369358263f, 71.347795700053393866f, 0.102506867965741307f),
+    make_float3(1.6137278251608962005f, 18.422960591455485011f, 31.742921188390805758f),
+    make_float3(20.762668673810577145f, 2.3614213523314368527f, 110.48009643252140334f),
+};
+
+inline f32 molecular_phase_function(const f32 cos_theta) { return RAYLEIGH_PHASE_SCALE * (1.0f + sqr(cos_theta)); }
+
+inline f32 aerosol_phase_function(const f32 cos_theta)
+{
+  f32 den = 1.0f + SQR_G + 2.0f * G * cos_theta;
+  return M_1_4PI_F * (1.0f - SQR_G) / (den * sqrtf(den));
+}
+
+inline float4 get_molecular_scattering_coefficient(const f32 h)
+{
+  return MOLECULAR_SCATTERING_COEFFICIENT_BASE * expf(-0.07771971f * powf(h, 1.16364243f));
+}
+
+inline float4 get_molecular_absorption_coefficient(const f32 h)
+{
+  const f32 log_h = logf(fmaxf(h, 1e-4f));
+  f32 density = 3.78547397e20f * expf(-sqr(log_h - 3.22261f) * 5.55555555f - log_h);
+  return OZONE_ABSORPTION_CROSS_SECTION * OZONE_MEAN_DOBSON * density;
+}
+
+inline f32 get_aerosol_density(const f32 h)
+{
+  f32 division = AEROSOL_BACKGROUND_DENSITY / AEROSOL_BASE_DENSITY;
+  return AEROSOL_BASE_DENSITY * (expf(-h / AEROSOL_HEIGHT_SCALE) + division);
+}
+
+inline float3 spectral_to_xyz(const float4 L)
+{
+  float3 xyz = make_float3(0.0f, 0.0f, 0.0f);
+  for (i32 i = 0; i < 4; i++) {
+    xyz += SPECTRAL_XYZ[i] * L[i];
+  }
+  return xyz;
+}
+
+/* Precomputed data. */
+class SkyMultipleScattering {
+ public:
+  SkyMultipleScattering() = delete;
+
+  SkyMultipleScattering(const f32 air_density,
+                        const f32 aerosol_density,
+                        const f32 ozone_density)
+      : air_density(air_density), aerosol_density(aerosol_density), ozone_density(ozone_density)
+  {
+  }
+
+  /* Compute atmosphere's transmittance from the given altitude to the sun. */
+  float4 get_transmittance(const f32 cos_theta, const f32 normalized_altitude) const
+  {
+    const float3 sun_dir = sun_direction(cos_theta);
+    const f32 distance_to_earth_center = mix(
+        EARTH_RADIUS, ATMOSPHERE_RADIUS, normalized_altitude);
+    const float3 ray_origin = make_float3(0.0f, 0.0f, distance_to_earth_center);
+    const f32 t_d = ray_sphere_intersection(ray_origin, sun_dir, ATMOSPHERE_RADIUS);
+    const f32 t_step = t_d / TRANSMITTANCE_STEPS;
+
+    float4 result = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (i32 step = 0; step < TRANSMITTANCE_STEPS; step++) {
+      const f32 t = (step + 0.5f) * t_step;
+      const float3 x_t = ray_origin + sun_dir * t;
+      const f32 altitude = fmaxf(x_t.length() - EARTH_RADIUS, 0.0f);
+      float4 aerosol_absorption, aerosol_scattering, molecular_absorption, molecular_scattering;
+      this.get_atmosphere_collision_coefficients(altitude,
+                                                 aerosol_absorption,
+                                                 aerosol_scattering,
+                                                 molecular_absorption,
+                                                 molecular_scattering);
+      const float4 extinction = aerosol_absorption + aerosol_scattering + molecular_absorption +
+                                molecular_scattering;
+      result += extinction * t_step;
+    }
+
+    return exp(-result);
+  }
+
+  /* Compute in-scattered radiance for the given ray. */
+  float4 get_inscattering(const float3 sun_dir,
+                          const float3 ray_origin,
+                          const float3 ray_dir,
+                          const f32 t_d) const
+  {
+    const f32 cos_theta = dot(-ray_dir, sun_dir);
+    const f32 molecular_phase = molecular_phase_function(cos_theta);
+    const f32 aerosol_phase = aerosol_phase_function(cos_theta);
+    const f32 dt = t_d / IN_SCATTERING_STEPS;
+    float4 L_inscattering = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 transmittance = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    for (i32 i = 0; i < IN_SCATTERING_STEPS; i++) {
+      const f32 t = (i + 0.5f) * dt;
+      const float3 x_t = ray_origin + ray_dir * t;
+      const f32 distance_to_earth_center = x_t.length();
+      const float3 zenith_dir = x_t / distance_to_earth_center;
+      const f32 altitude = fmaxf(distance_to_earth_center - EARTH_RADIUS, 0.0f);
+      const f32 normalized_altitude = altitude / ATMOSPHERE_THICKNESS;
+      const f32 sample_cos_theta = dot(zenith_dir, sun_dir);
+      float4 aerosol_absorption, aerosol_scattering, molecular_absorption, molecular_scattering;
+      this.get_atmosphere_collision_coefficients(altitude,
+                                                 aerosol_absorption,
+                                                 aerosol_scattering,
+                                                 molecular_absorption,
+                                                 molecular_scattering);
+      const float4 extinction = aerosol_absorption + aerosol_scattering + molecular_absorption +
+                                molecular_scattering;
+      const float4 transmittance_to_sun = this.lookup_transmittance(sample_cos_theta,
+                                                                    normalized_altitude);
+      const float4 ms = this.lookup_multiscattering(
+          sample_cos_theta, normalized_altitude, distance_to_earth_center);
+      const float4 S = SUN_SPECTRAL_IRRADIANCE *
+                       (molecular_scattering * (molecular_phase * transmittance_to_sun + ms) +
+                        aerosol_scattering * (aerosol_phase * transmittance_to_sun + ms));
+      const float4 step_transmittance = exp(-dt * extinction);
+      /* Energy-conserving analytical integration "Physically Based Sky, Atmosphere and Cloud
+       * Rendering in Frostbite" by Sébastien Hillaire. */
+      const float4 cut_ext = max(extinction, 1e-7f);
+      const float4 S_int = (S - S * step_transmittance) / cut_ext;
+      L_inscattering = L_inscattering + transmittance * S_int;
+      transmittance *= step_transmittance;
+    }
+
+    return L_inscattering;
+  }
+
+  /* Precompute the transmittance LUT. Must be called before get_inscattering(). */
+  void precompute_lut()
+  {
+    SKY_parallel_for(0, TRANSMITTANCE_RES_Y, 4, [&](const usize begin, const usize end) {
+      for (i32 y = begin; y < end; y++) {
+        for (i32 x = 0; x < TRANSMITTANCE_RES_X; x++) {
+          const float2 uv = make_float2(x / f32(TRANSMITTANCE_RES_X - 1),
+                                        y / f32(TRANSMITTANCE_RES_Y - 1));
+          this.transmittance_lut[y][x] = this.get_transmittance(uv.x * 2.0f - 1.0f, uv.y);
+        }
+      }
+    });
+  }
+
+ protected:
+  float4 transmittance_lut[TRANSMITTANCE_RES_Y][TRANSMITTANCE_RES_X];
+  f32 air_density;
+  f32 aerosol_density;
+  f32 ozone_density;
+
+  /* Compute absorption/scattering coefficients at the given altitude. */
+  void get_atmosphere_collision_coefficients(const f32 altitude,
+                                             float4 &aerosol_absorption,
+                                             float4 &aerosol_scattering,
+                                             float4 &molecular_absorption,
+                                             float4 &molecular_scattering) const
+  {
+    const f32 local_aerosol_density = get_aerosol_density(altitude) * this.aerosol_density;
+    aerosol_absorption = AEROSOL_ABSORPTION_CROSS_SECTION * local_aerosol_density;
+    aerosol_scattering = AEROSOL_SCATTERING_CROSS_SECTION * local_aerosol_density;
+    molecular_absorption = get_molecular_absorption_coefficient(altitude) * this.ozone_density;
+    molecular_scattering = get_molecular_scattering_coefficient(altitude) * this.air_density;
+  }
+
+  float4 lookup_multiscattering(f32 cos_theta, f32 normalized_height, f32 d) const
+  {
+    /* Solid angle subtended by the planet from a point at d distance from the planet center. */
+    const f32 omega = M_2PI_F * (1.0f - safe_sqrtf(1.0f - sqr(EARTH_RADIUS / d)));
+    const float4 T_to_ground = this.lookup_transmittance_at_ground(cos_theta);
+    /* We can split the path into Ground <-> Sample <-> Sun.
+     * The LUT gives us both T(Sample,Sun) and T(Ground,Sun) = T(Ground,Sample)*T(Sample,Sun),
+     * so we can easily compute T(Ground,Sample) from those two. */
+    const float4 T_ground_to_sample = this.lookup_transmittance_to_sun(0.0f) /
+                                      this.lookup_transmittance_to_sun(normalized_height);
+    /* 2nd order scattering from the ground. */
+    const float4 L_ground = PHASE_ISOTROPIC * omega * (GROUND_ALBEDO * M_1_PI_F) * T_to_ground *
+                            T_ground_to_sample * cos_theta;
+    /* Fit of Earth's multiple scattering coming from other points in the atmosphere. */
+    const float4 L_ms = 0.02f * make_float4(0.217f, 0.347f, 0.594f, 1.0f) *
+                        (1.0f / (1.0f + 5.0f * expf(-17.92f * cos_theta)));
+    return L_ms + L_ground;
+  }
+
+  /* Look up a transmittance from the precomputed LUT. */
+  float4 lookup_transmittance(const f32 cos_theta, const f32 normalized_altitude) const
+  {
+    const f32 u = saturate(cos_theta * 0.5f + 0.5f);
+    const f32 v = saturate(normalized_altitude);
+    const f32 x = f32(TRANSMITTANCE_RES_X - 1) * u;
+    const f32 y = f32(TRANSMITTANCE_RES_Y - 1) * v;
+    const i32 x1 = i32(x);
+    const i32 y1 = i32(y);
+    const i32 x2 = std::min(x1 + 1, TRANSMITTANCE_RES_X - 1);
+    const i32 y2 = std::min(y1 + 1, TRANSMITTANCE_RES_Y - 1);
+    const f32 fx = x - x1;
+    const f32 fy = y - y1;
+    const float4 bottom = mix(this.transmittance_lut[y1][x1], this.transmittance_lut[y1][x2], fx);
+    const float4 top = mix(this.transmittance_lut[y2][x1], this.transmittance_lut[y2][x2], fx);
+    return mix(bottom, top, fy);
+  }
+
+  /* Specialized versions of lookup_transmittance that skip one interpolation. */
+  float4 lookup_transmittance_at_ground(const f32 cos_theta) const
+  {
+    const f32 u = saturate(cos_theta * 0.5f + 0.5f);
+    const f32 x = f32(TRANSMITTANCE_RES_X - 1) * u;
+    const i32 x1 = i32(x);
+    const i32 x2 = std::min(x1 + 1, TRANSMITTANCE_RES_X - 1);
+    const i32 y = 0;
+    const f32 fx = x - x1;
+    return mix(this.transmittance_lut[y][x1], this.transmittance_lut[y][x2], fx);
+  }
+
+  float4 lookup_transmittance_to_sun(const f32 normalized_altitude) const
+  {
+    const f32 v = saturate(normalized_altitude);
+    const f32 y = f32(TRANSMITTANCE_RES_Y - 1) * v;
+    const i32 x = TRANSMITTANCE_RES_X - 1;
+    const i32 y1 = i32(y);
+    const i32 y2 = std::min(y1 + 1, TRANSMITTANCE_RES_Y - 1);
+    const f32 fy = y - y1;
+    return mix(this.transmittance_lut[y1][x], this.transmittance_lut[y2][x], fy);
+  }
+};
+
+void SKY_multiple_scattering_precompute_texture(f32 *pixels,
+                                                i32 stride,
+                                                i32 width,
+                                                i32 height,
+                                                f32 sun_elevation,
+                                                f32 altitude,
+                                                f32 air_density,
+                                                f32 aerosol_density,
+                                                f32 ozone_density)
+{
+  SkyMultipleScattering sms(air_density, aerosol_density, ozone_density);
+  sms.precompute_lut();
+
+  /* Clamp altitude to avoid numerical issues. */
+  altitude = clamp(altitude, 1.0f, 99999.0f) / 1000.0f;
+  const i32 half_width = width / 2;
+  const f32 sun_zenith_cos_angle = cosf(M_PI_2_F - sun_elevation);
+  const float3 sun_dir = sun_direction(sun_zenith_cos_angle);
+  const i32 rows_per_task = std::max(1024 / width, 1);
+
+  SKY_parallel_for(0, height, rows_per_task, [&](const usize begin, const usize end) {
+    for (i32 y = begin; y < end; y++) {
+      f32 *pixel_row = pixels + (y * width * stride);
+      for (i32 x = 0; x < half_width; x++) {
+        float2 uv = make_float2((x + 0.5f) / width, (y + 0.5f) / height);
+
+        const f32 azimuth = M_2PI_F * uv.x;
+        /* Apply a non-linear transformation to the elevation to dedicate more texels to the
+         * horizon, where having more detail matters. */
+        const f32 l = uv.y * 2.0f - 1.0f;
+        /* [-pi/2, pi/2]. */
+        const f32 elev = copysignf(sqr(l), l) * M_PI_2_F;
+        const float3 ray_dir = make_float3(
+            cosf(elev) * cosf(azimuth), cosf(elev) * sinf(azimuth), sinf(elev));
+        const float3 ray_origin = make_float3(0.0f, 0.0f, EARTH_RADIUS + altitude);
+        const f32 atmos_dist = ray_sphere_intersection(ray_origin, ray_dir, ATMOSPHERE_RADIUS);
+        const f32 ground_dist = ray_sphere_intersection(ray_origin, ray_dir, EARTH_RADIUS);
+        /* If no ground collision then use the distance to the outer atmosphere, else we have a
+         * collision with the ground so we use the distance to it. */
+        const f32 t_d = (ground_dist < 0.0f) ? atmos_dist : ground_dist;
+        const float4 L = sms.get_inscattering(sun_dir, ray_origin, ray_dir, t_d);
+        const float3 sky = spectral_to_xyz(L);
+
+        /* Store pixels. */
+        const i32 pos_x = x * stride;
+        pixel_row[pos_x] = sky.x;
+        pixel_row[pos_x + 1] = sky.y;
+        pixel_row[pos_x + 2] = sky.z;
+        /* Mirror pixels. */
+        const i32 mirror_x = (width - x - 1) * stride;
+        pixel_row[mirror_x] = sky.x;
+        pixel_row[mirror_x + 1] = sky.y;
+        pixel_row[mirror_x + 2] = sky.z;
+      }
+    }
+  });
+}
+
+void SKY_multiple_scattering_precompute_sun(f32 sun_elevation,
+                                            f32 angular_diameter,
+                                            f32 altitude,
+                                            f32 air_density,
+                                            f32 aerosol_density,
+                                            f32 ozone_density,
+                                            f32 r_pixel_bottom[3],
+                                            f32 r_pixel_top[3])
+{
+  const SkyMultipleScattering sms(air_density, aerosol_density, ozone_density);
+
+  /* Clamp altitude to avoid numerical issues. */
+  altitude = clamp(altitude, 1.0f, 99999.0f) / 1000.0f;
+  const f32 half_angular = angular_diameter / 2.0f;
+  const f32 solid_angle = M_2PI_F * (1.0f - cosf(half_angular));
+  const f32 normalized_altitude = altitude / ATMOSPHERE_THICKNESS;
+
+  /* Compute 2 pixels for Sun disc: one is the lowest point of the disc, one is the highest. */
+  auto get_sun_xyz = [&](const f32 elevation) {
+    const f32 sun_zenith_cos_angle = cosf(M_PI_2_F - elevation);
+    const float4 transmittance_to_sun = sms.get_transmittance(sun_zenith_cos_angle,
+                                                              normalized_altitude);
+    const float4 spectrum = SUN_SPECTRAL_IRRADIANCE * transmittance_to_sun / solid_angle;
+    return spectral_to_xyz(spectrum);
+  };
+  const float3 bottom = get_sun_xyz(sun_elevation - half_angular);
+  const float3 top = get_sun_xyz(sun_elevation + half_angular);
+
+  /* Store pixels */
+  r_pixel_bottom[0] = bottom.x;
+  r_pixel_bottom[1] = bottom.y;
+  r_pixel_bottom[2] = bottom.z;
+  r_pixel_top[0] = top.x;
+  r_pixel_top[1] = top.y;
+  r_pixel_top[2] = top.z;
+}
+
+f32 SKY_earth_intersection_angle(f32 altitude)
+{
+  /* Calculate intersection angle between line passing through viewpoint and Earth surface. */
+  return M_PI_2_F - asinf(EARTH_RADIUS / (EARTH_RADIUS + altitude / 1000.0f));
+}

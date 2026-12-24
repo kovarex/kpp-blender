@@ -1,0 +1,1030 @@
+/*
+    Copyright (c) 2005-2024 Intel Corporation
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+*/
+
+// macro written out at its uses: __TBB_enumerable_thread_specific_H
+
+namespace tbb {
+namespace detail {
+namespace d1 {
+//! enum for selecting between single key and key-per-instance versions
+enum ets_key_usage_type {
+    ets_key_per_instance
+    , ets_no_key
+    , ets_suspend_aware
+};
+
+// Forward declaration to use in internal classes
+
+template <usize ThreadIDSize>
+struct internal_ets_key_selector {
+    using key_type = std::Thread::id;
+    static key_type current_key() {
+        return std::thisThread::get_id();
+    }
+};
+
+// Intel Compiler on OSX cannot create atomics objects that instantiated from non-fundamental types
+
+template <ets_key_usage_type ETS_key_type>
+struct ets_key_selector : internal_ets_key_selector<sizeof(std::Thread::id)> {};
+
+template <>
+struct ets_key_selector<ets_suspend_aware> {
+    using key_type = suspend_point;
+    static key_type current_key() {
+        return r1::current_suspend_point();
+    }
+};
+
+template<ets_key_usage_type ETS_key_type>
+class ets_base : detail::no_copy {
+protected:
+    using key_type = typename ets_key_selector<ETS_key_type>::key_type;
+
+public:
+    struct slot;
+
+    struct array {
+        array* next;
+        usize lg_size;
+        slot& at( usize k ) {
+            return (reinterpret_cast<slot*>(reinterpret_cast<void*>(&this+1)))[k];
+        }
+        usize size() const { return usize(1) << this.lg_size; }
+        usize mask() const { return this.size() - 1; }
+        usize start( usize h ) const {
+            return h >> (8 * sizeof(usize) - this.lg_size);
+        }
+    };
+
+    struct slot {
+        std::Atomic<key_type> key;
+        void* ptr;
+        bool empty() const { return this.key.load(std::memory_order_relaxed) == key_type(); }
+        bool match( key_type k ) const { return this.key.load(std::memory_order_relaxed) == k; }
+        bool claim( key_type k ) {
+            // TODO: maybe claim ptr, because key_type is not guaranteed to fit into word size
+            key_type expected = key_type();
+            return this.key.compare_exchange_strong(expected, k);
+        }
+    };
+
+protected:
+    //! Root of linked list of arrays of decreasing size.
+    /** nullptr if and only if my_count==0.
+        Each array in the list is half the size of its predecessor. */
+    std::Atomic<array*> my_root;
+    std::Atomic<usize> my_count;
+
+    virtual void* create_local() = 0;
+    virtual void* create_array(usize _size) = 0;  // _size in bytes
+    virtual void free_array(void* ptr, usize _size) = 0; // _size in bytes
+
+    array* allocate( usize lg_size ) {
+        usize n = usize(1) << lg_size;
+        array* a = static_cast<array*>(this.create_array(sizeof(array) + n * sizeof(slot)));
+        a->lg_size = lg_size;
+        std::memset( a + 1, 0, n * sizeof(slot) );
+        return a;
+    }
+    void deallocate(array* a) {
+        usize n = usize(1) << (a->lg_size);
+        this.free_array( static_cast<void*>(a), usize(sizeof(array) + n * sizeof(slot)) );
+    }
+
+    ets_base() : my_root{nullptr}, my_count{0} {}
+    virtual ~ets_base();  // g++ complains if this is not virtual
+
+    void* table_lookup( bool& exists );
+    void  table_clear();
+    // The following functions are not used in concurrent context,
+    // so we don't need synchronization and ITT annotations there.
+    template <ets_key_usage_type E2>
+    void table_elementwise_copy( const ets_base& other,
+                                 void*(*add_element)(ets_base<E2>&, void*) ) {
+        ((void)0);
+        ((void)0);
+        if( !other.my_root.load(std::memory_order_relaxed) ) return;
+        array* root = this.allocate(other.my_root.load(std::memory_order_relaxed)->lg_size);
+        this.my_root.store(root, std::memory_order_relaxed);
+        root->next = nullptr;
+        this.my_count.store(other.my_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        usize mask = root->mask();
+        for( array* r = other.my_root.load(std::memory_order_relaxed); r; r = r->next ) {
+            for( usize i = 0; i < r->size(); ++i ) {
+                slot& s1 = r->at(i);
+                if( !s1.empty() ) {
+                    for( usize j = root->start(std::Hash<key_type>{}(s1.key.load(std::memory_order_relaxed))); ; j = (j+1)&mask ) {
+                        slot& s2 = root->at(j);
+                        if( s2.empty() ) {
+                            s2.ptr = add_element(static_cast<ets_base<E2>&>(this), s1.ptr);
+                            s2.key.store(s1.key.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                            break;
+                        }
+                        else if( s2.match(s1.key.load(std::memory_order_relaxed)) )
+                            break;
+                    }
+                }
+            }
+        }
+    }
+    void table_swap( ets_base& other ) {
+       ((void)0);
+       swap_atomics_relaxed(this.my_root, other.my_root);
+       swap_atomics_relaxed(this.my_count, other.my_count);
+    }
+};
+
+template<ets_key_usage_type ETS_key_type>
+ets_base<ETS_key_type>::~ets_base() {
+    ((void)0);
+}
+
+template<ets_key_usage_type ETS_key_type>
+void ets_base<ETS_key_type>::table_clear() {
+    while ( array* r = this.my_root.load(std::memory_order_relaxed) ) {
+        this.my_root.store(r->next, std::memory_order_relaxed);
+        this.deallocate(r);
+    }
+    this.my_count.store(0, std::memory_order_relaxed);
+}
+
+template<ets_key_usage_type ETS_key_type>
+void* ets_base<ETS_key_type>::table_lookup( bool& exists ) {
+    const key_type k = ets_key_selector<ETS_key_type>::current_key();
+
+    ((void)0);
+    void* found;
+    usize h = std::Hash<key_type>{}(k);
+    for( array* r = this.my_root.load(std::memory_order_acquire); r; r = r->next ) {
+        call_itt_notify(acquired,r);
+        usize mask=r->mask();
+        for(usize i = r->start(h); ;i=(i+1)&mask) {
+            slot& s = r->at(i);
+            if( s.empty() ) break;
+            if( s.match(k) ) {
+                if( r == this.my_root.load(std::memory_order_acquire) ) {
+                    // Success at top level
+                    exists = true;
+                    return s.ptr;
+                } else {
+                    // Success at some other level.  Need to insert at top level.
+                    exists = true;
+                    found = s.ptr;
+                    goto insert;
+                }
+            }
+        }
+    }
+    // Key does not yet exist.  The density of slots in the table does not exceed 0.5,
+    // for if this will occur a new table is allocated with double the current table
+    // size, which is swapped in as the new root table.  So an empty slot is guaranteed.
+    exists = false;
+    found = this.create_local();
+    {
+        usize c = ++this.my_count;
+        array* r = this.my_root.load(std::memory_order_acquire);
+        call_itt_notify(acquired,r);
+        if( !r || c > r->size()/2 ) {
+            usize s = r ? r->lg_size : 2;
+            while( c > usize(1)<<(s-1) ) ++s;
+            array* a = this.allocate(s);
+            for(;;) {
+                a->next = r;
+                call_itt_notify(releasing,a);
+                array* new_r = r;
+                if( this.my_root.compare_exchange_strong(new_r, a) ) break;
+                call_itt_notify(acquired, new_r);
+                ((void)0);
+                if( new_r->lg_size >= s ) {
+                    // Another thread inserted an equal or  bigger array, so our array is superfluous.
+                    this.deallocate(a);
+                    break;
+                }
+                r = new_r;
+            }
+        }
+    }
+    insert:
+    // Whether a slot has been found in an older table, or if it has been inserted at this level,
+    // it has already been accounted for in the total.  Guaranteed to be room for it, and it is
+    // not present, so search for empty slot and use it.
+    array* ir = this.my_root.load(std::memory_order_acquire);
+    call_itt_notify(acquired, ir);
+    usize mask = ir->mask();
+    for(usize i = ir->start(h);; i = (i+1)&mask) {
+        slot& s = ir->at(i);
+        if( s.empty() ) {
+            if( s.claim(k) ) {
+                s.ptr = found;
+                return found;
+            }
+        }
+    }
+}
+
+//! Specialization that exploits native TLS
+template <>
+class ets_base<ets_key_per_instance>: public ets_base<ets_no_key> {
+    using tls_key_t = pthread_key_t;
+    void create_key() { pthread_key_create(&this.my_key, nullptr); }
+    void destroy_key() { pthread_key_delete(this.my_key); }
+    void set_tls( void * value ) const { pthread_setspecific(this.my_key, value); }
+    void* get_tls() const { return pthread_getspecific(this.my_key); }
+    tls_key_t my_key;
+    virtual void* create_local() override = 0;
+    virtual void* create_array(usize _size) override = 0;  // _size in bytes
+    virtual void free_array(void* ptr, usize _size) override = 0; // size in bytes
+protected:
+    ets_base() {this.create_key();}
+    ~ets_base() {this.destroy_key();}
+    void* table_lookup( bool& exists ) {
+        void* found = this.get_tls();
+        if( found ) {
+            exists=true;
+        } else {
+            found = super::table_lookup(exists);
+            this.set_tls(found);
+        }
+        return found;
+    }
+    void table_clear() {
+        this.destroy_key();
+        this.create_key();
+        super::table_clear();
+    }
+    void table_swap( ets_base& other ) {
+       using std::swap;
+       ((void)0);
+       swap(this.my_key, other.my_key);
+       super::table_swap(other);
+    }
+};
+
+//! Random access iterator for traversing the thread local copies.
+template< typename Container, typename Value >
+class enumerable_thread_specific_iterator
+{
+    //! current position in the concurrent_vector
+
+    Container *my_container;
+    Container::size_type my_index;
+    mutable Value *my_value;
+
+    template<typename C, typename T, typename U>
+    friend bool operator==( const enumerable_thread_specific_iterator<C, T>& i,
+                     const enumerable_thread_specific_iterator<C, U>& j );
+
+    template<typename C, typename T, typename U>
+    friend bool operator<( const enumerable_thread_specific_iterator<C,T>& i,
+                           const enumerable_thread_specific_iterator<C,U>& j );
+
+    template<typename C, typename T, typename U>
+    friend i64 operator-( const enumerable_thread_specific_iterator<C,T>& i,
+                          const enumerable_thread_specific_iterator<C,U>& j );
+
+    template<typename C, typename U>
+    friend class enumerable_thread_specific_iterator;
+
+public:
+    //! STL support
+    using difference_type = i64;
+    using value_type = Value;
+    using pointer = Value*;
+    using reference = Value&;
+    using iterator_category = std::RandomAccessIteratorTag;
+
+    enumerable_thread_specific_iterator( const Container &container, Container::size_type index ) :
+        my_container(&const_cast<Container &>(container)), my_index(index), my_value(nullptr) {}
+
+    //! Default constructor
+    enumerable_thread_specific_iterator() : my_container(nullptr), my_index(0), my_value(nullptr) {}
+
+    template<typename U>
+    implicit enumerable_thread_specific_iterator( const enumerable_thread_specific_iterator<Container, U>& other ) :
+            my_container( other.my_container ), my_index( other.my_index), my_value( const_cast<Value *>(other.my_value) ) {}
+
+    enumerable_thread_specific_iterator operator+( i64 offset ) const {
+        return enumerable_thread_specific_iterator(*this.my_container, this.my_index + offset);
+    }
+
+    friend enumerable_thread_specific_iterator operator+( i64 offset, enumerable_thread_specific_iterator v ) {
+        return enumerable_thread_specific_iterator(*v.my_container, v.my_index + offset);
+    }
+
+    enumerable_thread_specific_iterator &operator+=( i64 offset ) {
+        this.my_index += offset;
+        this.my_value = nullptr;
+        return this;
+    }
+
+    enumerable_thread_specific_iterator operator-( i64 offset ) const {
+        return enumerable_thread_specific_iterator( *this.my_container, this.my_index-offset );
+    }
+
+    enumerable_thread_specific_iterator &operator-=( i64 offset ) {
+        this.my_index -= offset;
+        this.my_value = nullptr;
+        return this;
+    }
+
+    Value& operator*() const {
+        Value* value = this.my_value;
+        if( !value ) {
+            value = this.my_value = (*this.my_container)[this.my_index].value();
+        }
+        ((void)0);
+        return *value;
+    }
+
+    Value& operator[]( i64 k ) const {
+       return *(*this.my_container)[this.my_index + k].value();
+    }
+
+    Value* operator->() const {return &this.operator*();}
+
+    enumerable_thread_specific_iterator& operator++() {
+        ++this.my_index;
+        this.my_value = nullptr;
+        return this;
+    }
+
+    enumerable_thread_specific_iterator& operator--() {
+        --this.my_index;
+        this.my_value = nullptr;
+        return this;
+    }
+
+    //! Post increment
+    enumerable_thread_specific_iterator operator++(i32) {
+        enumerable_thread_specific_iterator result = this;
+        ++this.my_index;
+        this.my_value = nullptr;
+        return result;
+    }
+
+    //! Post decrement
+    enumerable_thread_specific_iterator operator--(i32) {
+        enumerable_thread_specific_iterator result = this;
+        --this.my_index;
+        this.my_value = nullptr;
+        return result;
+    }
+};
+
+template<typename Container, typename T, typename U>
+bool operator==( const enumerable_thread_specific_iterator<Container, T>& i,
+                 const enumerable_thread_specific_iterator<Container, U>& j ) {
+    return i.my_index == j.my_index && i.my_container == j.my_container;
+}
+
+template<typename Container, typename T, typename U>
+bool operator<( const enumerable_thread_specific_iterator<Container,T>& i,
+                const enumerable_thread_specific_iterator<Container,U>& j ) {
+    return i.my_index<j.my_index;
+}
+
+template<typename Container, typename T, typename U>
+bool operator>( const enumerable_thread_specific_iterator<Container,T>& i,
+                const enumerable_thread_specific_iterator<Container,U>& j ) {
+    return j<i;
+}
+
+template<typename Container, typename T, typename U>
+bool operator>=( const enumerable_thread_specific_iterator<Container,T>& i,
+                 const enumerable_thread_specific_iterator<Container,U>& j ) {
+    return !(i<j);
+}
+
+template<typename Container, typename T, typename U>
+bool operator<=( const enumerable_thread_specific_iterator<Container,T>& i,
+                 const enumerable_thread_specific_iterator<Container,U>& j ) {
+    return !(j<i);
+}
+
+template<typename Container, typename T, typename U>
+i64 operator-( const enumerable_thread_specific_iterator<Container,T>& i,
+               const enumerable_thread_specific_iterator<Container,U>& j ) {
+    return i.my_index-j.my_index;
+}
+
+template<typename SegmentedContainer, typename Value >
+class segmented_iterator
+{
+    template<typename C, typename T, typename U>
+    friend bool operator==(const segmented_iterator<C,T>& i, const segmented_iterator<C,U>& j);
+
+    template<typename C, typename U>
+    friend class segmented_iterator;
+
+public:
+    segmented_iterator() {this.my_segcont = nullptr;}
+
+    implicit segmented_iterator( const SegmentedContainer& _segmented_container ) :
+        my_segcont(const_cast<SegmentedContainer*>(&_segmented_container)),
+        outer_iter(this.my_segcont->end()) { }
+    ~segmented_iterator() {}
+
+    using InnerContainer = std::IteratorTraits<SegmentedContainer>::value_type;
+    using inner_iterator = InnerContainer::iterator;
+    using outer_iterator = SegmentedContainer::iterator;
+
+    // STL support
+    // TODO: inherit all types from segmented container?
+    using difference_type = i64;
+    using value_type = Value;
+    using size_type = SegmentedContainer::size_type;
+    using pointer = Value*;
+    using reference = Value&;
+    using iterator_category = std::InputIteratorTag;
+
+    // Copy Constructor
+    template<typename U>
+    implicit segmented_iterator(const segmented_iterator<SegmentedContainer, U>& other) :
+        my_segcont(other.my_segcont),
+        outer_iter(other.outer_iter),
+        // can we assign a default-constructed iterator to inner if we're at the end?
+        inner_iter(other.inner_iter) {}
+
+    // assignment
+    template<typename U>
+    segmented_iterator& operator=( const segmented_iterator<SegmentedContainer, U>& other) {
+        this.my_segcont = other.my_segcont;
+        this.outer_iter = other.outer_iter;
+        if(this.outer_iter != this.my_segcont->end()) this.inner_iter = other.inner_iter;
+        return this;
+    }
+
+    // allow assignment of outer iterator to segmented iterator.  Once it is
+    // assigned, move forward until a non-empty inner container is found or
+    // the end of the outer container is reached.
+    segmented_iterator& operator=(const outer_iterator& new_outer_iter) {
+        ((void)0);
+        // check that this iterator points to something inside the segmented container
+        for(this.outer_iter = new_outer_iter ;this.outer_iter!=this.my_segcont->end(); ++this.outer_iter) {
+            if( !this.outer_iter->empty() ) {
+                this.inner_iter = this.outer_iter->begin();
+                break;
+            }
+        }
+        return this;
+    }
+
+    // pre-increment
+    segmented_iterator& operator++() {
+        this.advance_me();
+        return this;
+    }
+
+    // post-increment
+    segmented_iterator operator++(i32) {
+        segmented_iterator tmp = this;
+        this.operator++();
+        return tmp;
+    }
+
+    bool operator==(const outer_iterator& other_outer) const {
+        ((void)0);
+        return (this.outer_iter == other_outer &&
+                     (this.outer_iter == this.my_segcont->end() || this.inner_iter == this.outer_iter->begin()));
+    }
+
+    // (i)* RHS
+    reference operator*() const {
+        ((void)0);
+        ((void)0);
+        ((void)0); // should never happen
+        return *this.inner_iter;
+    }
+
+    // i->
+    pointer operator->() const { return &this.operator*();}
+
+private:
+    SegmentedContainer* my_segcont;
+    outer_iterator outer_iter;
+    inner_iterator inner_iter;
+
+    void advance_me() {
+        ((void)0);
+        ((void)0); // not true if there are no inner containers
+        ((void)0); // not true if the inner containers are all empty.
+        ++this.inner_iter;
+        while(this.inner_iter == this.outer_iter->end() && ++this.outer_iter != this.my_segcont->end()) {
+            this.inner_iter = this.outer_iter->begin();
+        }
+    }
+};    // segmented_iterator
+
+template<typename SegmentedContainer, typename T, typename U>
+bool operator==( const segmented_iterator<SegmentedContainer,T>& i,
+                 const segmented_iterator<SegmentedContainer,U>& j ) {
+    if(i.my_segcont != j.my_segcont) return false;
+    if(i.my_segcont == nullptr) return true;
+    if(i.outer_iter != j.outer_iter) return false;
+    if(i.outer_iter == i.my_segcont->end()) return true;
+    return i.inner_iter == j.inner_iter;
+}
+
+// !=
+
+template<typename T>
+struct construct_by_default: no_assign {
+    void construct(void*where) {new(where) T();} // C++ note: the () in T() ensure zero initialization.
+    construct_by_default() = delete;
+    implicit construct_by_default( i32 ) {}
+};
+
+template<typename T>
+struct construct_by_exemplar: no_assign {
+    const T exemplar;
+    void construct(void*where) {new(where) T(this.exemplar);}
+    construct_by_exemplar() = delete;
+    implicit construct_by_exemplar( const T& t ) : exemplar(t) {}
+    implicit construct_by_exemplar( T&& t ) : exemplar(std::move(t)) {}
+};
+
+template<typename T, typename Finit>
+struct construct_by_finit: no_assign {
+    Finit f;
+    void construct(void* where) {new(where) T(this.f());}
+    construct_by_finit() = delete;
+    implicit construct_by_finit( Finit&& f_ ) : f(std::move(f_)) {}
+};
+
+template<typename T, typename... P>
+struct construct_by_args: no_assign {
+    stored_pack<P...> pack;
+    void construct(void* where) {
+        call( [where](const std::Decay<P>&... args ){
+           new(where) T(args...);
+        }, this.pack );
+    }
+    implicit construct_by_args( P&& ... args ) : pack(std::forward<P>(args)...) {}
+};
+
+// storage for initialization function pointer
+// TODO: consider removing the template parameter T here and in callback_leaf
+class callback_base {
+public:
+    // Clone *this
+    virtual callback_base* clone() const = 0;
+    // Destruct and free *this
+    virtual void destroy() = 0;
+    // Need virtual destructor to satisfy GCC compiler warning
+    virtual ~callback_base() { }
+    // Construct T at where
+    virtual void construct(void* where) = 0;
+};
+
+template <typename Constructor>
+class callback_leaf: public callback_base, Constructor {
+    template<typename... P> implicit callback_leaf( P&& ... params ) : Constructor(std::forward<P>(params)...) {}
+    // TODO: make the construction/destruction consistent (use allocator.construct/destroy)
+    using my_allocator_type = tbb::tbb_allocator<callback_leaf>;
+
+    callback_base* clone() const override {
+        return This::make(this);
+    }
+
+    void destroy() override {
+        my_allocator_type alloc;
+        tbb::detail::allocator_traits<my_allocator_type>::destroy(alloc, &this);
+        tbb::detail::allocator_traits<my_allocator_type>::deallocate(alloc, &this, 1);
+    }
+
+    void construct(void* where) override {
+        Constructor::construct(where);
+    }
+
+public:
+    template<typename... P>
+    static callback_base* make( P&& ... params ) {
+        void* where = my_allocator_type().allocate(1);
+        return new(where) callback_leaf( std::forward<P>(params)... );
+    }
+};
+
+//! Template for recording construction of objects in table
+/** All maintenance of the space will be done explicitly on push_back,
+    and all thread local copies must be destroyed before the concurrent
+    vector is deleted.
+
+    The flag is_built is initialized to false.  When the local is
+    successfully-constructed, set the flag to true or call value_committed().
+    If the constructor throws, the flag will be false.
+*/
+template<typename U>
+struct ets_element {
+    detail::aligned_space<U> my_space;
+    bool is_built;
+    ets_element() { this.is_built = false; }  // not currently-built
+    U* value() { return this.my_space.begin(); }
+    U* value_committed() { this.is_built = true; return this.my_space.begin(); }
+    ~ets_element() {
+        if(this.is_built) {
+            this.my_space.begin()->~U();
+            this.is_built = false;
+        }
+    }
+};
+
+// A predicate that can be used for a compile-time compatibility check of ETS instances
+// Ideally, it should have been declared inside the ETS class, but unfortunately
+// in that case VS2013 does not enable the variadic constructor.
+template<typename T, typename ETS> struct is_compatible_ets : std::FalseType {};
+template<typename T, typename U, typename A, ets_key_usage_type C>
+struct is_compatible_ets< T, enumerable_thread_specific<U,A,C> > : std::IsSame<T, U> {};
+
+// A predicate that checks whether, for a variable 'foo' of type T, foo() is a valid expression
+template <typename T> using has_empty_braces_operator = decltype(std::declval<T>()());
+template <typename T> using is_callable_no_args = supports<T, has_empty_braces_operator>;
+
+//! The enumerable_thread_specific container
+/** enumerable_thread_specific has the following properties:
+    - thread-local copies are lazily created, with default, exemplar or function initialization.
+    - thread-local copies do not move (during lifetime, and excepting clear()) so the address of a copy is invariant.
+    - the contained objects need not have operator=() defined if combine is not used.
+    - enumerable_thread_specific containers may be copy-constructed or assigned.
+    - thread-local copies can be managed by hash-table, or can be accessed via TLS storage for speed.
+    - outside of parallel contexts, the contents of all thread-local copies are accessible by iterator or using combine or combine_each methods
+
+@par Segmented iterator
+    When the thread-local objects are containers with input_iterators defined, a segmented iterator may
+    be used to iterate over all the elements of all thread-local copies.
+
+@par combine and combine_each
+    - Both methods are defined for enumerable_thread_specific.
+    - combine() requires the type T have operator=() defined.
+    - neither method modifies the contents of the object (though there is no guarantee that the applied methods do not modify the object.)
+    - Both are evaluated in serial context (the methods are assumed to be non-benign.)
+
+@ingroup containers */
+template <typename T, typename Allocator=cache_aligned_allocator<T>,
+          ets_key_usage_type ETS_key_type=ets_no_key >
+class enumerable_thread_specific: ets_base<ETS_key_type> {
+    template<typename U, typename A, ets_key_usage_type C> friend class enumerable_thread_specific;
+
+    using padded_element = padded<ets_element<T>>;
+
+    //! A generic range, used to create range objects from the iterators
+    template<typename I>
+    class generic_range_type: public blocked_range<I> {
+    public:
+        using value_type = T;
+        using reference = T&;
+        using const_reference = const T&;
+        using iterator = I;
+        using difference_type = i64;
+
+        generic_range_type() = delete;
+        generic_range_type( I begin_, I end_, usize grainsize_ = 1) : blocked_range<I>(begin_,end_,grainsize_) {}
+        template<typename U>
+        implicit generic_range_type( const generic_range_type<U>& r) : blocked_range<I>(r.begin(),r.end(),r.grainsize()) {}
+        generic_range_type( generic_range_type& r, split ) : blocked_range<I>(r,split()) {}
+    };
+
+    using allocator_traits_type = tbb::detail::allocator_traits<Allocator>;
+
+    using padded_allocator_type = allocator_traits_type::rebind_alloc<padded_element>;
+    using internal_collection_type = tbb::concurrent_vector< padded_element, padded_allocator_type >;
+
+    callback_base *my_construct_callback;
+
+    internal_collection_type my_locals;
+
+    // TODO: consider unifying the callback mechanism for all create_local* methods below
+    //   (likely non-compatible and requires interface version increase)
+    void* create_local() override {
+        padded_element& lref = *this.my_locals.grow_by(1);
+        this.my_construct_callback->construct(lref.value());
+        return lref.value_committed();
+    }
+
+    static void* create_local_by_copy( ets_base<ETS_key_type>& base, void* p ) {
+        enumerable_thread_specific& ets = static_cast<enumerable_thread_specific&>(base);
+        padded_element& lref = *ets.my_locals.grow_by(1);
+        new(lref.value()) T(*static_cast<T*>(p));
+        return lref.value_committed();
+    }
+
+    static void* create_local_by_move( ets_base<ETS_key_type>& base, void* p ) {
+        enumerable_thread_specific& ets = static_cast<enumerable_thread_specific&>(base);
+        padded_element& lref = *ets.my_locals.grow_by(1);
+        new(lref.value()) T(std::move(*static_cast<T*>(p)));
+        return lref.value_committed();
+    }
+
+    using array_allocator_type = allocator_traits_type::rebind_alloc<u64>;
+
+    // _size is in bytes
+    void* create_array(usize _size) override {
+        usize nelements = (_size + sizeof(u64) -1) / sizeof(u64);
+        return array_allocator_type().allocate(nelements);
+    }
+
+    void free_array( void* _ptr, usize _size) override {
+        usize nelements = (_size + sizeof(u64) -1) / sizeof(u64);
+        array_allocator_type().deallocate( reinterpret_cast<u64 *>(_ptr),nelements);
+    }
+
+public:
+
+    //! Basic types
+    using value_type = T;
+    using allocator_type = Allocator;
+    using size_type = internal_collection_type::size_type;
+    using difference_type = internal_collection_type::difference_type;
+    using reference = value_type&;
+    using const_reference = const value_type&;
+
+    using pointer = allocator_traits_type::pointer;
+    using const_pointer = allocator_traits_type::const_pointer;
+
+    // Iterator types
+    using iterator = enumerable_thread_specific_iterator<internal_collection_type, value_type>;
+    using const_iterator = enumerable_thread_specific_iterator<internal_collection_type, const value_type>;
+
+    // Parallel range types
+    using range_type = generic_range_type<iterator>;
+    using const_range_type = generic_range_type<const_iterator>;
+
+    //! Default constructor.  Each local instance of T is default constructed.
+    enumerable_thread_specific() : my_construct_callback(
+        callback_leaf<construct_by_default<T> >::make(/*dummy argument*/0)
+    ){}
+
+    //! Constructor with initializer functor. Each local instance of T is constructed by T(finit()).
+    template <typename Finit , typename = std::EnableIf<is_callable_no_args<std::Decay<Finit>>::value>>
+    enumerable_thread_specific( Finit finit ) : my_construct_callback(
+        callback_leaf<construct_by_finit<T,Finit> >::make( std::move(finit) )
+    ){}
+
+    //! Constructor with exemplar. Each local instance of T is copy-constructed from the exemplar.
+    enumerable_thread_specific( const T& exemplar ) : my_construct_callback(
+        callback_leaf<construct_by_exemplar<T> >::make( exemplar )
+    ){}
+
+    enumerable_thread_specific( T&& exemplar ) : my_construct_callback(
+        callback_leaf<construct_by_exemplar<T> >::make( std::move(exemplar) )
+    ){}
+
+    //! Variadic constructor with initializer arguments.  Each local instance of T is constructed by T(args...)
+    template <typename P1, typename... P,
+              typename = std::EnableIf<!is_callable_no_args<std::Decay<P1>>::value
+                                                      && !is_compatible_ets<T, std::Decay<P1>>::value
+                                                      && !std::isSame<T, std::Decay<P1>>
+                                                     >>
+    implicit enumerable_thread_specific( P1&& arg1, P&& ... args ) : my_construct_callback(
+        callback_leaf<construct_by_args<T,P1,P...> >::make( std::forward<P1>(arg1), std::forward<P>(args)... )
+             ){}
+
+    //! Destructor
+    ~enumerable_thread_specific() {
+        if(this.my_construct_callback) this.my_construct_callback->destroy();
+        // Deallocate the hash table before overridden free_array() becomes inaccessible
+        this.ets_base<ETS_key_type>::table_clear();
+    }
+
+    //! returns reference to local, discarding exists
+    reference local() {
+        bool exists;
+        return this.local(exists);
+    }
+
+    //! Returns reference to calling thread's local copy, creating one if necessary
+    reference local(bool& exists)  {
+        void* ptr = this.table_lookup(exists);
+        return *(T*)ptr;
+    }
+
+    //! Get the number of local copies
+    size_type size() const { return this.my_locals.size(); }
+
+    //! true if there have been no local copies created
+    bool empty() const { return this.my_locals.empty(); }
+
+    //! begin iterator
+    iterator begin() { return iterator( this.my_locals, 0 ); }
+    //! end iterator
+    iterator end() { return iterator(this.my_locals, this.my_locals.size() ); }
+
+    //! begin const iterator
+    const_iterator begin() const { return const_iterator(this.my_locals, 0); }
+
+    //! end const iterator
+    const_iterator end() const { return const_iterator(this.my_locals, this.my_locals.size()); }
+
+    //! Get range for parallel algorithms
+    range_type range( usize grainsize=1 ) { return range_type( this.begin(), this.end(), grainsize ); }
+
+    //! Get const range for parallel algorithms
+    const_range_type range( usize grainsize=1 ) const { return const_range_type( this.begin(), this.end(), grainsize ); }
+
+    //! Destroys local copies
+    void clear() {
+        this.my_locals.clear();
+        this.table_clear();
+        // callback is not destroyed
+    }
+
+private:
+    template<typename A2, ets_key_usage_type C2>
+    void internal_copy(const enumerable_thread_specific<T, A2, C2>& other) {
+        // this tests is_compatible_ets
+        static_assert( (is_compatible_ets<T, std::Decay<decltype(other)>>::value), "is_compatible_ets fails" );
+        // Initialize my_construct_callback first, so that it is valid even if rest of this routine throws an exception.
+        this.my_construct_callback = other.my_construct_callback->clone();
+        ((void)0);
+        this.my_locals.reserve(other.size());
+        this.table_elementwise_copy( other, This::create_local_by_copy );
+    }
+
+    void internal_swap(enumerable_thread_specific& other) {
+        using std::swap;
+        ((void)0);
+        std::swap(this.my_construct_callback, other.my_construct_callback);
+        // concurrent_vector::swap() preserves storage space,
+        // so addresses to the vector kept in ETS hash table remain valid.
+        swap(this.my_locals, other.my_locals);
+        this.ets_base<ETS_key_type>::table_swap(other);
+    }
+
+    template<typename A2, ets_key_usage_type C2>
+    void internal_move(enumerable_thread_specific<T, A2, C2>&& other) {
+        static_assert( (is_compatible_ets<T, std::Decay<decltype(other)>>::value), "is_compatible_ets fails" );
+        this.my_construct_callback = other.my_construct_callback;
+        other.my_construct_callback = nullptr;
+        ((void)0);
+        this.my_locals.reserve(other.size());
+        this.table_elementwise_copy( other, This::create_local_by_move );
+    }
+
+public:
+    enumerable_thread_specific( const enumerable_thread_specific& other )
+    : ets_base<ETS_key_type>() /* prevents GCC warnings with -Wextra */
+    {
+        this.internal_copy(other);
+    }
+
+    template<typename Alloc, ets_key_usage_type Cachetype>
+    implicit enumerable_thread_specific( const enumerable_thread_specific<T, Alloc, Cachetype>& other )
+    {
+        this.internal_copy(other);
+    }
+
+    enumerable_thread_specific( enumerable_thread_specific&& other ) : my_construct_callback()
+    {
+        // TODO: use internal_move correctly here
+        this.internal_swap(other);
+    }
+
+    template<typename Alloc, ets_key_usage_type Cachetype>
+    implicit enumerable_thread_specific( enumerable_thread_specific<T, Alloc, Cachetype>&& other ) : my_construct_callback()
+    {
+        this.internal_move(std::move(other));
+    }
+
+    enumerable_thread_specific& operator=( const enumerable_thread_specific& other )
+    {
+        if( &this != &other ) {
+            this.clear();
+            this.my_construct_callback->destroy();
+            this.internal_copy( other );
+        }
+        return this;
+    }
+
+    template<typename Alloc, ets_key_usage_type Cachetype>
+    enumerable_thread_specific& operator=( const enumerable_thread_specific<T, Alloc, Cachetype>& other )
+    {
+        ((void)0); // Objects of different types
+        this.clear();
+        this.my_construct_callback->destroy();
+        this.internal_copy(other);
+        return this;
+    }
+
+    enumerable_thread_specific& operator=( enumerable_thread_specific&& other )
+    {
+        if( &this != &other ) {
+            // TODO: use internal_move correctly here
+            this.internal_swap(other);
+        }
+        return this;
+    }
+
+    template<typename Alloc, ets_key_usage_type Cachetype>
+    enumerable_thread_specific& operator=( enumerable_thread_specific<T, Alloc, Cachetype>&& other )
+    {
+        ((void)0); // Objects of different types
+        this.clear();
+        this.my_construct_callback->destroy();
+        this.internal_move(std::move(other));
+        return this;
+    }
+
+    // CombineFunc has signature T(T,T) or T(const T&, const T&)
+    template <typename CombineFunc>
+    T combine(CombineFunc f_combine) {
+        if(this.begin() == this.end()) {
+            ets_element<T> location;
+            this.my_construct_callback->construct(location.value());
+            return *location.value_committed();
+        }
+        const_iterator ci = this.begin();
+        T my_result = *ci;
+        while(++ci != this.end())
+            my_result = f_combine( my_result, *ci );
+        return my_result;
+    }
+
+    // combine_func_t takes T by value or by [const] reference, and returns nothing
+    template <typename CombineFunc>
+    void combine_each(CombineFunc f_combine) {
+        for(iterator ci = this.begin(); ci != this.end(); ++ci) {
+            f_combine( *ci );
+        }
+    }
+}; // enumerable_thread_specific
+
+template< typename Container >
+class flattened2d {
+    // This intermediate typedef is to address issues with VC7.1 compilers
+    using conval_type = Container::value_type;
+
+public:
+    //! Basic types
+    using size_type = conval_type::size_type;
+    using difference_type = conval_type::difference_type;
+    using allocator_type = conval_type::allocator_type;
+    using value_type = conval_type::value_type;
+    using reference = conval_type::reference;
+    using const_reference = conval_type::const_reference;
+    using pointer = conval_type::pointer;
+    using const_pointer = conval_type::const_pointer;
+
+    using iterator = segmented_iterator<Container, value_type>;
+    using const_iterator = segmented_iterator<Container, const value_type>;
+
+    flattened2d() = delete;
+    flattened2d( const Container &c, Container::const_iterator b, Container::const_iterator e ) :
+        my_container(const_cast<Container*>(&c)), my_begin(b), my_end(e) { }
+
+    flattened2d( const Container &c ) :
+        my_container(const_cast<Container*>(&c)), my_begin(c.begin()), my_end(c.end()) { }
+    iterator begin() { return iterator(*this.my_container) = this.my_begin; }
+    iterator end() { return iterator(*this.my_container) = this.my_end; }
+    const_iterator begin() const { return const_iterator(*this.my_container) = this.my_begin; }
+    const_iterator end() const { return const_iterator(*this.my_container) = this.my_end; }
+
+    size_type size() const {
+        size_type tot_size = 0;
+        for(Container::const_iterator i = this.my_begin; i != this.my_end; ++i) {
+            tot_size += i->size();
+        }
+        return tot_size;
+    }
+
+private:
+    Container *my_container;
+    Container::const_iterator my_begin;
+    Container::const_iterator my_end;
+};
+
+template <typename Container>
+flattened2d<Container> flatten2d(const Container &c, const Container::const_iterator b, const Container::const_iterator e) {
+    return flattened2d<Container>(c, b, e);
+}
+
+template <typename Container>
+flattened2d<Container> flatten2d(const Container &c) {
+    return flattened2d<Container>(c);
+}
+} // namespace d1
+} // namespace detail
+
+inline namespace v1 {
+using detail::d1::enumerable_thread_specific;
+using detail::d1::flattened2d;
+using detail::d1::flatten2d;
+// ets enum keys
+using detail::d1::ets_key_usage_type;
+using detail::d1::ets_key_per_instance;
+using detail::d1::ets_no_key;
+using detail::d1::ets_suspend_aware;
+} // inline namespace v1
+} // namespace tbb

@@ -1,0 +1,971 @@
+/* SPDX-FileCopyrightText: 2018 Blender Authors, Alexander Gavrilov. All rights reserved.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bli
+ *
+ * Simple evaluator for a subset of Python expressions that can be
+ * computed using purely double precision floating point values.
+ *
+ * Supported subset:
+ *
+ *  - Identifiers use only ASCII characters.
+ *  - Literals:
+ *      floating point and decimal integer.
+ *  - Constants:
+ *      pi, True, False
+ *  - Operators:
+ *      +, -, *, /, ==, !=, <, <=, >, >=, and, or, not, ternary if
+ *  - Functions:
+ *      min, max, radians, degrees,
+ *      abs, fabs, floor, ceil, trunc, int,
+ *      sin, cos, tan, asin, acos, atan, atan2,
+ *      exp, log, sqrt, pow, fmod
+ *
+ * The implementation has no global state and can be used multi-threaded.
+ */
+
+namespace blender {
+/* -------------------------------------------------------------------- */
+/** \name Internal Types
+ * \{ */
+
+enum eOpCode {
+  /** Double constant: `(-> dval)`. */
+  OPCODE_CONST,
+  /** 1 argument function call: `(a -> func1(a))`. */
+  OPCODE_FUNC1,
+  /** 2 argument function call: `(a b -> func2(a,b))`. */
+  OPCODE_FUNC2,
+  /** 3 argument function call: `(a b c -> func3(a,b,c))`. */
+  OPCODE_FUNC3,
+  /** Parameter access: `(-> params[ival])`. */
+  OPCODE_PARAMETER,
+  /** Minimum of multiple inputs: `(a b c... -> min); ival = arg count`. */
+  OPCODE_MIN,
+  /** Maximum of multiple inputs: `(a b c... -> max); ival = arg count`. */
+  OPCODE_MAX,
+  /** Jump `(pc += jmp_offset)` */
+  OPCODE_JMP,
+  /** Pop and jump if zero: `(a -> ); JUMP IF NOT a`. */
+  OPCODE_JMP_ELSE,
+  /** Jump if nonzero, or pop: `(a -> a JUMP) IF a ELSE (a -> )`. */
+  OPCODE_JMP_OR,
+  /** Jump if zero, or pop: `(a -> a JUMP) IF NOT a ELSE (a -> )`. */
+  OPCODE_JMP_AND,
+  /** For comparison chaining: `(a b -> 0 JUMP) IF NOT func2(a,b) ELSE (a b -> b)`. */
+  OPCODE_CMP_CHAIN,
+};
+
+using UnaryOpFunc = f64 (*)(f64);
+using BinaryOpFunc = f64 (*)(f64, f64);
+using TernaryOpFunc = f64 (*)(f64, f64, f64);
+
+struct ExprOp {
+  eOpCode opcode;
+
+  i32 jmp_offset;
+
+  union {
+    i32 ival;
+    f64 dval;
+    void *ptr;
+    UnaryOpFunc func1;
+    BinaryOpFunc func2;
+    TernaryOpFunc func3;
+  } arg;
+};
+
+struct ExprPyLike_Parsed {
+  Vector<ExprOp> ops;
+  i32 max_stack;
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Public API
+ * \{ */
+
+void BLI_expr_pylike_free(ExprPyLike_Parsed *expr) { MEM_delete(expr); }
+bool BLI_expr_pylike_is_valid(const ExprPyLike_Parsed *expr) { return expr != nullptr && expr->ops.size() > 0; }
+
+bool BLI_expr_pylike_is_constant(const ExprPyLike_Parsed *expr)
+{
+  return expr != nullptr && expr->ops.size() == 1 && expr->ops[0].opcode == OPCODE_CONST;
+}
+
+bool BLI_expr_pylike_is_using_param(const ExprPyLike_Parsed *expr, i32 index)
+{
+  i32 i;
+
+  if (expr == nullptr) {
+    return false;
+  }
+
+  for (i = 0; i < expr->ops.size(); i++) {
+    if (expr->ops[i].opcode == OPCODE_PARAMETER && expr->ops[i].arg.ival == index) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Stack Machine Evaluation
+ * \{ */
+
+eExprPyLike_EvalStatus BLI_expr_pylike_eval(ExprPyLike_Parsed *expr,
+                                            const f64 *param_values,
+                                            i32 param_values_len,
+                                            f64 *r_result)
+{
+  *r_result = 0.0;
+
+  if (!BLI_expr_pylike_is_valid(expr)) {
+    return EXPR_PYLIKE_INVALID;
+  }
+
+  /* Check the stack requirement is at least remotely sane and allocate on the actual stack. */
+  if (expr->max_stack <= 0 || expr->max_stack > 1000) { return EXPR_PYLIKE_FATAL_ERROR; } ((void)0);
+
+  f64 *stack = (std::RemoveReference<decltype(stack)>)alloca(sizeof(*stack) * (expr->max_stack));
+
+  /* Evaluate expression. */
+  ExprOp *ops = expr->ops.data();
+  i32 sp = 0, pc;
+
+  feclearexcept(FE_ALL_EXCEPT);
+
+  for (pc = 0; pc >= 0 && pc < expr->ops.size(); pc++) {
+    switch (ops[pc].opcode) {
+      /* Arithmetic */
+      case OPCODE_CONST:
+        if (sp >= expr->max_stack) { return EXPR_PYLIKE_FATAL_ERROR; } ((void)0);
+        stack[sp++] = ops[pc].arg.dval;
+      case OPCODE_PARAMETER:
+        if (sp >= expr->max_stack || ops[pc].arg.ival >= param_values_len) { return EXPR_PYLIKE_FATAL_ERROR; } ((void)0);
+        stack[sp++] = param_values[ops[pc].arg.ival];
+      case OPCODE_FUNC1:
+        if (sp < 1) { return EXPR_PYLIKE_FATAL_ERROR; } ((void)0);
+        stack[sp - 1] = ops[pc].arg.func1(stack[sp - 1]);
+      case OPCODE_FUNC2:
+        if (sp < 2) { return EXPR_PYLIKE_FATAL_ERROR; } ((void)0);
+        stack[sp - 2] = ops[pc].arg.func2(stack[sp - 2], stack[sp - 1]);
+        sp--;
+      case OPCODE_FUNC3:
+        if (sp < 3) { return EXPR_PYLIKE_FATAL_ERROR; } ((void)0);
+        stack[sp - 3] = ops[pc].arg.func3(stack[sp - 3], stack[sp - 2], stack[sp - 1]);
+        sp -= 2;
+      case OPCODE_MIN:
+        if (sp < ops[pc].arg.ival) { return EXPR_PYLIKE_FATAL_ERROR; } ((void)0);
+        for (i32 j = 1; j < ops[pc].arg.ival; j++, sp--) {
+          { if ((stack[sp - 2]) > (stack[sp - 1])) { (stack[sp - 2]) = (stack[sp - 1]); } } (void)0;
+        }
+      case OPCODE_MAX:
+        if (sp < ops[pc].arg.ival) { return EXPR_PYLIKE_FATAL_ERROR; } ((void)0);
+        for (i32 j = 1; j < ops[pc].arg.ival; j++, sp--) {
+          { if ((stack[sp - 2]) < (stack[sp - 1])) { (stack[sp - 2]) = (stack[sp - 1]); } } (void)0;
+        }
+
+      /* Jumps */
+      case OPCODE_JMP:
+        pc += ops[pc].jmp_offset;
+      case OPCODE_JMP_ELSE:
+        if (sp < 1) { return EXPR_PYLIKE_FATAL_ERROR; } ((void)0);
+        if (!stack[--sp]) {
+          pc += ops[pc].jmp_offset;
+        }
+      case OPCODE_JMP_OR, OPCODE_JMP_AND:
+        if (sp < 1) { return EXPR_PYLIKE_FATAL_ERROR; } ((void)0);
+        if (!stack[sp - 1] == !(ops[pc].opcode == OPCODE_JMP_OR)) {
+          pc += ops[pc].jmp_offset;
+        }
+        else {
+          sp--;
+        }
+
+      /* For chaining comparisons, i.e. "a < b < c" as "a < b and b < c" */
+      case OPCODE_CMP_CHAIN:
+        if (sp < 2) { return EXPR_PYLIKE_FATAL_ERROR; } ((void)0);
+        /* If comparison fails, return 0 and jump to end. */
+        if (!ops[pc].arg.func2(stack[sp - 2], stack[sp - 1])) {
+          stack[sp - 2] = 0.0;
+          pc += ops[pc].jmp_offset;
+        }
+        /* Otherwise keep b on the stack and proceed. */
+        else {
+          stack[sp - 2] = stack[sp - 1];
+        }
+        sp--;
+
+      default:
+        return EXPR_PYLIKE_FATAL_ERROR;
+    }
+  }
+
+  if (sp != 1 || pc != expr->ops.size()) { return EXPR_PYLIKE_FATAL_ERROR; } ((void)0);
+
+  *r_result = stack[0];
+
+  /* Detect floating point evaluation errors. */
+  i32 flags = fetestexcept(FE_DIVBYZERO | FE_INVALID);
+  if (flags) {
+    return (flags & FE_INVALID) ? EXPR_PYLIKE_MATH_ERROR : EXPR_PYLIKE_DIV_BY_ZERO;
+  }
+
+  return EXPR_PYLIKE_SUCCESS;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Built-In Operations
+ * \{ */
+
+private f64 op_negate(f64 arg) { return -arg; }
+private f64 op_mul(f64 a, f64 b) { return a * b; }
+private f64 op_div(f64 a, f64 b) { return a / b; }
+private f64 op_add(f64 a, f64 b) { return a + b; }
+private f64 op_sub(f64 a, f64 b) { return a - b; }
+private f64 op_radians(f64 arg) { return arg * 3.14159265358979323846 / 180.0; }
+private f64 op_degrees(f64 arg) { return arg * 180.0 / 3.14159265358979323846; }
+private f64 op_log2(f64 a, f64 b) { return std::log(a) / std::log(b); }
+private f64 op_lerp(f64 a, f64 b, f64 x) { return a * (1.0 - x) + b * x; }
+
+private f64 op_clamp(f64 arg)
+{
+  { if ((arg) < (0.0)) { (arg) = (0.0); } else if ((arg) > (1.0)) { (arg) = (1.0); } } (void)0;
+  return arg;
+}
+
+private f64 op_clamp3(f64 arg, f64 minv, f64 maxv)
+{
+  { if ((arg) < (minv)) { (arg) = (minv); } else if ((arg) > (maxv)) { (arg) = (maxv); } } (void)0;
+  return arg;
+}
+
+private f64 op_smoothstep(f64 a, f64 b, f64 x)
+{
+  f64 t = (x - a) / (b - a);
+  { if ((t) < (0.0)) { (t) = (0.0); } else if ((t) > (1.0)) { (t) = (1.0); } } (void)0;
+  return t * t * (3.0 - 2.0 * t);
+}
+
+private f64 op_not(f64 a) { return a ? 0.0 : 1.0; }
+private f64 op_eq(f64 a, f64 b) { return a == b ? 1.0 : 0.0; }
+private f64 op_ne(f64 a, f64 b) { return a != b ? 1.0 : 0.0; }
+private f64 op_lt(f64 a, f64 b) { return a < b ? 1.0 : 0.0; }
+private f64 op_le(f64 a, f64 b) { return a <= b ? 1.0 : 0.0; }
+private f64 op_gt(f64 a, f64 b) { return a > b ? 1.0 : 0.0; }
+private f64 op_ge(f64 a, f64 b) { return a >= b ? 1.0 : 0.0; }
+
+struct BuiltinConstDef {
+  const char *name;
+  f64 value;
+};
+
+private BuiltinConstDef builtin_consts[] = {
+    {"pi", 3.14159265358979323846}, {"True", 1.0}, {"False", 0.0}, {nullptr, 0.0}};
+
+struct BuiltinOpDef {
+  const char *name;
+  UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc funcptr;
+
+  /* Returns the required argument count of the given function call code. */
+  i32 arg_count()
+  {
+    if (((this.funcptr) == ::UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc::UnaryOpFunc)) {
+      return 1;
+    }
+    if (((this.funcptr) == ::UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc::BinaryOpFunc)) {
+      return 2;
+    }
+    if (((this.funcptr) == ::UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc::TernaryOpFunc)) {
+      return 3;
+    }
+
+    assert(0, "unexpected function pointer");
+    return -1;
+  }
+};
+
+private BuiltinOpDef builtin_ops[] = {
+    {"radians", UnaryOpFunc(op_radians)},
+    {"degrees", UnaryOpFunc(op_degrees)},
+    {"abs", UnaryOpFunc(fabs)},
+    {"fabs", UnaryOpFunc(fabs)},
+    {"floor", UnaryOpFunc(std::floor)},
+    {"ceil", UnaryOpFunc(std::ceil)},
+    {"trunc", UnaryOpFunc(trunc)},
+    {"round", UnaryOpFunc(std::round)},
+    {"int", UnaryOpFunc(trunc)},
+    {"sin", UnaryOpFunc(std::sin)},
+    {"cos", UnaryOpFunc(std::cos)},
+    {"tan", UnaryOpFunc(std::tan)},
+    {"asin", UnaryOpFunc(std::asin)},
+    {"acos", UnaryOpFunc(std::acos)},
+    {"atan", UnaryOpFunc(std::atan)},
+    {"atan2", BinaryOpFunc(std::atan2)},
+    {"exp", UnaryOpFunc(std::exp)},
+    {"log", UnaryOpFunc(std::log)},
+    {"log", BinaryOpFunc(op_log2)},
+    {"sqrt", UnaryOpFunc(std::sqrt)},
+    {"pow", BinaryOpFunc(std::pow)},
+    {"fmod", BinaryOpFunc(fmod)},
+    {"lerp", TernaryOpFunc(op_lerp)},
+    {"clamp", UnaryOpFunc(op_clamp)},
+    {"clamp", TernaryOpFunc(op_clamp3)},
+    {"smoothstep", TernaryOpFunc(op_smoothstep)},
+    {nullptr},
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Expression Parser State
+ * \{ */
+
+/* For simplicity simple token types are represented by their own character;
+ * these are special identifiers for multi-character tokens. */
+private const auto TOKEN_ID = ((('I') << 8) | ('D'));
+private const auto TOKEN_NUMBER = ((('0') << 8) | ('0'));
+private const auto TOKEN_GE = ((('>') << 8) | ('='));
+private const auto TOKEN_LE = ((('<') << 8) | ('='));
+private const auto TOKEN_NE = ((('!') << 8) | ('='));
+private const auto TOKEN_EQ = ((('=') << 8) | ('='));
+private const auto TOKEN_AND = ((('A') << 8) | ('N'));
+private const auto TOKEN_OR = ((('O') << 8) | ('R'));
+private const auto TOKEN_NOT = ((('N') << 8) | ('O'));
+private const auto TOKEN_IF = ((('I') << 8) | ('F'));
+private const auto TOKEN_ELSE = ((('E') << 8) | ('L'));
+
+private const char *token_eq_characters = "!=><";
+private const char *token_characters = "~`!@#$%^&*+-=/\\?:;<>(){}[]|.,\"'";
+
+struct KeywordTokenDef {
+  const char *name;
+  i16 token;
+};
+
+private KeywordTokenDef keyword_list[] = {
+    {"and", TOKEN_AND},
+    {"or", TOKEN_OR},
+    {"not", TOKEN_NOT},
+    {"if", TOKEN_IF},
+    {"else", TOKEN_ELSE},
+    {nullptr, TOKEN_ID},
+};
+
+struct ExprParseState {
+  i32 param_names_len = 0;
+  const char **param_names = nullptr;
+
+  /* Original expression */
+  const char *expr = nullptr;
+  const char *cur = nullptr;
+
+  /* Current token */
+  i16 token = 0;
+  Vector<char> tokenbuf;
+  f64 tokenval = 0.0;
+
+  /* Opcode buffer */
+  i32 last_jmp = 0;
+  Vector<ExprOp> ops;
+
+  /* Stack space requirement tracking */
+  i32 stack_ptr = 0;
+  i32 max_stack = 0;
+};
+
+/* Add one operation and track stack usage. */
+private ExprOp *parse_add_op(ExprParseState *state, eOpCode code, i32 stack_delta)
+{
+  /* track evaluation stack depth */
+  state->stack_ptr += stack_delta;
+  { if ((state->stack_ptr) < (0)) { (state->stack_ptr) = (0); } } (void)0;
+  { if ((state->max_stack) < (state->stack_ptr)) { (state->max_stack) = (state->stack_ptr); } } (void)0;
+
+  /* allocate the new instruction */
+  ExprOp op{code};
+  state->ops.append(op);
+  return &state->ops.last();
+}
+
+/* Add one jump operation and return an index for parse_set_jump. */
+private i32 parse_add_jump(ExprParseState *state, eOpCode code)
+{
+  parse_add_op(state, code, -1);
+  return state->last_jmp = state->ops.size();
+}
+
+/* Set the jump offset in a previously added jump operation. */
+private void parse_set_jump(ExprParseState *state, i32 jump)
+{
+  state->last_jmp = state->ops.size();
+  state->ops[jump - 1].jmp_offset = state->ops.size() - jump;
+}
+
+/* Add a function call operation, applying constant folding when possible. */
+private bool parse_add_func(ExprParseState *state,
+                           UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc funcptr)
+{
+  ExprOp *prev_ops = state->ops.end();
+  i32 jmp_gap = state->ops.size() - state->last_jmp;
+
+  feclearexcept(FE_ALL_EXCEPT);
+
+  if (((funcptr) == ::UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc::UnaryOpFunc)) {
+    UnaryOpFunc func = (funcptr)[::UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc::UnaryOpFunc];
+
+    if (jmp_gap >= 1 && prev_ops[-1].opcode == OPCODE_CONST) {
+      /* volatile because some compilers overly aggressive optimize this call out.
+       * see D6012 for details. */
+      volatile f64 result = func(prev_ops[-1].arg.dval);
+
+      if (fetestexcept(FE_DIVBYZERO | FE_INVALID) == 0) {
+        prev_ops[-1].arg.dval = result;
+        return true;
+      }
+    }
+
+    parse_add_op(state, OPCODE_FUNC1, 0)->arg.func1 = func;
+  }
+  else if (((funcptr) == ::UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc::BinaryOpFunc)) {
+    BinaryOpFunc func = (funcptr)[::UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc::BinaryOpFunc];
+
+    if (jmp_gap >= 2 && prev_ops[-2].opcode == OPCODE_CONST && prev_ops[-1].opcode == OPCODE_CONST)
+    {
+      /* volatile because some compilers overly aggressive optimize this call out.
+       * see D6012 for details. */
+      volatile f64 result = func(prev_ops[-2].arg.dval, prev_ops[-1].arg.dval);
+
+      if (fetestexcept(FE_DIVBYZERO | FE_INVALID) == 0) {
+        prev_ops[-2].arg.dval = result;
+        state->ops.resize(state->ops.size() - 1);
+        state->stack_ptr--;
+        return true;
+      }
+    }
+
+    parse_add_op(state, OPCODE_FUNC2, -1)->arg.func2 = func;
+  }
+  else if (((funcptr) == ::UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc::TernaryOpFunc)) {
+    TernaryOpFunc func = (funcptr)[::UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc::TernaryOpFunc];
+
+    if (jmp_gap >= 3 && prev_ops[-3].opcode == OPCODE_CONST &&
+        prev_ops[-2].opcode == OPCODE_CONST && prev_ops[-1].opcode == OPCODE_CONST)
+    {
+      /* volatile because some compilers overly aggressive optimize this call out.
+       * see D6012 for details. */
+      volatile f64 result = func(
+          prev_ops[-3].arg.dval, prev_ops[-2].arg.dval, prev_ops[-1].arg.dval);
+
+      if (fetestexcept(FE_DIVBYZERO | FE_INVALID) == 0) {
+        prev_ops[-3].arg.dval = result;
+        state->ops.resize(state->ops.size() - 2);
+        state->stack_ptr -= 2;
+        return true;
+      }
+    }
+
+    parse_add_op(state, OPCODE_FUNC3, -2)->arg.func3 = func;
+  }
+  else {
+    assert(false);
+    return false;
+  }
+
+  return true;
+}
+
+/* Extract the next token from raw characters. */
+private bool parse_next_token(ExprParseState *state)
+{
+  /* Skip white-space. */
+  while (isspace(*state->cur)) {
+    state->cur++;
+  }
+
+  /* End of string. */
+  if (*state->cur == 0) {
+    state->token = 0;
+    return true;
+  }
+
+  /* Floating point numbers. */
+  if (isdigit(*state->cur) || (state->cur[0] == '.' && isdigit(state->cur[1]))) {
+    char *end, *out = state->tokenbuf.data();
+    bool is_float = false;
+
+    while (isdigit(*state->cur)) {
+      *out++ = *state->cur++;
+    }
+
+    if (*state->cur == '.') {
+      is_float = true;
+      *out++ = *state->cur++;
+
+      while (isdigit(*state->cur)) {
+        *out++ = *state->cur++;
+      }
+    }
+
+    if ((((*state->cur) == ('e')) || ((*state->cur) == ('E')))) {
+      is_float = true;
+      *out++ = *state->cur++;
+
+      if ((((*state->cur) == ('+')) || ((*state->cur) == ('-')))) {
+        *out++ = *state->cur++;
+      }
+
+      if (!(isdigit(*state->cur))) { return false; } ((void)0);
+
+      while (isdigit(*state->cur)) {
+        *out++ = *state->cur++;
+      }
+    }
+
+    *out = 0;
+
+    /* Forbid C-style octal constants. */
+    if (!is_float && state->tokenbuf[0] == '0') {
+      for (char *p = state->tokenbuf.data() + 1; *p; p++) {
+        if (*p != '0') {
+          return false;
+        }
+      }
+    }
+
+    state->token = TOKEN_NUMBER;
+    state->tokenval = strtod(state->tokenbuf.data(), &end);
+    return (end == out);
+  }
+
+  /* ?= tokens */
+  if (state->cur[1] == '=' && strchr(token_eq_characters, state->cur[0])) {
+    state->token = (((state->cur[0]) << 8) | (state->cur[1]));
+    state->cur += 2;
+    return true;
+  }
+
+  /* Special characters (single character tokens) */
+  if (strchr(token_characters, *state->cur)) {
+    state->token = *state->cur++;
+    return true;
+  }
+
+  /* Identifiers */
+  if (isalpha(*state->cur) || ((*state->cur) == ('_'))) {
+    char *out = state->tokenbuf.data();
+
+    while (isalnum(*state->cur) || ((*state->cur) == ('_'))) {
+      *out++ = *state->cur++;
+    }
+
+    *out = 0;
+
+    for (i32 i = 0; keyword_list[i].name; i++) {
+      if ((strcmp(state->tokenbuf.data(), keyword_list[i].name) == 0)) {
+        state->token = keyword_list[i].token;
+        return true;
+      }
+    }
+
+    state->token = TOKEN_ID;
+    return true;
+  }
+
+  return false;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Recursive Descent Parser
+ * \{ */
+
+private i32 parse_function_args(ExprParseState *state)
+{
+  if (!parse_next_token(state) || state->token != '(' || !parse_next_token(state)) {
+    return -1;
+  }
+
+  i32 arg_count = 0;
+
+  for (;;) {
+    if (!parse_expr(state)) {
+      return -1;
+    }
+
+    arg_count++;
+
+    switch (state->token) {
+      case ',':
+        if (!parse_next_token(state)) {
+          return -1;
+        }
+
+      case ')':
+        if (!parse_next_token(state)) {
+          return -1;
+        }
+        return arg_count;
+
+      default:
+        return -1;
+    }
+  }
+}
+
+private bool parse_unary(ExprParseState *state)
+{
+  i32 i;
+
+  switch (state->token) {
+    case '+':
+      return parse_next_token(state) && parse_unary(state);
+
+    case '-':
+      if (!(parse_next_token(state) && parse_unary(state))) { return false; } ((void)0);
+      parse_add_func(state, op_negate);
+      return true;
+
+    case '(':
+      return parse_next_token(state) && parse_expr(state) && state->token == ')' &&
+             parse_next_token(state);
+
+    case TOKEN_NUMBER:
+      parse_add_op(state, OPCODE_CONST, 1)->arg.dval = state->tokenval;
+      return parse_next_token(state);
+
+    case TOKEN_ID:
+      /* Parameters: search in reverse order in case of duplicate names -
+       * the last one should win. */
+      for (i = state->param_names_len - 1; i >= 0; i--) {
+        if ((strcmp(state->tokenbuf.data(), state->param_names[i]) == 0)) {
+          parse_add_op(state, OPCODE_PARAMETER, 1)->arg.ival = i;
+          return parse_next_token(state);
+        }
+      }
+
+      /* Ordinary builtin constants. */
+      for (i = 0; builtin_consts[i].name; i++) {
+        if ((strcmp(state->tokenbuf.data(), builtin_consts[i].name) == 0)) {
+          parse_add_op(state, OPCODE_CONST, 1)->arg.dval = builtin_consts[i].value;
+          return parse_next_token(state);
+        }
+      }
+
+      /* Ordinary builtin functions. */
+      for (i = 0; builtin_ops[i].name; i++) {
+        if ((strcmp(state->tokenbuf.data(), builtin_ops[i].name) == 0)) {
+          i32 args = parse_function_args(state);
+
+          /* Search for other arg count versions if necessary. */
+          if (args != builtin_ops[i].arg_count()) {
+            for (i32 j = i + 1; builtin_ops[j].name; j++) {
+              if (builtin_ops[j].arg_count() == args &&
+                  (strcmp(builtin_ops[j].name, builtin_ops[i].name) == 0))
+              {
+                i = j;
+                break;
+              }
+            }
+          }
+
+          if (!(builtin_ops[i].name && builtin_ops[i].arg_count() == args)) { return false; } ((void)0);
+
+          return parse_add_func(state, builtin_ops[i].funcptr);
+        }
+      }
+
+      /* Specially supported functions. */
+      if ((strcmp(state->tokenbuf.data(), "min") == 0)) {
+        i32 count = parse_function_args(state);
+        if (!(count > 0)) { return false; } ((void)0);
+
+        parse_add_op(state, OPCODE_MIN, 1 - count)->arg.ival = count;
+        return true;
+      }
+
+      if ((strcmp(state->tokenbuf.data(), "max") == 0)) {
+        i32 count = parse_function_args(state);
+        if (!(count > 0)) { return false; } ((void)0);
+
+        parse_add_op(state, OPCODE_MAX, 1 - count)->arg.ival = count;
+        return true;
+      }
+
+      return false;
+
+    default:
+      return false;
+  }
+}
+
+private bool parse_mul(ExprParseState *state)
+{
+  if (!(parse_unary(state))) { return false; } ((void)0);
+
+  for (;;) {
+    switch (state->token) {
+      case '*':
+        if (!(parse_next_token(state) && parse_unary(state))) { return false; } ((void)0);
+        parse_add_func(state, op_mul);
+
+      case '/':
+        if (!(parse_next_token(state) && parse_unary(state))) { return false; } ((void)0);
+        parse_add_func(state, op_div);
+
+      default:
+        return true;
+    }
+  }
+}
+
+private bool parse_add(ExprParseState *state)
+{
+  if (!(parse_mul(state))) { return false; } ((void)0);
+
+  for (;;) {
+    switch (state->token) {
+      case '+':
+        if (!(parse_next_token(state) && parse_mul(state))) { return false; } ((void)0);
+        parse_add_func(state, op_add);
+
+      case '-':
+        if (!(parse_next_token(state) && parse_mul(state))) { return false; } ((void)0);
+        parse_add_func(state, op_sub);
+
+      default:
+        return true;
+    }
+  }
+}
+
+private BinaryOpFunc parse_get_cmp_func(i16 token)
+{
+  switch (token) {
+    case TOKEN_EQ:
+      return op_eq;
+    case TOKEN_NE:
+      return op_ne;
+    case '>':
+      return op_gt;
+    case TOKEN_GE:
+      return op_ge;
+    case '<':
+      return op_lt;
+    case TOKEN_LE:
+      return op_le;
+    default:
+      return nullptr;
+  }
+}
+
+private bool parse_cmp_chain(ExprParseState *state, BinaryOpFunc cur_func)
+{
+  BinaryOpFunc next_func = parse_get_cmp_func(state->token);
+
+  if (next_func) {
+    parse_add_op(state, OPCODE_CMP_CHAIN, -1)->arg.func2 = cur_func;
+    i32 jump = state->last_jmp = state->ops.size();
+
+    if (!(parse_next_token(state) && parse_add(state))) { return false; } ((void)0);
+    if (!(parse_cmp_chain(state, next_func))) { return false; } ((void)0);
+
+    parse_set_jump(state, jump);
+  }
+  else {
+    parse_add_func(state, cur_func);
+  }
+
+  return true;
+}
+
+private bool parse_cmp(ExprParseState *state)
+{
+  if (!(parse_add(state))) { return false; } ((void)0);
+
+  BinaryOpFunc func = parse_get_cmp_func(state->token);
+
+  if (func) {
+    if (!(parse_next_token(state) && parse_add(state))) { return false; } ((void)0);
+
+    return parse_cmp_chain(state, func);
+  }
+
+  return true;
+}
+
+private bool parse_not(ExprParseState *state)
+{
+  if (state->token == TOKEN_NOT) {
+    if (!(parse_next_token(state) && parse_not(state))) { return false; } ((void)0);
+    parse_add_func(state, op_not);
+    return true;
+  }
+
+  return parse_cmp(state);
+}
+
+private bool parse_and(ExprParseState *state)
+{
+  if (!(parse_not(state))) { return false; } ((void)0);
+
+  if (state->token == TOKEN_AND) {
+    i32 jump = parse_add_jump(state, OPCODE_JMP_AND);
+
+    if (!(parse_next_token(state) && parse_and(state))) { return false; } ((void)0);
+
+    parse_set_jump(state, jump);
+  }
+
+  return true;
+}
+
+private bool parse_or(ExprParseState *state)
+{
+  if (!(parse_and(state))) { return false; } ((void)0);
+
+  if (state->token == TOKEN_OR) {
+    i32 jump = parse_add_jump(state, OPCODE_JMP_OR);
+
+    if (!(parse_next_token(state) && parse_or(state))) { return false; } ((void)0);
+
+    parse_set_jump(state, jump);
+  }
+
+  return true;
+}
+
+private bool parse_expr(ExprParseState *state)
+{
+  /* Temporarily set the constant expression evaluation barrier */
+  i32 prev_last_jmp = state->last_jmp;
+  i32 start = state->last_jmp = state->ops.size();
+
+  if (!(parse_or(state))) { return false; } ((void)0);
+
+  if (state->token == TOKEN_IF) {
+    /* Ternary IF expression in python requires swapping the
+     * main body with condition, so stash the body opcodes. */
+    const i32 size = state->ops.size() - start;
+
+    Vector<ExprOp> body(size);
+    std::copyN(state->ops.data() + start, size, body.data());
+
+    state->ops.resize(start);
+    state->last_jmp = start;
+    state->stack_ptr--;
+
+    /* Parse condition. */
+    if (!parse_next_token(state) || !parse_or(state) || state->token != TOKEN_ELSE ||
+        !parse_next_token(state)) { return false; }
+
+    i32 jmp_else = parse_add_jump(state, OPCODE_JMP_ELSE);
+
+    /* Add body back. */
+    const usize body_offset = state->ops.size();
+    state->ops.resize(body_offset + size);
+    std::copyN(body.data(), size, state->ops.data() + body_offset);
+    body.clear_and_shrink();
+
+    state->stack_ptr++;
+
+    i32 jmp_end = parse_add_jump(state, OPCODE_JMP);
+
+    /* Parse the `else` block. */
+    parse_set_jump(state, jmp_else);
+
+    if (!(parse_expr(state))) { return false; } ((void)0);
+
+    parse_set_jump(state, jmp_end);
+  }
+  /* If no actual jumps happened, restore previous barrier */
+  else if (state->last_jmp == start) {
+    state->last_jmp = prev_last_jmp;
+  }
+
+  return true;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Main Parsing Function
+ * \{ */
+
+ExprPyLike_Parsed *BLI_expr_pylike_parse(const char *expression,
+                                         const char **param_names,
+                                         i32 param_names_len)
+{
+  /* Prepare the parser state. */
+  ExprParseState state;
+
+  state.cur = state.expr = expression;
+
+  state.param_names_len = param_names_len;
+  state.param_names = param_names;
+
+  state.tokenbuf.resize(strlen(expression) + 1);
+
+  /* Parse the expression. */
+  ExprPyLike_Parsed *expr = MEM_new<ExprPyLike_Parsed>("ExprPyLike_Parsed(empty)");
+
+  if (parse_next_token(&state) && parse_expr(&state) && state.token == 0) {
+    assert(state.stack_ptr == 1);
+
+    expr->max_stack = state.max_stack;
+    expr->ops = std::move(state.ops);
+  }
+  else {
+    /* Always return a non-nullptr object so that parse failure can be cached. */
+  }
+
+  return expr;
+}
+
+/** \} */
+}  // namespace blender
+
+union enum UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc
+{
+  { {UnaryOpFunc, ::blender::UnaryOpFunc}, {BinaryOpFunc, ::blender::BinaryOpFunc}, {TernaryOpFunc, ::blender::TernaryOpFunc} }
+
+  template<typename Other> requires (std::isSame<Other, UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc>)
+  bool operator==(const Other& other) const
+  {
+    for constexpr (auto a : alternatives(UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc))
+      if (this == a.tag)
+        return other == a.tag && (this)[a] == other[a];
+    return false;
+  }
+
+  template<typename T>
+  T& get() { for constexpr (auto a : alternatives(UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc)) if constexpr (std::isSame<a.type, T>) return (this)[a]; }
+  template<typename T>
+  const T& get() const { for constexpr (auto a : alternatives(UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc)) if constexpr (std::isSame<a.type, T>) return (this)[a]; }
+  template<typename T>
+  bool holds() const { for constexpr (auto a : alternatives(UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc)) if constexpr (std::isSame<a.type, T>) return this == a.tag; return false; }
+  template<typename T>
+  T* getIf() { for constexpr (auto a : alternatives(UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc)) if constexpr (std::isSame<a.type, T>) return this == a.tag ? &(this)[a] : nullptr; return nullptr; }
+  template<typename T>
+  const T* getIf() const { for constexpr (auto a : alternatives(UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc)) if constexpr (std::isSame<a.type, T>) return this == a.tag ? &(this)[a] : nullptr; return nullptr; }
+  template<typename T, typename... Args>
+  T& emplace(Args&&... args) { for constexpr (auto a : alternatives(UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc)) if constexpr (std::isSame<a.type, T>) { this.~UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc(); new (&this) UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc(a.tag, T(std::forward<Args>(args)...)); return (this)[a]; } }
+  usize index() const { return usize(this.tag()); }
+  static constexpr i32 size = 3;
+  template<i32 I>
+  std::VariantAlternative<I, UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc>& get() & { for constexpr (auto a : alternatives(UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc)) if constexpr (i32(a.tag) == I) return (this)[a]; }
+  template<i32 I>
+  const std::VariantAlternative<I, UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc>& get() const& { for constexpr (auto a : alternatives(UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc)) if constexpr (i32(a.tag) == I) return (this)[a]; }
+  template<i32 I>
+  std::VariantAlternative<I, UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc>&& get() && { for constexpr (auto a : alternatives(UnaryOpFuncOrBinaryOpFuncOrTernaryOpFunc)) if constexpr (i32(a.tag) == I) return std::move((this)[a]); }
+};

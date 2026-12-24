@@ -1,0 +1,317 @@
+/* SPDX-FileCopyrightText: 2022 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender::gpu {
+/**
+ * Implementation of Storage Buffers using OpenGL.
+ */
+class GLStorageBuf : public StorageBuf {
+ private:
+  /** Slot to which this UBO is currently bound. -1 if not bound. */
+  i32 slot_ = -1;
+  /** OpenGL Object handle. */
+  GLuint ssbo_id_ = 0;
+  /** Usage type. */
+  GPUUsageType usage_ = GPUUsageType(-1);
+  /* Read */
+  GLuint read_ssbo_id_ = 0;
+  GLsync read_fence_ = nullptr;
+  void *persistent_ptr_ = nullptr;
+  usize alloc_size_in_bytes_ = 0;
+
+ public:
+  GLStorageBuf(usize size, GPUUsageType usage, const char *name)
+      : StorageBuf(size, name)
+  {
+    this.usage_ = usage;
+    /* Do not create SSBO GL buffer here to allow allocation from any thread. */
+    assert(size <= GPU_max_storage_buffer_size());
+  }
+
+  ~GLStorageBuf()
+  {
+    if (this.read_fence_) {
+      glDeleteSync(this.read_fence_);
+    }
+
+    if (this.persistent_ptr_) {
+      if (GLContext::direct_state_access_support) {
+        glUnmapNamedBuffer(this.read_ssbo_id_);
+      }
+      else {
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, this.read_ssbo_id_);
+        glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+      }
+    }
+
+    if (this.read_ssbo_id_) {
+      GLContext::buffer_free(this.read_ssbo_id_);
+    }
+
+    GLContext::buffer_free(this.ssbo_id_);
+  }
+
+  void update(const void *data) override
+  {
+    if (this.ssbo_id_ == 0) {
+      this.init();
+    }
+
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, this.ssbo_id_);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, this.size_in_bytes_, data);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+  }
+
+  void bind(i32 slot) override
+  {
+    if (slot >= GLContext::max_ssbo_binds) {
+      std::print(
+          stderr,
+          "Error: Trying to bind \"", (const char*)(this.name_), "\" ssbo to slot ", slot, " which is above the reported limit of ", GLContext::max_ssbo_binds, ".\n");
+      return;
+    }
+
+    if (this.ssbo_id_ == 0) {
+      this.init();
+    }
+
+    if (this.data_ != nullptr) {
+      this.update(this.data_);
+      if (this.data_) { MEM_delete_void(this.data_); (this.data_) = nullptr; }
+    }
+
+    this.slot_ = slot;
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, this.slot_, this.ssbo_id_);
+
+    if constexpr (config::debug)
+    {
+      assert(slot < 16);
+      GLContext::get()->bound_ssbo_slots |= 1 << slot;
+    }
+  }
+
+  void unbind() override
+  {
+    if constexpr (config::debug)
+    {
+      /* NOTE: This only unbinds the last bound slot. */
+      glBindBufferBase(GL_SHADER_STORAGE_BUFFER, this.slot_, 0);
+      /* Hope that the context did not change. */
+      GLContext::get()->bound_ssbo_slots &= ~(1 << this.slot_);
+    }
+    this.slot_ = 0;
+  }
+
+  void clear(u32 clear_value) override
+  {
+    if (this.ssbo_id_ == 0) {
+      this.init();
+    }
+
+    if (GLContext::direct_state_access_support) {
+      glClearNamedBufferData(this.ssbo_id_, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &clear_value);
+    }
+    else {
+      /* WATCH(@fclem): This should be ok since we only use clear outside of drawing functions. */
+      glBindBuffer(GL_SHADER_STORAGE_BUFFER, this.ssbo_id_);
+      glClearBufferData(
+          GL_SHADER_STORAGE_BUFFER, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &clear_value);
+      glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    }
+  }
+
+  void copy_sub(VertBuf *src_, uint dst_offset, uint src_offset, uint copy_size) override
+  {
+    GLVertBuf *src = static_cast<GLVertBuf *>(src_);
+    GLStorageBuf *dst = &this;
+
+    if (dst->ssbo_id_ == 0) {
+      dst->init();
+    }
+    if (src->vbo_id_ == 0) {
+      src->bind();
+    }
+
+    if (GLContext::direct_state_access_support) {
+      glCopyNamedBufferSubData(src->vbo_id_, dst->ssbo_id_, src_offset, dst_offset, copy_size);
+    }
+    else {
+      /* This binds the buffer to GL_ARRAY_BUFFER and upload the data if any. */
+      src->bind();
+      glBindBuffer(GL_COPY_WRITE_BUFFER, dst->ssbo_id_);
+      glCopyBufferSubData(GL_ARRAY_BUFFER, GL_COPY_WRITE_BUFFER, src_offset, dst_offset, copy_size);
+      glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+    }
+  }
+
+  void read(void *data) override
+  {
+    if (data == nullptr) {
+      return;
+    }
+
+    if (!this.read_fence_) {
+      /* Synchronous path. */
+      if (GLContext::direct_state_access_support) {
+        glGetNamedBufferSubData(this.ssbo_id_, 0, this.size_in_bytes_, data);
+      }
+      else {
+        glBindBuffer(GL_COPY_READ_BUFFER, this.ssbo_id_);
+        glGetBufferSubData(GL_COPY_READ_BUFFER, 0, this.size_in_bytes_, data);
+        glBindBuffer(GL_COPY_READ_BUFFER, 0);
+      }
+      return;
+    }
+
+    while (glClientWaitSync(this.read_fence_, GL_SYNC_FLUSH_COMMANDS_BIT, 1000) == GL_TIMEOUT_EXPIRED) {
+      /* Repeat until the data is ready. */
+    }
+    glDeleteSync(this.read_fence_);
+    this.read_fence_ = nullptr;
+
+    assert(this.persistent_ptr_);
+    memcpy(data, this.persistent_ptr_, this.size_in_bytes_);
+  }
+
+  void async_flush_to_host() override
+  {
+    if (this.ssbo_id_ == 0) {
+      this.init();
+    }
+
+    if (this.read_ssbo_id_ == 0) {
+      glGenBuffers(1, &this.read_ssbo_id_);
+      glBindBuffer(GL_SHADER_STORAGE_BUFFER, this.read_ssbo_id_);
+      glBufferStorage(GL_SHADER_STORAGE_BUFFER,
+                      this.alloc_size_in_bytes_,
+                      nullptr,
+                      GL_MAP_PERSISTENT_BIT | GL_MAP_READ_BIT);
+      this.persistent_ptr_ = glMapBufferRange(GL_SHADER_STORAGE_BUFFER,
+                                              0,
+                                         this.alloc_size_in_bytes_,
+                                         GL_MAP_PERSISTENT_BIT | GL_MAP_READ_BIT);
+      assert(this.persistent_ptr_);
+      debug::object_label(GL_SHADER_STORAGE_BUFFER, this.read_ssbo_id_, this.name_);
+      glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    }
+
+    if (GLContext::direct_state_access_support) {
+      glCopyNamedBufferSubData(this.ssbo_id_, this.read_ssbo_id_, 0, 0, this.alloc_size_in_bytes_);
+    }
+    else {
+      glBindBuffer(GL_COPY_READ_BUFFER, this.ssbo_id_);
+      glBindBuffer(GL_COPY_WRITE_BUFFER, this.read_ssbo_id_);
+      glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, this.alloc_size_in_bytes_);
+      glBindBuffer(GL_COPY_READ_BUFFER, 0);
+      glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+    }
+
+    glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT);
+
+    if (this.read_fence_) {
+      glDeleteSync(this.read_fence_);
+    }
+    this.read_fence_ = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+  }
+
+  void sync_as_indirect_buffer() override
+  {
+    this.bind_as(GL_DRAW_INDIRECT_BUFFER);
+    glMemoryBarrier(GL_COMMAND_BARRIER_BIT);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+  }
+
+  /* Special internal function to bind SSBOs to indirect argument targets. */
+  void bind_as(GLenum target)
+  {
+    assert(this.ssbo_id_ != 0, "Trying to use storage buffer as indirect buffer but buffer was never filled.");
+    glBindBuffer(target, this.ssbo_id_);
+  }
+
+ private:
+  void init()
+  {
+    assert(GLContext::get());
+
+    this.alloc_size_in_bytes_ = ceil_to_multiple_ul(this.size_in_bytes_, 16);
+    glGenBuffers(1, &this.ssbo_id_);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, this.ssbo_id_);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, this.alloc_size_in_bytes_, nullptr, to_gl(this.usage_));
+
+    debug::object_label(GL_SHADER_STORAGE_BUFFER, this.ssbo_id_, this.name_);
+  }
+
+  public: void *operator new(usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "GLStorageBuf", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new(usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "GLStorageBuf", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete(void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new[](usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "GLStorageBuf" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new[](usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "GLStorageBuf" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete[](void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new(usize , void *ptr) { return ptr; }
+  void operator delete(void * , void * ) {};
+};
+}  // namespace blender::gpu
+
+/* SPDX-FileCopyrightText: 2022 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender::gpu {
+/* -------------------------------------------------------------------- */
+/** \name Creation & Deletion
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Data upload / update
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Usage
+ * \{ */
+
+/** \} */
+}  // namespace blender::gpu

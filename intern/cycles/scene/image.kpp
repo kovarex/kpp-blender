@@ -1,0 +1,967 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+class ColorSpaceProcessor;
+
+/* Image Parameters */
+class ImageParams {
+ public:
+  bool animated = false;
+  InterpolationType interpolation = INTERPOLATION_LINEAR;
+  ExtensionType extension = EXTENSION_CLIP;
+  ImageAlphaType alpha_type = IMAGE_ALPHA_AUTO;
+  ustring colorspace;
+  f32 frame = 0.0f;
+
+  ImageParams() : colorspace(u_colorspace_scene_linear) {}
+
+  bool operator==(const ImageParams &other) const
+  {
+    return (this.animated == other.animated && this.interpolation == other.interpolation &&
+            this.extension == other.extension && this.alpha_type == other.alpha_type &&
+            this.colorspace == other.colorspace && this.frame == other.frame);
+  }
+};
+
+/* Image Handle
+ *
+ * Access handle for image in the image manager. Multiple shader nodes may
+ * share the same image, and this class handles reference counting for that.
+ *
+ * This may reference a single image, or a UDIM with multiple images. */
+class ImageHandle {
+ public:
+  ImageHandle();
+
+  ImageHandle(ImageTexture *image_texture, ImageManager *manager)
+      : image_texture(image_texture), manager(manager)
+  {
+    if (image_texture) {
+      image_texture->users++;
+    }
+  }
+
+  ImageHandle(const ImageHandle &other)
+      : image_texture(other.image_texture), manager(other.manager)
+  {
+    if (this.image_texture) {
+      this.image_texture->users++;
+    }
+  }
+
+  ImageHandle(ImageHandle &&other) noexcept
+      : image_texture(other.image_texture), manager(other.manager)
+  {
+    other.image_texture = nullptr;
+    other.manager = nullptr;
+  }
+
+  ImageHandle &operator=(const ImageHandle &other)
+  {
+    this.clear();
+    this.image_texture = other.image_texture;
+    this.manager = other.manager;
+
+    if (this.image_texture) {
+      this.image_texture->users++;
+    }
+
+    return this;
+  }
+
+  ImageHandle &operator=(ImageHandle &&other) noexcept
+  {
+    if (&this != &other) {
+      this.clear();
+      this.image_texture = other.image_texture;
+      this.manager = other.manager;
+      other.image_texture = nullptr;
+      other.manager = nullptr;
+    }
+    return this;
+  }
+
+  ~ImageHandle() { this.clear(); }
+
+  bool operator==(const ImageHandle &other) const
+  {
+    return this.image_texture == other.image_texture && this.manager == other.manager;
+  }
+
+  void clear()
+  {
+    /* Don't remove immediately, rather do it all together later on. one of
+     * the reasons for this is that on shader changes we add and remove nodes
+     * that use them, but we do not want to reload the image all the time. */
+    if (this.image_texture) {
+      assert(this.image_texture->users >= 1);
+      this.image_texture->users--;
+      if (this.image_texture->users == 0) {
+        this.manager->tag_update();
+      }
+      this.image_texture = nullptr;
+    }
+
+    this.manager = nullptr;
+  }
+
+  bool empty() const { return this.image_texture == nullptr; }
+
+  i32 num_tiles() const
+  {
+    if (this.image_texture && this.image_texture->type == ImageTexture::UDIM) {
+      ImageUDIM *udim = static_cast<ImageUDIM *>(this.image_texture);
+      return udim->tiles.size();
+    }
+
+    return 0;
+  }
+
+  ImageMetaData metadata(Progress &progress)
+  {
+    if (this.image_texture) {
+      if (this.image_texture->type == ImageTexture::SINGLE) {
+        ImageSingle *img = static_cast<ImageSingle *>(this.image_texture);
+        this.manager->load_image_metadata(img, progress);
+        const thread_scoped_lock image_lock(img->mutex);
+        return img->metadata;
+      }
+      if (this.image_texture->type == ImageTexture::UDIM) {
+        ImageUDIM *udim = static_cast<ImageUDIM *>(this.image_texture);
+        return udim->tiles[0].second.metadata(progress);
+      }
+    }
+
+    return ImageMetaData();
+  }
+
+  bool all_udim_tiled(Progress &progress)
+  {
+    if (this.image_texture && this.image_texture->type == ImageTexture::UDIM) {
+      ImageUDIM *udim = static_cast<ImageUDIM *>(this.image_texture);
+      for (auto &tile : udim->tiles) {
+        if (!tile.second.metadata(progress).has_tiles_and_mipmaps) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return this.metadata(progress).has_tiles_and_mipmaps;
+  }
+
+  i32 kernel_id() const
+  {
+    if (!this.image_texture) {
+      return KERNEL_IMAGE_NONE;
+    }
+    if (this.image_texture->type == ImageTexture::SINGLE) {
+      return static_cast<const ImageSingle *>(this.image_texture)->image_texture_id;
+    }
+    return static_cast<const ImageUDIM *>(this.image_texture)->id;
+  }
+
+  device_image *vdb_image_memory() const
+  {
+    if (this.image_texture == nullptr || this.image_texture->type != ImageTexture::SINGLE) {
+      return nullptr;
+    }
+
+    ImageSingle *img = static_cast<ImageSingle *>(this.image_texture);
+    return img->vdb_memory;
+  }
+
+  VDBImageLoader *vdb_loader() const
+  {
+    if (this.image_texture == nullptr || this.image_texture->type != ImageTexture::SINGLE) {
+      return nullptr;
+    }
+
+    ImageSingle *img = static_cast<ImageSingle *>(this.image_texture);
+    ImageLoader *loader = img->loader.get();
+    if (loader == nullptr) {
+      return nullptr;
+    }
+
+    if (loader->is_vdb_loader()) {
+      return dynamic_cast<VDBImageLoader *>(loader);
+    }
+
+    return nullptr;
+  }
+
+  ImageManager *get_manager() const { return this.manager; }
+
+  void add_to_set(std::Set<const ImageSingle *> &images) const
+  {
+    if (this.empty()) {
+      return;
+    }
+
+    if (this.image_texture->type == ImageTexture::SINGLE) {
+      images.insert(static_cast<const ImageSingle *>(this.image_texture));
+    }
+    else {
+      for (const auto &tile : static_cast<const ImageUDIM *>(this.image_texture)->tiles) {
+        images.insert(static_cast<const ImageSingle *>(tile.second.image_texture));
+      }
+    }
+  }
+
+ protected:
+  ImageTexture *image_texture = nullptr;
+  ImageManager *manager = nullptr;
+
+  friend class ImageManager;
+};
+
+/* Image Texture
+ *
+ * Base class for an entry in the image manager, which can either be
+ * a single image or a UDIM. */
+class ImageTexture {
+ public:
+  std::Atomic<i32> users = 0;
+  enum { SINGLE, UDIM } type = SINGLE;
+  bool need_load = true;
+};
+
+/* Image Single
+ *
+ * Representation of single image texture in the image manager. */
+class ImageSingle : public ImageTexture {
+ public:
+  ~ImageSingle();
+
+  /* Index into ImageManager::images and DeviceScene::image_textures. */
+  i32 image_texture_id = KERNEL_IMAGE_NONE;
+
+  ImageParams params;
+  ImageMetaData metadata;
+  std::UniquePtr<ImageLoader> loader;
+
+  bool need_metadata = true;
+  bool builtin = false;
+
+  /* Number of top mip levels in the image file to discard. */
+  i32 miplevel_offset = 0;
+
+  thread_mutex mutex;
+
+  device_image *vdb_memory = nullptr;
+};
+
+/* Image UDIM
+ *
+ * Representation of an UDIM image in the image manager. */
+class ImageUDIM : public ImageTexture {
+ public:
+  /* Negative kernel ID encoding offset into DeviceScene::image_texture_udims. */
+  i32 id = KERNEL_IMAGE_NONE;
+
+  vector<std::Pair<i32, ImageHandle>> tiles;
+};
+
+/* Image Manager
+ *
+ * Handles loading and storage of all images in the scene. This includes 2D
+ * texture images and 3D volume images. */
+class ImageManager {
+ public:
+  ImageManager() = delete;
+
+  ImageManager(const DeviceInfo &, const SceneParams &params)
+  {
+    this.use_texture_cache = params.use_texture_cache;
+    this.auto_texture_cache = params.auto_texture_cache;
+    this.texture_cache_path = params.texture_cache_path;
+  }
+
+  ~ImageManager()
+  {
+    for (ImageSingle *img : this.images) {
+      assert(!img);
+      (void)img;
+    }
+  }
+
+  ImageHandle add_image(const std::String &filename, const ImageParams &params)
+  {
+    ImageSingle *image = this.add_image_texture(std::makeUnique<OIIOImageLoader>(filename), params, false);
+    return ImageHandle(image, &this);
+  }
+
+  ImageHandle add_image(const std::String &filename,
+                        const ImageParams &params,
+                        const array<i32> &tiles)
+  {
+    if (tiles.empty()) {
+      return this.add_image(filename, params);
+    }
+
+    vector<std::Pair<i32, ImageHandle>> udim_tiles;
+    for (const i32 tile : tiles) {
+      std::String tile_filename = filename;
+
+      /* Since we don't have information about the exact tile format used in this code location,
+       * just attempt all replacement patterns that Blender supports. */
+      string_replace(tile_filename, "<UDIM>", string_printf("%04d", tile));
+
+      const i32 u = ((tile - 1001) % 10);
+      const i32 v = ((tile - 1001) / 10);
+      string_replace(tile_filename, "<UVTILE>", string_printf("u%d_v%d", u + 1, v + 1));
+
+      ImageSingle *image = this.add_image_texture(
+          std::makeUnique<OIIOImageLoader>(tile_filename), params, false);
+      udim_tiles.emplace_back(tile, ImageHandle(image, &this));
+    }
+
+    ImageUDIM *udim = this.add_image_texture(std::move(udim_tiles));
+    return ImageHandle(udim, &this);
+  }
+
+  ImageHandle add_image(std::UniquePtr<ImageLoader> &&loader,
+                        const ImageParams &params,
+                        const bool builtin = true)
+  {
+    ImageSingle *image = this.add_image_texture(std::move(loader), params, builtin);
+    return ImageHandle(image, &this);
+  }
+
+  ImageHandle add_image(vector<std::UniquePtr<ImageLoader>> &&loaders, const ImageParams &params)
+  {
+    vector<std::Pair<i32, ImageHandle>> udim_tiles;
+
+    for (std::UniquePtr<ImageLoader> &loader : loaders) {
+      std::UniquePtr<ImageLoader> local_loader;
+      std::swap(loader, local_loader);
+      ImageSingle *image = this.add_image_texture(std::move(local_loader), params, true);
+      udim_tiles.emplace_back(image->loader->get_tile_number(), ImageHandle(image, &this));
+    }
+
+    ImageUDIM *udim = this.add_image_texture(std::move(udim_tiles));
+    return ImageHandle(udim, &this);
+  }
+
+  void device_update(Device *device, Scene *scene, Progress &progress)
+  {
+    if (!this.need_update()) {
+      return;
+    }
+
+    const scoped_callback_timer timer([scene](f64 time) {
+      if (scene->update_stats) {
+        scene->update_stats->image.times.add_entry(ccl::NamedTimeEntry{"device_update", time});
+      }
+    });
+
+    /* Set mip bias for tiled images based on texture resolution. */
+    KernelImage *kimage = &scene->dscene.data.image;
+    kimage->mip_bias = (scene->params.texture_resolution < 1.0f) ?
+                           -log2f(scene->params.texture_resolution) :
+                           0.0f;
+
+    /* Update UDIM ids. */
+    this.device_update_udims(device, scene);
+
+    /* Resize devices arrays to match. */
+    this.device_resize_image_textures(scene);
+
+    /* Free and load images. */
+    TaskPool pool;
+    for (auto [image_texture_id, img] : this.images.enumerate()) {
+      if (img && img->users == 0) {
+        this.device_free_image(scene, image_texture_id);
+      }
+      else if (img && img->need_load) {
+        pool.push([&this, device, scene, image_texture_id, &progress] {
+          this.device_load_image(device, scene, image_texture_id, progress);
+        });
+      }
+    }
+
+    pool.wait_work();
+    this.device_load_tiled_descriptors(scene);
+    this.report_failures();
+
+    /* Copy device arrays. */
+    this.device_copy_image_textures(device, scene);
+
+    /* Load remaining images next update if cancelled. */
+    if (!progress.get_cancel()) {
+      this.need_update_ = false;
+    }
+  }
+
+  void device_free(Scene *scene)
+  {
+    this.image_udims.clear();
+    for (auto [image_texture_id, img] : this.images.enumerate()) {
+      this.device_free_image(scene, image_texture_id);
+    }
+    this.images.clear();
+    this.image_cache.device_free(scene->dscene);
+    scene->dscene.image_textures.free();
+    scene->dscene.image_texture_udims.free();
+  }
+
+  void device_load_builtin(Device *device, Scene *scene, Progress &progress)
+  {
+    /* Load only builtin images, Blender needs this to load evaluated
+     * scene data from depsgraph before it is freed. */
+    if (!this.need_update()) {
+      return;
+    }
+
+    this.device_resize_image_textures(scene);
+
+    TaskPool pool;
+    for (auto [image_texture_id, img] : this.images.enumerate()) {
+      if (img && img->need_load && img->builtin) {
+        pool.push([&this, device, scene, image_texture_id, &progress] {
+          this.device_load_image(device, scene, image_texture_id, progress);
+        });
+      }
+    }
+
+    pool.wait_work();
+    this.device_load_tiled_descriptors(scene);
+    this.report_failures();
+  }
+
+  void device_free_builtin(Scene *scene)
+  {
+    this.image_udims.clear();
+    for (auto [image_texture_id, img] : this.images.enumerate()) {
+      if (img && img->builtin) {
+        this.device_free_image(scene, image_texture_id);
+      }
+    }
+  }
+
+  void device_load_images(Device *device,
+                          Scene *scene,
+                          Progress &progress,
+                          const std::Set<const ImageSingle *> &images)
+  {
+    /* Set mip bias for tiled images based on texture resolution. */
+    KernelImage *kimage = &scene->dscene.data.image;
+    kimage->mip_bias = (scene->params.texture_resolution < 1.0f) ?
+                           -log2f(scene->params.texture_resolution) :
+                           0.0f;
+
+    /* Update UDIM ids. */
+    this.device_update_udims(device, scene);
+
+    /* Resize devices arrays to match number of images. */
+    this.device_resize_image_textures(scene);
+
+    /* Load handles. */
+    TaskPool pool;
+    for (const ImageSingle *img : images) {
+      pool.push([&this, device, scene, img, &progress] {
+        assert(img != nullptr);
+        if (img->users == 0) {
+          this.device_free_image(scene, img->image_texture_id);
+        }
+        else if (img->need_load) {
+          this.device_load_image(device, scene, img->image_texture_id, progress);
+        }
+      });
+    }
+    pool.wait_work();
+    this.device_load_tiled_descriptors(scene);
+    this.report_failures();
+
+    /* Copy device arrays. */
+    this.device_copy_image_textures(device, scene);
+  }
+
+  bool set_animation_frame_update(const i32 frame)
+  {
+    if (frame != this.animation_frame) {
+      const thread_scoped_lock device_lock(this.images_mutex);
+      this.animation_frame = frame;
+
+      for (ImageSingle *img : this.images) {
+        if (img && img->params.animated) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  void evict_unused(Device *device, Scene *scene)
+  {
+    if (!DebugFlags::get().texture_cache.use_eviction) {
+      return;
+    }
+
+    DeviceScene &dscene = scene->dscene;
+    device_vector<u8> &tile_access = dscene.image_texture_tile_access_state;
+
+    if (tile_access.size() == 0) {
+      return;
+    }
+
+    /* Read back tile access state from all devices and OR together. */
+    device->mem_or_from_device(tile_access);
+
+    this.image_cache.evict_unused(*device,
+                                  dscene,
+                                  std::Span<ccl::KernelImageTexture>{dscene.image_textures.data(), dscene.image_textures.size()},
+                                  tile_access.data());
+
+    /* Reset access state on both host and device, so no more tiles are marked as used.
+     * Any tile not marked as used before the next eviction cycle will be evicted. */
+    memset(tile_access.data(), KERNEL_TILE_ACCESS_NONE, tile_access.size() * sizeof(u8));
+    tile_access.zero_to_device();
+    tile_access.clear_modified();
+    this.device_copy_image_textures(device, scene);
+  }
+
+  void collect_statistics(RenderStats *stats, Scene *scene)
+  {
+    DeviceScene &dscene = scene->dscene;
+
+    for (auto [image_texture_id, image] : this.images.enumerate()) {
+      if (!image) {
+        continue;
+      }
+
+      const KernelImageTexture &tex = dscene.image_textures[image_texture_id];
+
+      if (tex.tile_descriptor_offset != KERNEL_TILE_LOAD_NONE) {
+        /* Tiled image. */
+        ImageTileStats tile_stats;
+        tile_stats.name = image->loader->name();
+        tile_stats.size = 0;
+
+        this.image_cache.collect_statistics(dscene, tex, image->metadata, tile_stats);
+
+        stats->image.tiled_images.push_back(tile_stats);
+        stats->image.tiled_images_size += tile_stats.size;
+      }
+      else {
+        /* Non-tiled image. */
+        stats->image.full_images.add_entry(
+            NamedSizeEntry(image->loader->name(), image->metadata.memory_size()));
+      }
+    }
+
+    /* Add global overhead from device vectors. */
+    stats->image.overhead_size = dscene.image_textures.memory_size() +
+                                 dscene.image_texture_udims.memory_size() +
+                                 this.image_cache.memory_size(dscene);
+
+    /* Map image cache stats to eviction statistics. */
+    const ImageCacheStats &cache_stats = this.image_cache.get_stats();
+    stats->image.eviction.tiles_loaded = cache_stats.total_loaded;
+    stats->image.eviction.tiles_evicted = cache_stats.total_evicted;
+    stats->image.eviction.tiles_reloaded = cache_stats.total_reloaded;
+    stats->image.eviction.peak_loaded = cache_stats.peak_loaded;
+    stats->image.tiled_images_peak_size = usize(cache_stats.peak_tiled_bytes);
+  }
+
+  void tag_update() { this.need_update_ = true; }
+  bool need_update() const { return this.need_update_; }
+  bool get_use_texture_cache() const { return this.use_texture_cache; }
+  bool get_auto_texture_cache() const { return this.auto_texture_cache; }
+
+ private:
+  bool need_update_ = true;
+
+  thread_mutex device_mutex;
+  thread_mutex images_mutex;
+  i32 animation_frame = 0;
+
+  unique_ptr_vector<ImageSingle> images;
+  unique_ptr_vector<ImageUDIM> image_udims;
+  i32 num_udim_tiles = 0;
+
+  ImageCache image_cache;
+
+  bool use_texture_cache = true;
+  bool auto_texture_cache = false;
+  std::String texture_cache_path;
+
+  std::Atomic<i32> load_failure_num = 0;
+  std::Atomic<i32> tx_failure_num = 0;
+
+  ImageSingle *add_image_texture(std::UniquePtr<ImageLoader> &&loader,
+                                 const ImageParams &params,
+                                 const bool builtin)
+  {
+    const thread_scoped_lock device_lock(this.images_mutex);
+
+    /* Find existing image. */
+    usize image_texture_id;
+    for (image_texture_id = 0; image_texture_id < this.images.size(); image_texture_id++) {
+      ImageSingle *img = this.images[image_texture_id];
+      if (img && ImageLoader::equals(img->loader.get(), loader.get()) && img->params == params) {
+        return img;
+      }
+    }
+
+    /* Find free image_texture_id. */
+    for (image_texture_id = 0; image_texture_id < this.images.size(); image_texture_id++) {
+      if (!this.images[image_texture_id]) {
+        break;
+      }
+    }
+
+    if (image_texture_id == this.images.size()) {
+      this.images.resize(this.images.size() + 1);
+    }
+
+    /* Add new image. */
+    std::UniquePtr<ImageSingle> img = std::makeUnique<ImageSingle>();
+    img->type = ImageTexture::SINGLE;
+    img->image_texture_id = image_texture_id;
+    img->params = params;
+    img->loader = std::move(loader);
+    img->builtin = builtin;
+
+    this.images.replace(image_texture_id, std::move(img));
+
+    this.tag_update();
+
+    return this.images[image_texture_id];
+  }
+
+  ImageUDIM *add_image_texture(vector<std::Pair<i32, ImageHandle>> &&tiles)
+  {
+    const thread_scoped_lock device_lock(this.images_mutex);
+
+    /* Find existing UDIM. */
+    usize image_texture_id;
+    for (image_texture_id = 0; image_texture_id < this.image_udims.size(); image_texture_id++) {
+      ImageUDIM *udim = this.image_udims[image_texture_id];
+      if (udim && udim->tiles == tiles) {
+        return udim;
+      }
+    }
+
+    /* Find free image_texture_id. */
+    for (image_texture_id = 0; image_texture_id < this.image_udims.size(); image_texture_id++) {
+      if (!this.image_udims[image_texture_id]) {
+        break;
+      }
+    }
+
+    if (image_texture_id == this.image_udims.size()) {
+      this.image_udims.resize(this.image_udims.size() + 1);
+    }
+
+    /* Add new image. */
+    std::UniquePtr<ImageUDIM> img = std::makeUnique<ImageUDIM>();
+    img->type = ImageTexture::UDIM;
+    img->id = -this.num_udim_tiles - 1;
+    img->tiles = std::move(tiles);
+
+    this.num_udim_tiles += img->tiles.size() + 1;
+
+    this.image_udims.replace(image_texture_id, std::move(img));
+
+    this.tag_update();
+
+    return this.image_udims[image_texture_id];
+  }
+
+  void load_image_metadata(ImageSingle *img, Progress &progress)
+  {
+    if (!img->need_metadata) {
+      return;
+    }
+
+    const thread_scoped_lock image_lock(img->mutex);
+    if (!img->need_metadata) {
+      return;
+    }
+
+    /* Isolate threading since we are holding a mutex lock and metadata loading
+     * may involve multi-threading from e.g. the texture cache generation or host
+     * application processing. */
+    isolate_task([&]() {
+      /* Change image to use tx file if supported. */
+      bool metadata_incomplete = false;
+      const ImageLoaderParams params = {.use_texture_cache = this.use_texture_cache,
+                                        .auto_texture_cache = this.auto_texture_cache,
+                                        .texture_cache_path = this.texture_cache_path,
+                                        .colorspace = img->params.colorspace,
+                                        .alpha_type = img->params.alpha_type,
+                                        .load_failure_num = this.load_failure_num,
+                                        .tx_failure_num = this.tx_failure_num,
+                                        .metadata_incomplete = metadata_incomplete};
+
+      ImageMetaData &metadata = img->metadata;
+      metadata = ImageMetaData();
+      metadata.colorspace = img->params.colorspace;
+
+      if (img->loader->load_metadata(metadata, params, progress)) {
+        assert(metadata.type != IMAGE_DATA_NUM_TYPES);
+      }
+      else {
+        metadata.type = IMAGE_DATA_TYPE_BYTE4;
+      }
+
+      metadata.finalize(img->params.alpha_type);
+
+      /* Load again next update if cancelled, tx generation might be incomplete. */
+      if (!metadata_incomplete) {
+        img->need_metadata = false;
+      }
+    });
+  }
+
+  void device_gpu_load_requested(Device *device, DeviceQueue &queue, Scene *scene)
+  {
+    DeviceScene &dscene = scene->dscene;
+
+    /* Copy tile access state from the device, using either the storage or just a pointer to
+     * existing allocation for unified memory. */
+    vector<u8> local_storage;
+    const u8 *access_state = reinterpret_cast<const u8 *>(
+        queue.copy_from_device_synchronized(dscene.image_texture_tile_access_state, local_storage));
+
+    /* Load tiles requested by this device in parallel. */
+    parallel_for(blocked_range<usize>(0, this.images.size(), 1), [&](const blocked_range<usize> &r) {
+      for (usize i = r.begin(); i != r.end(); i++) {
+        if (this.images[i] && dscene.image_textures[i].tile_descriptor_offset != KERNEL_TILE_LOAD_NONE) {
+          ImageSingle *img = this.images[i];
+          this.image_cache.load_requested_tiles(*device,
+                                                dscene,
+                                                dscene.image_textures[i],
+                                                *img->loader,
+                                                img->metadata,
+                                                img->miplevel_offset,
+                                                access_state);
+        }
+      }
+    });
+
+    /* Copy data to just this GPU device, using the queue so it happens before kernel execution
+     * without the need for another synchronize call. */
+    this.image_cache.copy_to_device(dscene, queue);
+  }
+
+  void device_cpu_load_requested(Device *device,
+                                 Scene *scene,
+                                 usize image_texture_id,
+                                 i32 miplevel,
+                                 i32 x,
+                                 i32 y,
+                                 KernelTileDescriptor &tile_descriptor)
+  {
+    /* Load the tile. */
+    const ImageSingle *img = this.images[image_texture_id];
+    const KernelImageTexture &tex = scene->dscene.image_textures[image_texture_id];
+    this.image_cache.load_requested_tile(*device,
+                                         scene->dscene,
+                                         tex,
+                                         tile_descriptor,
+                                         miplevel,
+                                         x,
+                                         y,
+                                         *img->loader,
+                                         img->metadata,
+                                         img->miplevel_offset);
+  }
+
+  void device_load_image(Device *device,
+                         Scene *scene,
+                         const usize image_texture_id,
+                         Progress &progress)
+  {
+    if (progress.get_cancel()) {
+      return;
+    }
+
+    ImageSingle *img = this.images[image_texture_id];
+
+    progress.set_status("Updating Images", "Loading " + img->loader->name());
+
+    this.load_image_metadata(img, progress);
+
+    /* Metadata may be incomplete if cancelled, don't load pixels then. */
+    if (progress.get_cancel()) {
+      return;
+    }
+
+    KernelImageTexture tex;
+    tex.width = img->metadata.width;
+    tex.height = img->metadata.height;
+    tex.interpolation = img->params.interpolation;
+    tex.extension = img->params.extension;
+    tex.use_transform_3d = img->metadata.use_transform_3d;
+    tex.transform_3d = img->metadata.transform_3d;
+    tex.average_color = img->metadata.average_color;
+
+    i32 max_dim = std::max(img->metadata.width, img->metadata.height);
+
+    if (this.use_texture_cache && img->metadata.has_tiles_and_mipmaps && img->metadata.tile_size) {
+      /* Apply texture size limit by skipping the highest mip levels. */
+      const i32 texture_limit = scene->params.texture_limit;
+      img->miplevel_offset = 0;
+      while (texture_limit > 0 && max_dim > texture_limit) {
+        img->miplevel_offset++;
+        tex.width = std::max(1, tex.width / 2);
+        tex.height = std::max(1, tex.height / 2);
+        max_dim /= 2;
+      }
+      this.image_cache.load_image_tiled(img->metadata, tex);
+    }
+    else {
+      /* Compute texture resolution scale factor from texture size limit. */
+      f32 texture_resolution = scene->params.texture_resolution;
+      const i32 texture_limit = scene->params.texture_limit;
+      if (texture_limit > 0 && max_dim > texture_limit) {
+        texture_resolution = std::min(texture_resolution, f32(texture_limit) / f32(max_dim));
+      }
+      img->vdb_memory = this.image_cache.load_image_full(
+          *device, *img->loader, img->metadata, texture_resolution, tex);
+    }
+
+    /* Update image texture device data. */
+    scene->dscene.image_textures[image_texture_id] = tex;
+    scene->dscene.image_textures.tag_modified();
+
+    /* Cleanup memory in image loader. */
+    img->loader->cleanup();
+    img->need_load = false;
+  }
+
+  void device_load_tiled_descriptors(Scene *scene)
+  {
+    DeviceScene &dscene = scene->dscene;
+    this.image_cache.load_image_tiled_descriptors(
+        dscene, std::Span<ccl::KernelImageTexture>{dscene.image_textures.data(), dscene.image_textures.size()});
+  }
+
+  void device_free_image(Scene *scene, const usize image_texture_id);
+
+  void device_update_udims(Device *, Scene *scene)
+  {
+    const thread_scoped_lock device_lock(this.device_mutex);
+    device_vector<KernelImageUDIM> &device_udims = scene->dscene.image_texture_udims;
+    if (device_udims.size() == this.num_udim_tiles) {
+      return;
+    }
+
+    device_udims.resize(this.num_udim_tiles);
+
+    for (auto [udim_id, udim] : this.image_udims.enumerate()) {
+      if (udim == nullptr) {
+        continue;
+      }
+
+      if (udim->users == 0) {
+        this.image_udims.replace(udim_id, nullptr);
+      }
+      else if (udim->need_load) {
+        const uint udim_offset = -udim->id - 1;
+        KernelImageUDIM *udim_data = device_udims.data() + udim_offset;
+
+        udim_data[0] = KernelImageUDIM{.tile = i32(udim->tiles.size()), .image_texture_id = 0};
+        for (i32 i = 0; i < udim->tiles.size(); i++) {
+          const auto &tile = udim->tiles[i];
+          udim_data[i + 1] = KernelImageUDIM{.tile = tile.first,
+                                             .image_texture_id = tile.second.kernel_id()};
+        }
+        udim->need_load = false;
+      }
+    }
+  }
+
+  void device_resize_image_textures(Scene *scene)
+  {
+    const thread_scoped_lock device_lock(this.device_mutex);
+    DeviceScene &dscene = scene->dscene;
+
+    if (dscene.image_textures.size() < this.images.size()) {
+      dscene.image_textures.resize(this.images.size());
+    }
+  }
+
+  void device_copy_image_textures(Device *device, Scene *scene)
+  {
+    this.image_cache.copy_to_device(scene->dscene);
+
+    const thread_scoped_lock device_lock(this.device_mutex);
+    DeviceScene &dscene = scene->dscene;
+
+    dscene.image_textures.copy_to_device_if_modified();
+    dscene.image_texture_udims.copy_to_device_if_modified();
+
+    dscene.image_textures.clear_modified();
+    dscene.image_texture_udims.clear_modified();
+
+    device->set_image_cache_func(
+        [&this, device, scene](usize image_texture_id,
+                               i32 miplevel,
+                               i32 x,
+                               i32 y,
+                               KernelTileDescriptor &tile_descriptor) {
+          this.device_cpu_load_requested(
+              device, scene, image_texture_id, miplevel, x, y, tile_descriptor);
+        },
+        [&this, device, scene](DeviceQueue &queue) {
+          this.device_gpu_load_requested(device, queue, scene);
+        });
+  }
+
+  void report_failures()
+  {
+    /* Report failure once after the full update. If we report an error immediately then
+     * exit-on-error will abort the process without waiting for other threads to cleanly finish
+     * generating their tx files. */
+    const i32 load_num = this.load_failure_num.exchange(0);
+    if (load_num > 0) {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "image.cpp" ":" "" "" "878", "report_failures").stream() << "Failed to load " << load_num << " image files";
+    }
+
+    const i32 tx_num = this.tx_failure_num.exchange(0);
+    if (tx_num > 0) {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "image.cpp" ":" "" "" "883", "report_failures").stream() << "Failed to generate " << tx_num << " tx files";
+    }
+  }
+
+  friend class ImageHandle;
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Image Handle */
+
+ImageHandle::ImageHandle() = default;
+
+/* Image Single */
+
+ImageSingle::~ImageSingle() = default;
+
+/* Image Manager */
+
+/* ImageManager */
+
+void ImageManager::device_free_image(Scene *scene, usize image_texture_id)
+{
+  ImageSingle *img = this.images[image_texture_id];
+  if (img == nullptr) {
+    return;
+  }
+
+  if (!img->need_load) {
+    const KernelImageTexture &tex = scene->dscene.image_textures[image_texture_id];
+    this.image_cache.free_image(scene->dscene, tex);
+  }
+
+  this.images.steal(image_texture_id);
+}
+}

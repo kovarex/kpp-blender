@@ -1,0 +1,231 @@
+/* SPDX-FileCopyrightText: 2022 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * Render buffers are textures that are filled during a view rendering.
+ * Their content is then added to the accumulation buffers of the film class.
+ * They are short lived and can be reused when doing multi view rendering.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::eevee {
+class RenderBuffers {
+ public:
+  RenderBuffersInfoData &data;
+
+  static constexpr gpu::TextureFormat color_format = gpu::TextureFormat::SFLOAT_16_16_16_16;
+  static constexpr gpu::TextureFormat float_format = gpu::TextureFormat::SFLOAT_16;
+  static constexpr gpu::TextureFormat depth_format = gpu::TextureFormat::SFLOAT_32_DEPTH_UINT_8;
+  static constexpr gpu::TextureFormat object_id_format = gpu::TextureFormat::UINT_16;
+  static constexpr gpu::TextureFormat prepass_normal_format = gpu::TextureFormat::UNORM_10_10_10_2;
+
+  TextureFromPool depth_tx;
+  TextureFromPool combined_tx;
+
+  // TextureFromPool mist_tx; /* Derived from depth_tx during accumulation. */
+  TextureFromPool vector_tx;
+  TextureFromPool raycast_depth_tx;
+  TextureFromPool object_id_tx;
+  TextureFromPool prepass_normal_tx;
+  TextureFromPool cryptomatte_tx;
+  TextureFromPool rp_color_tx;
+  TextureFromPool rp_value_tx;
+
+ private:
+  Instance &inst_;
+
+  int2 extent_;
+
+ public:
+  RenderBuffers(Instance &inst, RenderBuffersInfoData &data) : data(data), inst_(inst) {};
+
+  /** WARNING: RenderBuffers and Film use different storage types for AO and Shadow. */
+  static ePassStorageType pass_storage_type(eViewLayerEEVEEPassType pass_type)
+  {
+    switch (pass_type) {
+      case EEVEE_RENDER_PASS_DEPTH, EEVEE_RENDER_PASS_MIST, EEVEE_RENDER_PASS_SHADOW, EEVEE_RENDER_PASS_AO,
+           EEVEE_RENDER_PASS_DENOISING_DEPTH, EEVEE_RENDER_PASS_DENOISING_ROUGHNESS:
+        return PASS_STORAGE_VALUE;
+      case EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT, EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET, EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL:
+        return PASS_STORAGE_CRYPTOMATTE;
+      default:
+        return PASS_STORAGE_COLOR;
+    }
+  }
+
+  void init()
+  {
+    const eViewLayerEEVEEPassType enabled_passes = this.inst_.film.enabled_passes_get();
+
+    this.data.color_len = 0;
+    this.data.value_len = 0;
+
+    auto pass_index_get = [&](eViewLayerEEVEEPassType pass_type, i32 dependent_passes = 0) {
+      if (enabled_passes & (pass_type | dependent_passes)) {
+        return This::pass_storage_type(pass_type) == PASS_STORAGE_COLOR ? this.data.color_len++ :
+                                                                    this.data.value_len++;
+      }
+      return -1;
+    };
+
+    this.data.normal_id = pass_index_get(EEVEE_RENDER_PASS_NORMAL, EEVEE_RENDER_PASS_AO);
+    this.data.position_id = pass_index_get(EEVEE_RENDER_PASS_POSITION);
+    /* Custom lighting in the hybrid pipeline requires both passes, so the combine pass can
+     * reconstruct the radiance. */
+    this.data.diffuse_light_id = pass_index_get(EEVEE_RENDER_PASS_DIFFUSE_LIGHT,
+                                                EEVEE_RENDER_PASS_DIFFUSE_COLOR);
+    this.data.diffuse_color_id = pass_index_get(EEVEE_RENDER_PASS_DIFFUSE_COLOR,
+                                                EEVEE_RENDER_PASS_DIFFUSE_LIGHT);
+    this.data.specular_light_id = pass_index_get(EEVEE_RENDER_PASS_SPECULAR_LIGHT,
+                                                 EEVEE_RENDER_PASS_SPECULAR_COLOR);
+    this.data.specular_color_id = pass_index_get(EEVEE_RENDER_PASS_SPECULAR_COLOR,
+                                                 EEVEE_RENDER_PASS_SPECULAR_LIGHT);
+    this.data.volume_light_id = pass_index_get(EEVEE_RENDER_PASS_VOLUME_LIGHT);
+    this.data.emission_id = pass_index_get(EEVEE_RENDER_PASS_EMIT);
+    this.data.environment_id = pass_index_get(EEVEE_RENDER_PASS_ENVIRONMENT);
+    this.data.shadow_id = pass_index_get(EEVEE_RENDER_PASS_SHADOW);
+    this.data.ambient_occlusion_id = pass_index_get(EEVEE_RENDER_PASS_AO);
+    this.data.transparent_id = pass_index_get(EEVEE_RENDER_PASS_TRANSPARENT);
+    this.data.denoising_depth_id = (enabled_passes & EEVEE_RENDER_PASS_DENOISING_DEPTH) ? 0 : -1;
+    this.data.denoising_normal_id = pass_index_get(EEVEE_RENDER_PASS_DENOISING_NORMAL);
+    this.data.denoising_roughness_id = pass_index_get(EEVEE_RENDER_PASS_DENOISING_ROUGHNESS);
+    this.data.denoising_diffuse_albedo_id = pass_index_get(EEVEE_RENDER_PASS_DENOISING_DIFFUSE_ALBEDO);
+    this.data.denoising_specular_albedo_id = pass_index_get(EEVEE_RENDER_PASS_DENOISING_SPECULAR_ALBEDO);
+
+    this.data.aovs = this.inst_.film.aovs_info;
+  }
+
+  /* Acquires (also ensures) the render buffer before rendering to them. */
+  void acquire(int2 extent, gpu::TextureFormat raycast_depth_format = This::depth_format)
+  {
+    const eViewLayerEEVEEPassType enabled_passes = this.inst_.film.enabled_passes_get();
+
+    this.extent_ = extent;
+
+    auto pass_extent = [&](eViewLayerEEVEEPassType pass_bit) -> int2 {
+      /* Use dummy texture for disabled passes. Allows correct bindings. */
+      return (enabled_passes & pass_bit) ? extent : int2(1);
+    };
+
+    eGPUTextureUsage usage_attachment_read = GPU_TEXTURE_USAGE_SHADER_READ |
+                                             GPU_TEXTURE_USAGE_ATTACHMENT;
+
+    /* Depth and combined are always needed. */
+    this.depth_tx.acquire_2d(extent, This::depth_format, usage_attachment_read);
+    this.combined_tx.acquire_2d(extent, This::color_format);
+
+    eGPUTextureUsage usage_attachment_read_write = GPU_TEXTURE_USAGE_ATTACHMENT |
+                                                   GPU_TEXTURE_USAGE_SHADER_READ |
+                                                   GPU_TEXTURE_USAGE_SHADER_WRITE;
+
+    /* TODO(fclem): Make vector pass allocation optional if no TAA or motion blur is needed. */
+    this.vector_tx.acquire_2d(extent, this.vector_tx_format(), usage_attachment_read_write);
+    if (this.inst_.pipelines.has_raycast) {
+      this.raycast_depth_tx.acquire_2d(extent, raycast_depth_format, GPU_TEXTURE_USAGE_SHADER_READ);
+      this.object_id_tx.acquire_2d(extent, This::object_id_format, usage_attachment_read);
+      this.prepass_normal_tx.acquire_2d(extent, This::prepass_normal_format, usage_attachment_read);
+    }
+    else {
+      /* Still acquire them, since the passes can't conditionally bind textures. */
+      this.raycast_depth_tx.acquire_2d(int2(1), raycast_depth_format, GPU_TEXTURE_USAGE_SHADER_READ);
+      this.object_id_tx.acquire_2d(int2(1), This::object_id_format, GPU_TEXTURE_USAGE_SHADER_READ);
+      this.prepass_normal_tx.acquire_2d(int2(1), This::prepass_normal_format, GPU_TEXTURE_USAGE_SHADER_READ);
+    }
+
+    const bool do_motion_vectors_swizzle = this.vector_tx_format() == gpu::TextureFormat::SFLOAT_16_16;
+    if (do_motion_vectors_swizzle) {
+      /* Change texture swizzling to avoid complexity in shaders. */
+      GPU_texture_swizzle_set(this.vector_tx, "rgrg");
+    }
+
+    i32 color_len = this.data.color_len + this.data.aovs.color_len;
+    i32 value_len = this.data.value_len + this.data.aovs.value_len;
+
+    this.rp_color_tx.acquire_2d_array((color_len > 0) ? extent : int2(1),
+                                      math::max(1, color_len),
+                                      This::color_format,
+                                      usage_attachment_read_write);
+    this.rp_value_tx.acquire_2d_array((value_len > 0) ? extent : int2(1),
+                                      math::max(1, value_len),
+                                      This::float_format,
+                                      usage_attachment_read_write);
+
+    const gpu::TextureFormat cryptomatte_format = gpu::TextureFormat::SFLOAT_32_32_32_32;
+    this.cryptomatte_tx.acquire_2d(pass_extent(EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT |
+                                               EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET |
+                                               EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL),
+                                   cryptomatte_format,
+                                   GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+  }
+
+  void release()
+  {
+    this.depth_tx.release();
+    this.combined_tx.release();
+
+    const bool do_motion_vectors_swizzle = this.vector_tx_format() == gpu::TextureFormat::SFLOAT_16_16;
+    if (do_motion_vectors_swizzle) {
+      /* Reset swizzle since this texture might be reused in other places. */
+      GPU_texture_swizzle_set(this.vector_tx, "rgba");
+    }
+    this.vector_tx.release();
+    this.raycast_depth_tx.release();
+    this.object_id_tx.release();
+    this.prepass_normal_tx.release();
+
+    this.cryptomatte_tx.release();
+
+    this.rp_color_tx.release();
+    this.rp_value_tx.release();
+  }
+
+  /* Return the size of the allocated render buffers. Undefined if called before `acquire()`. */
+  int2 extent_get() const { return this.extent_; }
+
+  gpu::TextureFormat vector_tx_format()
+  {
+    const eViewLayerEEVEEPassType enabled_passes = this.inst_.film.enabled_passes_get();
+    bool do_full_vector_render_pass = ((enabled_passes & EEVEE_RENDER_PASS_VECTOR) ||
+                                       this.inst_.motion_blur.postfx_enabled()) &&
+                                      !this.inst_.is_viewport();
+
+    /* Only RG16F (`motion.prev`) for the viewport. */
+    return do_full_vector_render_pass ? gpu::TextureFormat::SFLOAT_16_16_16_16 :
+                                        gpu::TextureFormat::SFLOAT_16_16;
+  }
+};
+}  // namespace blender::eevee
+
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * A film is a full-screen buffer (usually at output extent)
+ * that will be able to accumulate sample in any distorted camera_type
+ * using a pixel filter.
+ *
+ * Input needs to be jittered so that the filter converges to the right result.
+ */
+
+namespace blender::eevee {
+}  // namespace blender::eevee

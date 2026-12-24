@@ -1,0 +1,485 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+namespace blender::ed::sculpt_paint {
+private using bke::CurvesGeometry;
+
+class CutOperation : public CurvesSculptStrokeOperation {
+ private:
+  /** Only used when a 3D brush is used. */
+  CurvesBrush3D brush_3d_;
+
+  friend struct CutOperationExecutor;
+
+ public:
+  void on_stroke_extended(const PaintStroke &stroke,
+                          const StrokeExtension &stroke_extension) override
+  {
+    CutOperationExecutor executor{stroke};
+    executor.execute(this, stroke_extension);
+  }
+};
+
+struct BrushProjectionInfo {
+  f32 distance = std::Limits<f32>::max();
+  /*
+   * Which of the brush transforms caused the cut. Relevant for reverse projection with symmetry
+   * axes.
+   */
+  i32 brush_transform_index;
+};
+
+/**
+ * Utility class that actually executes the update when the stroke is updated. That's useful
+ * because it avoids passing a very large number of parameters between functions.
+ */
+struct CutOperationExecutor {
+  CutOperation *self_ = nullptr;
+  CurvesSculptCommonContext ctx_;
+
+  Object *object_ = nullptr;
+  Curves *curves_id_ = nullptr;
+  CurvesGeometry *curves_ = nullptr;
+
+  VArray<f32> point_factors_;
+  IndexMaskMemory selected_curve_memory_;
+  IndexMask curve_selection_;
+
+  CurvesSculpt *curves_sculpt_ = nullptr;
+  const Brush *brush_ = nullptr;
+  f32 brush_radius_base_re_;
+  f32 brush_radius_factor_;
+  float2 brush_pos_re_;
+  f32 brush_strength_;
+
+  CurvesSurfaceTransforms transforms_;
+
+  CutOperationExecutor() = delete;
+  implicit CutOperationExecutor(const PaintStroke &stroke) : ctx_(stroke) {}
+
+  void execute(CutOperation &self, const StrokeExtension &stroke_extension)
+  {
+    this.self_ = &self;
+    this.object_ = this.ctx_.object;
+
+    this.curves_id_ = id_cast<Curves *>(this.object_->data);
+    this.curves_ = &this.curves_id_->geometry.wrap();
+    if (this.curves_->is_empty()) {
+      return;
+    }
+
+    this.curve_selection_ = curves::retrieve_selected_curves(*this.curves_id_, this.selected_curve_memory_);
+    if (this.curve_selection_.is_empty()) {
+      return;
+    }
+
+    this.curves_sculpt_ = this.ctx_.scene->toolsettings->curves_sculpt;
+    this.brush_ = BKE_paint_brush_for_read(&this.curves_sculpt_->paint);
+    this.brush_radius_base_re_ = BKE_brush_radius_get(&this.curves_sculpt_->paint, this.brush_);
+    this.brush_radius_factor_ = brush_radius_factor(*this.brush_, stroke_extension);
+    this.brush_pos_re_ = stroke_extension.mouse_position;
+    this.brush_strength_ = brush_strength_get(this.curves_sculpt_->paint, *this.brush_, stroke_extension);
+
+    this.point_factors_ = *this.curves_->attributes().lookup_or_default<f32>(
+        ".selection", bke::AttrDomain::Point, 1.0f);
+    this.transforms_ = CurvesSurfaceTransforms(*this.object_, this.curves_id_->surface);
+
+    const eBrushFalloffShape falloff_shape = this.brush_->falloff_shape;
+    if (stroke_extension.is_first) {
+      if (falloff_shape == PAINT_FALLOFF_SHAPE_SPHERE || (U.uiflag & USER_ORBIT_SELECTION)) {
+        self.brush_3d_ = *sample_curves_3d_brush(*this.ctx_.depsgraph,
+                                                 *this.ctx_.region,
+                                                 *this.ctx_.v3d,
+                                                 *this.ctx_.rv3d,
+                                                 *this.object_,
+                                                 this.brush_pos_re_,
+                                                 this.brush_radius_base_re_);
+        remember_stroke_position(
+            *this.curves_sculpt_,
+            math::transform_point(this.transforms_.curves_to_world, this.self_->brush_3d_.position_cu));
+      }
+    }
+
+    const VArray<bool> cyclic = this.curves_->cyclic();
+    IndexMask curve_selection_without_cyclic = IndexMask::from_bools_inverse(
+        this.curve_selection_, cyclic, this.selected_curve_memory_);
+    const bool selection_has_cyclic = curve_selection_without_cyclic.size() <
+                                      this.curve_selection_.size();
+    this.curve_selection_ = curve_selection_without_cyclic;
+
+    Array<BrushProjectionInfo> brush_projection_info(this.curves_->points_num());
+    if (falloff_shape == PAINT_FALLOFF_SHAPE_TUBE) {
+      this.find_projected_points_in_stroke_with_symmetry(brush_projection_info);
+    }
+    else if (falloff_shape == PAINT_FALLOFF_SHAPE_SPHERE) {
+      this.find_spherical_points_in_stroke_with_symmetry(brush_projection_info);
+    }
+    else {
+      { _BLI_assert_unreachable_print("sculpt_cut.cc", 137, "execute"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+    }
+
+    Array<bool> curves_to_keep(this.curves_->curves_num(), true);
+    Array<f32> ends(this.curves_->curves_num(), std::Limits<f32>::max());
+
+    this.cut_curves(brush_projection_info, curves_to_keep, ends);
+
+    IndexMaskMemory mask_memory;
+    const IndexMask mask_to_keep = IndexMask::from_bools(curves_to_keep, mask_memory);
+
+    *this.curves_ = bke::curves_copy_curve_selection(*this.curves_, mask_to_keep, blender::bke::AttributeFilter{});
+
+    Array<f32> kept_ends(mask_to_keep.size());
+    array_utils::gather(ends.as_span(), mask_to_keep, kept_ends.as_mutable_span());
+
+    if (!this.curves_->is_empty()) {
+      *this.curves_ = blender::geometry::trim_curves(*this.curves_,
+                                                     IndexMask(this.curves_->curves_num()),
+                                                     VArray<f32>::from_single(0.0f, this.curves_->curves_num()),
+                                                     VArray<f32>::from_span(kept_ends),
+                                                     GeometryNodeCurveSampleMode::GEO_NODE_CURVE_SAMPLE_LENGTH,
+                                                     bke::AttributeFilter{});
+    }
+
+    if (selection_has_cyclic) {
+      report_cyclic_not_supported(stroke_extension.reports);
+    }
+
+    DEG_id_tag_update(&this.curves_id_->id, ID_RECALC_GEOMETRY);
+    WM_main_add_notifier(NC_GEOM | ND_DATA, &this.curves_id_->id);
+    ED_region_tag_redraw(this.ctx_.region);
+  }
+
+  void find_projected_points_in_stroke_with_symmetry(
+      MutableSpan<BrushProjectionInfo> r_brush_projection_info)
+  {
+    const Vector<float4x4> symmetry_brush_transforms = get_symmetry_brush_transforms(
+        this.curves_id_->symmetry);
+    for (const i32 brush_transform_index : symmetry_brush_transforms.index_range()) {
+      const float4x4 &brush_transform = symmetry_brush_transforms[brush_transform_index];
+      this.find_projected_points_in_stroke(
+          math::invert(brush_transform), brush_transform_index, r_brush_projection_info);
+    }
+  }
+
+  void find_projected_points_in_stroke(const float4x4 &brush_transform_inv,
+                                       const i32 brush_transform_index,
+                                       MutableSpan<BrushProjectionInfo> r_brush_projection_info)
+  {
+    const float4x4 projection = ED_view3d_ob_project_mat_get(this.ctx_.rv3d, this.object_);
+
+    const bke::crazyspace::GeometryDeformation deformation =
+        bke::crazyspace::get_evaluated_curves_deformation(*this.ctx_.depsgraph, *this.object_);
+    const OffsetIndices points_by_curve = this.curves_->points_by_curve();
+
+    this.curve_selection_.foreach_index([&](const i32 curve_i) {
+      const IndexRange points = points_by_curve[curve_i];
+      for (const i32 i : IndexRange(points.size())) {
+        const i32 point_i = points[i];
+
+        const float3 &pos_cu = math::transform_point(brush_transform_inv,
+                                                     deformation.positions[point_i]);
+        const float2 pos_re = ED_view3d_project_float_v2_m4(this.ctx_.region, pos_cu, projection);
+        const f32 dist_to_brush_sq_re = math::distance_squared(pos_re, this.brush_pos_re_);
+        if (dist_to_brush_sq_re < r_brush_projection_info[point_i].distance) {
+          r_brush_projection_info[point_i].distance = dist_to_brush_sq_re;
+          r_brush_projection_info[point_i].brush_transform_index = brush_transform_index;
+        }
+      }
+    });
+  }
+
+  void find_spherical_points_in_stroke_with_symmetry(
+      MutableSpan<BrushProjectionInfo> r_brush_projection_info)
+  {
+    float3 brush_pos_wo;
+    ED_view3d_win_to_3d(
+        this.ctx_.v3d,
+        this.ctx_.region,
+        math::transform_point(this.transforms_.curves_to_world, this.self_->brush_3d_.position_cu),
+        this.brush_pos_re_,
+        brush_pos_wo);
+    const float3 brush_pos_cu = math::transform_point(this.transforms_.world_to_curves, brush_pos_wo);
+
+    const Vector<float4x4> symmetry_brush_transforms = get_symmetry_brush_transforms(
+        this.curves_id_->symmetry);
+    for (const i32 brush_transform_index : symmetry_brush_transforms.index_range()) {
+      const float4x4 &brush_transform = symmetry_brush_transforms[brush_transform_index];
+      this.find_spherical_points_in_stroke(brush_transform_index,
+                                           math::transform_point(brush_transform, brush_pos_cu),
+                                           r_brush_projection_info);
+    }
+  }
+
+  void find_spherical_points_in_stroke(const i32 brush_transform_index,
+                                       const float3 &brush_pos_cu,
+                                       MutableSpan<BrushProjectionInfo> r_brush_projection_info)
+  {
+    const bke::crazyspace::GeometryDeformation deformation =
+        bke::crazyspace::get_evaluated_curves_deformation(*this.ctx_.depsgraph, *this.object_);
+    const OffsetIndices points_by_curve = this.curves_->points_by_curve();
+
+    this.curve_selection_.foreach_index([&](const i32 curve_i) {
+      const IndexRange points = points_by_curve[curve_i];
+      for (const i32 i : IndexRange(points.size())) {
+        const i32 point_i = points[i];
+
+        const float3 &pos_cu = deformation.positions[point_i];
+        const f32 dist_to_brush_sq_cu = math::distance_squared(pos_cu, brush_pos_cu);
+        if (dist_to_brush_sq_cu < r_brush_projection_info[point_i].distance) {
+          r_brush_projection_info[point_i].distance = dist_to_brush_sq_cu;
+          r_brush_projection_info[point_i].brush_transform_index = brush_transform_index;
+        }
+      }
+    });
+  }
+
+  /**
+   * \param stroke_hash: A hash which should try to return different results for each iteration of
+   * the cut. Used for "blunt scissors" mode, based on brush strength.
+   */
+  bool should_point_be_cut(const i32 point_i, const u32 stroke_hash)
+  {
+    if (this.point_factors_[point_i] <= 0.0f) {
+      return false;
+    }
+
+    if (this.brush_strength_ < 1.0f) {
+      const f32 stroke_chance = noise::hash_to_float(stroke_hash);
+      if (stroke_chance > this.brush_strength_) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  /**
+   * Finds the position where the brush (represented as an infinite cylinder aligned with the view)
+   * intersects with a line segment.
+   * This code works under the assumption that there is going to be an intersection.
+   */
+  float3 find_projected_cut_boundary(const float3 &point_outside_cu,
+                                     const float3 &point_inside_cu,
+                                     const float2 &brush_pos_re,
+                                     const f32 brush_radius_re,
+                                     const float4x4 &transform_cu_to_re)
+  {
+    const float2 point_outside_re = ED_view3d_project_float_v2_m4(
+        this.ctx_.region, point_outside_cu, transform_cu_to_re);
+    const float2 point_inside_re = ED_view3d_project_float_v2_m4(
+        this.ctx_.region, point_inside_cu, transform_cu_to_re);
+
+    /* Do the intersection in 2d space, but compute the intersection's position in 3d space. */
+    const f32 t = this.intersect_line_segment_sphere_2d(
+        point_outside_re, point_inside_re, brush_pos_re, brush_radius_re);
+
+    const float3 line_cu = point_inside_cu - point_outside_cu;
+    const float3 intersection_cu = point_outside_cu + t * line_cu;
+    return intersection_cu;
+  }
+
+  /**
+   * Finds the position where a line segment intersects a sphere, as seen in 2d space.
+   * Returns the factor "t" that describes how far along the line segment to travel (where 0 is
+   * the line segment's start and 1 is its end).
+   * This code works under the assumption that there is going to be an intersection.
+   */
+  f32 intersect_line_segment_sphere_2d(const float2 &line_segment_start,
+                                       const float2 &line_segment_end,
+                                       const float2 &sphere_position,
+                                       const f32 sphere_radius)
+  {
+    const float2 line_re = line_segment_end - line_segment_start;
+    const float2 brush_to_outside_re = line_segment_start - sphere_position;
+
+    /* Solve a quadratic equation to find the line-segment-circle intersection. */
+    const f32 a = math::dot(line_re, line_re);
+    const f32 b = 2.0f * math::dot(line_re, brush_to_outside_re);
+    const f32 c = math::dot(brush_to_outside_re, brush_to_outside_re) -
+                    sphere_radius * sphere_radius;
+
+    f32 d = b * b - 4.0f * a * c;
+    /* It shouldn't be possible to have no intersection (d < 0), so assume to be tangential. */
+    d = math::max(d, 0.0f);
+
+    const f32 t = (-b - sqrtf(d)) / (2.0f * a);
+    return t;
+  }
+
+  /**
+   * Finds the position where the brush (represented as a sphere) intersects with a line segment.
+   * This code works under the assumption that there is going to be an intersection.
+   */
+  float3 find_spherical_cut_boundary(const float3 &point_outside_cu,
+                                     const float3 &point_inside_cu,
+                                     const float3 &brush_pos_cu,
+                                     const f32 brush_radius_cu)
+  {
+    const float3 line_cu = point_inside_cu - point_outside_cu;
+    const float3 brush_to_outside_cu = point_outside_cu - brush_pos_cu;
+
+    /* Solve a quadratic equation to find the line-segment-sphere intersection. */
+    const f32 a = math::dot(line_cu, line_cu);
+    const f32 b = 2.0f * math::dot(line_cu, brush_to_outside_cu);
+    const f32 c = math::dot(brush_to_outside_cu, brush_to_outside_cu) -
+                    brush_radius_cu * brush_radius_cu;
+
+    f32 d = b * b - 4.0f * a * c;
+    /* It shouldn't be possible to have no intersection (d < 0), so assume to be tangential. */
+    d = math::max(d, 0.0f);
+
+    /* Compute the intersection point via the factor "t" along the line segment. */
+    const f32 t = (-b - sqrtf(d)) / (2.0f * a);
+
+    const float3 intersection_cu = point_outside_cu + t * line_cu;
+    return intersection_cu;
+  }
+
+  void cut_curves(const Span<BrushProjectionInfo> brush_projection_info,
+                  MutableSpan<bool> r_curves_to_keep,
+                  MutableSpan<f32> r_ends)
+  {
+    const OffsetIndices points_by_curve = this.curves_->points_by_curve();
+    const Span<float3> positions = this.curves_->positions();
+
+    Array<f32> segment_lengths(this.curves_->points_num());
+    this.curve_selection_.foreach_segment(
+        [&](const IndexMaskSegment segment) {
+          for (const i32 curve_i : segment) {
+            const IndexRange points = points_by_curve[curve_i];
+            f32 accumulated_length = 0.0f;
+            for (const i32 i : points.index_range()) {
+              const i32 point_i = points[i];
+              if (i == 0) {
+                segment_lengths[point_i] = 0.0f;
+                continue;
+              }
+              const float3 &p1 = positions[point_i - 1];
+              const float3 &p2 = positions[point_i];
+              accumulated_length += math::distance(p1, p2);
+              segment_lengths[point_i] = accumulated_length;
+            }
+          }
+        },
+        exec_mode::grain_size(128));
+
+    const bke::crazyspace::GeometryDeformation deformation =
+        bke::crazyspace::get_evaluated_curves_deformation(*this.ctx_.depsgraph, *this.object_);
+    const float4x4 projection = ED_view3d_ob_project_mat_get(this.ctx_.rv3d, this.object_);
+
+    /** cu or re, depending on falloff shape */
+    f32 brush_radius;
+    /** Only used for sphere falloff. */
+    float3 brush_pos_cu;
+
+    const eBrushFalloffShape falloff_shape = this.brush_->falloff_shape;
+    switch (falloff_shape) {
+      case PAINT_FALLOFF_SHAPE_TUBE: {
+        brush_radius = this.brush_radius_base_re_ * this.brush_radius_factor_;
+      }
+      case PAINT_FALLOFF_SHAPE_SPHERE: {
+        brush_radius = this.self_->brush_3d_.radius_cu * this.brush_radius_factor_;
+
+        float3 brush_pos_wo;
+        ED_view3d_win_to_3d(
+            this.ctx_.v3d,
+            this.ctx_.region,
+            math::transform_point(this.transforms_.curves_to_world, this.self_->brush_3d_.position_cu),
+            this.brush_pos_re_,
+            brush_pos_wo);
+        brush_pos_cu = math::transform_point(this.transforms_.world_to_curves, brush_pos_wo);
+      }
+    }
+
+    const f32 brush_radius_sq = pow2f(brush_radius);
+    const u64 brush_pos_hash = this.brush_pos_re_.hash();
+    const Vector<float4x4> symmetry_brush_transforms = get_symmetry_brush_transforms(
+        this.curves_id_->symmetry);
+
+    this.curve_selection_.foreach_index(
+        [&](const i32 curve_i) {
+          const IndexRange points = points_by_curve[curve_i];
+          const Span<BrushProjectionInfo> brush_projection_info_slice =
+              brush_projection_info.slice(points);
+
+          const BrushProjectionInfo *first_point_in_stroke_bpi = std::findIf(
+              brush_projection_info_slice.begin(),
+              brush_projection_info_slice.end(),
+              [&](const BrushProjectionInfo projection_info) {
+                return projection_info.distance <= brush_radius_sq;
+              });
+          if (first_point_in_stroke_bpi == brush_projection_info_slice.end()) {
+            return;
+          }
+
+          const i32 first_point_in_stroke = std::distance(brush_projection_info_slice.begin(),
+                                                          first_point_in_stroke_bpi);
+          const float4x4 brush_transform =
+              symmetry_brush_transforms[first_point_in_stroke_bpi->brush_transform_index];
+          const float4x4 brush_transform_inv = math::invert(brush_transform);
+
+          const u32 point_hash = noise::hash(
+              noise::hash_float(first_point_in_stroke_bpi->distance), brush_pos_hash);
+          const IndexRange::Iterator point_to_cut_iter = std::findIf(
+              points.begin(), points.end(), [&](const i32 point_i) {
+                const BrushProjectionInfo &bpi = brush_projection_info[point_i];
+                if (bpi.distance > brush_radius_sq) {
+                  return false;
+                }
+                return this.should_point_be_cut(point_i, point_hash);
+              });
+          if (point_to_cut_iter == points.end()) {
+            return;
+          }
+          const i32 point_to_cut = std::distance(points.begin(), point_to_cut_iter);
+
+          if (point_to_cut == 0) {
+            /* Delete entire curve. Simply trimming would leave behind the root control point. */
+            r_curves_to_keep[curve_i] = false;
+          }
+          else if (first_point_in_stroke == point_to_cut) {
+            /* Brush boundary is cutting straight through previous and current point.
+             * Delete all points after current. */
+            const i32 current_point = points[point_to_cut];
+            const i32 previous_point = points[point_to_cut - 1];
+            const float3 &curr_pos_cu = deformation.positions[current_point];
+            const float3 &prev_pos_cu = deformation.positions[previous_point];
+            float3 boundary_cu;
+
+            if (falloff_shape == PAINT_FALLOFF_SHAPE_TUBE) {
+              boundary_cu = math::transform_point(
+                  brush_transform,
+                  this.find_projected_cut_boundary(
+                      math::transform_point(brush_transform_inv, prev_pos_cu),
+                      math::transform_point(brush_transform_inv, curr_pos_cu),
+                      this.brush_pos_re_,
+                      brush_radius,
+                      projection));
+            }
+            else if (falloff_shape == PAINT_FALLOFF_SHAPE_SPHERE) {
+              boundary_cu = this.find_spherical_cut_boundary(
+                  prev_pos_cu,
+                  curr_pos_cu,
+                  math::transform_point(brush_transform_inv, brush_pos_cu),
+                  brush_radius);
+            }
+            else {
+              { _BLI_assert_unreachable_print("sculpt_cut.cc", 488, "operator()"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+            }
+
+            const f32 boundary_length = math::distance(curr_pos_cu, boundary_cu);
+            r_ends[curve_i] = segment_lengths[current_point] - boundary_length;
+          }
+          else {
+            /* Brush is encompassing a boundary between selected and unselected points. */
+            const i32 previous_point = points[point_to_cut - 1];
+            r_ends[curve_i] = segment_lengths[previous_point];
+          }
+        },
+        exec_mode::grain_size(128));
+  }
+};
+
+std::UniquePtr<CurvesSculptStrokeOperation> new_cut_operation() { return std::makeUnique<CutOperation>(); }
+}  // namespace blender::ed::sculpt_paint

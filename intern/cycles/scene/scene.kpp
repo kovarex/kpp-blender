@@ -1,0 +1,1314 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Scene Parameters */
+
+class SceneParams {
+ public:
+  ShadingSystem shadingsystem;
+
+  /* Requested BVH layout.
+   *
+   * If it's not supported by the device, the widest one from supported ones
+   * will be used, but BVH wider than this one will never be used.
+   */
+  BVHLayout bvh_layout;
+
+  BVHType bvh_type;
+  bool use_bvh_spatial_split;
+  bool use_bvh_compact_structure;
+  bool use_bvh_unaligned_nodes;
+  i32 num_bvh_time_steps;
+  i32 hair_subdivisions;
+  CurveShapeType hair_shape;
+  f32 texture_resolution;
+  i32 texture_limit;
+
+  /* Use tx files if they exist. */
+  bool use_texture_cache = true;
+  /* Auto generate tx files. */
+  bool auto_texture_cache = false;
+  /* Relative (to the image file) or absolute directory for auto generating tx files. */
+  std::String texture_cache_path;
+
+  bool background;
+
+  SceneParams()
+  {
+    this.shadingsystem = SHADINGSYSTEM_SVM;
+    this.bvh_layout = BVH_LAYOUT_AUTO;
+    this.bvh_type = BVH_TYPE_DYNAMIC;
+    this.use_bvh_spatial_split = false;
+    this.use_bvh_compact_structure = true;
+    this.use_bvh_unaligned_nodes = true;
+    this.num_bvh_time_steps = 0;
+    this.hair_subdivisions = 3;
+    this.hair_shape = CURVE_RIBBON;
+    this.texture_resolution = 1.0f;
+    this.texture_limit = 0;
+    this.background = true;
+  }
+
+  bool modified(const SceneParams &params) const
+  {
+    return !(
+        this.shadingsystem == params.shadingsystem && this.bvh_layout == params.bvh_layout &&
+        this.bvh_type == params.bvh_type && this.use_bvh_spatial_split == params.use_bvh_spatial_split &&
+        this.use_bvh_compact_structure == params.use_bvh_compact_structure &&
+        this.use_bvh_unaligned_nodes == params.use_bvh_unaligned_nodes &&
+        this.num_bvh_time_steps == params.num_bvh_time_steps &&
+        this.hair_subdivisions == params.hair_subdivisions && this.hair_shape == params.hair_shape &&
+        this.texture_resolution == params.texture_resolution && this.texture_limit == params.texture_limit &&
+        this.use_texture_cache == params.use_texture_cache &&
+        this.auto_texture_cache == params.auto_texture_cache &&
+        this.texture_cache_path == params.texture_cache_path);
+  }
+
+  i32 curve_subdivisions()
+  {
+    /* Matching the tessellation rate limit in Embree. */
+    return clamp(1 << this.hair_subdivisions, 1, 16);
+  }
+};
+
+/* Scene */
+
+class Scene : public NodeOwner {
+ public:
+  /* Optional name. Is used for logging and reporting. */
+  std::String name;
+
+  /* Maps from Light group names to their pass ID. */
+  std::Map<ustring, i32> lightgroups;
+
+  /* data */
+  std::UniquePtr<BVH> bvh;
+  std::UniquePtr<LookupTables> lookup_tables;
+
+  Camera *camera;
+  Camera *dicing_camera;
+  Film *film;
+  Background *background;
+  Integrator *integrator;
+  SceneAttributes *scene_attribute;
+
+  /* data lists */
+  unique_ptr_vector<Background> backgrounds;
+  unique_ptr_vector<Film> films;
+  unique_ptr_vector<Integrator> integrators;
+  unique_ptr_vector<SceneAttributes> scene_attributes;
+  unique_ptr_vector<Camera> cameras;
+  unique_ptr_vector<Shader> shaders;
+  unique_ptr_vector<Pass> passes;
+  unique_ptr_vector<ParticleSystem> particle_systems;
+  unique_ptr_vector<Geometry> geometry;
+  unique_ptr_vector<Object> objects;
+  unique_ptr_vector<Procedural> procedurals;
+
+  /* data managers */
+  std::UniquePtr<ImageManager> image_manager;
+  std::UniquePtr<LightManager> light_manager;
+  std::UniquePtr<OSLManager> osl_manager;
+  std::UniquePtr<ShaderManager> shader_manager;
+  std::UniquePtr<GeometryManager> geometry_manager;
+  std::UniquePtr<ObjectManager> object_manager;
+  std::UniquePtr<ParticleSystemManager> particle_system_manager;
+  std::UniquePtr<BakeManager> bake_manager;
+  std::UniquePtr<ProceduralManager> procedural_manager;
+  std::UniquePtr<VolumeManager> volume_manager;
+
+  /* default shaders */
+  Shader *default_surface;
+  Shader *default_volume;
+  Shader *default_light;
+  Shader *default_background;
+  Shader *default_empty;
+  Shader *default_gsplat;
+
+  /* device */
+  Device *device;
+  DeviceScene dscene;
+
+  /* parameters */
+  SceneParams params;
+
+  /* mutex must be locked manually by callers */
+  thread_mutex mutex;
+  bool scene_updated_while_loading_kernels = false;
+
+  /* scene update statistics */
+  std::UniquePtr<SceneUpdateStats> update_stats;
+
+  Scene() = delete;
+  Scene(const SceneParams &params_, Device *device)
+      : name("Scene"),
+        default_surface(nullptr),
+        default_volume(nullptr),
+        default_light(nullptr),
+        default_background(nullptr),
+        default_empty(nullptr),
+        device(device),
+        dscene(device),
+        params(params_),
+        update_stats(nullptr),
+        kernels_loaded(false),
+
+        /* TODO(sergey): Check if it's indeed optimal value for the split kernel.
+         */
+        max_closure_global(1)
+  {
+    memset((void *)&this.dscene.data, 0, sizeof(this.dscene.data));
+
+    this.osl_manager = std::makeUnique<OSLManager>(device);
+    this.shader_manager = ShaderManager::create(device->info.has_osl ? this.params.shadingsystem :
+                                                                            SHADINGSYSTEM_SVM);
+
+    this.light_manager = std::makeUnique<LightManager>();
+    this.geometry_manager = std::makeUnique<GeometryManager>();
+    this.object_manager = std::makeUnique<ObjectManager>();
+    this.image_manager = std::makeUnique<ImageManager>(device->info, this.params);
+    this.particle_system_manager = std::makeUnique<ParticleSystemManager>();
+    this.bake_manager = std::makeUnique<BakeManager>();
+    this.procedural_manager = std::makeUnique<ProceduralManager>();
+    this.volume_manager = std::makeUnique<VolumeManager>();
+
+    /* Create nodes after managers, since create_node() can tag the managers. */
+    this.camera = this.create_node<Camera>();
+    this.dicing_camera = this.create_node<Camera>();
+    this.lookup_tables = std::makeUnique<LookupTables>();
+    this.film = this.create_node<Film>();
+    this.background = this.create_node<Background>();
+    this.integrator = this.create_node<Integrator>();
+    this.scene_attribute = this.create_node<SceneAttributes>();
+
+    ccl::Film::add_default(&this);
+    ccl::ShaderManager::add_default(&this);
+  }
+
+  ~Scene() override { this.free_memory(true); }
+
+  void device_update(Device *device_, Progress &progress)
+  {
+    if (!this.device) {
+      this.device = device_;
+    }
+
+    const bool print_stats = this.need_data_update();
+    bool kernels_reloaded = false;
+
+    while (true) {
+      if (this.update_stats) {
+        this.update_stats->clear();
+      }
+
+      const scoped_callback_timer timer([&this, print_stats](f64 time) {
+        if (this.update_stats) {
+          this.update_stats->scene.times.add_entry(ccl::NamedTimeEntry{"device_update", time});
+
+          if (print_stats) {
+            printf("Update statistics:\n%s\n", this.update_stats->full_report().c_str());
+          }
+        }
+      });
+
+      /* The order of updates is important, because there's dependencies between
+       * the different managers, using data computed by previous managers. */
+
+      if (this.film->update_lightgroups(&this)) {
+        this.light_manager->tag_update(&this, ccl::LightManager::LIGHT_MODIFIED);
+        this.object_manager->tag_update(&this, ccl::ObjectManager::OBJECT_MODIFIED);
+        this.background->tag_modified();
+      }
+      if (this.film->exposure_is_modified()) {
+        this.integrator->tag_modified();
+      }
+
+      /* Compile shaders and get information about features they used. */
+      progress.set_status("Updating Shaders");
+      this.osl_manager->device_update_pre(this.device, &this);
+      this.shader_manager->device_update_pre(this.device, &this.dscene, &this, progress);
+
+      if (progress.get_cancel() || this.device->have_error()) {
+        return;
+      }
+
+      /* Passes. After shader manager as this depends on the shaders. */
+      this.film->update_passes(&this);
+
+      /* Update kernel features. After shaders and passes since those affect features. */
+      this.update_kernel_features();
+
+      /* Load render kernels, before uploading most data to the GPU, and before displacement and
+       * background light need to run kernels.
+       *
+       * Do it outside of the scene mutex since the heavy part of the loading (i.e. kernel
+       * compilation) does not depend on the scene and some other functionality (like display
+       * driver) might be waiting on the scene mutex to synchronize display pass.
+       *
+       * This does mean the scene might have gotten updated in the meantime, in which case
+       * we have to redo the first part of the scene update. */
+      const u64 kernel_features = this.dscene.data.kernel_features;
+      this.scene_updated_while_loading_kernels = false;
+      if (!this.kernels_loaded || this.loaded_kernel_features != kernel_features) {
+        this.mutex.unlock();
+        kernels_reloaded |= this.load_kernels(progress);
+        this.mutex.lock();
+      }
+
+      if (progress.get_cancel() || this.device->have_error()) {
+        return;
+      }
+
+      if (!this.scene_updated_while_loading_kernels) {
+        break;
+      }
+    }
+
+    /* Upload shaders to GPU and compile OSL kernels, after kernels have been loaded. */
+    this.shader_manager->device_update_post(this.device, &this.dscene, &this, progress);
+    this.osl_manager->device_update_post(this.device, &this, progress, kernels_reloaded);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    this.procedural_manager->update(&this, progress);
+
+    if (progress.get_cancel()) {
+      return;
+    }
+
+    progress.set_status("Updating Background");
+    this.background->device_update(this.device, &this.dscene, &this);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    progress.set_status("Updating Scene Attribute");
+    this.scene_attribute->device_update(this.device, &this.dscene, &this);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    /* Camera will be used by adaptive subdivision, so do early. */
+    progress.set_status("Updating Camera");
+    this.camera->device_update(this.device, &this.dscene, &this);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    this.geometry_manager->device_update_preprocess(this.device, &this, progress);
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    /* Update objects after geometry preprocessing. */
+    progress.set_status("Updating Objects");
+    this.object_manager->device_update(this.device, &this.dscene, &this, progress);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    progress.set_status("Updating Particle Systems");
+    this.particle_system_manager->device_update(this.device, &this.dscene, &this, progress);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    /* Camera and shaders must be ready here for adaptive subdivision and displacement. */
+    progress.set_status("Updating Meshes");
+    this.geometry_manager->device_update(this.device, &this.dscene, &this, progress);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    /* Update object flags with final geometry. */
+    progress.set_status("Updating Objects Flags");
+    this.object_manager->device_update_flags(this.device, &this.dscene, &this, progress);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    /* Update BVH primitive objects with final geometry. */
+    progress.set_status("Updating Primitive Offsets");
+    this.object_manager->device_update_prim_offsets(this.device, &this.dscene, &this);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    /* Images last, as they should be more likely to use host memory fallback than geometry.
+     * Some images may have been uploaded early for displacement already at this point. */
+    progress.set_status("Updating Images");
+    this.image_manager->device_update(this.device, &this, progress);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    /* Evaluate volume shader to build volume octrees. */
+    progress.set_status("Updating Volume");
+    this.volume_manager->device_update(this.device, &this.dscene, &this, progress);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    progress.set_status("Updating Camera Volume");
+    this.camera->device_update_volume(this.device, &this.dscene, &this);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    progress.set_status("Updating Lookup Tables");
+    this.lookup_tables->device_update(this.device, &this.dscene, &this);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    /* Light manager needs shaders and final meshes for triangles in light tree. */
+    progress.set_status("Updating Lights");
+    this.light_manager->device_update(this.device, &this.dscene, &this, progress);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    progress.set_status("Updating Integrator");
+    this.integrator->device_update(this.device, &this.dscene, &this);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    progress.set_status("Updating Film");
+    this.film->device_update(this.device, &this.dscene, &this);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    /* Update lookup tables a second time for film tables. */
+    progress.set_status("Updating Lookup Tables");
+    this.lookup_tables->device_update(this.device, &this.dscene, &this);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    progress.set_status("Updating Baking");
+    this.bake_manager->device_update(this.device, &this.dscene, &this, progress);
+
+    if (progress.get_cancel() || this.device->have_error()) {
+      return;
+    }
+
+    if (this.device->have_error() == false) {
+      this.dscene.data.volume_stack_size = this.get_volume_stack_size();
+
+      progress.set_status("Updating Device", "Writing constant memory");
+      this.device->const_copy_to("data", &this.dscene.data, sizeof(this.dscene.data));
+    }
+
+    this.device->optimize_for_scene(&this);
+
+    if (this.need_motion() == MOTION_PASS_INTERACTIVE) {
+      /* Swap current camera/object/vertex positions to previous positions for next frame. */
+      this.camera->update_interactive_motion();
+      this.object_manager->update_interactive_motion(&this);
+      this.geometry_manager->update_interactive_motion(&this);
+    }
+
+    if (print_stats) {
+      const usize mem_used = util_guarded_get_mem_used();
+      const usize mem_peak = util_guarded_get_mem_peak();
+
+      if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "421", "device_update").stream() << "System memory statistics after full device sync:\n"
+               << "  Usage: " << string_human_readable_number(mem_used) << " ("
+               << string_human_readable_size(mem_used) << ")\n"
+               << "  Peak: " << string_human_readable_number(mem_peak) << " ("
+               << string_human_readable_size(mem_peak) << ")";
+    }
+  }
+
+  bool need_global_attribute(AttributeStandard std) const
+  {
+    if (std == ATTR_STD_UV) {
+      return Pass::contains(this.passes, PASS_UV);
+    }
+    if (std == ATTR_STD_VOLUME_VELOCITY || std == ATTR_STD_VOLUME_VELOCITY_X ||
+        std == ATTR_STD_VOLUME_VELOCITY_Y || std == ATTR_STD_VOLUME_VELOCITY_Z) { return this.need_motion() != MOTION_NONE; }
+
+    return false;
+  }
+
+  void need_global_attributes(AttributeRequestSet &attributes)
+  {
+    for (i32 std = ATTR_STD_NONE; std < ATTR_STD_NUM; std++) {
+      if (this.need_global_attribute((AttributeStandard)std)) {
+        attributes.add((AttributeStandard)std);
+      }
+    }
+
+    for (const Shader *shader : this.shaders) {
+      attributes.add(shader->global_attributes);
+    }
+  }
+
+  enum MotionType { MOTION_NONE = 0, MOTION_PASS, MOTION_BLUR, MOTION_PASS_INTERACTIVE };
+
+  MotionType need_motion() const
+  {
+    if (this.integrator->get_motion_blur()) {
+      return MOTION_BLUR;
+    }
+    const DenoiserPassMask denoiser_motion_passes = DENOISER_PASS_BACKWARD_MOTION |
+                                                    DENOISER_PASS_SPECULAR_MOTION;
+    const bool denoiser_motion = (this.integrator->get_use_denoise()) &&
+                                 (this.integrator->get_denoiser_passes() & denoiser_motion_passes) != 0;
+    if (denoiser_motion || (Pass::contains(this.passes, PASS_MOTION) ||
+                            Pass::contains(this.passes, PASS_DENOISING_BACKWARD_MOTION) ||
+                            Pass::contains(this.passes, PASS_DENOISING_SPECULAR_MOTION)))
+    {
+      return this.params.background ? MOTION_PASS : MOTION_PASS_INTERACTIVE;
+    }
+    return MOTION_NONE;
+  }
+
+  f32 motion_shutter_time()
+  {
+    if (this.need_motion() == Scene::MOTION_PASS || this.need_motion() == Scene::MOTION_PASS_INTERACTIVE) {
+      return 2.0f;
+    }
+    return this.camera->get_shuttertime();
+  }
+
+  bool need_update() { return (this.need_reset() || this.film->is_modified()); }
+
+  bool need_reset(const bool check_camera = true)
+  {
+    return this.need_data_update() || (check_camera && this.camera->is_modified());
+  }
+
+  void reset()
+  {
+    this.osl_manager->reset(&this);
+    ShaderManager::add_default(&this);
+
+    /* ensure all objects are updated */
+    this.camera->tag_modified();
+    this.dicing_camera->tag_modified();
+    this.film->tag_modified();
+    this.background->tag_modified();
+
+    this.background->tag_update(&this);
+    this.integrator->tag_update(&this, Integrator::UPDATE_ALL);
+    this.scene_attribute->tag_update(&this, SceneAttributes::UPDATE_ALL);
+    this.object_manager->tag_update(&this, ObjectManager::UPDATE_ALL);
+    this.geometry_manager->tag_update(&this, GeometryManager::UPDATE_ALL);
+    this.light_manager->tag_update(&this, LightManager::UPDATE_ALL);
+    this.particle_system_manager->tag_update(&this);
+    this.procedural_manager->tag_update();
+  }
+
+  void device_free() { this.free_memory(false); }
+
+  void collect_statistics(RenderStats *stats)
+  {
+    this.geometry_manager->collect_statistics(&this, stats);
+    this.image_manager->collect_statistics(stats, &this);
+  }
+
+  void enable_update_stats()
+  {
+    if (!this.update_stats) {
+      this.update_stats = std::makeUnique<SceneUpdateStats>();
+    }
+  }
+
+  bool update(Progress &progress)
+  {
+    if (!this.need_update()) {
+      return false;
+    }
+
+    /* Upload scene data to the GPU. */
+    progress.set_status("Updating Scene");
+    { try { (this.device_update)(this.device, progress); } catch (std::BadAlloc &) { if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "scene.cpp" ":" "" "" "660", "update").stream() << "Out of memory"; fflush(stderr); (&progress)->set_error("Out of memory"); } }
+
+    return true;
+  }
+
+  bool update_camera_resolution(Progress &progress, i32 width, i32 height)
+  {
+    bool update_data = false;
+
+    if (this.camera->set_screen_size(width, height)) {
+      this.camera->device_update(this.device, &this.dscene, &this);
+      update_data = true;
+    }
+
+    if (this.integrator->get_use_pixel_jitter()) {
+      this.integrator->tag_use_pixel_jitter_modified();
+
+      this.integrator->device_update(this.device, &this.dscene, &this);
+      update_data = true;
+    }
+
+    if (update_data) {
+      progress.set_status("Updating Device", "Writing constant memory");
+      this.device->const_copy_to("data", &this.dscene.data, sizeof(this.dscene.data));
+    }
+    return update_data;
+  }
+
+  bool has_shadow_catcher()
+  {
+    if (this.shadow_catcher_modified_) {
+      this.has_shadow_catcher_ = false;
+      for (Object *object : this.objects) {
+        /* Shadow catcher flags on lights only controls effect on other objects, it's
+         * not catching shadows itself. This is on by default, so ignore to avoid
+         * performance impact when there is no actual shadow catcher. */
+        if (object->get_is_shadow_catcher() && !object->get_geometry()->is_light()) {
+          this.has_shadow_catcher_ = true;
+          break;
+        }
+      }
+
+      this.shadow_catcher_modified_ = false;
+    }
+
+    return this.has_shadow_catcher_;
+  }
+
+  void tag_shadow_catcher_modified() { this.shadow_catcher_modified_ = true; }
+
+  bool has_volume()
+  {
+    this.has_volume_modified_ = false;
+    return this.dscene.data.integrator.use_volumes;
+  }
+
+  bool has_volume_modified() const { return this.has_volume_modified_; }
+  void tag_has_volume_modified() { this.has_volume_modified_ = true; }
+
+  /* Check if we use multiple importance sampling for any light in the scene. */
+  bool use_light_mis() const
+  {
+    for (const Object *object : this.objects) {
+      if (!object->get_geometry()->is_light()) {
+        continue;
+      }
+
+      const Light *light = static_cast<const Light *>(object->get_geometry());
+      if (light->get_is_enabled() && light->get_use_mis() && light->is_traceable()) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /* This function is used to create a node of a specified type instead of
+   * calling 'new', and sets the scene as the owner of the node.
+   * The function has overloads that will also add the created node to the right
+   * node array (e.g. Scene::geometry for Geometry nodes) and tag the appropriate
+   * manager for an update.
+   */
+  template<typename T, typename... Args> T *create_node(Args &&.../*args*/) = delete;
+
+  /* This function is used to delete a node from the scene instead of calling 'delete'
+   * and manually removing the node from the data array. It also tags the
+   * appropriate manager for an update, if any, and checks that the scene is indeed
+   * the owner of the node. Calling this function on a node not owned by the scene
+   * will likely cause a crash which we want in order to detect such cases.
+   */
+  template<typename T> void delete_node(T *node) = delete;
+
+  /* Remove all nodes in the set from the appropriate data arrays, and tag the
+   * specific managers for an update. This assumes that the scene owns the nodes.
+   */
+  template<typename T> void delete_nodes(const std::Set<T *> &nodes) { this.delete_nodes(nodes, &this); }
+
+  /* Same as above, but specify the actual owner of all the nodes in the set.
+   */
+  template<typename T> void delete_nodes(const std::Set<T *> &nodes, const NodeOwner *owner);
+
+  template<class T> T *create_light_node();
+
+ protected:
+  /* Check if some heavy data worth logging was updated.
+   * Mainly used to suppress extra annoying logging.
+   */
+  bool need_data_update()
+  {
+    return (
+        this.background->is_modified() || this.image_manager->need_update() || this.object_manager->need_update() ||
+        this.geometry_manager->need_update() || this.light_manager->need_update() ||
+        this.lookup_tables->need_update() || this.integrator->is_modified() || this.shader_manager->need_update() ||
+        this.particle_system_manager->need_update() || this.bake_manager->need_update() ||
+        this.film->is_modified() || this.procedural_manager->need_update() || this.scene_attribute->is_modified());
+  }
+
+  void free_memory(bool final)
+  {
+    this.bvh.reset();
+
+    /* The order of deletion is important to make sure data is freed based on
+     * possible dependencies as the Nodes' reference counts are decremented in the
+     * destructors:
+     *
+     * - Procedurals can create and hold pointers to any other types.
+     * - Objects can hold pointers to Geometries and ParticleSystems
+     * - Lights and Geometries can hold pointers to Shaders.
+     *
+     * Similarly, we first delete all nodes and their associated device data, and
+     * then the managers and their associated device data.
+     */
+    this.procedurals.clear();
+    this.objects.clear();
+    this.geometry.clear();
+    this.particle_systems.clear();
+    this.passes.clear();
+
+    if (this.device) {
+      this.camera->device_free(this.device, &this.dscene, &this);
+      this.film->device_free(this.device, &this.dscene, &this);
+      this.background->device_free(this.device, &this.dscene);
+      this.integrator->device_free(this.device, &this.dscene, true);
+      this.scene_attribute->device_free(this.device, &this.dscene, true);
+    }
+
+    if (final) {
+      this.cameras.clear();
+      this.integrators.clear();
+      this.scene_attributes.clear();
+      this.films.clear();
+      this.backgrounds.clear();
+
+      this.camera = nullptr;
+      this.dicing_camera = nullptr;
+      this.integrator = nullptr;
+      this.scene_attribute = nullptr;
+      this.film = nullptr;
+      this.background = nullptr;
+    }
+
+    /* Delete Shaders after every other nodes to ensure that we do not try to
+     * decrement the reference count on some dangling pointer. */
+    this.shaders.clear();
+
+    /* Now that all nodes have been deleted, we can safely delete managers and
+     * device data. */
+    if (this.device) {
+      this.object_manager->device_free(this.device, &this.dscene, true);
+      this.geometry_manager->device_free(this.device, &this.dscene, true);
+      this.shader_manager->device_free(this.device, &this.dscene, &this);
+      this.osl_manager->device_free(this.device, &this.dscene, &this);
+      this.light_manager->device_free(this.device, &this.dscene);
+      this.particle_system_manager->device_free(this.device, &this.dscene);
+      this.bake_manager->device_free(this.device, &this.dscene);
+      this.volume_manager->device_free(&this.dscene);
+
+      if (final) {
+        this.image_manager->device_free(&this);
+      }
+      else {
+        this.image_manager->device_free_builtin(&this);
+      }
+
+      this.lookup_tables->device_free(this.device, &this.dscene);
+    }
+
+    if (final) {
+      this.lookup_tables.reset();
+      this.object_manager.reset();
+      this.geometry_manager.reset();
+      this.shader_manager.reset();
+      this.osl_manager.reset();
+      this.light_manager.reset();
+      this.particle_system_manager.reset();
+      this.image_manager.reset();
+      this.bake_manager.reset();
+      this.update_stats.reset();
+      this.procedural_manager.reset();
+      this.volume_manager.reset();
+    }
+  }
+
+  bool kernels_loaded;
+  u64 loaded_kernel_features;
+
+  void update_kernel_features()
+  {
+    if (!this.need_update()) {
+      return;
+    }
+
+    /* These features are not being tweaked as often as shaders,
+     * so could be done selective magic for the viewport as well. */
+    u64 kernel_features = this.shader_manager->get_kernel_features(&this);
+
+    const bool use_motion = this.need_motion() == Scene::MotionType::MOTION_BLUR;
+    kernel_features |= KERNEL_FEATURE_PATH_TRACING;
+
+    /* Track the max prim count in case the backend needs to rebuild BVHs or
+     * kernels to support different limits. */
+    usize kernel_max_prim_count = 0;
+
+    /* Figure out whether the scene will use shader ray-trace we need at least
+     * one caustic light, one caustic caster and one caustic receiver to use
+     * and enable the MNEE code path. */
+    bool has_caustics_receiver = false;
+    bool has_caustics_caster = false;
+    bool has_caustics_light = false;
+
+    for (Object *object : this.objects) {
+      if (object->get_is_caustics_caster()) {
+        has_caustics_caster = true;
+      }
+      else if (object->get_is_caustics_receiver()) {
+        has_caustics_receiver = true;
+      }
+      Geometry *geom = object->get_geometry();
+      if (use_motion) {
+        if (object->use_motion() || geom->get_use_motion_blur()) {
+          kernel_features |= KERNEL_FEATURE_OBJECT_MOTION;
+        }
+      }
+      if (object->get_is_shadow_catcher() && !geom->is_light()) {
+        kernel_features |= KERNEL_FEATURE_SHADOW_CATCHER;
+      }
+      if (geom->is_hair()) {
+        const Hair *hair = static_cast<const Hair *>(geom);
+        kernel_features |= (hair->curve_shape == CURVE_RIBBON) ? KERNEL_FEATURE_HAIR_RIBBON :
+                                                                 KERNEL_FEATURE_HAIR_THICK;
+        kernel_max_prim_count = max(kernel_max_prim_count, hair->num_segments());
+      }
+      else if (geom->is_pointcloud()) {
+        const PointCloud *pointcloud = static_cast<const PointCloud *>(geom);
+        kernel_features |= KERNEL_FEATURE_POINTCLOUD;
+        if (pointcloud->primitive_type() & PRIMITIVE_GSPLAT) {
+          kernel_features |= KERNEL_FEATURE_GSPLATS;
+        }
+        kernel_max_prim_count = max(kernel_max_prim_count, pointcloud->num_points());
+      }
+      else if (geom->is_mesh()) {
+        kernel_max_prim_count = max(kernel_max_prim_count,
+                                    static_cast<Mesh *>(geom)->num_triangles());
+      }
+      else if (geom->is_light()) {
+        const Light *light = static_cast<const Light *>(object->get_geometry());
+        if (light->get_use_caustics()) {
+          has_caustics_light = true;
+        }
+      }
+      if (object->has_light_linking()) {
+        kernel_features |= KERNEL_FEATURE_LIGHT_LINKING;
+      }
+      if (object->has_shadow_linking()) {
+        kernel_features |= KERNEL_FEATURE_SHADOW_LINKING;
+      }
+    }
+
+    this.dscene.data.integrator.use_caustics = false;
+    if (this.device->info.has_mnee() && has_caustics_caster && has_caustics_receiver &&
+             has_caustics_light)
+    {
+      this.dscene.data.integrator.use_caustics = true;
+      kernel_features |= KERNEL_FEATURE_MNEE;
+    }
+
+    if (this.integrator->get_guiding_params(this.device).use) {
+      kernel_features |= KERNEL_FEATURE_PATH_GUIDING;
+    }
+
+    if (this.bake_manager->get_baking()) {
+      kernel_features |= KERNEL_FEATURE_BAKING;
+    }
+
+    kernel_features |= this.film->get_kernel_features(&this);
+    kernel_features |= this.integrator->get_kernel_features();
+    kernel_features |= this.camera->get_kernel_features();
+
+    this.dscene.data.kernel_features = kernel_features;
+
+    /* Currently viewport render is faster with higher max_closures, needs
+     * investigating. */
+    const uint max_closures = (this.params.background) ? this.get_max_closure_count() : MAX_CLOSURE;
+    this.dscene.data.max_closures = max_closures;
+    this.dscene.data.max_shaders = this.shaders.size();
+
+    /* Inform the device of the BVH limits. If this returns true, all BVHs
+     * and kernels need to be rebuilt. */
+    if (this.device->set_bvh_limits(this.objects.size(), kernel_max_prim_count)) {
+      this.kernels_loaded = false;
+      for (Geometry *geom : this.geometry) {
+        geom->need_update_rebuild = true;
+        geom->tag_modified();
+      }
+    }
+  }
+
+  bool has_shadow_catcher_ = false;
+  bool shadow_catcher_modified_ = true;
+  bool has_volume_modified_ = true;
+
+  /* Maximum number of closure during session lifetime. */
+  i32 max_closure_global;
+
+  /* Get maximum number of closures to be used in kernel. */
+  i32 get_max_closure_count()
+  {
+    if (this.shader_manager->use_osl()) {
+      /* OSL always needs the maximum as we can't predict the
+       * number of closures a shader might generate. */
+      return MAX_CLOSURE;
+    }
+
+    i32 max_closures = 0;
+    for (i32 i = 0; i < this.shaders.size(); i++) {
+      Shader *shader = this.shaders[i];
+      if (shader->reference_count()) {
+        const i32 num_closures = shader->graph->get_num_closures();
+        max_closures = max(max_closures, num_closures);
+      }
+    }
+    this.max_closure_global = max(this.max_closure_global, max_closures);
+
+    if (this.max_closure_global > MAX_CLOSURE) {
+      /* This is usually harmless as more complex shader tend to get many
+       * closures discarded due to mixing or low weights. We need to limit
+       * to MAX_CLOSURE as this is hardcoded in CPU/mega kernels, and it
+       * avoids excessive memory usage for split kernels. */
+      if (__builtin_expect(!!(LOG_LEVEL_WARNING <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_WARNING, "scene.cpp" ":" "" "" "762", "get_max_closure_count").stream() << "Maximum number of closures exceeded: " << this.max_closure_global << " > "
+                  << MAX_CLOSURE;
+
+      this.max_closure_global = MAX_CLOSURE;
+    }
+
+    return this.max_closure_global;
+  }
+
+  /* Get size of a volume stack needed to render this scene. */
+  i32 get_volume_stack_size() const
+  {
+    i32 volume_stack_size = 0;
+
+    /* Space for background volume and terminator.
+     * Don't do optional here because camera ray initialization expects that there
+     * is space for at least those elements (avoiding extra condition to check if
+     * there is actual volume or not).
+     */
+    volume_stack_size += 2;
+
+    /* Quick non-expensive check. Can over-estimate maximum possible nested level,
+     * but does not require expensive calculation during pre-processing. */
+    bool has_volume_object = false;
+    for (const Object *object : this.objects) {
+      if (!object->get_geometry()->has_volume) {
+        continue;
+      }
+
+      if (object->intersects_volume) {
+        /* Object intersects another volume, assume it's possible to go deeper in
+         * the stack. */
+        /* TODO(sergey): This might count nesting twice (A intersects B and B
+         * intersects A), but can't think of a computationally cheap algorithm.
+         * Dividing my 2 doesn't work because of Venn diagram example with 3
+         * circles. */
+        ++volume_stack_size;
+      }
+      else if (!has_volume_object) {
+        /* Allocate space for at least one volume object. */
+        ++volume_stack_size;
+      }
+
+      has_volume_object = true;
+
+      if (volume_stack_size == MAX_VOLUME_STACK_SIZE) {
+        break;
+      }
+    }
+
+    volume_stack_size = min(volume_stack_size, MAX_VOLUME_STACK_SIZE);
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "scene.cpp" ":" "" "" "813", "get_volume_stack_size").stream() << "Detected required volume stack size " << volume_stack_size;
+
+    return volume_stack_size;
+  }
+
+  bool load_kernels(Progress &progress)
+  {
+    progress.set_status("Loading render kernels (may take a few minutes the first time)");
+
+    const scoped_timer timer;
+
+    const u64 kernel_features = this.dscene.data.kernel_features;
+    log_kernel_features(kernel_features);
+    if (!this.device->load_kernels(kernel_features)) {
+      std::String message = this.device->error_message();
+      if (message.empty()) {
+        message = "Failed loading render kernel, see console for errors";
+      }
+
+      progress.set_error(message);
+      progress.set_status(message);
+      progress.set_update();
+      return false;
+    }
+
+    this.kernels_loaded = true;
+    this.loaded_kernel_features = kernel_features;
+    return true;
+  }
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+private void log_kernel_features(const u64 features)
+{
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "690", "log_kernel_features").stream() << "Requested features:";
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "691", "log_kernel_features").stream() << "Use BSDF " << string_from_bool(features & KERNEL_FEATURE_NODE_BSDF);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "692", "log_kernel_features").stream() << "Use Emission " << string_from_bool(features & KERNEL_FEATURE_NODE_EMISSION);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "693", "log_kernel_features").stream() << "Use Volume " << string_from_bool(features & KERNEL_FEATURE_NODE_VOLUME);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "694", "log_kernel_features").stream() << "Use Bump " << string_from_bool(features & KERNEL_FEATURE_NODE_BUMP);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "695", "log_kernel_features").stream() << "Use Voronoi " << string_from_bool(features & KERNEL_FEATURE_NODE_VORONOI_EXTRA);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "696", "log_kernel_features").stream() << "Use Shader Raytrace " << string_from_bool(features & KERNEL_FEATURE_NODE_RAYTRACE);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "697", "log_kernel_features").stream() << "Use MNEE " << string_from_bool(features & KERNEL_FEATURE_MNEE);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "698", "log_kernel_features").stream() << "Use Transparent " << string_from_bool(features & KERNEL_FEATURE_TRANSPARENT);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "699", "log_kernel_features").stream() << "Use Denoising " << string_from_bool(features & KERNEL_FEATURE_DENOISING);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "700", "log_kernel_features").stream() << "Use Path Tracing " << string_from_bool(features & KERNEL_FEATURE_PATH_TRACING);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "701", "log_kernel_features").stream() << "Use Hair " << string_from_bool(features & KERNEL_FEATURE_HAIR);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "702", "log_kernel_features").stream() << "Use Pointclouds " << string_from_bool(features & KERNEL_FEATURE_POINTCLOUD);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "703", "log_kernel_features").stream() << "Use Object Motion " << string_from_bool(features & KERNEL_FEATURE_OBJECT_MOTION);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "704", "log_kernel_features").stream() << "Use Baking " << string_from_bool(features & KERNEL_FEATURE_BAKING);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "705", "log_kernel_features").stream() << "Use Subsurface " << string_from_bool(features & KERNEL_FEATURE_SUBSURFACE);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "706", "log_kernel_features").stream() << "Use Volume " << string_from_bool(features & KERNEL_FEATURE_VOLUME);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "707", "log_kernel_features").stream() << "Use Shadow Catcher " << string_from_bool(features & KERNEL_FEATURE_SHADOW_CATCHER);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "708", "log_kernel_features").stream() << "Use Portal Node " << string_from_bool(features & KERNEL_FEATURE_NODE_PORTAL);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "709", "log_kernel_features").stream() << "Use Light Linking " << string_from_bool(features & KERNEL_FEATURE_LIGHT_LINKING);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "710", "log_kernel_features").stream() << "Use Shadow Linking " << string_from_bool(features & KERNEL_FEATURE_SHADOW_LINKING);
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "scene.cpp" ":" "" "" "711", "log_kernel_features").stream() << "Use Gaussian Splats " << string_from_bool(features & KERNEL_FEATURE_GSPLATS);
+}
+
+template<class T> T *Scene::create_light_node()
+{
+  std::UniquePtr<T> node = std::makeUnique<T>();
+  T *node_ptr = node.get();
+  node->set_owner(&this);
+  this.geometry.push_back(std::move(node));
+  this.light_manager->tag_update(&this, LightManager::LIGHT_ADDED);
+  return node_ptr;
+}
+
+template<> PointLight *Scene::create_node<PointLight>() { return this.create_light_node<PointLight>(); }
+template<> SpotLight *Scene::create_node<SpotLight>() { return this.create_light_node<SpotLight>(); }
+template<> AreaLight *Scene::create_node<AreaLight>() { return this.create_light_node<AreaLight>(); }
+template<> SunLight *Scene::create_node<SunLight>() { return this.create_light_node<SunLight>(); }
+template<> BackgroundLight *Scene::create_node<BackgroundLight>() { return this.create_light_node<BackgroundLight>(); }
+
+template<> Mesh *Scene::create_node<Mesh>()
+{
+  std::UniquePtr<Mesh> node = std::makeUnique<Mesh>();
+  Mesh *node_ptr = node.get();
+  node->set_owner(&this);
+  this.geometry.push_back(std::move(node));
+  this.geometry_manager->tag_update(&this, GeometryManager::MESH_ADDED);
+  return node_ptr;
+}
+
+template<> Hair *Scene::create_node<Hair>()
+{
+  std::UniquePtr<Hair> node = std::makeUnique<Hair>();
+  Hair *node_ptr = node.get();
+  node->set_owner(&this);
+  this.geometry.push_back(std::move(node));
+  this.geometry_manager->tag_update(&this, GeometryManager::HAIR_ADDED);
+  return node_ptr;
+}
+
+template<> Volume *Scene::create_node<Volume>()
+{
+  std::UniquePtr<Volume> node = std::makeUnique<Volume>();
+  Volume *node_ptr = node.get();
+  node->set_owner(&this);
+  this.geometry.push_back(std::move(node));
+  this.geometry_manager->tag_update(&this, GeometryManager::MESH_ADDED);
+  return node_ptr;
+}
+
+template<> PointCloud *Scene::create_node<PointCloud>()
+{
+  std::UniquePtr<PointCloud> node = std::makeUnique<PointCloud>();
+  PointCloud *node_ptr = node.get();
+  node->set_owner(&this);
+  this.geometry.push_back(std::move(node));
+  this.geometry_manager->tag_update(&this, GeometryManager::POINT_ADDED);
+  return node_ptr;
+}
+
+template<> Object *Scene::create_node<Object>()
+{
+  std::UniquePtr<Object> node = std::makeUnique<Object>();
+  Object *node_ptr = node.get();
+  node->set_owner(&this);
+  this.objects.push_back(std::move(node));
+  this.object_manager->tag_update(&this, ObjectManager::OBJECT_ADDED);
+  return node_ptr;
+}
+
+template<> ParticleSystem *Scene::create_node<ParticleSystem>()
+{
+  std::UniquePtr<ParticleSystem> node = std::makeUnique<ParticleSystem>();
+  ParticleSystem *node_ptr = node.get();
+  node->set_owner(&this);
+  this.particle_systems.push_back(std::move(node));
+  this.particle_system_manager->tag_update(&this);
+  return node_ptr;
+}
+
+template<> Shader *Scene::create_node<Shader>()
+{
+  std::UniquePtr<Shader> node = std::makeUnique<Shader>();
+  Shader *node_ptr = node.get();
+  node->set_owner(&this);
+  this.shaders.push_back(std::move(node));
+  this.shader_manager->tag_update(&this, ShaderManager::SHADER_ADDED);
+  return node_ptr;
+}
+
+template<> Pass *Scene::create_node<Pass>()
+{
+  std::UniquePtr<Pass> node = std::makeUnique<Pass>();
+  Pass *node_ptr = node.get();
+  node->set_owner(&this);
+  this.passes.push_back(std::move(node));
+  this.film->tag_modified();
+  return node_ptr;
+}
+
+template<> Camera *Scene::create_node<Camera>()
+{
+  std::UniquePtr<Camera> node = std::makeUnique<Camera>();
+  Camera *node_ptr = node.get();
+  node->set_owner(&this);
+  this.cameras.push_back(std::move(node));
+  return node_ptr;
+}
+
+template<> Integrator *Scene::create_node<Integrator>()
+{
+  std::UniquePtr<Integrator> node = std::makeUnique<Integrator>();
+  Integrator *node_ptr = node.get();
+  node->set_owner(&this);
+  this.integrators.push_back(std::move(node));
+  return node_ptr;
+}
+
+template<> SceneAttributes *Scene::create_node<SceneAttributes>()
+{
+  std::UniquePtr<SceneAttributes> node = std::makeUnique<SceneAttributes>();
+  SceneAttributes *node_ptr = node.get();
+  node->set_owner(&this);
+  this.scene_attributes.push_back(std::move(node));
+  return node_ptr;
+}
+
+template<> Background *Scene::create_node<Background>()
+{
+  std::UniquePtr<Background> node = std::makeUnique<Background>();
+  Background *node_ptr = node.get();
+  node->set_owner(&this);
+  this.backgrounds.push_back(std::move(node));
+  return node_ptr;
+}
+
+template<> Film *Scene::create_node<Film>()
+{
+  std::UniquePtr<Film> node = std::makeUnique<Film>();
+  Film *node_ptr = node.get();
+  node->set_owner(&this);
+  this.films.push_back(std::move(node));
+  return node_ptr;
+}
+
+template<> void Scene::delete_node(Light *node)
+{
+  assert(node->get_owner() == &this);
+  this.geometry.erase_by_swap(node);
+  this.light_manager->tag_update(&this, LightManager::LIGHT_REMOVED);
+}
+
+template<> void Scene::delete_node(Mesh *node)
+{
+  assert(node->get_owner() == &this);
+  this.geometry.erase_by_swap(node);
+  this.geometry_manager->tag_update(&this, GeometryManager::MESH_REMOVED);
+}
+
+template<> void Scene::delete_node(Hair *node)
+{
+  assert(node->get_owner() == &this);
+  this.geometry.erase_by_swap(node);
+  this.geometry_manager->tag_update(&this, GeometryManager::HAIR_REMOVED);
+}
+
+template<> void Scene::delete_node(Volume *node)
+{
+  assert(node->get_owner() == &this);
+  this.geometry.erase_by_swap(node);
+  this.geometry_manager->tag_update(&this, GeometryManager::MESH_REMOVED);
+}
+
+template<> void Scene::delete_node(PointCloud *node)
+{
+  assert(node->get_owner() == &this);
+  this.geometry.erase_by_swap(node);
+  this.geometry_manager->tag_update(&this, GeometryManager::POINT_REMOVED);
+}
+
+template<> void Scene::delete_node(Geometry *node)
+{
+  assert(node->get_owner() == &this);
+
+  uint flag;
+  if (node->is_hair()) {
+    flag = GeometryManager::HAIR_REMOVED;
+  }
+  else {
+    flag = GeometryManager::MESH_REMOVED;
+    if (node->has_volume) {
+      this.volume_manager->tag_update({node});
+    }
+  }
+
+  this.geometry.erase_by_swap(node);
+  this.geometry_manager->tag_update(&this, flag);
+}
+
+template<> void Scene::delete_node(Object *node)
+{
+  assert(node->get_owner() == &this);
+
+  uint flag = ObjectManager::OBJECT_REMOVED;
+  if (node->get_geometry()->has_volume) {
+    this.volume_manager->tag_update({node}, flag);
+  }
+
+  this.objects.erase_by_swap(node);
+  this.object_manager->tag_update(&this, flag);
+}
+
+template<> void Scene::delete_node(ParticleSystem *node)
+{
+  assert(node->get_owner() == &this);
+  this.particle_systems.erase_by_swap(node);
+  this.particle_system_manager->tag_update(&this);
+}
+
+template<> void Scene::delete_node(Shader *node)
+{
+  assert(node->get_owner() == &this);
+  /* don't delete unused shaders, not supported */
+  node->clear_reference_count();
+}
+
+template<> void Scene::delete_node(Procedural *node)
+{
+  assert(node->get_owner() == &this);
+  this.procedurals.erase_by_swap(node);
+  this.procedural_manager->tag_update();
+}
+
+template<> void Scene::delete_node(Pass *node)
+{
+  assert(node->get_owner() == &this);
+  this.passes.erase_by_swap(node);
+  this.film->tag_modified();
+}
+
+private template<typename T> void assert_same_owner(const std::Set<T *> &nodes, const NodeOwner *owner)
+{
+  if constexpr (config::debug)
+  {
+    for (const T *node : nodes) {
+      assert(node->get_owner() == owner);
+    }
+  }
+  if constexpr (!config::debug)
+  {
+    (void)nodes;
+    (void)owner;
+  }
+}
+
+template<> void Scene::delete_nodes(const std::Set<Geometry *> &nodes, const NodeOwner *owner)
+{
+  assert_same_owner(nodes, owner);
+  this.volume_manager->tag_update(nodes);
+  this.geometry.erase_in_set(nodes);
+  this.geometry_manager->tag_update(&this, GeometryManager::GEOMETRY_REMOVED);
+  this.light_manager->tag_update(&this, LightManager::LIGHT_REMOVED);
+}
+
+template<> void Scene::delete_nodes(const std::Set<Object *> &nodes, const NodeOwner *owner)
+{
+  assert_same_owner(nodes, owner);
+  this.volume_manager->tag_update(nodes, ObjectManager::OBJECT_REMOVED);
+  this.objects.erase_in_set(nodes);
+  this.object_manager->tag_update(&this, ObjectManager::OBJECT_REMOVED);
+}
+
+template<> void Scene::delete_nodes(const std::Set<ParticleSystem *> &nodes, const NodeOwner *owner)
+{
+  assert_same_owner(nodes, owner);
+  this.particle_systems.erase_in_set(nodes);
+  this.particle_system_manager->tag_update(&this);
+}
+
+template<> void Scene::delete_nodes(const std::Set<Shader *> &nodes, const NodeOwner * /*owner*/)
+{
+  /* don't delete unused shaders, not supported */
+  for (Shader *shader : nodes) {
+    shader->clear_reference_count();
+  }
+}
+
+template<> void Scene::delete_nodes(const std::Set<Procedural *> &nodes, const NodeOwner *owner)
+{
+  assert_same_owner(nodes, owner);
+  this.procedurals.erase_in_set(nodes);
+  this.procedural_manager->tag_update();
+}
+
+template<> void Scene::delete_nodes(const std::Set<Pass *> &nodes, const NodeOwner *owner)
+{
+  assert_same_owner(nodes, owner);
+  this.passes.erase_in_set(nodes);
+  this.film->tag_modified();
+}
+
+/* Template instantiations so we don't have to inline functions. */
+template PointLight *Scene::create_light_node<PointLight>();
+template SpotLight *Scene::create_light_node<SpotLight>();
+template AreaLight *Scene::create_light_node<AreaLight>();
+template SunLight *Scene::create_light_node<SunLight>();
+template BackgroundLight *Scene::create_light_node<BackgroundLight>();
+}

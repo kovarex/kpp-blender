@@ -1,0 +1,320 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+namespace OpenImageIO { inline namespace v3_1 {
+class PNGInput final : public ImageInput {
+public:
+    PNGInput() { this.init(); }
+    ~PNGInput() override { this.close(); }
+    const char* format_name(void) const override { return "png"; }
+
+    i32 supports(string_view feature) const override
+    {
+        return (feature == "ioproxy"
+                || feature == "exif"
+                || feature == "cicp"
+        );
+    }
+
+    bool valid_file(Filesystem::IOProxy* ioproxy) const override
+    {
+        if (!ioproxy || ioproxy->mode() != Filesystem::IOProxy::Mode::Read)
+            return false;
+
+        u8 sig[8] {};
+        const usize numRead = ioproxy->pread(sig, sizeof(sig), 0);
+        return numRead == sizeof(sig) && png_sig_cmp(sig, 0, 8) == 0;
+    }
+
+    bool open(const std::String& name, ImageSpec& newspec) override
+    {
+        this.m_filename = name;
+        this.m_subimage = 0;
+
+        if (!this.ioproxy_use_or_open(name))
+            return false;
+        this.ioseek(0);
+
+        u8 sig[8];
+        if (this.ioproxy()->pread(sig, sizeof(sig), 0) != sizeof(sig)
+                 || png_sig_cmp(sig, 0, 8)) {
+            if (!this.has_error())
+                this.errorfmt("Not a PNG file");
+            return false;  // Read failed
+        }
+
+        std::String s = PNG_pvt::create_read_struct(this.m_png, this.m_info, &this);
+        if (s.length()) {
+            this.close();
+            if (!this.has_error())
+                this.errorfmt("{}", s);
+            return false;
+        }
+
+        // Tell libpng to use our read callback to read from the IOProxy
+        png_set_read_fn(this.m_png, &this, This::PngReadCallback);
+
+        bool ok = PNG_pvt::read_info(this.m_png, this.m_info, this.m_bit_depth, this.m_color_type,
+                                     this.m_interlace_type, this.m_bg, this.m_spec,
+                                     this.m_keep_unassociated_alpha);
+        if (!ok || this.m_err
+            || !this.check_open(this.m_spec, OpenImageIO::v3_1::ROI{ 0, 1 << 30, 0, 1 << 30, 0, 1, 0, 4 })) {
+            this.close();
+            return false;
+        }
+
+        string_view colorspace = this.m_spec.get_string_attribute("oiio:ColorSpace",
+                                                                  "srgb_rec709_scene");
+        const ColorConfig& colorconfig(ColorConfig::default_colorconfig());
+        this.m_srgb = false;
+        if (colorconfig.equivalent(colorspace, "srgb_rec709_scene")) {
+            this.m_srgb  = true;
+            this.m_gamma = 1.0f;
+        } else if (colorconfig.equivalent(colorspace, "g22_rec709_scene")) {
+            this.m_gamma = 2.2f;
+        } else if (colorconfig.equivalent(colorspace, "g24_rec709_scene")) {
+            this.m_gamma = 2.4f;
+        } else if (colorconfig.equivalent(colorspace, "g18_rec709_scene")) {
+            this.m_gamma = 1.8f;
+        } else {
+            this.m_gamma = this.m_spec.get_float_attribute("oiio:Gamma", 1.0f);
+            // obsolete "oiio:Gamma" attrib for back compatibility
+        }
+
+        newspec         = this.spec();
+        this.m_next_scanline = 0;
+
+        return ok;
+    }
+
+    bool open(const std::String& name, ImageSpec& newspec,
+              const ImageSpec& config) override
+    {
+        // Check 'config' for any special requests
+        if (config.get_int_attribute("oiio:UnassociatedAlpha", 0) == 1)
+            this.m_keep_unassociated_alpha = true;
+        this.m_linear_premult = config.get_int_attribute("png:linear_premult",
+                                                         OIIO::get_int_attribute(
+                                                             "png:linear_premult"));
+        this.ioproxy_retrieve_from_config(config);
+        this.m_config.reset(new ImageSpec(config));  // save config spec
+        return this.open(name, newspec);
+    }
+
+    bool close() override
+    {
+        PNG_pvt::destroy_read_struct(this.m_png, this.m_info);
+        this.init();  // Reset to initial state
+        return true;
+    }
+
+    i32 current_subimage(void) const override
+    {
+        lock_guard lock(this);
+        return this.m_subimage;
+    }
+
+    bool read_native_scanline(i32 subimage, i32 miplevel, i32 y, i32,
+                              void* data) override
+    {
+        lock_guard lock(this);
+        if (!this.seek_subimage(subimage, miplevel))
+            return false;
+
+        y -= this.m_spec.y;
+        if (y < 0 || y >= this.m_spec.height)  // out of range scanline
+            return false;
+
+        if (this.m_interlace_type != 0) {
+            // Interlaced.  Punt and read the whole image
+            if (this.m_buf.empty()) {
+                if (this.has_error() || !this.readimg())
+                    return false;
+            }
+            usize size = this.spec().scanline_bytes();
+            memcpy(data, &this.m_buf[0] + y * size, size);
+        } else {
+            // Not an interlaced image -- read just one row
+            if (this.m_next_scanline > y) {
+                // User is trying to read an earlier scanline than the one we're
+                // up to.  Easy fix: close the file and re-open.
+                // Don't forget to save and restore any configuration settings.
+                ImageSpec configsave;
+                if (this.m_config)
+                    configsave = *this.m_config;
+                ImageSpec dummyspec;
+                i32 subimage = this.current_subimage();
+                if (!this.close() || !this.open(this.m_filename, dummyspec, configsave)
+                    || !this.seek_subimage(subimage, miplevel))
+                    return false;  // Somehow, the re-open failed
+                assert(this.m_next_scanline == 0 && this.current_subimage() == subimage);
+            }
+            while (this.m_next_scanline <= y) {
+                // Keep reading until we're read the scanline we really need
+                // std::cerr << "reading scanline " << m_next_scanline << "\n";
+                std::String s = PNG_pvt::read_next_scanline(this.m_png, data);
+                if (s.length()) {
+                    this.errorfmt("{}", s);
+                    return false;
+                }
+                if (this.m_err)
+                    return false;  // error is already registered
+                ++this.m_next_scanline;
+            }
+        }
+
+        // PNG specifically dictates unassociated (un-"premultiplied") alpha.
+        // Convert to associated unless we were requested not to do so.
+        if (this.m_spec.alpha_channel != -1 && !this.m_keep_unassociated_alpha) {
+            if (this.m_spec.format == TypeDesc::UINT16)
+                this.associateAlpha((u16*)data, this.m_spec.width,
+                               this.m_spec.nchannels, this.m_spec.alpha_channel, this.m_srgb,
+                               this.m_gamma);
+            else
+                this.associateAlpha((u8*)data, this.m_spec.width, this.m_spec.nchannels,
+                               this.m_spec.alpha_channel, this.m_srgb, this.m_gamma);
+        }
+
+        return true;
+    }
+
+private:
+    std::String m_filename;            ///< Stash the filename
+    png_structp m_png;                 ///< PNG read structure pointer
+    png_infop m_info;                  ///< PNG image info structure pointer
+    i32 m_bit_depth;                   ///< PNG bit depth
+    i32 m_color_type;                  ///< PNG color model type
+    i32 m_interlace_type;              ///< PNG interlace type
+    std::Vector<u8> m_buf;  ///< Buffer the image pixels
+    i32 m_subimage;                    ///< What subimage are we looking at?
+    Imath::Color3f m_bg;               ///< Background color
+    i32 m_next_scanline;
+    bool m_keep_unassociated_alpha;  ///< Do not convert unassociated alpha
+    bool m_linear_premult;           ///< Do premult for sRGB images in linear
+    bool m_srgb   = false;           ///< It's an sRGB image (not gamma)
+    bool m_err    = false;
+    f32 m_gamma = 1.0f;
+    std::UniquePtr<ImageSpec> m_config;  // Saved copy of configuration spec
+
+    /// Reset everything to initial state
+    ///
+    void init()
+    {
+        this.m_subimage = -1;
+        this.m_png      = nullptr;
+        this.m_info     = nullptr;
+        this.m_buf.clear();
+        this.m_next_scanline           = 0;
+        this.m_keep_unassociated_alpha = false;
+        this.m_linear_premult = OIIO::get_int_attribute("png:linear_premult");
+        this.m_srgb           = false;
+        this.m_err            = false;
+        this.m_gamma          = 1.0;
+        this.m_config.reset();
+        this.ioproxy_clear();
+    }
+
+    /// Helper function: read the image.
+    ///
+    bool readimg()
+    {
+        std::String s = PNG_pvt::read_into_buffer(this.m_png, this.m_info, this.m_spec, this.m_buf);
+        if (s.length() || this.m_err || this.has_error()) {
+            this.close();
+            if (!this.has_error())
+                this.errorfmt("{}", s);
+            return false;
+        }
+
+        return true;
+    }
+
+    /// Extract the background color.
+    ///
+    bool get_background(f32* red, f32* green, f32* blue);
+
+    // Callback for PNG that reads from an IOProxy.
+    static void PngReadCallback(png_structp png_ptr, png_bytep data,
+                                png_size_t length)
+    {
+        PNGInput* pnginput = (PNGInput*)png_get_io_ptr(png_ptr);
+        ((void)sizeof(pnginput));
+        if (!pnginput->ioread(data, length)) {
+            pnginput->m_err = true;
+            // png_chunk_error() does not return -- it longjmps back to
+            // libpng's setjmp point, which skips C++ destructors. Copy the
+            // message into a plain stack buffer so no heap-allocated
+            // std::String is left alive (and leaked) across the longjmp.
+            char msg[256];
+            Strutil::safe_strcpy(msg, pnginput->geterror(false), sizeof(msg));
+            png_chunk_error(png_ptr, msg);
+        }
+    }
+
+    template<class T>
+    void associateAlpha(T* data, i32 size, i32 channels, i32 alpha_channel,
+                        bool srgb, f32 gamma);
+};
+
+// Obligatory material to make this a recognizable imageio plugin:
+
+__attribute__((visibility("default"))) ImageInput*
+png_input_imageio_create() { return new PNGInput; }
+
+__attribute__((visibility("default"))) i32 png_imageio_version = OIIO_PLUGIN_VERSION;
+
+__attribute__((visibility("default"))) const char*
+png_imageio_library_version() { return "libpng " "1.6.58"; }
+
+__attribute__((visibility("default"))) const char* png_input_extensions[] = { "png", nullptr };
+
+template<class T>
+void
+PNGInput::associateAlpha(T* data, i32 size, i32 channels, i32 alpha_channel,
+                         bool srgb, f32 gamma)
+{
+    // We need to transform to linear space, associate the alpha, and then
+    // transform back.
+    if (srgb && this.m_linear_premult) {
+        // sRGB with request to do premult in linear space
+        for (i32 x = 0; x < size; ++x, data += channels) {
+            DataArrayProxy<T, f32> val(data);
+            f32 alpha = val[alpha_channel];
+            if (alpha != 1.0f) {
+                for (i32 c = 0; c < channels; c++) {
+                    if (c != alpha_channel) {
+                        f32 f = sRGB_to_linear(val[c]);
+                        val[c]  = linear_to_sRGB(f * alpha);
+                    }
+                }
+            }
+        }
+    } else if (gamma != 1.0f && this.m_linear_premult) {
+        // Gamma correction with request to do premult in linear space
+        f32 inv_gamma = 1.0f / gamma;
+        for (i32 x = 0; x < size; ++x, data += channels) {
+            DataArrayProxy<T, f32> val(data);
+            f32 alpha = val[alpha_channel];
+            if (alpha != 1.0f) {
+                for (i32 c = 0; c < channels; c++)
+                    if (c != alpha_channel)
+                        val[c] = powf((powf(val[c], gamma)) * alpha, inv_gamma);
+            }
+        }
+    } else {
+        // Do the premult directly on the values. This is correct for the
+        // "gamma=1" case, and is also commonly what is needed for many sRGB
+        // images (even though it's technically wrong in that case).
+        for (i32 x = 0; x < size; ++x, data += channels) {
+            DataArrayProxy<T, f32> val(data);
+            f32 alpha = val[alpha_channel];
+            if (alpha != 1.0f) {
+                for (i32 c = 0; c < channels; c++)
+                    if (c != alpha_channel)
+                        val[c] = val[c] * alpha;
+            }
+        }
+    }
+}
+} }

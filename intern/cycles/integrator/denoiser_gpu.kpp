@@ -1,0 +1,573 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Implementation of Denoiser which uses a device-specific denoising implementation, running on a
+ * GPU device queue. It makes sure the to-be-denoised buffer is available on the denoising device
+ * and invokes denoising kernels via the device queue API. */
+class DenoiserGPU : public Denoiser {
+ public:
+  DenoiserGPU() = delete;
+
+  DenoiserGPU(Device *denoiser_device, const DenoiseParams &params)
+      : Denoiser(denoiser_device, params)
+  {
+    this.denoiser_queue_ = denoiser_device->gpu_queue_create();
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !(this.denoiser_queue_))), 0)) LogMessage(LOG_LEVEL_DFATAL, "denoiser_gpu.cpp" ":" "" "" "24", "DenoiserGPU").stream() << "" "" "denoiser_queue_" << " ";
+  }
+
+  ~DenoiserGPU() override  // NOLINT
+  {
+    /* Explicit implementation, to allow forward declaration of Device in the header. */
+  }
+
+  bool denoise_buffer(const BufferParams &buffer_params,
+                      const BufferParams &denoised_buffer_params,
+                      RenderBuffers *render_buffers,
+                      i32 num_samples,
+                      bool allow_inplace_modification,
+                      float2 pixel_jitter) override
+  {
+    Device *denoiser_device = this.get_denoiser_device();
+    if (!denoiser_device) {
+      return false;
+    }
+
+    RenderBuffers local_render_buffers(denoiser_device);
+    bool local_buffer_used = false;
+
+    if (denoiser_device == render_buffers->buffer.device) {
+      /* The device can access an existing buffer pointer. */
+      local_buffer_used = false;
+    }
+    else {
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "denoiser_gpu.cpp" ":" "" "" "52", "denoise_buffer").stream() << "Creating temporary buffer on denoiser device.";
+
+      /* Create buffer which is available by the device used by denoiser. */
+
+      /* TODO(sergey): Optimize data transfers. For example, only copy denoising related passes,
+       * ignoring other light ad data passes. */
+
+      local_buffer_used = true;
+
+      render_buffers->copy_from_device();
+
+      local_render_buffers.reset(denoised_buffer_params);
+
+      /* NOTE: The local buffer is allocated for an exact size of the effective render size, while
+       * the input render buffer is allocated for the lowest resolution divider possible. So it is
+       * important to only copy actually needed part of the input buffer. */
+      memcpy(local_render_buffers.buffer.data(),
+             render_buffers->buffer.data(),
+             sizeof(f32) * local_render_buffers.buffer.size());
+
+      this.denoiser_queue_->copy_to_device(local_render_buffers.buffer);
+    }
+
+    {
+      DenoiseContext context(denoiser_device,
+                             this.params_,
+                             buffer_params,
+                             denoised_buffer_params,
+                             local_buffer_used ? &local_render_buffers : render_buffers,
+                             num_samples,
+                             local_buffer_used || allow_inplace_modification,
+                             pixel_jitter);
+
+      if (!this.denoise_ensure(context)) {
+        return false;
+      }
+
+      if (!this.denoise_filter_guiding_preprocess(context)) {
+        if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "denoiser_gpu.cpp" ":" "" "" "90", "denoise_buffer").stream() << "Error preprocessing guiding passes.";
+        return false;
+      }
+
+      /* Passes which will use real albedo when it is available. */
+      if (!this.denoise_pass(context, PASS_COMBINED)) {
+        return false;
+      }
+      if (!this.denoise_pass(context, PASS_SHADOW_CATCHER_MATTE)) {
+        return false;
+      }
+
+      /* Passes which do not need albedo and hence if real is present it needs to become fake. */
+      if (!this.denoise_pass(context, PASS_SHADOW_CATCHER)) {
+        return false;
+      }
+    }
+
+    if (local_buffer_used) {
+      local_render_buffers.copy_from_device();
+
+      render_buffers_host_copy_denoised(render_buffers,
+                                        denoised_buffer_params,
+                                        &local_render_buffers,
+                                        local_render_buffers.params);
+
+      render_buffers->copy_to_device();
+    }
+
+    return true;
+  }
+
+ protected:
+  class DenoisePass;
+  class DenoiseContext;
+
+  /* Make sure the GPU denoiser is created and configured. */
+  virtual bool denoise_ensure(DenoiseContext &context)
+  {
+    if (!this.denoise_create_if_needed(context)) {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "denoiser_gpu.cpp" ":" "" "" "125", "denoise_ensure").stream() << "GPU denoiser creation has failed.";
+      return false;
+    }
+
+    if (!this.denoise_configure_if_needed(context)) {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "denoiser_gpu.cpp" ":" "" "" "130", "denoise_ensure").stream() << "GPU denoiser configuration has failed.";
+      return false;
+    }
+
+    return true;
+  }
+
+  /* Create GPU denoiser descriptor if needed.
+   * Will do nothing if the current GPU descriptor is usable for the given parameters.
+   * If the GPU denoiser descriptor did re-allocate here it is left unconfigured. */
+  virtual bool denoise_create_if_needed(DenoiseContext &context) = 0;
+
+  /* Configure existing GPU denoiser descriptor for the use for the given task. */
+  virtual bool denoise_configure_if_needed(DenoiseContext &context) = 0;
+
+  /* Read input color pass from the render buffer into the memory which corresponds to the noisy
+   * input within the given context. Pixels are scaled to the number of samples, but are not
+   * preprocessed yet. */
+  void denoise_color_read(const DenoiseContext &context, const DenoisePass &pass)
+  {
+    PassAccessor::PassAccessInfo pass_access_info;
+    pass_access_info.type = pass.type;
+    pass_access_info.mode = PassMode::NOISY;
+    pass_access_info.offset = pass.noisy_offset;
+
+    /* Denoiser operates on passes which are used to calculate the approximation, and is never used
+     * on the approximation. The latter is not even possible because OptiX does not support
+     * denoising of semi-transparent pixels. */
+    pass_access_info.use_approximate_shadow_catcher = false;
+    pass_access_info.use_approximate_shadow_catcher_background = false;
+    pass_access_info.show_active_pixels = false;
+
+    /* TODO(sergey): Consider adding support of actual exposure, to avoid clamping in extreme cases.
+     */
+    const PassAccessorGPU pass_accessor(
+        this.denoiser_queue_.get(), pass_access_info, 1.0f, context.num_samples);
+
+    PassAccessor::Destination destination(pass_access_info.type, pass_access_info.mode);
+    destination.d_pixels = context.render_buffers->buffer.device_pointer;
+    destination.num_components = pass.num_components;
+    destination.pixel_offset = pass.denoised_offset;
+    destination.pixel_stride = context.buffer_params.pass_stride;
+
+    BufferParams buffer_params = context.buffer_params;
+    buffer_params.window_x = 0;
+    buffer_params.window_y = 0;
+    buffer_params.window_width = buffer_params.width;
+    buffer_params.window_height = buffer_params.height;
+
+    pass_accessor.get_render_tile_pixels(context.render_buffers, buffer_params, destination);
+  }
+
+  /* Run corresponding filter kernels, preparing data for the denoiser or copying data from the
+   * denoiser result to the render buffer. */
+  virtual bool denoise_filter_color_preprocess(const DenoiseContext &context,
+                                               const DenoisePass &pass)
+  {
+    if (context.denoise_params.type != DENOISER_OPTIX) {
+      /* Pass preprocessing is used to clamp values for the OptiX denoiser.
+       * Clamping is not necessary for other denoisers, so just skip this preprocess step. */
+      return true;
+    }
+
+    if (!this.denoise_filter_color_flip_y(context, context.buffer_params, pass)) {
+      return false;
+    }
+
+    const BufferParams &buffer_params = context.buffer_params;
+
+    const i32 work_size = buffer_params.width * buffer_params.height;
+
+    const DeviceKernelArguments args(&context.render_buffers->buffer.device_pointer,
+                                     &buffer_params.full_x,
+                                     &buffer_params.full_y,
+                                     &buffer_params.width,
+                                     &buffer_params.height,
+                                     &buffer_params.offset,
+                                     &buffer_params.stride,
+                                     &buffer_params.pass_stride,
+                                     &pass.denoised_offset);
+
+    return this.denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_COLOR_PREPROCESS, work_size, args);
+  }
+
+  virtual bool denoise_filter_color_postprocess(const DenoiseContext &context,
+                                                const DenoisePass &pass)
+  {
+    if (!this.denoise_filter_color_flip_y(context, context.denoised_buffer_params, pass)) {
+      return false;
+    }
+
+    const BufferParams &buffer_params = context.denoised_buffer_params;
+
+    const i32 work_size = buffer_params.width * buffer_params.height;
+
+    const DeviceKernelArguments args(&context.render_buffers->buffer.device_pointer,
+                                     &buffer_params.full_x,
+                                     &buffer_params.full_y,
+                                     &buffer_params.width,
+                                     &buffer_params.height,
+                                     &buffer_params.offset,
+                                     &buffer_params.stride,
+                                     &buffer_params.pass_stride,
+                                     &context.num_samples,
+                                     &pass.noisy_offset,
+                                     &pass.denoised_offset,
+                                     &context.pass_sample_count,
+                                     &pass.num_components,
+                                     &this.params_.upscale_factor);
+
+    return this.denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_COLOR_POSTPROCESS, work_size, args);
+  }
+
+  bool denoise_filter_color_flip_y(const DenoiseContext &context,
+                                   const BufferParams &buffer_params,
+                                   const DenoisePass &pass)
+  {
+    if (context.denoise_params.type != DENOISER_OPTIX || context.denoise_params.temporally_stable) {
+      /* Flipping the image is used to improve result quality with the OptiX denoiser.
+       * It is not necessary for other denoisers, so just skip this preprocess step. */
+      return true;
+    }
+
+    const i32 work_size = buffer_params.width * buffer_params.height / 2;
+
+    const DeviceKernelArguments args(&context.render_buffers->buffer.device_pointer,
+                                     &buffer_params.full_x,
+                                     &buffer_params.full_y,
+                                     &buffer_params.width,
+                                     &buffer_params.height,
+                                     &buffer_params.offset,
+                                     &buffer_params.stride,
+                                     &buffer_params.pass_stride,
+                                     &pass.denoised_offset,
+                                     &pass.num_components);
+
+    return this.denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_COLOR_FLIP_Y, work_size, args);
+  }
+
+  bool denoise_filter_guiding_flip_y(const DenoiseContext &context)
+  {
+    if (context.denoise_params.type != DENOISER_OPTIX || context.denoise_params.temporally_stable) {
+      /* Flipping the image is used to improve result quality with the OptiX denoiser.
+       * It is not necessary for other denoisers, so just skip this preprocess step. */
+      return true;
+    }
+
+    const BufferParams &buffer_params = context.buffer_params;
+
+    const i32 guiding_offset = 0;
+    const i32 num_components = 3;
+
+    const i32 work_size = buffer_params.width * buffer_params.height / 2;
+
+    const i32 guiding_passes[] = {context.guiding_params.pass_albedo,
+                                  context.guiding_params.pass_normal};
+    for (const i32 guiding_pass : guiding_passes) {
+      if (guiding_pass == PASS_UNUSED) {
+        continue;
+      }
+
+      const DeviceKernelArguments args(&context.guiding_params.device_pointer,
+                                       &guiding_offset,
+                                       &guiding_offset,
+                                       &buffer_params.width,
+                                       &buffer_params.height,
+                                       &guiding_offset,
+                                       &context.guiding_params.stride,
+                                       &context.guiding_params.pass_stride,
+                                       &guiding_pass,
+                                       &num_components);
+
+      if (!this.denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_COLOR_FLIP_Y, work_size, args)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool denoise_filter_guiding_set_fake_albedo(DenoiseContext &context)
+  {
+    const BufferParams &buffer_params = context.buffer_params;
+
+    if (context.use_guiding_passes && !context.guiding_params.device_pointer) {
+      context.guiding_buffer.alloc_to_device(buffer_params.width * buffer_params.height *
+                                             context.guiding_params.pass_stride);
+      context.guiding_params.device_pointer = context.guiding_buffer.device_pointer;
+    }
+
+    const i32 work_size = buffer_params.width * buffer_params.height;
+
+    const DeviceKernelArguments args(&context.guiding_params.device_pointer,
+                                     &context.guiding_params.pass_stride,
+                                     &context.guiding_params.pass_albedo,
+                                     &buffer_params.width,
+                                     &buffer_params.height);
+
+    return this.denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_GUIDING_SET_FAKE_ALBEDO, work_size, args);
+  }
+
+  /* Read guiding passes from the render buffers, preprocess them in a way which is expected by
+   * the GPU denoiser and store in the guiding passes memory within the given context.
+   *
+   * Pre-processing of the guiding passes is to only happen once per context lifetime. DO not
+   * preprocess them for every pass which is being denoised. */
+  virtual bool denoise_filter_guiding_preprocess(DenoiseContext &context)
+  {
+    const BufferParams &buffer_params = context.buffer_params;
+
+    /* Delay the allocation of the guiding buffer to first use, in case it's not actually needed
+     * (e.g. with the DLSS denoiser, which overrides this implementation). */
+    if (context.use_guiding_passes && !context.guiding_params.device_pointer) {
+      context.guiding_buffer.alloc_to_device(buffer_params.width * buffer_params.height *
+                                             context.guiding_params.pass_stride);
+      context.guiding_params.device_pointer = context.guiding_buffer.device_pointer;
+    }
+
+    const i32 work_size = buffer_params.width * buffer_params.height;
+
+    const DeviceKernelArguments args(&context.guiding_params.device_pointer,
+                                     &context.guiding_params.pass_stride,
+                                     &context.guiding_params.pass_albedo,
+                                     &context.guiding_params.pass_normal,
+                                     &context.guiding_params.pass_flow,
+                                     &context.render_buffers->buffer.device_pointer,
+                                     &buffer_params.offset,
+                                     &buffer_params.stride,
+                                     &buffer_params.pass_stride,
+                                     &context.pass_sample_count,
+                                     &context.pass_denoising_albedo,
+                                     &context.pass_denoising_normal,
+                                     &context.pass_motion,
+                                     &buffer_params.full_x,
+                                     &buffer_params.full_y,
+                                     &buffer_params.width,
+                                     &buffer_params.height,
+                                     &context.num_samples);
+
+    return this.denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_GUIDING_PREPROCESS, work_size, args) &&
+           this.denoise_filter_guiding_flip_y(context);
+  }
+
+  bool denoise_pass(DenoiseContext &context, PassType pass_type)
+  {
+    const BufferParams &buffer_params = context.buffer_params;
+
+    const DenoisePass pass(pass_type, buffer_params);
+
+    if (pass.noisy_offset == PASS_UNUSED) {
+      return true;
+    }
+    if (pass.denoised_offset == PASS_UNUSED) {
+      if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug)), 0)) LogMessage(LOG_LEVEL_DFATAL, "denoiser_gpu.cpp" ":" "" "" "431", "denoise_pass").stream() << "Missing denoised pass " << pass_type_as_string(pass_type);
+      return false;
+    }
+
+    if (pass.use_denoising_albedo) {
+      if (context.albedo_replaced_with_fake) {
+        if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "denoiser_gpu.cpp" ":" "" "" "437", "denoise_pass").stream() << "Pass which requires albedo is denoised after fake albedo has been set.";
+        return false;
+      }
+    }
+    else if (context.use_guiding_passes && !context.albedo_replaced_with_fake) {
+      context.albedo_replaced_with_fake = true;
+      if (!this.denoise_filter_guiding_set_fake_albedo(context)) {
+        if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "denoiser_gpu.cpp" ":" "" "" "444", "denoise_pass").stream() << "Error replacing real albedo with the fake one.";
+        return false;
+      }
+    }
+
+    /* Read and preprocess noisy color input pass. */
+    this.denoise_color_read(context, pass);
+    if (!this.denoise_filter_color_preprocess(context, pass)) {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "denoiser_gpu.cpp" ":" "" "" "452", "denoise_pass").stream() << "Error converting denoising passes to RGB buffer.";
+      return false;
+    }
+
+    if (!this.denoise_run(context, pass)) {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "denoiser_gpu.cpp" ":" "" "" "457", "denoise_pass").stream() << "Error running denoiser.";
+      return false;
+    }
+
+    /* Store result in the combined pass of the render buffer.
+     *
+     * This will scale the denoiser result up to match the number of, possibly per-pixel, samples. */
+    if (!this.denoise_filter_color_postprocess(context, pass)) {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "denoiser_gpu.cpp" ":" "" "" "465", "denoise_pass").stream() << "Error copying denoiser result to the denoised pass.";
+      return false;
+    }
+
+    return this.denoiser_queue_->synchronize();
+  }
+
+  /* Returns true if task is fully handled. */
+  virtual bool denoise_run(const DenoiseContext &context, const DenoisePass &pass) = 0;
+
+  std::UniquePtr<DeviceQueue> denoiser_queue_;
+
+  class DenoisePass {
+   public:
+    DenoisePass() = delete;
+
+    DenoisePass(const PassType type, const BufferParams &buffer_params) : type(type)
+    {
+      this.noisy_offset = buffer_params.get_pass_offset(type, PassMode::NOISY);
+      this.denoised_offset = buffer_params.get_pass_offset(type, PassMode::DENOISED);
+
+      const PassInfo pass_info = Pass::get_info(type);
+      this.num_components = pass_info.num_components;
+      this.use_denoising_albedo = pass_info.use_denoising_albedo;
+    }
+
+    PassType type;
+
+    i32 noisy_offset;
+    i32 denoised_offset;
+
+    i32 num_components;
+    bool use_denoising_albedo;
+  };
+
+  class DenoiseContext {
+   public:
+    DenoiseContext(Device *device,
+                   const DenoiseParams &params,
+                   const BufferParams &buffer_params,
+                   const BufferParams &denoised_buffer_params,
+                   RenderBuffers *render_buffers,
+                   i32 num_samples,
+                   bool allow_inplace_modification,
+                   float2 pixel_jitter)
+        : denoise_params(params),
+          render_buffers(render_buffers),
+          buffer_params(buffer_params),
+          denoised_buffer_params(denoised_buffer_params),
+          guiding_buffer(device, "denoiser guiding passes buffer", true),
+          use_guiding_passes(params.passes != DENOISER_PASS_NONE),
+          num_samples(num_samples),
+          pixel_jitter(pixel_jitter)
+    {
+      this.pass_motion = buffer_params.get_pass_offset(PASS_MOTION);
+      this.pass_sample_count = buffer_params.get_pass_offset(PASS_SAMPLE_COUNT);
+
+      if (params.passes & DENOISER_PASS_ALBEDO) {
+        this.pass_denoising_albedo = buffer_params.get_pass_offset(PASS_DENOISING_ALBEDO);
+      }
+      if (params.passes & DENOISER_PASS_NORMAL) {
+        this.pass_denoising_normal = buffer_params.get_pass_offset(PASS_DENOISING_NORMAL);
+      }
+
+      if (params.temporally_stable) {
+        this.prev_output.device_pointer = render_buffers->buffer.device_pointer;
+
+        this.prev_output.offset = buffer_params.get_pass_offset(PASS_DENOISING_PREVIOUS);
+
+        this.prev_output.stride = buffer_params.stride;
+        this.prev_output.pass_stride = buffer_params.pass_stride;
+      }
+
+      if (this.use_guiding_passes) {
+        if (allow_inplace_modification) {
+          this.guiding_params.device_pointer = render_buffers->buffer.device_pointer;
+
+          this.guiding_params.pass_albedo = this.pass_denoising_albedo;
+          this.guiding_params.pass_normal = this.pass_denoising_normal;
+          this.guiding_params.pass_flow = this.pass_motion;
+
+          this.guiding_params.stride = buffer_params.stride;
+          this.guiding_params.pass_stride = buffer_params.pass_stride;
+        }
+        else {
+          this.guiding_params.pass_stride = 0;
+          if (params.passes & DENOISER_PASS_ALBEDO) {
+            this.guiding_params.pass_albedo = this.guiding_params.pass_stride;
+            this.guiding_params.pass_stride += 3;
+          }
+          if (params.passes & DENOISER_PASS_NORMAL) {
+            this.guiding_params.pass_normal = this.guiding_params.pass_stride;
+            this.guiding_params.pass_stride += 3;
+          }
+          if (this.pass_motion != PASS_UNUSED) {
+            this.guiding_params.pass_flow = this.guiding_params.pass_stride;
+            this.guiding_params.pass_stride += 2;
+          }
+
+          this.guiding_params.stride = buffer_params.width;
+        }
+      }
+    }
+
+    const DenoiseParams &denoise_params;
+
+    RenderBuffers *render_buffers = nullptr;
+    const BufferParams &buffer_params;
+    const BufferParams &denoised_buffer_params;
+
+    /* Previous output. */
+    struct {
+      device_ptr device_pointer = 0;
+
+      i32 offset = PASS_UNUSED;
+
+      i32 stride = -1;
+      i32 pass_stride = -1;
+    } prev_output;
+
+    /* Device-side storage of the guiding passes. */
+    device_only_memory<f32> guiding_buffer;
+
+    struct {
+      device_ptr device_pointer = 0;
+
+      /* NOTE: Are only initialized when the corresponding guiding pass is enabled. */
+      i32 pass_albedo = PASS_UNUSED;
+      i32 pass_normal = PASS_UNUSED;
+      i32 pass_flow = PASS_UNUSED;
+
+      i32 stride = -1;
+      i32 pass_stride = -1;
+    } guiding_params;
+
+    const bool use_guiding_passes = false;
+
+    i32 num_samples = 0;
+
+    i32 pass_sample_count = PASS_UNUSED;
+
+    /* NOTE: Are only initialized when the corresponding guiding pass is enabled. */
+    i32 pass_denoising_albedo = PASS_UNUSED;
+    i32 pass_denoising_normal = PASS_UNUSED;
+    i32 pass_motion = PASS_UNUSED;
+
+    /* For passes which don't need albedo channel for denoising we replace the actual albedo with
+     * the (0.5, 0.5, 0.5). This flag indicates that the real albedo pass has been replaced with
+     * the fake values and denoising of passes which do need albedo can no longer happen. */
+    bool albedo_replaced_with_fake = false;
+
+    /* Sub-pixel jitter offset of the current frame. This can be used for upscaling. */
+    float2 pixel_jitter;
+  };
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */

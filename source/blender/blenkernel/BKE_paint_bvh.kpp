@@ -1,0 +1,450 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bke
+ * \brief A BVH for high poly meshes.
+ */
+
+namespace blender {
+namespace bke::pbvh {
+  // namespace pixels
+}  // namespace bke::pbvh
+
+namespace bke::pbvh {
+/**
+ * \todo Most data is public but should either be removed or become private in the future.
+ * The "_" suffix means that fields shouldn't be used by consumers of the `bke::pbvh` API.
+ */
+class Node : NonCopyable {
+  friend Tree;
+
+ public:
+  enum Flags : u32 {
+    None = 0,
+    Leaf = 1 << 0,
+
+    FullyHidden = 1 << 10,
+    FullyMasked = 1 << 11,
+    FullyUnmasked = 1 << 12,
+
+    UpdateTopology = 1 << 13,
+    /** Used internally by `pbvh_bmesh.cc`. */
+    TopologyUpdated = 1 << 17,
+  };
+
+  /* Index of the parent node. A value of -1 indicates that the node is the root node. */
+  i32 parent_ = -1;
+
+  /** Axis aligned min and max of all vertex positions in the node. */
+  Bounds<float3> bounds_ = {};
+  /** Bounds from the start of current brush stroke. */
+  Bounds<float3> bounds_orig_ = {};
+
+  /* For internal nodes, the offset of the children in the bke::pbvh::Tree
+   * 'nodes' array. */
+  i32 children_offset_ = 0;
+
+  /* Indicates whether this node is a leaf or not; also used for
+   * marking various updates that need to be applied. */
+  Flags flag_ = None;
+
+  /**
+   * Used to flash colors of updated node bounding boxes in
+   * debug draw mode (when G.debug_value / bpy.app.debug_value is 889).
+   * \todo Remove and store elsewhere.
+   */
+  i32 debug_draw_gen_ = 0;
+
+  std::Optional<i32> parent() const
+  {
+    if (this.parent_ == -1) {
+      return std::nullopt;
+    }
+
+    return this.parent_;
+  }
+
+  const Bounds<float3> &bounds() const { return this.bounds_; }
+  const Bounds<float3> &bounds_orig() const { return this.bounds_orig_; }
+};
+
+[[maybe_unused]] [[nodiscard]] inline constexpr Node::Flags operator|(Node::Flags a, Node::Flags b) { return (Node::Flags)(u64(a) | u64(b)); } [[maybe_unused]] [[nodiscard]] inline constexpr Node::Flags operator&(Node::Flags a, Node::Flags b) { return (Node::Flags)(u64(a) & u64(b)); } [[maybe_unused]] [[nodiscard]] inline constexpr Node::Flags operator&( Node::Flags a, ::blender::BitwiseNotEnumValue<Node::Flags> b) { return (Node::Flags)(u64(a) & u64(b.value)); } [[maybe_unused]] [[nodiscard]] inline constexpr ::blender::BitwiseNotEnumValue<Node::Flags> operator~(Node::Flags a) { ::blender::BitwiseNotEnumValue<Node::Flags> result = {~u64(a)}; return result; } [[maybe_unused]] inline Node::Flags &operator|=(Node::Flags &a, Node::Flags b) { return a = (Node::Flags)(u64(a) | u64(b)); } [[maybe_unused]] inline Node::Flags &operator&=(Node::Flags &a, Node::Flags b) { return a = (Node::Flags)(u64(a) & u64(b)); } [[maybe_unused]] inline Node::Flags &operator&=(Node::Flags &a, ::blender::BitwiseNotEnumValue<Node::Flags> b) { return a = (Node::Flags)(u64(a) & u64(b.value)); } [[maybe_unused]] inline Node::Flags &operator^=(Node::Flags &a, Node::Flags b) { return a = (Node::Flags)(u64(a) ^ u64(b)); } [[maybe_unused]] [[nodiscard]] inline constexpr bool flag_is_set(Node::Flags flags, Node::Flags flag_to_test) { return (u64(flags) & u64(flag_to_test)) != 0; } [[maybe_unused]] inline void flag_update( Node::Flags &flags, Node::Flags flag_to_set, bool new_flag_value) { if ((new_flag_value)) { (flags) |= (flag_to_set); } else { (flags) &= ~(flag_to_set); } };
+
+struct MeshNode : public Node {
+  /**
+   * Use a 16 bit integer for the slot index type because there will always be less than
+   * #leaf_limit vertices in a node.
+   */
+  using LocalVertMapIndexT = i16;
+  /**
+   * Global vertices are mapped to local indices with a vector set, with a specialized type in
+   * order to use 32 bit integers for slot values. .
+   */
+  using LocalVertMap = VectorSet<i32,
+                                 0,
+                                 DefaultProbingStrategy,
+                                 DefaultHash<i32>,
+                                 DefaultEquality<i32>,
+                                 SimpleVectorSetSlot<i32, LocalVertMapIndexT>,
+                                 GuardedAllocator>;
+
+  /** Indices into the #Mesh::faces() array. Refers to a subset of Tree::prim_indices_. */
+  Span<i32> face_indices_;
+
+  /**
+   * Array of indices into the mesh's vertex array. Contains the indices of all vertices used by
+   * faces that are within this node's bounding box. Also contains a mapping from global vertex
+   * index to indices within only the node.
+   *
+   * Vertices might be used by a multiple faces, and these faces might be in different leaf nodes.
+   * Such vertices will appear in the vertex indices array of each of those leaf nodes.
+   *
+   * In order to support accessing to multiple nodes' vertices without duplication, the array is
+   * ordered such that the first part of the array, up to index #unique_verts_num_, contains
+   * "unique" vertex indices. These vertices might not be truly unique to this node, but if they
+   * appear in another node's vertex indices, they will not be in the first "unique" section.
+   *
+   * Used for leaf nodes. Accessed with #verts() and #all_verts().
+   *
+   * \todo Find a way to disable the #VectorSet inline buffer.
+   */
+  LocalVertMap vert_indices_;
+  /** The number of vertices in #vert_indices not shared with (owned by) another node. */
+  i32 unique_verts_num_ = 0;
+  /**
+   * The number of corners in all of the node's referenced faces. This value can easily be
+   * recalculated but currently it's faster to avoid that and store it here.
+   */
+  i32 corners_num_;
+
+  /** Return the faces contained by the node. */
+  Span<i32> faces() const { return this.face_indices_; }
+  /** Return the "unique" vertices owned by the node, excluding vertices owned by other nodes. */
+  Span<i32> verts() const { return this.vert_indices_.as_span().slice(0, this.unique_verts_num_); }
+  /** Return the vertices used by faces in this node that are owned by another node. */
+  Span<i32> shared_verts() const { return this.vert_indices_.as_span().drop_front(this.unique_verts_num_); }
+  /**
+   * Return all vertices used by faces in this node. The same as #verts(), with the shared
+   * vertices added at the end of the array.
+   */
+  Span<i32> all_verts() const { return this.vert_indices_; }
+
+  /** The number of corners in all of the node's faces. */
+  i32 corners_num() const { return this.corners_num_; }
+};
+
+struct GridsNode : public Node {
+  /** Multires grid indices for this node. Refers to a subset of Tree::prim_indices_. */
+  Span<i32> prim_indices_;
+
+  /** Return grid indices contained by the node. */
+  Span<i32> grids() const { return this.prim_indices_; }
+};
+
+struct BMeshNode : public Node {
+  /**
+   * Set of pointers to the faces used by this node. Faces are always triangles (dynamic topology
+   * forcibly triangulates the mesh).
+   */
+  Set<BMFace *, 0> bm_faces_;
+  /** See description of #MeshNode::vert_indices_. */
+  Set<BMVert *, 0> bm_unique_verts_;
+  /** See description of #MeshNode::vert_indices_. */
+  Set<BMVert *, 0> bm_other_verts_;
+
+  /** Stores original coordinates of triangles, typically before some brush stroke operation. */
+  Array<float3, 0> orig_positions_;
+  /**
+   * Original triangulation, referencing #orig_positions_ and #orig_verts_ elements. Storing this
+   * allows topology changes during strokes.
+   */
+  Array<int3, 0> orig_tris_;
+  Array<BMVert *, 0> orig_verts_;
+};
+
+class DrawCache {
+ public:
+  virtual ~DrawCache() = default;
+  virtual void tag_positions_changed(const IndexMask &node_mask) = 0;
+  virtual void tag_visibility_changed(const IndexMask &node_mask) = 0;
+  virtual void tag_topology_changed(const IndexMask &node_mask) = 0;
+  virtual void tag_face_sets_changed(const IndexMask &node_mask) = 0;
+  virtual void tag_masks_changed(const IndexMask &node_mask) = 0;
+  virtual void tag_attribute_changed(const IndexMask &node_mask, StringRef attribute_name) = 0;
+};
+
+enum class Type {
+  Mesh,
+  Grids,
+  BMesh,
+};
+
+constexpr i32 MESH_LEAF_LIMIT = 2500;
+
+/**
+ * \todo Most data is public but should either be removed or become private in the future.
+ * The "_" suffix means that fields shouldn't be used by consumers of the `bke::pbvh` API.
+ */
+class Tree {
+  friend Node;
+  Type type_;
+
+  /** Memory backing for #Node::prim_indices. Without an inline buffer to make #Tree movable. */
+  Array<i32, 0> prim_indices_;
+
+  /**
+   * If true, the bounds for the corresponding node index is out of date.
+   * \note Values are only meaningful for leaf nodes.
+   * \note The vector's size may not match the size of the nodes array.
+   */
+  BitVector<> bounds_dirty_;
+
+  /**
+   * If true, the normals for the corresponding node index are out of date.
+   * \note Values are only meaningful for leaf nodes.
+   * \note The vector's size may not match the size of the nodes array.
+   */
+  BitVector<> normals_dirty_;
+
+  /**
+   * If true, the visibility status for the corresponding node indices are out of date.
+   * \note Values are only meaningful for leaf nodes.
+   * \note The vector's size may not match the size of the nodes array.
+   */
+  BitVector<> visibility_dirty_;
+
+ public:
+  union enum Nodes_Variant
+  {
+    { {VectorMeshNode, Vector<MeshNode>}, {VectorGridsNode, Vector<GridsNode>}, {VectorBMeshNode, Vector<BMeshNode>} }
+
+    template<typename Other> requires (std::isSame<Other, Nodes_Variant>)
+    bool operator==(const Other& other) const
+    {
+      for constexpr (auto a : alternatives(Nodes_Variant))
+        if (this == a.tag)
+          return other == a.tag && (this)[a] == other[a];
+      return false;
+    }
+
+    template<typename T>
+    T& get() { for constexpr (auto a : alternatives(Nodes_Variant)) if constexpr (std::isSame<a.type, T>) return (this)[a]; }
+    template<typename T>
+    const T& get() const { for constexpr (auto a : alternatives(Nodes_Variant)) if constexpr (std::isSame<a.type, T>) return (this)[a]; }
+    template<typename T>
+    bool holds() const { for constexpr (auto a : alternatives(Nodes_Variant)) if constexpr (std::isSame<a.type, T>) return this == a.tag; return false; }
+    template<typename T>
+    T* getIf() { for constexpr (auto a : alternatives(Nodes_Variant)) if constexpr (std::isSame<a.type, T>) return this == a.tag ? &(this)[a] : nullptr; return nullptr; }
+    template<typename T>
+    const T* getIf() const { for constexpr (auto a : alternatives(Nodes_Variant)) if constexpr (std::isSame<a.type, T>) return this == a.tag ? &(this)[a] : nullptr; return nullptr; }
+    template<typename T, typename... Args>
+    T& emplace(Args&&... args) { for constexpr (auto a : alternatives(Nodes_Variant)) if constexpr (std::isSame<a.type, T>) { this.~Nodes_Variant(); new (&this) Nodes_Variant(a.tag, T(std::forward<Args>(args)...)); return (this)[a]; } }
+    usize index() const { return usize(this.tag()); }
+    static constexpr i32 size = 3;
+    template<i32 I>
+    std::VariantAlternative<I, Nodes_Variant>& get() & { for constexpr (auto a : alternatives(Nodes_Variant)) if constexpr (i32(a.tag) == I) return (this)[a]; }
+    template<i32 I>
+    const std::VariantAlternative<I, Nodes_Variant>& get() const& { for constexpr (auto a : alternatives(Nodes_Variant)) if constexpr (i32(a.tag) == I) return (this)[a]; }
+    template<i32 I>
+    std::VariantAlternative<I, Nodes_Variant>&& get() && { for constexpr (auto a : alternatives(Nodes_Variant)) if constexpr (i32(a.tag) == I) return std::move((this)[a]); }
+  };
+
+  Nodes_Variant nodes_;
+
+  pixels::PixelData *pixels_ = nullptr;
+
+  std::UniquePtr<DrawCache> draw_data;
+
+  Tree() = delete;
+  Tree(const Tree &other) = delete;
+  Tree(Tree &&other) = default;
+  Tree &operator=(const Tree &other) = delete;
+  Tree &operator=(Tree &&other) = default;
+  ~Tree();
+
+  /** Build a BVH tree from base mesh triangles. */
+  static Tree from_mesh(const Mesh &mesh);
+  /** Build a BVH tree from grids geometry. */
+  static Tree from_grids(const Mesh &base_mesh, const SubdivCCG &subdiv_ccg);
+  /** Build a BVH tree from a triangle BMesh. */
+  static Tree from_bmesh(BMesh &bm);
+
+  i32 nodes_num() const;
+  template<typename NodeT> Span<NodeT> nodes() const;
+  template<typename NodeT> MutableSpan<NodeT> nodes();
+
+  Type type() const { return this.type_; }
+
+  /**
+   * Mark data based on positions for specific BVH nodes dirty. In particular: bounds, normals,
+   * and GPU data buffers. That data is recomputed later on in functions like #update_bounds.
+   * \warning Must not be called from multiple threads in parallel.
+   */
+  void tag_positions_changed(const IndexMask &node_mask);
+
+  /** Tag nodes where face or vertex visibility has changed. */
+  void tag_visibility_changed(const IndexMask &node_mask);
+
+  /**
+   * Tag nodes that have a different number of vertices or faces (currently just for Type::BMesh).
+   */
+  void tag_topology_changed(const IndexMask &node_mask);
+
+  /** Tag nodes where face sets have changed, causing refresh of derived data. */
+  void tag_face_sets_changed(const IndexMask &node_mask);
+
+  /** Tag nodes where mask values have changed, causing refresh of derived data. */
+  void tag_masks_changed(const IndexMask &node_mask);
+
+  /**
+   * Tag nodes where generic attribute data has changed (not positions, masks, or face sets).
+   */
+  void tag_attribute_changed(const IndexMask &node_mask, StringRef attribute_name);
+
+  /**
+   * Run the last step of the BVH bounds recalculation process, propagating updated leaf node
+   * bounds to their parent/ancestor inner nodes. This is meant to be used after leaf node bounds
+   * have been computed separately.
+   */
+  void flush_bounds_to_parents();
+
+  /**
+   * Recalculate node bounding boxes based on the current coordinates. Calculation is only done for
+   * affected nodes that have been tagged by #PBVH::tag_positions_changed().
+   */
+  void update_bounds(const Depsgraph &depsgraph, const Object &object);
+  void update_bounds_mesh(Span<float3> vert_positions);
+  void update_bounds_grids(Span<float3> positions, i32 grid_area);
+  void update_bounds_bmesh(const BMesh &bm);
+
+  void update_normals(Object &object_orig, Object &object_eval);
+
+  void update_visibility(const Object &object);
+
+ private:
+  Tree(Type type);
+  /** Build a BVH tree from pre-computed MeshGroup data. */
+  static Tree from_spatially_organized_mesh(const Mesh &mesh);
+};
+
+/**
+ * Ray-cast
+ * the hit callback is called for all leaf nodes intersecting the ray;
+ * it's up to the callback to find the primitive within the leaves that is
+ * hit first
+ * \todo Return distance by value from hit_fn.
+ */
+
+inline Bounds<float3> calc_face_bounds(const Span<float3> vert_positions,
+                                       const Span<i32> face_verts)
+{
+  Bounds<float3> bounds{vert_positions[face_verts.first()]};
+  for (const i32 vert : face_verts.slice(1, face_verts.size() - 1)) {
+    math::min_max(vert_positions[vert], bounds.min, bounds.max);
+  }
+  return bounds;
+}
+
+/**
+ * For orthographic cameras, project the far away ray segment points to the root node so
+ * we can have better precision.
+ *
+ * \note the interval is not guaranteed to lie between ray_start and ray_end; this is
+ * not necessary for orthographic views and is impossible anyhow due to the necessity of
+ * projecting the far clipping plane into the local object space.  This works out to
+ * dividing view3d->clip_end by the object scale, which for small object and large
+ * clip_end's can easily lead to floating-point overflows.
+ */
+
+/**
+ * Get the Tree root's bounding box.
+ */
+
+/**
+ * Test if AABB is at least partially inside the #PBVHFrustumPlanes volume.
+ */
+
+/**
+ * Test if AABB is at least partially outside the #PBVHFrustumPlanes volume.
+ */
+}  // namespace bke::pbvh
+
+namespace bke::pbvh {
+/**
+ * Returns the number of visible quads in the nodes' grids.
+ */
+}  // namespace bke::pbvh
+
+enum PBVHTopologyUpdateMode {
+  PBVH_Subdivide = 1,
+  PBVH_Collapse = 2,
+};
+
+[[maybe_unused]] [[nodiscard]] inline constexpr PBVHTopologyUpdateMode operator|(PBVHTopologyUpdateMode a, PBVHTopologyUpdateMode b) { return (PBVHTopologyUpdateMode)(u64(a) | u64(b)); } [[maybe_unused]] [[nodiscard]] inline constexpr PBVHTopologyUpdateMode operator&(PBVHTopologyUpdateMode a, PBVHTopologyUpdateMode b) { return (PBVHTopologyUpdateMode)(u64(a) & u64(b)); } [[maybe_unused]] [[nodiscard]] inline constexpr PBVHTopologyUpdateMode operator&( PBVHTopologyUpdateMode a, ::blender::BitwiseNotEnumValue<PBVHTopologyUpdateMode> b) { return (PBVHTopologyUpdateMode)(u64(a) & u64(b.value)); } [[maybe_unused]] [[nodiscard]] inline constexpr ::blender::BitwiseNotEnumValue<PBVHTopologyUpdateMode> operator~(PBVHTopologyUpdateMode a) { ::blender::BitwiseNotEnumValue<PBVHTopologyUpdateMode> result = {~u64(a)}; return result; } [[maybe_unused]] inline PBVHTopologyUpdateMode &operator|=(PBVHTopologyUpdateMode &a, PBVHTopologyUpdateMode b) { return a = (PBVHTopologyUpdateMode)(u64(a) | u64(b)); } [[maybe_unused]] inline PBVHTopologyUpdateMode &operator&=(PBVHTopologyUpdateMode &a, PBVHTopologyUpdateMode b) { return a = (PBVHTopologyUpdateMode)(u64(a) & u64(b)); } [[maybe_unused]] inline PBVHTopologyUpdateMode &operator&=(PBVHTopologyUpdateMode &a, ::blender::BitwiseNotEnumValue<PBVHTopologyUpdateMode> b) { return a = (PBVHTopologyUpdateMode)(u64(a) & u64(b.value)); } [[maybe_unused]] inline PBVHTopologyUpdateMode &operator^=(PBVHTopologyUpdateMode &a, PBVHTopologyUpdateMode b) { return a = (PBVHTopologyUpdateMode)(u64(a) ^ u64(b)); } [[maybe_unused]] [[nodiscard]] inline constexpr bool flag_is_set(PBVHTopologyUpdateMode flags, PBVHTopologyUpdateMode flag_to_test) { return (u64(flags) & u64(flag_to_test)) != 0; } [[maybe_unused]] inline void flag_update( PBVHTopologyUpdateMode &flags, PBVHTopologyUpdateMode flag_to_set, bool new_flag_value) { if ((new_flag_value)) { (flags) |= (flag_to_set); } else { (flags) &= ~(flag_to_set); } };
+
+namespace bke::pbvh {
+/**
+ * Collapse short edges, subdivide long edges.
+ */
+}  // namespace bke::pbvh
+
+/* Node Access */
+
+namespace bke::pbvh {
+/**
+ * Gather the indices of all base mesh faces in the node.
+ * For convenience, pass a reference to the data in the result.
+ */
+}  // namespace bke::pbvh
+
+/**
+ * In order to perform operations on the original node coordinates
+ * (currently just ray-cast), store the node's triangles and vertices.
+ *
+ * Skips triangles that are hidden.
+ */
+
+namespace bke::pbvh {
+/**
+ * Copy all current node bounds to the original bounds. "Original" bounds are typically from before
+ * a brush stroke started (while the "regular" bounds update on every change of positions). These
+ * are stored to optimize the BVH traversal for original coordinates enabled by various "use
+ * original" arguments in the Tree API.
+ */
+
+/** Update node "fully masked" and "fully unmasked" values after mask values have been changed. */
+
+/** Update geometry normals (potentially on the original object geometry). */
+}  // namespace bke::pbvh
+
+namespace bke::pbvh {
+}
+
+namespace bke::pbvh {
+/**
+ * Retrieve the positions array from the evaluated mesh after deforming modifiers and before
+ * topology-changing operations. If there are no deform modifiers, this returns the original mesh's
+ * vertex positions.
+ */
+
+/**
+ * Retrieve write access to the evaluated deform positions, or the original object positions if
+ * there are no deformation modifiers. Writing the evaluated positions is necessary because
+ * they are used for drawing and we don't run a full dependency graph update whenever they are
+ * changed.
+ */
+
+/**
+ * Return the vertex normals corresponding the positions from #vert_positions_eval. This may be
+ * a reference to the normals cache on the original mesh.
+ */
+}  // namespace bke::pbvh
+
+namespace bke::pbvh {
+/** Return pointers to all the leaf nodes in the BVH tree. */
+
+/** Create a selection of nodes that match the filter function. */
+}  // namespace bke::pbvh
+}  // namespace blender

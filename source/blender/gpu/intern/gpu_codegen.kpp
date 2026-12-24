@@ -1,0 +1,705 @@
+/* SPDX-FileCopyrightText: 2005 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ *
+ * Generate shader code from the intermediate node graph.
+ */
+
+namespace blender::gpu::shader {
+struct GPUCodegenCreateInfo : ShaderCreateInfo {
+  struct NameBuffer {
+    using NameEntry = std::Array<char, 32>;
+
+    /** Duplicate attribute names to avoid reference the GPUNodeGraph directly. */
+    char attr_names[16][GPU_MAX_SAFE_ATTR_NAME + 1];
+    char var_names[16][8];
+    Vector<std::UniquePtr<NameEntry>, 16> sampler_names;
+
+    /* Returns the appended name memory location */
+    const char *append_sampler_name(const char name[32])
+    {
+      auto index = this.sampler_names.size();
+      this.sampler_names.append(std::makeUnique<NameEntry>());
+      char *name_buffer = this.sampler_names[index]->data();
+      memcpy(name_buffer, name, 32);
+      return name_buffer;
+    }
+  };
+
+  /** Optional generated interface. */
+  StageInterfaceInfo *interface_generated = nullptr;
+  /** Optional name buffer containing names referenced by StringRefNull. */
+  NameBuffer name_buffer;
+
+  GPUCodegenCreateInfo() = delete;
+  implicit GPUCodegenCreateInfo(const char *name) : ShaderCreateInfo(name) {};
+
+  ~GPUCodegenCreateInfo() { MEM_delete(this.interface_generated); }
+};
+
+class GPUCodegen {
+ public:
+  GPUMaterial &mat;
+  GPUNodeGraph &graph;
+  GPUCodegenOutput output = {};
+  GPUCodegenCreateInfo *create_info = nullptr;
+
+ private:
+  u32 hash_ = 0;
+  BLI_HashMurmur2A hm2a_;
+  ListBaseT<LinkData> ubo_inputs_ = {nullptr, nullptr};
+  GPUInput *cryptomatte_input_ = nullptr;
+  GPUInput *thickness_input_ = nullptr;
+
+  /** Cache parameters for complexity heuristic. */
+  uint nodes_total_ = 0;
+  uint textures_total_ = 0;
+  uint uniforms_total_ = 0;
+
+ public:
+  GPUCodegen(GPUMaterial *mat_, GPUNodeGraph *graph_, const char *debug_name)
+      : mat(*mat_), graph(*graph_)
+  {
+    BLI_hash_mm2a_init(&this.hm2a_, GPU_material_uuid_get(&this.mat));
+    BLI_hash_mm2a_add_int(&this.hm2a_, GPU_material_flag(&this.mat));
+    this.create_info = MEM_new<blender::gpu::shader::GPUCodegenCreateInfo>("GPUCodegen", debug_name);
+    this.output.create_info = reinterpret_cast<GPUShaderCreateInfo *>(
+        static_cast<blender::gpu::shader::ShaderCreateInfo *>(this.create_info));
+  }
+
+  ~GPUCodegen()
+  {
+    if (this.cryptomatte_input_) { MEM_delete(this.cryptomatte_input_); (this.cryptomatte_input_) = nullptr; }
+    if (this.thickness_input_) { MEM_delete(this.thickness_input_); (this.thickness_input_) = nullptr; }
+    MEM_delete(this.create_info);
+    this.ubo_inputs_.free_no_destruct();
+  }
+
+  void generate_graphs()
+  {
+    this.set_unique_ids();
+
+    this.output.surface = this.graph_serialize(
+        GPU_NODE_TAG_SURFACE | GPU_NODE_TAG_AOV, this.graph.outlink_surface, "CLOSURE_DEFAULT");
+    this.output.volume = this.graph_serialize(GPU_NODE_TAG_VOLUME, this.graph.outlink_volume, "CLOSURE_DEFAULT");
+    this.output.displacement = this.graph_serialize(
+        GPU_NODE_TAG_DISPLACEMENT, this.graph.outlink_displacement, nullptr);
+    this.output.thickness = this.graph_serialize(GPU_NODE_TAG_THICKNESS, this.graph.outlink_thickness, nullptr);
+    if (!this.graph.outlink_compositor.is_empty()) {
+      this.output.composite = this.graph_serialize(GPU_NODE_TAG_COMPOSITOR);
+    }
+
+    if (!this.graph.material_functions.is_empty()) {
+      for (GPUNodeGraphFunctionLink &func_link : this.graph.material_functions) {
+        std::StringStream eval_ss;
+        /* Untag every node in the graph to avoid serializing nodes from other functions */
+        for (GPUNode &node : this.graph.nodes) {
+          node.tag &= ~GPU_NODE_TAG_FUNCTION;
+        }
+        /* Tag only the nodes needed for the current function */
+        gpu_nodes_tag(&this.graph, func_link.outlink, GPU_NODE_TAG_FUNCTION);
+        GPUGraphOutput graph = this.graph_serialize(GPU_NODE_TAG_FUNCTION, func_link.outlink);
+        eval_ss << "float " << func_link.name << "(KernelGlobals kg, ShadingData sd) {\n"
+                << graph.serialized << "}\n\n";
+        this.output.material_functions.append(blender::GPUGraphOutput{eval_ss.str(), graph.dependencies});
+      }
+      /* Leave the function tags as they were before serialization */
+      for (GPUNodeGraphFunctionLink &funclink : this.graph.material_functions) {
+        gpu_nodes_tag(&this.graph, funclink.outlink, GPU_NODE_TAG_FUNCTION);
+      }
+    }
+
+    for (GPUMaterialAttribute &attr : this.graph.attributes) {
+      BLI_hash_mm2a_add(&this.hm2a_, reinterpret_cast<uchar *>(attr.name), strlen(attr.name));
+    }
+
+    this.hash_ = BLI_hash_mm2a_end(&this.hm2a_);
+  }
+
+  void generate_material_props()
+  {
+    {
+      this.cryptomatte_input_ = MEM_new<GPUInput>("generate_material_props");
+      this.cryptomatte_input_->type = GPU_FLOAT;
+      this.cryptomatte_input_->source = GPU_SOURCE_CRYPTOMATTE;
+
+      f32 material_hash = 0.0f;
+      Material *material = GPU_material_get_material(&this.mat);
+      if (material) {
+        bke::cryptomatte::CryptomatteHash hash(material->id.name + 2,
+                                               BLI_strnlen(material->id.name + 2, MAX_NAME - 2));
+        material_hash = hash.float_encoded();
+      }
+      this.cryptomatte_input_->constant_data = material_hash;
+
+      BLI_addtail(&this.ubo_inputs_, BLI_genericNodeN(this.cryptomatte_input_));
+    }
+    {
+      this.thickness_input_ = MEM_new<GPUInput>("generate_material_props");
+      this.thickness_input_->type = GPU_BOOL;
+      this.thickness_input_->source = GPU_SOURCE_THICKNESS_MODE;
+
+      i32 thickness_mode = MA_THICKNESS_SPHERE;
+      Material *material = GPU_material_get_material(&this.mat);
+      if (material) {
+        thickness_mode = material->thickness_mode;
+      }
+      this.thickness_input_->constant_data = bool(thickness_mode);
+
+      BLI_addtail(&this.ubo_inputs_, BLI_genericNodeN(this.thickness_input_));
+    }
+  }
+
+  void generate_uniform_buffer()
+  {
+    if (!this.ubo_inputs_.is_empty()) {
+      /* This sorts the inputs based on size. */
+      GPU_material_uniform_buffer_create(&this.mat, &this.ubo_inputs_);
+    }
+  }
+
+  void generate_attribs()
+  {
+    if (this.graph.attributes.is_empty()) {
+      this.output.attr_load.clear();
+      return;
+    }
+
+    blender::gpu::shader::GPUCodegenCreateInfo &info = *this.create_info;
+
+    info.interface_generated = MEM_new<blender::gpu::shader::StageInterfaceInfo>("generate_attribs", "codegen_iface", "var_attrs");
+    blender::gpu::shader::StageInterfaceInfo &iface = *info.interface_generated;
+    info.vertex_out(iface);
+
+    /* Input declaration, loading / assignment to interface and geometry shader passthrough. */
+    std::StringStream load_ss;
+
+    /* Index of the attribute as ordered in graph.attributes. */
+    i32 attr_n = 0;
+    i32 slot = 15;
+    for (GPUMaterialAttribute &attr : this.graph.attributes) {
+      if (slot == -1) {
+        assert(0, "Too many attributes");
+        break;
+      }
+      STRNCPY(info.name_buffer.attr_names[slot], attr.input_name);
+      BLI_snprintf(SPAN_OR_ARRAY_DATA(info.name_buffer.var_names[slot]), SPAN_OR_ARRAY_SIZE(info.name_buffer.var_names[slot]), "v%d", attr.id);
+
+      StringRefNull attr_name = info.name_buffer.attr_names[slot];
+      StringRefNull var_name = info.name_buffer.var_names[slot];
+
+      GPUType input_type, iface_type;
+
+      load_ss << "var_attrs." << var_name;
+      if (attr.is_hair_length || attr.is_hair_intercept) {
+        iface_type = input_type = GPU_FLOAT;
+        load_ss << " = attr_load_" << input_type << "(domain, " << attr_name << ", " << attr_n
+                << ");\n";
+      }
+      else {
+        switch (attr.type) {
+          case CD_ORCO:
+            /* Need vec4 to detect usage of default attribute. */
+            input_type = GPU_VEC4;
+            iface_type = GPU_VEC3;
+            load_ss << " = attr_load_orco(domain, " << attr_name << ", " << attr_n << ");\n";
+          case CD_TANGENT:
+            iface_type = input_type = GPU_VEC4;
+            load_ss << " = attr_load_tangent(domain, " << attr_name << ", " << attr_n << ");\n";
+          default:
+            iface_type = input_type = GPU_VEC4;
+            load_ss << " = attr_load_" << input_type << "(domain, " << attr_name << ", " << attr_n
+                    << ");\n";
+        }
+      }
+      attr_n++;
+
+      info.vertex_in(slot--, blender::gpu::shader::to_type(input_type), attr_name);
+      iface.smooth(blender::gpu::shader::to_type(iface_type), var_name);
+    }
+
+    this.output.attr_load = load_ss.str();
+  }
+
+  void generate_resources()
+  {
+    blender::gpu::shader::GPUCodegenCreateInfo &info = *this.create_info;
+
+    std::StringStream ss;
+    /* Improve error logging. */
+    ss << "#line 1 \"" "gpu_codegen.cc" "\"\n";
+    ss << "#line " "" "" "264" "\n";
+
+    /* Textures. */
+    i32 slot = 0;
+    for (GPUMaterialTexture &tex : this.graph.textures) {
+      if (tex.colorband) {
+        const char *name = info.name_buffer.append_sampler_name(tex.sampler_name);
+        info.sampler(slot++, blender::gpu::shader::ImageType::Float1DArray, name, blender::gpu::shader::Frequency::BATCH);
+      }
+      else if (tex.sky) {
+        const char *name = info.name_buffer.append_sampler_name(tex.sampler_name);
+        info.sampler(0, blender::gpu::shader::ImageType::Float2DArray, name, blender::gpu::shader::Frequency::BATCH);
+      }
+      else if (tex.tiled_mapping_name[0] != '\0') {
+        const char *name = info.name_buffer.append_sampler_name(tex.sampler_name);
+        info.sampler(slot++, blender::gpu::shader::ImageType::Float2DArray, name, blender::gpu::shader::Frequency::BATCH);
+
+        const char *name_mapping = info.name_buffer.append_sampler_name(tex.tiled_mapping_name);
+        info.sampler(slot++, blender::gpu::shader::ImageType::Float1DArray, name_mapping, blender::gpu::shader::Frequency::BATCH);
+      }
+      else {
+        const char *name = info.name_buffer.append_sampler_name(tex.sampler_name);
+        info.sampler(slot++, blender::gpu::shader::ImageType::Float2D, name, blender::gpu::shader::Frequency::BATCH);
+      }
+    }
+
+    /* Increment heuristic. */
+    this.textures_total_ = slot;
+
+    if (!this.ubo_inputs_.is_empty()) {
+      const char *linted_struct_suffix = "_host_shared_";
+      /* NOTE: generate_uniform_buffer() should have sorted the inputs before this. */
+      ss << "struct NodeTree {\n";
+      for (LinkData &link : this.ubo_inputs_) {
+        GPUInput *input = static_cast<GPUInput *>(link.data);
+        if (input->source == GPU_SOURCE_THICKNESS_MODE) {
+          ss << "bool32_t thickness_mode;\n";
+        }
+        else if (input->source == GPU_SOURCE_CRYPTOMATTE) {
+          ss << input->type << " crypto_hash;\n";
+        }
+        else {
+          /* MSL does not pad bool to 4 bytes; use bool32_t so UBO layout matches correctly. */
+          if (input->type == GPU_BOOL) {
+            ss << "bool32_t";
+          }
+          else {
+            ss << input->type;
+          }
+          ss << " u" << input->id << (input->is_duplicate ? "b" : "") << ";\n";
+        }
+      }
+      ss << "};\n";
+      ss << "#define NodeTree" << linted_struct_suffix << " NodeTree\n";
+      ss << "#define NodeTree" << linted_struct_suffix << "uniform_ NodeTree\n";
+      ss << "\n";
+
+      info.uniform_buf(GPU_NODE_TREE_UBO_SLOT, "NodeTree", "node_tree", blender::gpu::shader::Frequency::BATCH);
+    }
+
+    if (!this.graph.uniform_attrs.list.is_empty()) {
+      ss << "struct UniformAttrs {\n";
+      for (GPUUniformAttr &attr : this.graph.uniform_attrs.list) {
+        ss << "vec4 attr" << attr.id << ";\n";
+      }
+      ss << "};\n\n";
+
+      /* TODO(fclem): Use the macro for length. Currently not working for EEVEE. */
+      /* DRW_RESOURCE_CHUNK_LEN = 512 */
+      info.uniform_buf(2, "UniformAttrs", "unf_attrs" "[512]", blender::gpu::shader::Frequency::BATCH);
+    }
+
+    info.typedef_source_generated = ss.str();
+  }
+
+  /* Populates `ubo_inputs_`. */
+  void extract_uniform_list()
+  {
+    /* Extract uniform inputs. */
+    for (GPUNode &node : this.graph.nodes) {
+      for (GPUInput &input : node.inputs) {
+        if (input.source == GPU_SOURCE_UNIFORM && !input.link) {
+          /* We handle the UBO uniforms separately. */
+          BLI_addtail(&this.ubo_inputs_, BLI_genericNodeN(&input));
+          this.uniforms_total_++;
+        }
+      }
+    }
+  }
+
+  /* Sorts `ubo_inputs_` but does not create a UBO. */
+  void sort_uniform_inputs()
+  {
+    if (!this.ubo_inputs_.is_empty()) {
+      /* This sorts the inputs based on size. */
+      GPU_uniformbuf_inputs_sort(&this.ubo_inputs_);
+    }
+  }
+
+  u32 hash_get() const { return this.hash_; }
+
+  /* Heuristic determined during pass codegen for whether a
+   * more optimal variant of this material should be compiled. */
+  bool should_optimize_heuristic() const
+  {
+    /* If each of the maximal attributes are exceeded, we can optimize, but we should also ensure
+     * the baseline is met. */
+    bool do_optimize = (this.nodes_total_ >= 60 || this.textures_total_ >= 4 || this.uniforms_total_ >= 64) &&
+                       (this.textures_total_ >= 1 && this.uniforms_total_ >= 8 && this.nodes_total_ >= 4);
+    return do_optimize;
+  }
+
+ private:
+  void set_unique_ids()
+  {
+    Map<i32, GPUNode *> zone_starts;
+    Map<i32, GPUNode *> zone_ends;
+
+    i32 id = 1;
+    for (GPUNode &node : this.graph.nodes) {
+      for (GPUInput &input : node.inputs) {
+        input.id = id++;
+      }
+      for (GPUOutput &output : node.outputs) {
+        output.id = id++;
+      }
+      if (node.zone_index != -1) {
+        auto &map = node.is_zone_end ? zone_ends : zone_starts;
+        map.add(node.zone_index, &node);
+      }
+    }
+
+    auto find_zone_io = [](auto first) {
+      while (first && !first->is_zone_io && first->next) {
+        first = first->next;
+      }
+      return first;
+    };
+
+    /* Assign the same id to inputs and outputs of start and end zones. */
+    for (GPUNode *end : zone_ends.values()) {
+      GPUInput *end_input = find_zone_io(end->inputs.first());
+      GPUOutput *end_output = find_zone_io(end->outputs.first());
+
+      GPUNode *start = zone_starts.lookup(end->zone_index);
+
+      GPUInput *start_input = find_zone_io(start->inputs.first());
+      GPUOutput *start_output = find_zone_io(start->outputs.first());
+
+      for (; start_input; start_input = start_input->next,
+                          start_output = start_output->next,
+                          end_input = end_input->next,
+                          end_output = end_output->next)
+      {
+        start_output->id = start_input->id;
+        end_input->id = start_input->id;
+        end_output->id = start_input->id;
+      }
+    }
+  }
+
+  void node_serialize(Set<StringRefNull> &used_libraries,
+                      std::StringStream &eval_ss,
+                      const GPUNode *node)
+  {
+    gpu_material_library_use_function(used_libraries, node->name);
+
+    auto source_reference = [&](GPUInput *input) {
+      assert((((input->source) == (GPU_SOURCE_OUTPUT)) || ((input->source) == (GPU_SOURCE_ATTR))));
+      /* These inputs can have non matching types. Do conversion. */
+      GPUType to = input->type;
+      GPUType from = (input->source == GPU_SOURCE_ATTR) ? input->attr->gputype :
+                                                          input->link->output->type;
+      if (from != to) {
+        /* Use defines declared inside codegen_lib (e.g. vec4_from_float). */
+        eval_ss << to << "_from_" << from << "(";
+      }
+
+      if (input->source == GPU_SOURCE_ATTR) {
+        eval_ss << input;
+      }
+      else {
+        eval_ss << input->link->output;
+      }
+
+      if (from != to) {
+        /* Special case that needs luminance coefficients as argument. */
+        if (from == GPU_VEC4 && ((((to) == (GPU_FLOAT)) || ((to) == (GPU_INT))) || ((to) == (GPU_BOOL)))) {
+          f32 coefficients[3];
+          IMB_colormanagement_get_luminance_coefficients(coefficients);
+          eval_ss << ", " << Span<f32>(coefficients, 3);
+        }
+        eval_ss << ")";
+      }
+    };
+
+    /* Declare constants. */
+    for (GPUInput &input : node->inputs) {
+      auto type = [&]() {
+        /* Don't declare zone io variables twice. */
+        std::StringStream ss;
+        if (!input.is_duplicate) {
+          ss << input.type;
+        }
+        return ss.str();
+      };
+      switch (input.source) {
+        case GPU_SOURCE_FUNCTION_CALL:
+          eval_ss << type() << " " << &input << "; " << input.function_call << &input << ");\n";
+        case GPU_SOURCE_SHADING_DATA, GPU_SOURCE_KERNEL_GLOBALS:
+          /* Defined as inputs to the node-tree eval function. */
+        case GPU_SOURCE_STRUCT:
+          eval_ss << input.type << " " << &input << " = CLOSURE_DEFAULT;\n";
+        case GPU_SOURCE_CONSTANT:
+          if (!input.is_duplicate) {
+            eval_ss << type() << " " << &input << " = " << static_cast<GPUConstant *>(&input)
+                    << ";\n";
+          }
+        case GPU_SOURCE_OUTPUT, GPU_SOURCE_ATTR:
+          if (input.is_zone_io) {
+            eval_ss << type() << " " << &input << " = ";
+            source_reference(&input);
+            eval_ss << ";\n";
+          }
+        default:
+          if (input.is_zone_io && (!input.is_duplicate || !input.link)) {
+            eval_ss << type() << " zone" << input.id << " = " << &input << ";\n";
+          }
+      }
+    }
+    /* Declare temporary variables for node output storage. */
+    for (GPUOutput &output : node->outputs) {
+      if (output.is_zone_io) {
+        break;
+      }
+      switch (output.type) {
+        case GPU_SHADING_DATA, GPU_KERNEL_GLOBALS:
+          /* Defined as inputs to the node-tree eval function. */
+        default:
+          eval_ss << output.type << " " << &output << ";\n";
+      }
+    }
+
+    /* Function call. */
+    eval_ss << node->name << "(";
+    /* Input arguments. */
+    for (GPUInput &input : node->inputs) {
+      if (input.is_zone_io) {
+        break;
+      }
+      switch (input.source) {
+        case GPU_SOURCE_OUTPUT, GPU_SOURCE_ATTR: {
+          source_reference(&input);
+        }
+        default:
+          eval_ss << &input;
+      }
+      GPUOutput *output = node->outputs.first();
+      if ((input.next && !input.next->is_zone_io) || (output && !output->is_zone_io)) {
+        eval_ss << ", ";
+      }
+    }
+    /* Output arguments. */
+    for (GPUOutput &output : node->outputs) {
+      if (output.is_zone_io) {
+        break;
+      }
+      switch (output.type) {
+        case GPU_KERNEL_GLOBALS:
+          eval_ss << "kg";
+        case GPU_SHADING_DATA:
+          eval_ss << "sd";
+        default:
+          eval_ss << &output;
+      }
+      if (output.next && !output.next->is_zone_io) {
+        eval_ss << ", ";
+      }
+    }
+    eval_ss << ");\n\n";
+
+    /* Increment heuristic. */
+    this.nodes_total_++;
+  }
+
+  GPUGraphOutput graph_serialize(GPUNodeTag tree_tag,
+                                 GPUNodeLink *output_link,
+                                 const char *output_default = nullptr)
+  {
+    if (output_link == nullptr && output_default == nullptr) {
+      return {};
+    }
+
+    Set<StringRefNull> used_libraries;
+    std::StringStream eval_ss;
+    bool has_nodes = false;
+    /* NOTE: The node order is already top to bottom (or left to right in node editor)
+     * because of the evaluation order inside ntreeExecGPUNodes(). */
+    for (GPUNode &node : this.graph.nodes) {
+      if ((node.tag & tree_tag) == 0) {
+        continue;
+      }
+      this.node_serialize(used_libraries, eval_ss, &node);
+      has_nodes = true;
+    }
+
+    if (!has_nodes) {
+      return {};
+    }
+
+    if (output_link) {
+      eval_ss << "return " << output_link->output << ";\n";
+    }
+    else {
+      /* Default output in case there are only AOVs. */
+      eval_ss << "return " << output_default << ";\n";
+    }
+
+    std::String str = eval_ss.str();
+    BLI_hash_mm2a_add(&this.hm2a_, reinterpret_cast<const uchar *>(str.c_str()), str.size());
+    return {str, set_to_vector_stable(used_libraries)};
+  }
+
+  GPUGraphOutput graph_serialize(GPUNodeTag tree_tag)
+  {
+    std::StringStream eval_ss;
+    Set<StringRefNull> used_libraries;
+    for (GPUNode &node : this.graph.nodes) {
+      if (node.tag & tree_tag) {
+        this.node_serialize(used_libraries, eval_ss, &node);
+      }
+    }
+    std::String str = eval_ss.str();
+    BLI_hash_mm2a_add(&this.hm2a_, reinterpret_cast<const uchar *>(str.c_str()), str.size());
+    return {str, set_to_vector_stable(used_libraries)};
+  }
+};
+}  // namespace blender::gpu::shader
+
+/* SPDX-FileCopyrightText: 2005 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ *
+ * Convert material node-trees to GLSL.
+ */
+
+namespace blender {
+private using blender::gpu::shader::operator<<;
+
+/* -------------------------------------------------------------------- */
+/** \name Type > string conversion
+ * \{ */
+
+std::OutStream &operator<<(std::OutStream &stream, const GPUInput *input)
+{
+  switch (input->source) {
+    case GPU_SOURCE_FUNCTION_CALL, GPU_SOURCE_OUTPUT:
+      return stream << (input->is_zone_io ? "zone" : "tmp") << input->id;
+    case GPU_SOURCE_CONSTANT:
+      return stream << (input->is_zone_io ? "zone" : "cons") << input->id;
+    case GPU_SOURCE_UNIFORM:
+      return stream << "node_tree.u" << input->id << (input->is_duplicate ? "b" : "");
+    case GPU_SOURCE_ATTR:
+      return stream << "var_attrs.v" << input->attr->id;
+    case GPU_SOURCE_UNIFORM_ATTR:
+      return stream << "UNI_ATTR(unf_attrs[resource_id].attr" << input->uniform_attr->id << ")";
+    case GPU_SOURCE_LAYER_ATTR:
+      return stream << "attr_load_layer(kg, " << input->layer_attr->hash_code << ")";
+    case GPU_SOURCE_STRUCT:
+      return stream << (input->is_zone_io ? "zone" : "strct") << input->id;
+    case GPU_SOURCE_SHADING_DATA:
+      return stream << "sd";
+    case GPU_SOURCE_KERNEL_GLOBALS:
+      return stream << "kg";
+    case GPU_SOURCE_TEX:
+      return stream << input->texture->sampler_name;
+    case GPU_SOURCE_TEX_TILED_MAPPING:
+      return stream << input->texture->tiled_mapping_name;
+    default:
+      assert(0);
+      return stream;
+  }
+}
+
+std::OutStream &operator<<(std::OutStream &stream, const GPUOutput *output)
+{
+  return stream << (output->is_zone_io ? "zone" : "tmp") << output->id;
+}
+
+/* Print data constructor (i.e: vec2(1.0f, 1.0f)). */
+std::OutStream &operator<<(std::OutStream &stream, const Span<f32> &span)
+{
+  stream << gpu_float_type_from_element_count(span.size()) << "(";
+  /* Use uint representation to allow exact same bit pattern even if NaN. This is
+   * because we can pass UINTs as floats for constants. */
+  const Span<u32> uint_span = span.cast<u32>();
+  for (const u32 &element : uint_span) {
+    char formatted_float[32];
+    BLI_snprintf(SPAN_OR_ARRAY_DATA(formatted_float), SPAN_OR_ARRAY_SIZE(formatted_float), "uintBitsToFloat(%uu)", element);
+    stream << formatted_float;
+    if (&element != &uint_span.last()) {
+      stream << ", ";
+    }
+  }
+  stream << ")";
+  return stream;
+}
+
+/* Print data constructor (i.e: int2(1, 1)). */
+std::OutStream &operator<<(std::OutStream &stream, const Span<i32> &span)
+{
+  stream << gpu_int_type_from_element_count(span.size()) << "(";
+  for (const i32 &element : span) {
+    stream << element;
+    if (&element != &span.last()) {
+      stream << ", ";
+    }
+  }
+  stream << ")";
+  return stream;
+}
+
+/* Trick type to change overload and keep a somewhat nice syntax. */
+struct GPUConstant : public GPUInput {};
+
+std::OutStream &operator<<(std::OutStream &stream, const GPUConstant *input)
+{
+  switch (input->type) {
+    case GPU_FLOAT, GPU_VEC2, GPU_VEC3, GPU_VEC4, GPU_MAT3, GPU_MAT4:
+      return stream << gpu_constant_to_float_span(input->constant_data, input->type);
+    case GPU_INT, GPU_INT2, GPU_INT3, GPU_INT4:
+      return stream << gpu_constant_to_int_span(input->constant_data, input->type);
+    case GPU_BOOL:
+      return stream << "bool(" << (gpu_constant_to_bool(input->constant_data) ? "true" : "false")
+                    << ")";
+    default:
+  }
+
+  { _BLI_assert_unreachable_print("gpu_codegen.cc", 139, "operator<<"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+  return stream;
+}
+
+namespace gpu::shader {
+/* Needed to use the << operators from nested namespaces. :(
+ * https://stackoverflow.com/questions/5195512/namespaces-and-operator-resolution */
+using blender::operator<<;
+}  // namespace gpu::shader
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name GLSL code generation
+ * \{ */
+
+private Vector<StringRefNull> set_to_vector_stable(Set<StringRefNull> &set)
+{
+  Vector<StringRefNull> source_files;
+  for (const StringRefNull &str : set) {
+    source_files.append(str);
+  }
+  /* Sort dependencies to avoid random order causing shader caching to fail (see #108289). */
+  std::ranges::sort(source_files);
+  return source_files;
+}
+
+/* Sets id for unique names for all inputs, resources and temp variables. */
+
+/** \} */
+}  // namespace blender

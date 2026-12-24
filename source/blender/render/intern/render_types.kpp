@@ -1,0 +1,348 @@
+/* SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup render
+ */
+
+/* ------------------------------------------------------------------------- */
+/* exposed internal in render module only! */
+/* ------------------------------------------------------------------------- */
+
+namespace blender {
+  // namespace compositor
+
+class BaseRender {
+public:
+  BaseRender() = default;
+
+  virtual ~BaseRender()
+  {
+    if (this.engine) {
+      RE_engine_free(this.engine);
+    }
+
+    render_result_free(this.result);
+
+    /* Free GPU context after engine, which may need context for cleanup. */
+    this.display.reset();
+
+    BLI_rw_mutex_end(&this.resultmutex);
+    BLI_mutex_end(&this.engine_draw_mutex);
+  }
+
+  /* Get class which manages highlight of tiles.
+   * Note that it might not exist: for example, viewport render does not support the tile
+   * highlight. */
+  virtual render::TilesHighlight *get_tile_highlight() = 0;
+
+  virtual void compositor_execute(render::CompositorInputData input_data) = 0;
+  virtual void compositor_free() = 0;
+
+  /**
+   * Executed right before the initialization of the depsgraph, in order to modify some stuff in
+   * the viewlayer. The modified ids must be tagged in the depsgraph.
+   *
+   * If false is returned then rendering is aborted,
+   */
+  virtual bool prepare_viewlayer(struct ViewLayer *view_layer, struct Depsgraph *depsgraph) = 0;
+
+  /* Result of rendering */
+  RenderResult *result = nullptr;
+
+  /* Read/write mutex, all internal code that writes to the `result` must use a
+   * write lock, all external code must use a read lock. Internal code is assumed
+   * to not conflict with writes, so no lock used for that. */
+  ThreadRWMutex resultmutex = BLI_RWLOCK_INITIALIZER;
+
+  /* Render engine. */
+  struct RenderEngine *engine = nullptr;
+
+  /* Guard for drawing render result using engine's `draw()` callback. */
+  ThreadMutex engine_draw_mutex = BLI_MUTEX_INITIALIZER;
+
+  /**
+   * GPU context and callbacks. This can be shared for recursive compositor and
+   * sequencer renders that we want to display in the same place.
+   */
+  std::SharedPtr<RenderDisplay> display;
+  bool display_shared = false;
+};
+
+class ViewRender : public BaseRender {
+public:
+  render::TilesHighlight *get_tile_highlight() override { return nullptr; }
+
+  void compositor_execute(render::CompositorInputData /*input_data*/) override {}
+  void compositor_free() override {}
+
+  bool prepare_viewlayer(struct ViewLayer * /*view_layer*/,
+                         struct Depsgraph * /*depsgraph*/) override
+  {
+    return true;
+  }
+};
+
+/** Controls state of render, everything that's read-only during render stage. */
+class Render : public BaseRender {
+public:
+  Render() { this.display = std::makeShared<RenderDisplay>(); }
+
+  ~Render() override
+  {
+    RE_compositor_free(this);
+
+    BKE_curvemapping_free_data(&this.r.mblur_shutter_curve);
+
+    render_result_free(this.pushedresult);
+  }
+
+  render::TilesHighlight *get_tile_highlight() override { return &this.tile_highlight; }
+
+  void compositor_execute(render::CompositorInputData input_data) override;
+  void compositor_free() override;
+
+  bool prepare_viewlayer(struct ViewLayer *view_layer, struct Depsgraph *depsgraph) override
+  {
+    if (!this.prepare_viewlayer_cb) {
+      return true;
+    }
+
+    return this.prepare_viewlayer_cb(this.prepare_vl_handle, view_layer, depsgraph);
+  }
+
+  /* Owner pointer that uniquely identifiers the owner of this scene. */
+  const void *owner = nullptr;
+
+  /* state settings */
+  i16 flag = 0;
+  bool ok = false;
+
+  /* if render with single-layer option, other rendered layers are stored here */
+  RenderResult *pushedresult = nullptr;
+  /** A list of #RenderResults, for full-samples. */
+  ListBaseT<RenderResult> fullresult = {nullptr, nullptr};
+  /* True if result has GPU textures, to quickly skip cache clear. */
+  bool result_has_gpu_texture_caches = false;
+
+  /**
+   * Window size, display rect, viewplane.
+   * \note Buffer width and height with percentage applied
+   * without border & crop. convert to long before multiplying together to avoid overflow.
+   */
+  i32 winx = 0, winy = 0;
+  rcti disprect = {0, 0, 0, 0};  /* part within winx winy */
+  rctf viewplane = {0, 0, 0, 0}; /* mapped on winx winy */
+
+  /* final picture width and height (within disprect) */
+  i32 rectx = 0, recty = 0;
+
+  /* Camera transform. Used by Freestyle, Eevee, and other draw manager engines.. */
+  f32 winmat[4][4] = {{0}};
+
+  /* Clipping. */
+  f32 clip_start = 0.0f;
+  f32 clip_end = 0.0f;
+
+  /* main, scene, and its full copy of renderdata and world */
+  struct Main *main = nullptr;
+  Scene *scene = nullptr;
+  RenderData r = {};
+  char single_view_layer[MAX_NAME] = "";
+  struct Object *camera_override = nullptr;
+
+  render::TilesHighlight tile_highlight;
+
+  /* NOTE: This is a minimal dependency graph and evaluated scene which is enough to access view
+   * layer visibility and use for postprocessing (compositor and sequencer). */
+  struct Depsgraph *pipeline_depsgraph = nullptr;
+  Scene *pipeline_scene_eval = nullptr;
+
+  /* Compositor.
+   * NOTE: Use bare pointer instead of smart pointer because the it is a fully opaque type. */
+  render::Compositor *compositor = nullptr;
+  Mutex compositor_mutex;
+
+  /* Callbacks for the corresponding base class method implementation. */
+  bool (*prepare_viewlayer_cb)(void *handle,
+                               struct ViewLayer *vl,
+                               struct Depsgraph *depsgraph) = nullptr;
+  void *prepare_vl_handle = nullptr;
+
+  RenderStats i = {};
+
+  /**
+   * Optional report list which may be null (borrowed memory).
+   * Callers to rendering functions are responsible for setting can clearing, see: #RE_SetReports.
+   */
+  struct ReportList *reports = nullptr;
+
+  Vector<MovieWriter *> movie_writers;
+  char viewname[MAX_NAME] = "";
+};
+
+struct RenderDisplay {
+  ~RenderDisplay()
+  {
+    this.free_gpu_context();
+
+    this.display_update_cb = nullptr;
+    this.current_scene_update_cb = nullptr;
+    this.stats_draw_cb = nullptr;
+    this.progress_cb = nullptr;
+    this.draw_lock_cb = nullptr;
+    this.test_break_cb = nullptr;
+  }
+
+  void free_gpu_context()
+  {
+    if (this.blender_gpu_context) {
+      WM_system_gpu_context_activate(this.system_gpu_context);
+      GPU_context_active_set(static_cast<GPUContext *>(this.blender_gpu_context));
+      GPU_context_discard(static_cast<GPUContext *>(this.blender_gpu_context));
+      this.blender_gpu_context = nullptr;
+    }
+
+    if (this.system_gpu_context) {
+      WM_system_gpu_context_dispose(this.system_gpu_context);
+      this.system_gpu_context = nullptr;
+
+      /* If in main thread, reset window context. */
+      if (BLI_thread_is_main()) {
+        wm_window_reset_drawable();
+      }
+    }
+  }
+
+  void ensure_system_gpu_context()
+  {
+    assert(BLI_thread_is_main());
+
+    if (this.system_gpu_context == nullptr) {
+      /* Needs to be created in the main thread. */
+      this.system_gpu_context = WM_system_gpu_context_create();
+      /* The context is activated during creation, so release it here since the function should not
+       * have context activation as a side effect. Then activate the drawable's context below. */
+      if (this.system_gpu_context) {
+        WM_system_gpu_context_release(this.system_gpu_context);
+      }
+      wm_window_reset_drawable();
+    }
+  }
+
+  void *ensure_blender_gpu_context()
+  {
+    assert(this.system_gpu_context != nullptr);
+    if (this.blender_gpu_context == nullptr) {
+      this.blender_gpu_context = GPU_context_create(nullptr, this.system_gpu_context);
+    }
+    return this.blender_gpu_context;
+  }
+
+  void display_update(RenderResult *render_result)
+  {
+    if (this.display_update_cb) {
+      this.display_update_cb(this.duh, render_result);
+    }
+  }
+
+  void current_scene_update(struct Scene *scene)
+  {
+    if (this.current_scene_update_cb) {
+      this.current_scene_update_cb(this.suh, scene);
+    }
+  }
+
+  void stats_draw(RenderStats *render_stats)
+  {
+    if (this.stats_draw_cb) {
+      this.stats_draw_cb(this.sdh, render_stats);
+    }
+  }
+
+  void progress(f32 progress)
+  {
+    if (this.progress_cb) {
+      this.progress_cb(this.prh, progress);
+    }
+  }
+
+  void draw_lock()
+  {
+    if (this.draw_lock_cb) {
+      this.draw_lock_cb(this.dlh, true);
+    }
+  }
+
+  void draw_unlock()
+  {
+    if (this.draw_lock_cb) {
+      this.draw_lock_cb(this.dlh, false);
+    }
+  }
+
+  bool test_break()
+  {
+    if (!this.test_break_cb) {
+      return false;
+    }
+
+    return this.test_break_cb(this.tbh);
+  }
+
+  /* Callbacks */
+  void (*display_update_cb)(void *handle, RenderResult *rr) = nullptr;
+  void *duh = nullptr;
+  void (*current_scene_update_cb)(void *handle, struct Scene *scene) = nullptr;
+  void *suh = nullptr;
+
+  void (*stats_draw_cb)(void *handle, RenderStats *ri) = nullptr;
+  void *sdh = nullptr;
+  void (*progress_cb)(void *handle, f32 i) = nullptr;
+  void *prh = nullptr;
+
+  void (*draw_lock_cb)(void *handle, bool lock) = nullptr;
+  void *dlh = nullptr;
+  bool (*test_break_cb)(void *handle) = nullptr;
+  void *tbh = nullptr;
+
+  /* GPU contexts.
+   * TODO: replace by a whole draw manager. */
+  GHOST_IContext *system_gpu_context = nullptr;
+  void *blender_gpu_context = nullptr;
+};
+
+/* **************** defines ********************* */
+
+/** #R.flag */
+// macro written out at its uses: R_ANIMATION
+/* Indicates that the render pipeline should not write its render result. This happens for instance
+ * when the render pipeline uses the compositor, but the compositor node tree does not have a group
+ * output node or a render layer input, and consequently no render result. In that case, the output
+ * will be written from the File Output nodes, since the render pipeline will early fail if neither
+ * a File Output nor a Group Output node exist in the scene. */
+// macro written out at its uses: R_SKIP_WRITE
+}  // namespace blender
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup render
+ */
+
+namespace blender {
+/* -------------------------------------------------------------------- */
+/** \name Render
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name RenderDisplay
+ * \{ */
+
+/** \} */
+}  // namespace blender

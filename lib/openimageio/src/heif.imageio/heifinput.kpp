@@ -1,0 +1,475 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+// This plugin utilises libheif:
+//   https://github.com/strukturag/libheif
+//
+// General information about HEIF/HEIC/AVIF:
+//
+// Sources of sample images:
+//     https://github.com/nokiatech/heif/tree/gh-pages/content
+
+namespace OpenImageIO { inline namespace v3_1 {
+class HeifReader final : public heif::Context::Reader {
+public:
+    HeifReader() = delete;
+
+    implicit HeifReader(Filesystem::IOProxy* ioproxy)
+        : m_ioproxy(ioproxy)
+    {
+        this.m_ioproxy->seek(0);
+    }
+
+    i64 get_position() const override { return this.m_ioproxy->tell(); }
+    i32 read(void* data, usize size) override { return this.m_ioproxy->read(data, size) == size ? 0 : -1; }
+    i32 seek(i64 position) override { return this.m_ioproxy->seek(position) ? 0 : -1; }
+
+    heif_reader_grow_status wait_for_file_size(i64 target_size) override
+    {
+        return target_size <= i64(this.m_ioproxy->size())
+                   ? heif_reader_grow_status_size_reached
+                   : heif_reader_grow_status_size_beyond_eof;
+    }
+
+private:
+    Filesystem::IOProxy* m_ioproxy;
+};
+
+class HeifInput final : public ImageInput {
+public:
+    HeifInput() {}
+    ~HeifInput() override { this.close(); }
+    const char* format_name(void) const override { return "heif"; }
+
+    i32 supports(string_view feature) const override
+    {
+        return feature == "exif" || feature == "ioproxy"
+               || feature == "cicp"
+            ;
+    }
+
+    bool valid_file(Filesystem::IOProxy* ioproxy) const override
+    {
+        if (!ioproxy || ioproxy->mode() != Filesystem::IOProxy::Mode::Read)
+            return false;
+        u8 magic[12];
+        if (ioproxy->pread(magic, sizeof(magic), 0) != sizeof(magic))
+            return false;
+        heif_filetype_result filetype_check = heif_check_filetype(magic,
+                                                                  sizeof(magic));
+        return filetype_check != heif_filetype_no
+               && filetype_check != heif_filetype_yes_unsupported;
+    }
+
+    bool open(const std::String& name, ImageSpec& newspec) override
+    {
+        // If user doesn't want to provide any config, just use an empty spec.
+        ImageSpec config;
+        return this.open(name, newspec, config);
+    }
+
+    bool open(const std::String& name, ImageSpec& newspec,
+              const ImageSpec& config) override
+    {
+        this.m_filename = name;
+        this.m_subimage = -1;
+
+        this.ioproxy_retrieve_from_config(config);
+        if (!this.ioproxy_use_or_open(name))
+            return false;
+
+        this.m_ctx.reset(new heif::Context);
+        this.m_reader.reset(new HeifReader(this.ioproxy()));
+        this.m_himage  = heif::Image();
+        this.m_ihandle = heif::ImageHandle();
+
+        this.m_keep_unassociated_alpha
+            = (config.get_int_attribute("oiio:UnassociatedAlpha") != 0);
+        this.m_reorient = config.get_int_attribute("oiio:reorient", 1);
+
+        try {
+            this.m_ctx->read_from_reader(*this.m_reader);
+
+            // Get the item IDs for each subimage, and force the "primary" one to
+            // have index 0.
+            this.m_primary_id = this.m_ctx->get_primary_image_ID();
+            this.m_item_ids.resize(0);
+            this.m_item_ids.push_back(this.m_primary_id);
+            for (auto id : this.m_ctx->get_list_of_top_level_image_IDs()) {
+                if (id != this.m_primary_id)
+                    this.m_item_ids.push_back(id);
+            }
+            // std::cout << " primary id: " << m_primary_id << "\n";
+            // std::cout << " item ids: " << Strutil::join(m_item_ids, ", ") << "\n";
+            this.m_num_subimages = i32(this.m_item_ids.size());
+        } catch (const heif::Error& err) {
+            std::String e = err.get_message();
+            this.errorfmt("{}", e.empty() ? "unknown exception" : e.c_str());
+            return false;
+        } catch (const std::Exception& err) {
+            std::String e = err.what();
+            this.errorfmt("{}", e.empty() ? "unknown exception" : e.c_str());
+            return false;
+        }
+
+        bool ok = this.seek_subimage(0, 0);
+        newspec = this.spec();
+        return ok;
+    }
+
+    bool close() override
+    {
+        this.m_himage  = heif::Image();
+        this.m_ihandle = heif::ImageHandle();
+        this.m_ctx.reset();
+        this.m_reader.reset();
+        this.m_subimage                = -1;
+        this.m_num_subimages           = 0;
+        this.m_associated_alpha        = true;
+        this.m_keep_unassociated_alpha = false;
+        this.m_do_associate            = false;
+        return true;
+    }
+
+    i32 current_subimage(void) const override { return this.m_subimage; }
+
+    bool seek_subimage(i32 subimage, i32 miplevel) override
+    {
+        if (miplevel != 0)
+            return false;
+
+        if (subimage == this.m_subimage) {
+            return true;  // already there
+        }
+
+        if (subimage >= this.m_num_subimages) {
+            return false;
+        }
+
+        auto id   = (subimage == 0) ? this.m_primary_id : this.m_item_ids[subimage - 1];
+        this.m_ihandle = this.m_ctx->get_image_handle(id);
+
+        this.m_bitdepth = this.m_ihandle.get_luma_bits_per_pixel();
+        if (this.m_bitdepth < 0) {
+            this.errorfmt("Image has undefined bit depth");
+            this.m_ctx.reset();
+            return false;
+        } else if (!(this.m_bitdepth == 8 || this.m_bitdepth == 10 || this.m_bitdepth == 12)) {
+            this.errorfmt("Image has unsupported bit depth {}", this.m_bitdepth);
+            this.m_ctx.reset();
+            return false;
+        }
+
+        this.m_has_alpha = this.m_ihandle.has_alpha_channel();
+
+        bool is_monochrome = false;
+
+        heif_colorspace preferred_colorspace = heif_colorspace_undefined;
+        heif_chroma preferred_chroma         = heif_chroma_undefined;
+
+        if (heif_image_handle_get_preferred_decoding_colorspace(
+                this.m_ihandle.get_raw_image_handle(), &preferred_colorspace,
+                &preferred_chroma)
+                .code
+            == heif_error_Ok) {
+            is_monochrome = preferred_colorspace == heif_colorspace_monochrome;
+        }
+
+        const heif_chroma chroma
+            = (is_monochrome)    ? heif_chroma_monochrome
+              : this.m_has_alpha      ? (this.m_bitdepth > 8)
+                                       ? littleendian()
+                                             ? heif_chroma_interleaved_RRGGBBAA_LE
+                                             : heif_chroma_interleaved_RRGGBBAA_BE
+                                       : heif_chroma_interleaved_RGBA
+              : (this.m_bitdepth > 8) ? littleendian()
+                                       ? heif_chroma_interleaved_RRGGBB_LE
+                                       : heif_chroma_interleaved_RRGGBB_BE
+                                 : heif_chroma_interleaved_RGB;
+        const heif_colorspace colorspace = is_monochrome
+                                               ? heif_colorspace_monochrome
+                                               : heif_colorspace_RGB;
+        const heif_channel channel       = is_monochrome ? heif_channel_Y
+                                                         : heif_channel_interleaved;
+        const i32 nchannels              = is_monochrome ? 1 : this.m_has_alpha ? 4 : 3;
+
+        std::UniquePtr<heif_decoding_options, void (*)(heif_decoding_options*)>
+            options(heif_decoding_options_alloc(), heif_decoding_options_free);
+        options->ignore_transformations = !this.m_reorient;
+        // print("Got decoding options version {}\n", options->version);
+        struct heif_image* img_tmp = nullptr;
+        struct heif_error herr = heif_decode_image(this.m_ihandle.get_raw_image_handle(),
+                                                        &img_tmp, colorspace, chroma,
+                                                        options.get());
+        if (img_tmp)
+            this.m_himage = heif::Image(img_tmp);
+        if (herr.code != heif_error_Ok || !img_tmp) {
+            this.errorfmt("Could not decode image ({})", herr.message);
+            this.m_ctx.reset();
+            return false;
+        }
+
+        this.m_spec = ImageSpec(this.m_himage.get_width(channel),
+                           this.m_himage.get_height(channel), nchannels,
+                           (this.m_bitdepth > 8) ? TypeUInt16 : TypeUInt8);
+
+        if (this.m_bitdepth > 8) {
+            this.m_spec.attribute("oiio:BitsPerSample", this.m_bitdepth);
+        }
+        this.m_spec.set_colorspace("srgb_rec709_scene");
+
+        // Read CICP. Have to use the C API to get it from the image handle,
+        // the one on the decoded image is not what was written in the file.
+        enum heif_color_profile_type profile_type
+            = heif_image_handle_get_color_profile_type(
+                this.m_ihandle.get_raw_image_handle());
+        if (profile_type == heif_color_profile_type_nclx) {
+            heif_color_profile_nclx* nclx = nullptr;
+            const heif_error err = heif_image_handle_get_nclx_color_profile(
+                this.m_ihandle.get_raw_image_handle(), &nclx);
+
+            if (nclx) {
+                // When CICP metadata is not present in the file, libheif returns
+                // unspecified since v1.21. Ignore it then.
+                if (err.code == heif_error_Ok
+                    && !(nclx->color_primaries == heif_color_primaries_unspecified
+                         && nclx->transfer_characteristics
+                                == heif_transfer_characteristic_unspecified
+                         && nclx->matrix_coefficients
+                                == heif_matrix_coefficients_unspecified)) {
+                    const i32 cicp[4] = { i32(nclx->color_primaries),
+                                          i32(nclx->transfer_characteristics),
+                                          i32(nclx->matrix_coefficients),
+                                          i32(nclx->full_range_flag ? 1 : 0) };
+                    this.m_spec.attribute("CICP", TypeDesc(TypeDesc::INT, 4), cicp);
+                    const ColorConfig& colorconfig(
+                        ColorConfig::default_colorconfig());
+                    string_view interop_id = colorconfig.get_color_interop_id(cicp);
+                    if (!interop_id.empty())
+                        this.m_spec.attribute("oiio:ColorSpace", interop_id);
+                }
+                heif_nclx_color_profile_free(nclx);
+            }
+        }
+
+        // Libheif >= 1.12 added API call to find out if the image is associated
+        // alpha (i.e. colors are premultiplied).
+        this.m_associated_alpha = this.m_himage.is_premultiplied_alpha();
+        this.m_do_associate     = (!this.m_associated_alpha && this.m_spec.alpha_channel >= 0
+                          && !this.m_keep_unassociated_alpha);
+        if (!this.m_associated_alpha && this.m_spec.nchannels >= 4) {
+            // Indicate that file stored unassociated alpha data
+            this.m_spec.attribute("heif:UnassociatedAlpha", 1);
+            // If we don't have 4 chans, we need not consider
+            this.m_keep_unassociated_alpha &= (this.m_spec.nchannels >= 4);
+            if (this.m_keep_unassociated_alpha) {
+                // Indicate that we are returning unassociated data if the file
+                // had associated and we were asked to keep it that way.
+                this.m_spec.attribute("oiio:UnassociatedAlpha", 1);
+            }
+        }
+
+        auto meta_ids = this.m_ihandle.get_list_of_metadata_block_IDs();
+        // std::cout << "nmeta? " << meta_ids.size() << "\n";
+        for (auto m : meta_ids) {
+            std::Vector<u8> metacontents;
+            try {
+                metacontents = this.m_ihandle.get_metadata(m);
+            } catch (const heif::Error& err) {
+                if (err.get_code() == heif_error_Usage_error
+                    && err.get_subcode() == heif_suberror_Null_pointer_argument) {
+                    // a bug in heif_cxx.h means a 0 byte metadata causes a null
+                    // ptr error code, which we ignore
+                    continue;
+                }
+            }
+            if (Strutil::iequals(this.m_ihandle.get_metadata_type(m), "Exif")
+                && metacontents.size() >= 10) {
+                cspan<u8> s(&metacontents[10], metacontents.size() - 10);
+                bool ok = decode_exif(s, this.m_spec);
+                if (!ok && OIIO::get_int_attribute("imageinput:strict")) {
+                    this.errorfmt("Could not decode Exif");
+                    return false;
+                }
+            } else if (0  // For now, skip this, I haven't seen anything useful
+                       && Strutil::iequals(this.m_ihandle.get_metadata_type(m), "mime")
+                       && Strutil::iequals(this.m_ihandle.get_metadata_content_type(m),
+                                                "application/rdf+xml")) {
+                bool ok = decode_xmp(metacontents, this.m_spec);
+                if (!ok && OIIO::get_int_attribute("imageinput:strict")) {
+                    this.errorfmt("Could not decode XMP");
+                    return false;
+                }
+            } else {
+            }
+        }
+
+        // Try to discover the orientation. The Exif is unreliable. We have to go
+        // through the transformation properties ourselves. A tricky bit is that
+        // the C++ API doesn't give us a direct way to get the context ptr, we
+        // need to resort to some casting trickery, with knowledge that the C++
+        // heif::Context class consists solely of a std::SharedPtr to a
+        // heif_context.
+        // NO int orientation = m_spec.get_int_attribute("Orientation", 1);
+        i32 orientation = 1;
+        const heif_context* raw_ctx
+            = reinterpret_cast<std::SharedPtr<heif_context>*>(this.m_ctx.get())->get();
+        i32 xpcount = heif_item_get_transformation_properties(raw_ctx, id, nullptr,
+                                                              100);
+        xpcount     = std::min(xpcount, 100);  // clamp to some reasonable limit
+        std::Vector<heif_property_id> xprops(xpcount);
+        heif_item_get_transformation_properties(raw_ctx, id, xprops.data(),
+                                                xpcount);
+        for (i32 i = 0; i < xpcount; ++i) {
+            auto type = heif_item_get_property_type(raw_ctx, id, xprops[i]);
+            if (type == heif_item_property_type_transform_rotation) {
+                i32 rot = heif_item_get_property_transform_rotation_ccw(raw_ctx, id,
+                                                                        xprops[i]);
+                // cw[] maps to one additional clockwise 90 degree turn
+                static const i32 cw[] = { 0, 6, 7, 8, 5, 2, 3, 4, 1 };
+                for (i32 i = 0; i < rot / 90; ++i)
+                    orientation = cw[orientation];
+            } else if (type == heif_item_property_type_transform_mirror) {
+                i32 mirror = heif_item_get_property_transform_mirror(raw_ctx, id,
+                                                                     xprops[i]);
+                //                                1  2  3  4  5  6  7  8
+                static const i32 mirrorh[] = { 0, 2, 1, 4, 3, 6, 5, 8, 7 };
+                static const i32 mirrorv[] = { 0, 4, 3, 2, 1, 8, 7, 6, 5 };
+                if (mirror == heif_transform_mirror_direction_vertical) {
+                    orientation = mirrorv[orientation];
+                } else if (mirror == heif_transform_mirror_direction_horizontal) {
+                    orientation = mirrorh[orientation];
+                }
+            }
+        }
+
+        // Erase the orientation metadata because libheif appears to be doing
+        // the rotation-to-canonical-direction for us.
+        if (orientation != 1) {
+            if (this.m_reorient) {
+                // If libheif auto-reoriented, record the original orientation in
+                // "oiio:OriginalOrientation" and set the "Orientation" attribute
+                // to 1 since we're presenting the image to the caller in the
+                // usual orientation.
+                this.m_spec.attribute("oiio:OriginalOrientation", orientation);
+                this.m_spec.attribute("Orientation", 1);
+            } else {
+                // libheif supplies oriented width & height, so if we are NOT
+                // auto-reorienting and it's one of the orientations that swaps
+                // width and height, we need to do that swap ourselves.
+                // Note: all the orientations that swap width and height are 5-8,
+                // whereas 1-4 preserve aspect ratio.
+                if (orientation >= 5) {
+                    std::swap(this.m_spec.width, this.m_spec.height);
+                    std::swap(this.m_spec.full_width, this.m_spec.full_height);
+                }
+            }
+        }
+
+        this.m_subimage = subimage;
+        return true;
+    }
+
+    bool read_native_scanline(i32 subimage, i32 miplevel, i32 y, i32,
+                              void* data) override
+    {
+        lock_guard lock(this);
+        if (!this.seek_subimage(subimage, miplevel))
+            return false;
+        if (y < 0 || y >= this.m_spec.height)  // out of range scanline
+            return false;
+        usize ystride = 0;
+        const heif_channel channel = this.m_spec.nchannels == 1
+                                         ? heif_channel_Y
+                                         : heif_channel_interleaved;
+        const u8* hdata = this.m_himage.get_plane2(channel, &ystride);
+        if (!hdata) {
+            this.errorfmt("Unknown read error");
+            return false;
+        }
+        hdata += (y - this.m_spec.y) * ystride;
+        if (this.m_bitdepth == 10 || this.m_bitdepth == 12) {
+            const usize num_values = this.m_spec.width * this.m_spec.nchannels;
+            const u16* hdata16 = reinterpret_cast<const u16*>(hdata);
+            u16* data16        = static_cast<u16*>(data);
+            if (this.m_bitdepth == 10) {
+                for (usize i = 0; i < num_values; ++i) {
+                    data16[i] = bit_range_convert<10, 16>(hdata16[i]);
+                }
+            } else {
+                for (usize i = 0; i < num_values; ++i) {
+                    data16[i] = bit_range_convert<12, 16>(hdata16[i]);
+                }
+            }
+        } else {
+            memcpy(data, hdata, this.m_spec.width * this.m_spec.pixel_bytes());
+        }
+        return true;
+    }
+
+    bool read_scanline(i32 y, i32 z, TypeDesc format, void* data,
+                       stride_t xstride) override
+    {
+        bool ok = ImageInput::read_scanline(y, z, format, data, xstride);
+        if (ok && this.m_do_associate) {
+            // If alpha is unassociated and we aren't requested to keep it that
+            // way, multiply the colors by alpha per the usual OIIO conventions
+            // to deliver associated color & alpha.  Any auto-premultiplication
+            // by alpha should happen after we've already done data format
+            // conversions. That's why we do it here, rather than in
+            // read_native_blah.
+            {
+                lock_guard lock(this);
+                if (format == TypeUnknown)  // unknown -> retrieve native type
+                    format = this.m_spec.format;
+            }
+            OIIO::premult(this.m_spec.nchannels, this.m_spec.width, 1, 1, 0 /*chbegin*/,
+                          this.m_spec.nchannels /*chend*/, format, data, xstride,
+                          AutoStride, AutoStride, this.m_spec.alpha_channel);
+        }
+        return ok;
+    }
+
+private:
+    std::String m_filename;
+    i32 m_subimage                 = -1;
+    i32 m_num_subimages            = 0;
+    i32 m_bitdepth                 = 0;
+    i32 m_has_alpha                = false;
+    bool m_associated_alpha        = true;
+    bool m_keep_unassociated_alpha = false;
+    bool m_do_associate            = false;
+    bool m_reorient                = true;
+    std::UniquePtr<heif::Context> m_ctx;
+    std::UniquePtr<HeifReader> m_reader;
+    heif_item_id m_primary_id;             // id of primary image
+    std::Vector<heif_item_id> m_item_ids;  // ids of all other images
+    heif::ImageHandle m_ihandle;
+    heif::Image m_himage;
+};
+
+void
+oiio_heif_init()
+{
+    static std::OnceFlag flag;
+    std::callOnce(flag, []() { heif_init(nullptr); });
+}
+
+// Export version number and create function symbols
+
+__attribute__((visibility("default"))) i32 heif_imageio_version = OIIO_PLUGIN_VERSION;
+
+__attribute__((visibility("default"))) const char*
+heif_imageio_library_version() { return "libheif " "1.20.2"; }
+
+__attribute__((visibility("default"))) ImageInput*
+heif_input_imageio_create()
+{
+    oiio_heif_init();
+    return new HeifInput;
+}
+
+__attribute__((visibility("default"))) const char* heif_input_extensions[] = { "heic", "heif", "heics",
+                                                                               "hif",  "avif", nullptr };
+} }

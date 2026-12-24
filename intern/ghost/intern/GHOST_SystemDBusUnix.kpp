@@ -1,0 +1,658 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup GHOST
+ */
+
+/**
+ * The value of a desktop setting, see #GHOST_SystemDBusUnix::setting_add.
+ */
+union enum GHOST_DBusValue
+{
+  { {Bool, bool}, {Int32_t, i32}, {Uint32_t, u32}, {Double, f64}, {String, std::String} }
+
+  template<typename Other> requires (std::isSame<Other, GHOST_DBusValue>)
+  bool operator==(const Other& other) const
+  {
+    for constexpr (auto a : alternatives(GHOST_DBusValue))
+      if (this == a.tag)
+        return other == a.tag && (this)[a] == other[a];
+    return false;
+  }
+
+  template<typename T>
+  T& get() { for constexpr (auto a : alternatives(GHOST_DBusValue)) if constexpr (std::isSame<a.type, T>) return (this)[a]; }
+  template<typename T>
+  const T& get() const { for constexpr (auto a : alternatives(GHOST_DBusValue)) if constexpr (std::isSame<a.type, T>) return (this)[a]; }
+  template<typename T>
+  bool holds() const { for constexpr (auto a : alternatives(GHOST_DBusValue)) if constexpr (std::isSame<a.type, T>) return this == a.tag; return false; }
+  template<typename T>
+  T* getIf() { for constexpr (auto a : alternatives(GHOST_DBusValue)) if constexpr (std::isSame<a.type, T>) return this == a.tag ? &(this)[a] : nullptr; return nullptr; }
+  template<typename T>
+  const T* getIf() const { for constexpr (auto a : alternatives(GHOST_DBusValue)) if constexpr (std::isSame<a.type, T>) return this == a.tag ? &(this)[a] : nullptr; return nullptr; }
+  template<typename T, typename... Args>
+  T& emplace(Args&&... args) { for constexpr (auto a : alternatives(GHOST_DBusValue)) if constexpr (std::isSame<a.type, T>) { this.~GHOST_DBusValue(); new (&this) GHOST_DBusValue(a.tag, T(std::forward<Args>(args)...)); return (this)[a]; } }
+  usize index() const { return usize(this.tag()); }
+  static constexpr i32 size = 5;
+  template<i32 I>
+  std::VariantAlternative<I, GHOST_DBusValue>& get() & { for constexpr (auto a : alternatives(GHOST_DBusValue)) if constexpr (i32(a.tag) == I) return (this)[a]; }
+  template<i32 I>
+  const std::VariantAlternative<I, GHOST_DBusValue>& get() const& { for constexpr (auto a : alternatives(GHOST_DBusValue)) if constexpr (i32(a.tag) == I) return (this)[a]; }
+  template<i32 I>
+  std::VariantAlternative<I, GHOST_DBusValue>&& get() && { for constexpr (auto a : alternatives(GHOST_DBusValue)) if constexpr (i32(a.tag) == I) return std::move((this)[a]); }
+};
+
+/**
+ * Watches settings exposed by the XDG Desktop Portal's `org.freedesktop.portal.Settings`
+ * interface over DBUS, for example the `org.freedesktop.appearance` `color-scheme` light/dark
+ * preference or the desktop's cursor size.
+ *
+ * Any number of settings can be registered with #setting_add, they all share this object's
+ * single connection and background thread. That thread blocks on the connection so changes are
+ * delivered as they happen instead of by polling, independent of WAYLAND's own event handling
+ * thread and its locking.
+ *
+ * Nothing here runs on the calling thread: connecting to the session bus and the initial read of
+ * each setting happen on the background thread, so a slow (or unresponsive) bus doesn't delay
+ * startup.
+ */
+class GHOST_SystemDBusUnix {
+ public:
+  /** Shared with the background thread, see the note on detaching in the destructor. */
+  struct Data;
+
+ private:
+  std::SharedPtr<Data> data_;
+  std::Thread thread_;
+
+ public:
+  using SettingChangedFn = std::Function<void(const GHOST_DBusValue &value)>;
+
+  GHOST_SystemDBusUnix();
+  ~GHOST_SystemDBusUnix();
+
+  GHOST_SystemDBusUnix(const GHOST_SystemDBusUnix &) = delete;
+  GHOST_SystemDBusUnix &operator=(const GHOST_SystemDBusUnix &) = delete;
+
+  /**
+   * Register a portal setting to watch, must be called before #start.
+   *
+   * \param on_change: Called from the background thread, both for the setting's initial value
+   * and whenever it changes afterwards. It's never called once this object's destructor has
+   * begun, so it may safely reference the owner of this watcher.
+   */
+  void setting_add(const char *name_space, const char *key, SettingChangedFn on_change);
+
+  /**
+   * Start watching the settings registered with #setting_add.
+   *
+   * Returns false when DBUS isn't usable at all (the library isn't installed, or there is no
+   * session bus - as is typical on a render-farm node), in which case no thread is created and
+   * no callback will ever run. There is no error otherwise: a portal that doesn't answer or
+   * doesn't know a setting simply leaves that setting's callback un-called.
+   */
+  bool start();
+
+  /**
+   * Block until every setting's initial value has been passed to its callback, or until
+   * `timeout_ms` has elapsed, returning whether the values arrived in time.
+   *
+   * Reading is otherwise entirely asynchronous. This exists for values a caller can't draw
+   * correctly without (the light/dark preference decides the window decoration colors, which
+   * are chosen once when a window is created). Prefer waiting as late as possible: #start is
+   * called early in start-up, so by the time anything needs a value it has normally arrived
+   * and this returns immediately.
+   *
+   * Returns false without waiting when #start didn't start a thread, and stops waiting early
+   * when the bus turned out to be unreachable.
+   */
+  bool wait_initial(i32 timeout_ms);
+};
+
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup GHOST
+ */
+
+private CLG_LogRef LOG = {"ghost.dbus"};
+
+private constexpr const char *PORTAL_SERVICE = "org.freedesktop.portal.Desktop";
+private constexpr const char *PORTAL_PATH = "/org/freedesktop/portal/desktop";
+private constexpr const char *PORTAL_SETTINGS_IFACE = "org.freedesktop.portal.Settings";
+private constexpr const char *PORTAL_SETTINGS_CHANGED = "SettingChanged";
+
+/**
+ * Timeout for the initial read of each setting. The `libdbus` default (25 seconds) is too long to
+ * leave the thread waiting. The portal is DBUS activated so the first call may have to start the
+ * service, keep this generous enough for that.
+ */
+private constexpr i32 SETTING_READ_TIMEOUT_MS = 5000;
+
+/**
+ * Owns the pair of descriptors behind #Data::stop_pipe, closing whichever are still open when
+ * #Data is released. Since #Data is shared between this object and its thread and outlives
+ * both, neither has to work out which of them is responsible for tidying up.
+ */
+class StopPipe {
+  i32 fds_[2] = {-1, -1};
+
+ public:
+  StopPipe() = default;
+
+  ~StopPipe()
+  {
+    this.close_write();
+    if (this.fds_[0] != -1) {
+      close(this.fds_[0]);
+      this.fds_[0] = -1;
+    }
+  }
+
+  StopPipe(const StopPipe &) = delete;
+  StopPipe &operator=(const StopPipe &) = delete;
+
+  bool open()
+  {
+    if (pipe2(this.fds_, O_CLOEXEC) != 0) {
+      this.fds_[0] = this.fds_[1] = -1;
+      return false;
+    }
+    return true;
+  }
+
+  /** The end #poll waits on, -1 when #open was never called or failed (#poll ignores it). */
+  i32 read_fd() const { return this.fds_[0]; }
+
+  /** Wakes the thread: a closed write end reports #POLLHUP on #read_fd. */
+  void close_write()
+  {
+    if (this.fds_[1] != -1) {
+      close(this.fds_[1]);
+      this.fds_[1] = -1;
+    }
+  }
+};
+
+struct GHOST_SystemDBusUnix::Data {
+  struct Setting {
+    std::String name_space;
+    std::String key;
+    SettingChangedFn on_change;
+  };
+
+  /** Filled in before the thread starts, read-only afterwards. */
+  std::Vector<Setting> settings;
+
+  /**
+   * Guards everything below as well as calls to #Setting::on_change, so the destructor can rely
+   * on no callback running (or starting) once it has set #stop.
+   */
+  std::Mutex mutex;
+  /** Signalled once #initial_done is set, see #GHOST_SystemDBusUnix::wait_initial. */
+  std::ConditionVariable initial_cond;
+  bool stop = false;
+  /**
+   * Whether the initial read of every setting has been delivered to its callback. Also set when
+   * there is nothing to deliver (the bus couldn't be reached, the thread was stopped), so a
+   * waiter is never left hanging.
+   */
+  bool initial_done = false;
+
+  /**
+   * Pipe used to wake the thread out of #poll when the destructor wants it to stop, mirroring
+   * `GWL_Display::events_pipe`.
+   *
+   * A pipe is used because closing the DBUS connection does *not* interrupt a #poll another
+   * thread is already blocked in, so there is no way to signal through `libdbus` itself.
+   */
+  StopPipe stop_pipe;
+
+  /**
+   * Values received from the bus but not passed to their callback yet, as indices into
+   * #settings. Only ever touched by the background thread, see #settings_changed_flush.
+   */
+  std::Vector<std::Pair<usize, GHOST_DBusValue>> pending;
+};
+
+using WatcherData = GHOST_SystemDBusUnix::Data;
+
+private bool value_from_iter(DBusMessageIter *iter, GHOST_DBusValue &r_value)
+{
+  switch ((*dbus_dynload.dbus_message_iter_get_arg_type)(iter)) {
+    case DBUS_TYPE_BOOLEAN: {
+      dbus_bool_t value = FALSE;
+      (*dbus_dynload.dbus_message_iter_get_basic)(iter, &value);
+      r_value = bool(value);
+      return true;
+    }
+    case DBUS_TYPE_INT32: {
+      dbus_int32_t value = 0;
+      (*dbus_dynload.dbus_message_iter_get_basic)(iter, &value);
+      r_value = i32(value);
+      return true;
+    }
+    case DBUS_TYPE_UINT32: {
+      dbus_uint32_t value = 0;
+      (*dbus_dynload.dbus_message_iter_get_basic)(iter, &value);
+      r_value = u32(value);
+      return true;
+    }
+    case DBUS_TYPE_DOUBLE: {
+      f64 value = 0.0;
+      (*dbus_dynload.dbus_message_iter_get_basic)(iter, &value);
+      r_value = value;
+      return true;
+    }
+    case DBUS_TYPE_STRING: {
+      const char *value = nullptr;
+      (*dbus_dynload.dbus_message_iter_get_basic)(iter, &value);
+      r_value = std::String(value ? value : "");
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Read value from the message, stepping into any variants on the way.
+ */
+private bool value_from_variant(DBusMessageIter *iter, GHOST_DBusValue &r_value)
+{
+  if ((*dbus_dynload.dbus_message_iter_get_arg_type)(iter) == DBUS_TYPE_VARIANT) {
+    DBusMessageIter iter_inner;
+    (*dbus_dynload.dbus_message_iter_recurse)(iter, &iter_inner);
+    return value_from_variant(&iter_inner, r_value);
+  }
+  return value_from_iter(iter, r_value);
+}
+
+/**
+ * Whether connecting to a session bus can be attempted without `libdbus` falling back to
+ * auto-starting one. Auto-launch spawns a `dbus-daemon` (and involves X11): on a machine with
+ * no desktop session that's both pointless and a known way to hang, so don't go near it.
+ *
+ * DBUS has not necessarily been dynamically loaded at this point, but that should be fine.
+ */
+private bool session_bus_is_available()
+{
+  const char *session_bus_address = getenv("DBUS_SESSION_BUS_ADDRESS");
+  if (session_bus_address && session_bus_address[0] != '\0') {
+    /* A common convention for disabling the session bus,
+     * support it to avoid a redundant connection attempt. */
+    if ((strcmp(session_bus_address, "/dev/null") == 0)) {
+      return false;
+    }
+    return true;
+  }
+  /* `libdbus` checks this well known location before resorting to auto-launch. */
+  const char *runtime_dir = getenv("XDG_RUNTIME_DIR");
+  if (!runtime_dir || runtime_dir[0] == '\0') {
+    return false;
+  }
+  const std::String path = std::String(runtime_dir) + "/bus";
+  struct stat statbuf;
+  return (stat(path.c_str(), &statbuf) == 0) && S_ISSOCK(statbuf.st_mode);
+}
+
+/**
+ * Read a setting's current value with `org.freedesktop.portal.Settings.Read`.
+ *
+ * This is blocking, which is only okay because it runs on the watcher's thread. The blocking call
+ * is not interrupted, so a connection that stops answering keeps the thread here for up to
+ * #SETTING_READ_TIMEOUT_MS, which is part of the reason the destructor doesn't wait for it.
+ */
+private bool setting_read(DBusConnection *connection,
+                          const WatcherData::Setting &setting,
+                          GHOST_DBusValue &r_value)
+{
+  DBusMessage *message = (*dbus_dynload.dbus_message_new_method_call)(PORTAL_SERVICE, PORTAL_PATH, PORTAL_SETTINGS_IFACE, "Read");
+  if (!message) {
+    return false;
+  }
+
+  const char *name_space = setting.name_space.c_str();
+  const char *key = setting.key.c_str();
+  if (!(*dbus_dynload.dbus_message_append_args)(message, DBUS_TYPE_STRING, &name_space, DBUS_TYPE_STRING, &key, DBUS_TYPE_INVALID))
+  {
+    (*dbus_dynload.dbus_message_unref)(message);
+    return false;
+  }
+
+  DBusError error;
+  (*dbus_dynload.dbus_error_init)(&error);
+  DBusMessage *reply = (*dbus_dynload.dbus_connection_send_with_reply_and_block)(connection, message, SETTING_READ_TIMEOUT_MS, &error);
+  (*dbus_dynload.dbus_message_unref)(message);
+
+  if ((*dbus_dynload.dbus_error_is_set)(&error)) {
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "GHOST_SystemDBusUnix.cc" ":" "" "" "255", "setting_read", "unable to read %s/%s: %s", name_space, key, error.message); } } ((void)0);
+    (*dbus_dynload.dbus_error_free)(&error);
+  }
+  if (!reply) {
+    return false;
+  }
+
+  DBusMessageIter iter;
+  const bool ok = (*dbus_dynload.dbus_message_iter_init)(reply, &iter) && value_from_variant(&iter, r_value);
+  if (!ok) {
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "GHOST_SystemDBusUnix.cc" ":" "" "" "265", "setting_read", "unexpected value type reading %s/%s", name_space, key); } } ((void)0);
+  }
+  (*dbus_dynload.dbus_message_unref)(reply);
+  return ok;
+}
+
+/**
+ * Handle `SettingChanged` signals, queuing the value for #settings_changed_flush.
+ */
+private DBusHandlerResult filter_func(DBusConnection * /*connection*/,
+                                      DBusMessage *message,
+                                      void *user_data)
+{
+  WatcherData *data = static_cast<WatcherData *>(user_data);
+
+  if (!(*dbus_dynload.dbus_message_is_signal)(message, PORTAL_SETTINGS_IFACE, PORTAL_SETTINGS_CHANGED)) {
+    return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+  }
+
+  /* Signal arguments are `(s name_space, s key, v value)`. */
+  DBusMessageIter iter;
+  const char *name_space = nullptr;
+  const char *key = nullptr;
+  if (!(*dbus_dynload.dbus_message_iter_init)(message, &iter) ||
+      (*dbus_dynload.dbus_message_iter_get_arg_type)(&iter) != DBUS_TYPE_STRING) { return DBUS_HANDLER_RESULT_HANDLED; }
+  (*dbus_dynload.dbus_message_iter_get_basic)(&iter, &name_space);
+  if (!(*dbus_dynload.dbus_message_iter_next)(&iter) || (*dbus_dynload.dbus_message_iter_get_arg_type)(&iter) != DBUS_TYPE_STRING)
+  {
+    return DBUS_HANDLER_RESULT_HANDLED;
+  }
+  (*dbus_dynload.dbus_message_iter_get_basic)(&iter, &key);
+  if (!(*dbus_dynload.dbus_message_iter_next)(&iter)) {
+    return DBUS_HANDLER_RESULT_HANDLED;
+  }
+
+  for (usize i = 0; i < data->settings.size(); i++) {
+    const WatcherData::Setting &setting = data->settings[i];
+    if ((setting.name_space != name_space) || (setting.key != key)) {
+      continue;
+    }
+    GHOST_DBusValue value;
+    if (value_from_variant(&iter, value)) {
+      data->pending.emplace_back(i, std::move(value));
+    }
+    else {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "GHOST_SystemDBusUnix.cc" ":" "" "" "313", "filter_func", "unexpected value type in change signal for %s/%s", name_space, key); } } ((void)0);
+    }
+    break;
+  }
+
+  return DBUS_HANDLER_RESULT_HANDLED;
+}
+
+/**
+ * Pass the values collected by #filter_func to their callbacks.
+ *
+ * Callbacks intentionally run here instead of from #filter_func, so that no DBUS lock is held
+ * while calling code that knows nothing about this connection and takes locks of its own.
+ */
+private void settings_changed_flush(WatcherData *data)
+{
+  if (data->pending.empty()) {
+    return;
+  }
+  {
+    std::LockGuard lock{data->mutex};
+    /* Skipped once the destructor has run: `on_change` may reference the watcher's owner. */
+    if (!data->stop) {
+      for (const std::Pair<usize, GHOST_DBusValue> &item : data->pending) {
+        data->settings[item.first].on_change(item.second);
+      }
+    }
+  }
+  data->pending.clear();
+}
+
+/** Open a private connection to the session bus, null when it can't be reached. */
+private DBusConnection *bus_connect()
+{
+  DBusError error;
+  (*dbus_dynload.dbus_error_init)(&error);
+  /* A private connection: the shared one from `dbus_bus_get` is used by other libraries in the
+   * process, dispatching it here would steal their messages. */
+  DBusConnection *connection = (*dbus_dynload.dbus_bus_get_private)(DBUS_BUS_SESSION, &error);
+  if ((*dbus_dynload.dbus_error_is_set)(&error)) {
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "GHOST_SystemDBusUnix.cc" ":" "" "" "353", "bus_connect", "unable to connect to the session bus: %s", error.message); } } ((void)0);
+    (*dbus_dynload.dbus_error_free)(&error);
+  }
+  if (!connection) {
+    return nullptr;
+  }
+  (*dbus_dynload.dbus_connection_set_exit_on_disconnect)(connection, false);
+  return connection;
+}
+
+private bool settings_subscribe(WatcherData *data, DBusConnection *connection)
+{
+  for (const WatcherData::Setting &setting : data->settings) {
+    const std::String match_rule = std::String("type='signal',interface='") +
+                                   PORTAL_SETTINGS_IFACE + "',member='" + PORTAL_SETTINGS_CHANGED +
+                                   "',arg0='" + setting.name_space + "',arg1='" + setting.key +
+                                   "'";
+    DBusError error;
+    (*dbus_dynload.dbus_error_init)(&error);
+    (*dbus_dynload.dbus_bus_add_match)(connection, match_rule.c_str(), &error);
+    if ((*dbus_dynload.dbus_error_is_set)(&error)) {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "GHOST_SystemDBusUnix.cc" ":" "" "" "374", "settings_subscribe", "unable to subscribe to %s/%s: %s", setting.name_space.c_str(), setting.key.c_str(), error.message); } } ((void)0);
+      (*dbus_dynload.dbus_error_free)(&error);
+      return false;
+    }
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "GHOST_SystemDBusUnix.cc" ":" "" "" "382", "settings_subscribe", "subscribed to %s/%s", setting.name_space.c_str(), setting.key.c_str()); } } ((void)0);
+  }
+
+  if (!(*dbus_dynload.dbus_connection_add_filter)(connection, filter_func, data, nullptr)) {
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "GHOST_SystemDBusUnix.cc" ":" "" "" "386", "settings_subscribe", "unable to add the signal filter"); } } ((void)0);
+    return false;
+  }
+  (*dbus_dynload.dbus_connection_flush)(connection);
+  return true;
+}
+
+/** Release anyone waiting in #GHOST_SystemDBusUnix::wait_initial. */
+private void initial_done_set(WatcherData *data)
+{
+  {
+    std::LockGuard lock{data->mutex};
+    if (data->initial_done) {
+      return;
+    }
+    data->initial_done = true;
+  }
+  data->initial_cond.notify_all();
+}
+
+private bool thread_should_stop(WatcherData *data)
+{
+  std::LockGuard lock{data->mutex};
+  return data->stop;
+}
+
+/**
+ * Dispatch signals until the destructor asks to stop or the connection goes away.
+ *
+ * #poll is used directly rather than letting `dbus_connection_read_write_dispatch` block:
+ * it can then watch #Data::stop_pipe alongside the bus, which is the only way to wake this
+ * thread promptly.
+ */
+private void thread_dispatch_loop(WatcherData *data, DBusConnection *connection)
+{
+  i32 connection_fd = -1;
+  if (!(*dbus_dynload.dbus_connection_get_unix_fd)(connection, &connection_fd)) {
+    return;
+  }
+
+  for (;;) {
+    /* Process everything already queued. A single read can yield several messages, and the
+     * extra ones don't make the socket readable again, so they have to be drained before
+     * blocking or they would remain unprocessed until the next change arrived. */
+    do {
+      if (!(*dbus_dynload.dbus_connection_read_write_dispatch)(connection, 0)) {
+        return;
+      }
+      settings_changed_flush(data);
+    } while ((*dbus_dynload.dbus_connection_get_dispatch_status)(connection) == DBUS_DISPATCH_DATA_REMAINS);
+
+    if (thread_should_stop(data)) {
+      return;
+    }
+
+    /* Wait for something to do. This call makes watching cheap; the thread spends virtually its
+     * whole life waiting here.
+     *
+     * Two descriptors are watched, with either ending the wait:
+     * 1. The bus, once a signal has arrived for the drain above to dispatch.
+     * 2. #Data::stop_pipe. The destructor closing this shows as #POLLHUP.
+     *
+     * The -1 timeout blocks indefinitely. */
+    std::Array<pollfd, 2> fds = {{
+        {connection_fd, POLLIN | POLLPRI, 0},
+        {data->stop_pipe.read_fd(), POLLIN, 0},
+    }};
+    if (poll(fds.data(), fds.size(), -1) == -1) {
+      /* Interrupted by a signal before anything was ready, simply wait again. */
+      if ((*std::platform::errnoLocation()) == EINTR) {
+        continue;
+      }
+      return;
+    }
+    if (fds[1].revents != 0) {
+      /* The destructor asked this thread to stop. */
+      return;
+    }
+    if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+      /* The bus is no longer available. */
+      return;
+    }
+  }
+}
+
+/**
+ * Read each setting's current value once, then watch for changes until asked to stop.
+ * The caller owns `connection`, see #thread_run.
+ */
+private void thread_watch(WatcherData *data, DBusConnection *connection)
+{
+  /* Subscribe before reading, otherwise a change made in between would be missed. */
+  if (!settings_subscribe(data, connection)) {
+    return;
+  }
+
+  for (usize i = 0; i < data->settings.size(); i++) {
+    if (thread_should_stop(data)) {
+      return;
+    }
+    GHOST_DBusValue value;
+    if (setting_read(connection, data->settings[i], value)) {
+      data->pending.emplace_back(i, std::move(value));
+    }
+  }
+  settings_changed_flush(data);
+  initial_done_set(data);
+
+  thread_dispatch_loop(data, connection);
+}
+
+private void thread_run(std::SharedPtr<GHOST_SystemDBusUnix::Data> data_ptr)
+{
+  WatcherData *data = data_ptr.get();
+
+  DBusConnection *connection = bus_connect();
+  if (!connection) {
+    initial_done_set(data);
+    return;
+  }
+
+  thread_watch(data, connection);
+
+  /* A private connection must be closed before its last reference is dropped. */
+  (*dbus_dynload.dbus_connection_close)(connection);
+  (*dbus_dynload.dbus_connection_unref)(connection);
+
+  initial_done_set(data);
+}
+
+GHOST_SystemDBusUnix::GHOST_SystemDBusUnix() : data_(std::makeShared<Data>()) {}
+
+GHOST_SystemDBusUnix::~GHOST_SystemDBusUnix()
+{
+  if (!this.thread_.joinable()) {
+    return;
+  }
+
+  {
+    std::LockGuard lock{this.data_->mutex};
+    this.data_->stop = true;
+    /* Wakes the thread's #poll, see #Data::stop_pipe. */
+    this.data_->stop_pipe.close_write();
+  }
+
+  /* The connection is deliberately left for the thread to close. Doing it from here could end the
+   * initial #setting_read sooner, but tearing a connection down from a thread other than the one
+   * dispatching it is reported by ThreadSanitizer as a potential deadlock. Since this doesn't
+   * wait for the thread anyway, there is nothing to gain from it. */
+
+  /* Detached rather than joined: the thread stops on its own moments after the wake above, but
+   * neither `dbus_bus_get_private` nor a blocking #setting_read can be interrupted from here,
+   * so a dbus session that goes quiet mid-exchange would hold up Blender's exit for as long as
+   * `libdbus` waits on it, which is unnecessary: `data_` is shared with the thread and outlives
+   * this object, and `stop` (checked under `mutex` before every callback) keeps it from reaching
+   * into memory owned by this object. */
+  this.thread_.detach();
+}
+
+bool GHOST_SystemDBusUnix::wait_initial(const i32 timeout_ms)
+{
+  if (!this.thread_.joinable()) {
+    return false;
+  }
+  std::UniqueLock lock{this.data_->mutex};
+  return this.data_->initial_cond.wait_for(
+      lock, std::Milliseconds(timeout_ms), [&this] { return this.data_->initial_done; });
+}
+
+void GHOST_SystemDBusUnix::setting_add(const char *name_space,
+                                       const char *key,
+                                       SettingChangedFn on_change)
+{
+  assert(!this.thread_.joinable(), "Settings must be added before starting the watcher");
+  Data::Setting &setting = this.data_->settings.emplace_back();
+  setting.name_space = name_space;
+  setting.key = key;
+  setting.on_change = std::move(on_change);
+}
+
+bool GHOST_SystemDBusUnix::start()
+{
+  if (this.data_->settings.empty()) {
+    return false;
+  }
+
+  if (!session_bus_is_available()) {
+    return false;
+  }
+
+  if (!dbus_dynload_init(false)) {
+    return false;
+  }
+
+  /* Created here rather than on the thread so the destructor can always rely on it, even if it
+   * runs before the thread starts. */
+  if (!this.data_->stop_pipe.open()) {
+    return false;
+  }
+
+  this.thread_ = std::Thread(thread_run, this.data_);
+  return true;
+}

@@ -1,0 +1,185 @@
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+namespace blender::ed::sculpt_paint::greasepencil {
+private class SmoothOperation : public GreasePencilStrokeOperationCommon {
+ private:
+  bool temp_smooth_;
+
+  /* Used when temporarily switching to smooth brush, save the previous active brush. */
+  Brush *saved_active_brush_;
+  i32 saved_smooth_size_; /* Smooth tool copies the size of the current tool. */
+
+  void toggle_smooth_brush_on(const bContext &C)
+  {
+    Paint *paint = BKE_paint_get_active_from_context(&C);
+    Main *bmain = CTX_data_main(&C);
+    Brush *current_brush = BKE_paint_brush(paint);
+
+    /* Switch to the smooth brush if possible. */
+    if (!BKE_paint_brush_set_essentials(bmain, paint, "Smooth")) {
+      BKE_paint_brush_set(paint, current_brush);
+      init_brush(*current_brush);
+      this.saved_active_brush_ = nullptr;
+      return;
+    }
+    Brush *smooth_brush = BKE_paint_brush(paint);
+    assert(smooth_brush != nullptr);
+
+    init_brush(*smooth_brush);
+
+    this.saved_active_brush_ = current_brush;
+    this.saved_smooth_size_ = BKE_brush_size_get(paint, smooth_brush);
+
+    const i32 current_brush_size = BKE_brush_size_get(paint, current_brush);
+    BKE_brush_size_set(paint, smooth_brush, current_brush_size);
+  }
+
+  void toggle_smooth_brush_off(const bContext &C)
+  {
+    Paint *paint = BKE_paint_get_active_from_context(&C);
+    Brush &brush = *BKE_paint_brush(paint);
+
+    /* If saved_active_brush is not set, brush was not switched/affected in
+     * toggle_temp_on(). */
+    if (this.saved_active_brush_) {
+      BKE_brush_size_set(paint, &brush, this.saved_smooth_size_);
+      BKE_paint_brush_set(paint, this.saved_active_brush_);
+      this.saved_active_brush_ = nullptr;
+    }
+  }
+
+ public:
+  using GreasePencilStrokeOperationCommon::GreasePencilStrokeOperationCommon;
+
+  implicit SmoothOperation(const BrushStrokeMode stroke_mode, const bool temp_smooth = false)
+      : GreasePencilStrokeOperationCommon(stroke_mode), temp_smooth_(temp_smooth)
+  {
+  }
+
+  void on_stroke_begin(const bContext &C, const InputSample &start_sample) override
+  {
+    if (this.temp_smooth_) {
+      this.toggle_smooth_brush_on(C);
+      this.start_mouse_position = start_sample.mouse_position;
+      this.prev_mouse_position = start_sample.mouse_position;
+    }
+    else {
+      this.init_stroke(C, start_sample);
+    }
+    this.init_auto_masking(C, start_sample);
+  }
+
+  void on_stroke_extended(const bContext &C, const InputSample &extension_sample) override
+  {
+    Paint &paint = *BKE_paint_get_active_from_context(&C);
+    const Brush &brush = [&]() -> const Brush & {
+      if (this.temp_smooth_ && this.saved_active_brush_) {
+        const Brush *brush = BKE_paint_brush_from_essentials(
+            CTX_data_main(&C), bke::paint::AssetCategory::GPencilSculpt, "Smooth");
+        if (brush != nullptr) {
+          return *brush;
+        }
+      }
+      return *BKE_paint_brush(&paint);
+    }();
+    const i32 sculpt_mode_flag = brush.gpencil_settings->sculpt_mode_flag;
+
+    this.foreach_editable_drawing_with_automask(
+        C, [&](const GreasePencilStrokeParams &params, const IndexMask &point_mask) {
+          /* Note: smoothing requires full range of view positions regardless of point selection. */
+          const Array<float2> view_positions = view_positions_from_point_mask(
+              params, params.drawing.strokes().points_range());
+          bke::CurvesGeometry &curves = params.drawing.strokes_for_write();
+          bke::MutableAttributeAccessor attributes = curves.attributes_for_write();
+          const OffsetIndices points_by_curve = curves.points_by_curve();
+          const VArray<bool> cyclic = curves.cyclic();
+          const i32 iterations = 2;
+
+          const VArray<f32> influences = VArray<f32>::from_func(
+              view_positions.size(), [&](const i64 point_) {
+                return brush_point_influence(paint,
+                                             brush,
+                                             view_positions[point_],
+                                             extension_sample,
+                                             params.multi_frame_falloff);
+              });
+          Array<bool> selection_array(curves.points_num());
+          point_mask.to_bools(selection_array);
+          const VArray<bool> selection_varray = VArray<bool>::from_span(selection_array);
+
+          bool changed = false;
+          if (sculpt_mode_flag & GP_SCULPT_FLAGMODE_APPLY_POSITION) {
+            blender::geometry::smooth_curve_positions(curves,
+                                                      curves.curves_range(),
+                                                      selection_varray,
+                                                      iterations,
+                                                      influences,
+                                                      false,
+                                                      false);
+
+            params.drawing.tag_positions_changed();
+            changed = true;
+          }
+          if (sculpt_mode_flag & GP_SCULPT_FLAGMODE_APPLY_STRENGTH) {
+            MutableSpan<f32> opacities = params.drawing.opacities_for_write();
+            blender::geometry::smooth_curve_attribute(curves.curves_range(),
+                                                      points_by_curve,
+                                                      selection_varray,
+                                                      cyclic,
+                                                      iterations,
+                                                      influences,
+                                                      false,
+                                                      false,
+                                                      opacities);
+            changed = true;
+          }
+          if (sculpt_mode_flag & GP_SCULPT_FLAGMODE_APPLY_THICKNESS) {
+            const MutableSpan<f32> radii = params.drawing.radii_for_write();
+            blender::geometry::smooth_curve_attribute(curves.curves_range(),
+                                                      points_by_curve,
+                                                      selection_varray,
+                                                      cyclic,
+                                                      iterations,
+                                                      influences,
+                                                      false,
+                                                      false,
+                                                      radii);
+            curves.tag_radii_changed();
+            changed = true;
+          }
+          if (sculpt_mode_flag & GP_SCULPT_FLAGMODE_APPLY_UV) {
+            bke::SpanAttributeWriter<f32> rotations = attributes.ensure_for_write_span<f32>(
+                "rotation", bke::AttrDomain::Point);
+            blender::geometry::smooth_curve_attribute(curves.curves_range(),
+                                                      points_by_curve,
+                                                      selection_varray,
+                                                      cyclic,
+                                                      iterations,
+                                                      influences,
+                                                      false,
+                                                      false,
+                                                      rotations.span);
+            rotations.finish();
+            changed = true;
+          }
+          return changed;
+        });
+    this.stroke_extended(extension_sample);
+  }
+
+  void on_stroke_done(const bContext &C) override
+  {
+    if (this.temp_smooth_) {
+      this.toggle_smooth_brush_off(C);
+    }
+  }
+};
+
+std::UniquePtr<GreasePencilStrokeOperation> new_smooth_operation(
+    const BrushStrokeMode stroke_mode, const bool temp_smooth = false)
+{
+  return std::makeUnique<SmoothOperation>(stroke_mode, temp_smooth);
+}
+}  // namespace blender::ed::sculpt_paint::greasepencil

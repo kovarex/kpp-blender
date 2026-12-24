@@ -1,0 +1,689 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: BSD-3-Clause and Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+// Note: libdpx originally from: https://github.com/PatrickPalmer/dpx
+// But that seems not to be actively maintained.
+
+namespace OpenImageIO { inline namespace v3_1 {
+private const i32 MAX_DPX_IMAGE_ELEMENTS = 8;  // max subimages in DPX spec
+
+class DPXOutput final : public ImageOutput {
+public:
+    DPXOutput() { this.init(); }
+
+    ~DPXOutput() override
+    {
+        // Close, if not already done.
+        this.close();
+    }
+
+    const char* format_name(void) const override { return "dpx"; }
+
+    i32 supports(string_view feature) const override
+    {
+        if (feature == "multiimage" || feature == "alpha"
+            || feature == "nchannels" || feature == "random_access"
+            || feature == "rewrite" || feature == "displaywindow"
+            || feature == "origin" || feature == "ioproxy")
+            return true;
+        return false;
+    }
+
+    bool open(const std::String& name, const ImageSpec& userspec,
+              OpenMode mode = Create) override
+    {
+        if (mode == AppendSubimage) {
+            if (!this.is_opened()) {
+                this.errorfmt("open() with AppendSubimage called but file is not open.");
+                return false;
+            }
+            if (this.m_write_pending)
+                this.write_buffer();
+            ++this.m_subimage;
+            if (this.m_subimage >= this.m_subimages_to_write) {
+                this.errorfmt("Exceeded the pre-declared number of subimages ({})",
+                         this.m_subimages_to_write);
+                return false;
+            }
+            return this.prep_subimage(this.m_subimage, true);
+            // Nothing else to do, the header taken care of when we opened with
+            // Create.
+        }
+
+        if (this.is_opened())
+            this.close();  // Close any already-opened file
+
+        if (!this.check_open(mode, userspec, OpenImageIO::v3_1::ROI{ 0, 1 << 30, 0, 1 << 30, 0, 1, 0, 256 }))
+            return false;
+
+        // From here out, all the heavy lifting is done for Create
+        ((void)sizeof(mode == Create));
+
+        this.ioproxy_retrieve_from_config(this.m_spec);
+        if (!this.ioproxy_use_or_open(name))
+            return false;
+
+        this.m_subimage = 0;
+        if (this.m_subimage_specs.empty()) {
+            this.m_subimage_specs.resize(1);
+            this.m_subimage_specs[0]  = this.m_spec;
+            this.m_subimages_to_write = 1;
+        }
+
+        this.m_stream = new OutStream(this.ioproxy());
+        this.m_dpx.SetOutStream(this.m_stream);
+        this.m_dpx.Start();
+        this.m_subimage = 0;
+
+        ImageSpec& spec0(this.m_subimage_specs[this.m_subimage]);  // alias the spec
+
+        // some metadata
+        std::String software  = spec0.get_string_attribute("Software", "");
+        std::String project   = spec0.get_string_attribute("DocumentName", "");
+        std::String copyright = spec0.get_string_attribute("Copyright", "");
+        std::String datestr   = spec0.get_string_attribute("DateTime", "");
+        if (datestr.size() >= 19) {
+            // libdpx's date/time format is pretty close to OIIO's (libdpx uses
+            // %Y:%m:%d:%H:%M:%S%Z)
+            // NOTE: the following code relies on the DateTime attribute being properly
+            // formatted!
+            // assume UTC for simplicity's sake, fix it if someone complains
+            datestr[10] = ':';
+            datestr.replace(19, -1, "Z");
+        }
+
+        // check if the client wants endianness reverse to native
+        // assume big endian per Jeremy's request, unless little endian is
+        // explicitly specified
+        std::String endian = spec0.get_string_attribute("oiio:Endian",
+                                                        littleendian() ? "little"
+                                                                       : "big");
+        this.m_wantSwap         = (littleendian() != Strutil::iequals(endian, "little"));
+
+        this.m_dpx.SetFileInfo(
+            name.c_str(),                                             // filename
+            datestr.c_str(),                                          // cr. date
+            software.empty() ? "OpenImageIO " "3" "." "1" "." "16" "." "0" "" " http://www.openimageio.org" : software.c_str(),  // creator
+            project.empty() ? nullptr : project.c_str(),                 // project
+            copyright.empty() ? nullptr : copyright.c_str(),             // copyright
+            spec0.get_int_attribute("dpx:EncryptKey", ~0),  // encryption key
+            this.m_wantSwap);
+
+        // image info
+        this.m_dpx.SetImageInfo(spec0.width, spec0.height);
+
+        for (i32 s = 0; s < this.m_subimages_to_write; ++s) {
+            this.prep_subimage(s, false);
+            this.m_dpx.header.SetBitDepth(s, this.m_bitdepth);
+            ImageSpec& spec(this.m_subimage_specs[s]);
+            bool datasign = (spec.format == TypeDesc::INT8
+                             || spec.format == TypeDesc::INT16);
+            this.m_dpx.SetElement(
+                s, this.m_desc, this.m_bitdepth, this.m_transfer, this.m_cmetr, this.m_packing, dpx::kNone,
+                datasign, spec.get_int_attribute("dpx:LowData", 0xFFFFFFFF),
+                spec.get_float_attribute("dpx:LowQuantity",
+                                         std::Limits<f32>::quiet_NaN()),
+                spec.get_int_attribute("dpx:HighData", 0xFFFFFFFF),
+                spec.get_float_attribute("dpx:HighQuantity",
+                                         std::Limits<f32>::quiet_NaN()),
+                spec.get_int_attribute("dpx:EndOfLinePadding", 0),
+                spec.get_int_attribute("dpx:EndOfImagePadding", 0));
+            std::String desc = spec.get_string_attribute("ImageDescription", "");
+            this.m_dpx.header.SetDescription(s, desc.c_str());
+            // TODO: Writing RLE compressed files seem to be broken.
+            // if (Strutil::iequals(spec.get_string_attribute("compression"),"rle"))
+            //     m_dpx.header.SetImageEncoding(s, dpx::kRLE);
+        }
+
+        this.m_dpx.header.SetXScannedSize(
+            spec0.get_float_attribute("dpx:XScannedSize",
+                                      std::Limits<f32>::quiet_NaN()));
+        this.m_dpx.header.SetYScannedSize(
+            spec0.get_float_attribute("dpx:YScannedSize",
+                                      std::Limits<f32>::quiet_NaN()));
+        this.m_dpx.header.SetFramePosition(
+            spec0.get_int_attribute("dpx:FramePosition", 0xFFFFFFFF));
+        this.m_dpx.header.SetSequenceLength(
+            spec0.get_int_attribute("dpx:SequenceLength", 0xFFFFFFFF));
+        this.m_dpx.header.SetHeldCount(
+            spec0.get_int_attribute("dpx:HeldCount", 0xFFFFFFFF));
+        this.m_dpx.header.SetFrameRate(
+            spec0.get_float_attribute("dpx:FrameRate",
+                                      std::Limits<f32>::quiet_NaN()));
+        this.m_dpx.header.SetShutterAngle(
+            spec0.get_float_attribute("dpx:ShutterAngle",
+                                      std::Limits<f32>::quiet_NaN()));
+        // FIXME: should we write the input version through or always default to 2.0?
+        /*tmpstr = spec0.get_string_attribute ("dpx:Version", "");
+        if (tmpstr.size () > 0)
+            m_dpx.header.SetVersion (tmpstr.c_str ());*/
+        std::String tmpstr;
+        tmpstr = spec0.get_string_attribute("dpx:FrameId", "");
+        if (tmpstr.size() > 0)
+            this.m_dpx.header.SetFrameId(tmpstr.c_str());
+        tmpstr = spec0.get_string_attribute("dpx:SlateInfo", "");
+        if (tmpstr.size() > 0)
+            this.m_dpx.header.SetSlateInfo(tmpstr.c_str());
+        tmpstr = spec0.get_string_attribute("dpx:SourceImageFileName", "");
+        if (tmpstr.size() > 0)
+            this.m_dpx.header.SetSourceImageFileName(tmpstr.c_str());
+        tmpstr = spec0.get_string_attribute("dpx:InputDevice", "");
+        if (tmpstr.size() > 0)
+            this.m_dpx.header.SetInputDevice(tmpstr.c_str());
+        tmpstr = spec0.get_string_attribute("dpx:InputDeviceSerialNumber", "");
+        if (tmpstr.size() > 0)
+            this.m_dpx.header.SetInputDeviceSerialNumber(tmpstr.c_str());
+        this.m_dpx.header.SetInterlace(spec0.get_int_attribute("dpx:Interlace", 0xFF));
+        this.m_dpx.header.SetFieldNumber(
+            spec0.get_int_attribute("dpx:FieldNumber", 0xFF));
+        this.m_dpx.header.SetHorizontalSampleRate(
+            spec0.get_float_attribute("dpx:HorizontalSampleRate",
+                                      std::Limits<f32>::quiet_NaN()));
+        this.m_dpx.header.SetVerticalSampleRate(
+            spec0.get_float_attribute("dpx:VerticalSampleRate",
+                                      std::Limits<f32>::quiet_NaN()));
+        this.m_dpx.header.SetTemporalFrameRate(
+            spec0.get_float_attribute("dpx:TemporalFrameRate",
+                                      std::Limits<f32>::quiet_NaN()));
+        this.m_dpx.header.SetTimeOffset(
+            spec0.get_float_attribute("dpx:TimeOffset",
+                                      std::Limits<f32>::quiet_NaN()));
+        this.m_dpx.header.SetBlackLevel(
+            spec0.get_float_attribute("dpx:BlackLevel",
+                                      std::Limits<f32>::quiet_NaN()));
+        this.m_dpx.header.SetBlackGain(
+            spec0.get_float_attribute("dpx:BlackGain",
+                                      std::Limits<f32>::quiet_NaN()));
+        this.m_dpx.header.SetBreakPoint(
+            spec0.get_float_attribute("dpx:BreakPoint",
+                                      std::Limits<f32>::quiet_NaN()));
+        this.m_dpx.header.SetWhiteLevel(
+            spec0.get_float_attribute("dpx:WhiteLevel",
+                                      std::Limits<f32>::quiet_NaN()));
+        this.m_dpx.header.SetIntegrationTimes(
+            spec0.get_float_attribute("dpx:IntegrationTimes",
+                                      std::Limits<f32>::quiet_NaN()));
+        f32 aspect = spec0.get_float_attribute("PixelAspectRatio", 1.0f);
+        i32 aspect_num, aspect_den;
+        float_to_rational(aspect, aspect_num, aspect_den);
+        this.m_dpx.header.SetAspectRatio(0, aspect_num);
+        this.m_dpx.header.SetAspectRatio(1, aspect_den);
+        this.m_dpx.header.SetXOffset((u32)std::max(0, spec0.x));
+        this.m_dpx.header.SetYOffset((u32)std::max(0, spec0.y));
+        this.m_dpx.header.SetXOriginalSize((u32)spec0.full_width);
+        this.m_dpx.header.SetYOriginalSize((u32)spec0.full_height);
+
+        static i32 DpxOrientations[] = { 0,
+                                         dpx::kLeftToRightTopToBottom,
+                                         dpx::kRightToLeftTopToBottom,
+                                         dpx::kLeftToRightBottomToTop,
+                                         dpx::kRightToLeftBottomToTop,
+                                         dpx::kTopToBottomLeftToRight,
+                                         dpx::kTopToBottomRightToLeft,
+                                         dpx::kBottomToTopLeftToRight,
+                                         dpx::kBottomToTopRightToLeft };
+        i32 orient                   = spec0.get_int_attribute("Orientation", 0);
+        orient                       = DpxOrientations[clamp(orient, 0, 8)];
+        this.m_dpx.header.SetImageOrientation((dpx::Orientation)orient);
+
+        ParamValue* tc = spec0.find_attribute("smpte:TimeCode", TypeTimeCode,
+                                              false);
+        if (tc) {
+            u32* timecode = (u32*)tc->data();
+            this.m_dpx.header.timeCode  = timecode[0];
+            this.m_dpx.header.userBits  = timecode[1];
+        } else {
+            std::String timecode = spec0.get_string_attribute("dpx:TimeCode", "");
+            i32 tmpint           = spec0.get_int_attribute("dpx:TimeCode", ~0);
+            if (timecode.size() > 0)
+                this.m_dpx.header.SetTimeCode(timecode.c_str());
+            else if (tmpint != ~0)
+                this.m_dpx.header.timeCode = tmpint;
+            this.m_dpx.header.userBits = spec0.get_int_attribute("dpx:UserBits", ~0);
+        }
+
+        ParamValue* kc = spec0.find_attribute("smpte:KeyCode", TypeKeyCode, false);
+        if (kc) {
+            this.set_keycode_values(cspan<i32>((i32*)kc->data(), 7));
+
+            // See if there is an overloaded dpx:Format
+            std::String format = spec0.get_string_attribute("dpx:Format", "");
+            if (format.size() > 0)
+                this.m_dpx.header.SetFormat(format.c_str());
+        }
+
+        std::String srcdate = spec0.get_string_attribute("dpx:SourceDateTime", "");
+        if (srcdate.size() >= 19) {
+            // libdpx's date/time format is pretty close to OIIO's (libdpx uses
+            // %Y:%m:%d:%H:%M:%S%Z)
+            // NOTE: the following code relies on the DateTime attribute being properly
+            // formatted!
+            // assume UTC for simplicity's sake, fix it if someone complains
+            srcdate[10] = ':';
+            srcdate.replace(19, -1, "Z");
+            this.m_dpx.header.SetSourceTimeDate(srcdate.c_str());
+        }
+
+        // set the user data size
+        ParamValue* user = spec0.find_attribute("dpx:UserData");
+        if (user && user->datasize() > 0 && user->datasize() <= 1024 * 1024) {
+            this.m_dpx.SetUserData(user->datasize());
+        }
+
+        // commit!
+        if (!this.m_dpx.WriteHeader()) {
+            this.errorfmt("Failed to write DPX header");
+            this.close();
+            return false;
+        }
+
+        // write the user data
+        if (user && user->datasize() > 0 && user->datasize() <= 1024 * 1024) {
+            if (!this.m_dpx.WriteUserData((void*)user->data())) {
+                this.errorfmt("Failed to write user data");
+                this.close();
+                return false;
+            }
+        }
+
+        this.m_dither = (spec0.format == TypeDesc::UINT8)
+                       ? spec0.get_int_attribute("oiio:dither", 0)
+                       : 0;
+
+        // If user asked for tiles -- which this format doesn't support, emulate
+        // it by buffering the whole image.
+        if (spec0.tile_width && spec0.tile_height)
+            this.m_tilebuffer.resize(spec0.image_bytes());
+
+        return this.prep_subimage(this.m_subimage, true);
+    }
+
+    bool open(const std::String& name, i32 subimages,
+              const ImageSpec* specs) override
+    {
+        if (subimages > MAX_DPX_IMAGE_ELEMENTS) {
+            this.errorfmt("DPX does not support more than {} subimages",
+                          MAX_DPX_IMAGE_ELEMENTS);
+            return false;
+        };
+        this.m_subimages_to_write = subimages;
+        this.m_subimage_specs.clear();
+        this.m_subimage_specs.insert(this.m_subimage_specs.begin(), specs, specs + subimages);
+        return this.open(name, this.m_subimage_specs[0], Create);
+    }
+
+    bool close() override
+    {
+        if (!this.m_stream) {  // already closed
+            this.init();
+            return true;
+        }
+
+        bool ok = true;
+        const ImageSpec& spec_s(this.m_subimage_specs[this.m_subimage]);
+        if (spec_s.tile_width && this.m_tilebuffer.size()) {
+            // Handle tile emulation -- output the buffered pixels
+            ok &= this.write_scanlines(spec_s.y, spec_s.y + spec_s.height, 0,
+                                       spec_s.format, &this.m_tilebuffer[0]);
+            std::Vector<u8>().swap(this.m_tilebuffer);
+        }
+
+        ok &= this.write_buffer();
+        this.m_dpx.Finish();
+        this.init();  // Reset to initial state
+        return ok;
+    }
+
+    bool write_scanline(i32 y, i32 z, TypeDesc format, const void* data,
+                        stride_t xstride) override
+    {
+        if (!this.is_opened()) {
+            this.errorfmt("write_scanline called but file is not open.");
+            return false;
+        }
+
+        this.m_write_pending = true;
+
+        const ImageSpec& spec_s(this.m_subimage_specs[this.m_subimage]);
+        spec_s.auto_stride(xstride, format, spec_s.nchannels);
+        const void* origdata = data;
+        data = this.to_native_scanline(format, data, xstride, this.m_scratch, this.m_dither, y, z);
+        if (data == origdata) {
+            this.m_scratch.assign((u8*)data,
+                                  (u8*)data + spec_s.scanline_bytes());
+            data = &this.m_scratch[0];
+        }
+
+        u8* dst = &this.m_buf[(y - spec_s.y) * this.m_bytes];
+        if (this.m_rawcolor)
+            // fast path - just dump the scanline into the buffer
+            memcpy(dst, data, spec_s.scanline_bytes());
+        else if (!dpx::ConvertToNative(this.m_desc, this.m_datasize, this.m_cmetr, spec_s.width, 1,
+                                            data, dst))
+            return false;
+
+        return true;
+    }
+
+    bool write_tile(i32 x, i32 y, i32 z, TypeDesc format, const void* data,
+                    stride_t xstride, stride_t ystride,
+                    stride_t zstride) override
+    {
+        if (!this.is_opened()) {
+            this.errorfmt("write_tile called but file is not open.");
+            return false;
+        }
+
+        // Emulate tiles by buffering the whole image
+        return this.copy_tile_to_image_buffer(x, y, z, format, data, xstride, ystride,
+                                              zstride, &this.m_tilebuffer[0]);
+    }
+
+private:
+    OutStream* m_stream = nullptr;
+    dpx::Writer m_dpx;
+    std::Vector<u8> m_buf;
+    std::Vector<u8> m_scratch;
+    dpx::DataSize m_datasize;
+    dpx::Descriptor m_desc;
+    dpx::Characteristic m_cmetr;
+    dpx::Characteristic m_transfer;
+    dpx::Packing m_packing;
+    i32 m_bitdepth;
+    bool m_rawcolor;
+    bool m_wantSwap;
+    i64 m_bytes;
+    i32 m_subimage;
+    i32 m_subimages_to_write;
+    std::Vector<ImageSpec> m_subimage_specs;
+    bool m_write_pending;  // subimage buffer needs to be written
+    u32 m_dither;
+    std::Vector<u8> m_tilebuffer;
+
+    // Initialize private members to pre-opened state
+    void init(void)
+    {
+        if (this.m_stream) {
+            this.m_stream->Close();
+            delete this.m_stream;
+            this.m_stream = nullptr;
+        }
+        this.m_buf.clear();
+        this.m_subimage           = 0;
+        this.m_subimages_to_write = 0;
+        this.m_subimage_specs.clear();
+        this.m_write_pending = false;
+        this.ioproxy_clear();
+    }
+
+    // Is the output file currently opened?
+    bool is_opened() const { return (this.m_stream != nullptr); }
+
+    // flush the pending buffer
+    bool write_buffer()
+    {
+        if (!this.is_opened())
+            return false;
+
+        bool ok = true;
+        if (this.m_write_pending && this.m_buf.size()) {
+            ok = this.m_dpx.WriteElement(this.m_subimage, this.m_buf.data(), this.m_datasize);
+            if (!ok) {
+                const char* err = strerror((*std::platform::errnoLocation()));
+                this.errorfmt("DPX write failed ({})",
+                              (err && err[0]) ? err : "unknown error");
+            }
+            this.m_write_pending = false;
+        }
+        return ok;
+    }
+
+    bool prep_subimage(i32 s, bool allocate)
+    {
+        ImageSpec& spec_s(this.m_subimage_specs[s]);  // reference the spec
+
+        // determine descriptor
+        this.m_desc = this.get_image_descriptor();
+
+        // transfer function
+        const ColorConfig& colorconfig = ColorConfig::default_colorconfig();
+        std::String colorspace = spec_s.get_string_attribute("oiio:ColorSpace", "");
+        if (colorconfig.equivalent(colorspace, "lin_rec709_scene"))
+            this.m_transfer = dpx::kLinear;
+        else if (colorconfig.equivalent(colorspace, "srgb_rec709_scene"))
+            this.m_transfer = dpx::kITUR709;
+        else if (colorconfig.equivalent(colorspace, "g22_rec709_scene")
+                 || colorconfig.equivalent(colorspace, "g24_rec709_scene")
+                 || colorconfig.equivalent(colorspace, "g18_rec709_scene")
+                 || Strutil::istarts_with(colorspace, "Gamma"))
+            this.m_transfer = dpx::kUserDefined;
+        else if (colorconfig.equivalent(colorspace, "KodakLog"))
+            this.m_transfer = dpx::kLogarithmic;
+        else {
+            std::String dpxtransfer = spec_s.get_string_attribute("dpx:Transfer",
+                                                                  "");
+            this.m_transfer              = this.get_characteristic_from_string(dpxtransfer);
+        }
+
+        // colorimetric
+        this.m_cmetr = this.get_characteristic_from_string(
+            spec_s.get_string_attribute("dpx:Colorimetric", "User defined"));
+
+        // select packing method
+        std::String pck = spec_s.get_string_attribute("dpx:Packing",
+                                                      "Filled, method A");
+        if (Strutil::iequals(pck, "Packed"))
+            this.m_packing = dpx::kPacked;
+        else if (Strutil::iequals(pck, "Filled, method B"))
+            this.m_packing = dpx::kFilledMethodB;
+        else
+            this.m_packing = dpx::kFilledMethodA;
+
+        switch (spec_s.format.basetype) {
+        case TypeDesc::UINT8, TypeDesc::UINT16, TypeDesc::FLOAT, TypeDesc::DOUBLE:
+            // supported, fine
+        case TypeDesc::HALF:
+            // Turn half into float
+            spec_s.format.basetype = TypeDesc::FLOAT;
+        default:
+            // Turn everything else into UINT16
+            spec_s.format.basetype = TypeDesc::UINT16;
+        }
+
+        // calculate target bit depth
+        this.m_bitdepth = spec_s.format.size() * 8;
+        if (spec_s.format == TypeDesc::UINT16) {
+            this.m_bitdepth = spec_s.get_int_attribute("oiio:BitsPerSample", 16);
+            if (this.m_bitdepth != 10 && this.m_bitdepth != 12 && this.m_bitdepth != 16) {
+                this.errorfmt("Unsupported bit depth {}", this.m_bitdepth);
+                return false;
+            }
+        }
+
+        // Bug workaround: libDPX doesn't appear to correctly support
+        // "filled method A" for 12 bit data.  Does anybody care what
+        // packing/filling we use?  Punt and just use "packed".
+        if (this.m_bitdepth == 12)
+            this.m_packing = dpx::kPacked;
+        // I've also seen problems with 10 bits, but only for 1-channel images.
+        if (this.m_bitdepth == 10 && spec_s.nchannels == 1)
+            this.m_packing = dpx::kPacked;
+
+        if (spec_s.format == TypeDesc::UINT8 || spec_s.format == TypeDesc::INT8)
+            this.m_datasize = dpx::kByte;
+        else if (spec_s.format == TypeDesc::UINT16
+                 || spec_s.format == TypeDesc::INT16)
+            this.m_datasize = dpx::kWord;
+        else if (spec_s.format == TypeDesc::FLOAT
+                 || spec_s.format == TypeDesc::HALF) {
+            spec_s.format = TypeDesc::FLOAT;
+            this.m_datasize    = dpx::kFloat;
+        } else if (spec_s.format == TypeDesc::DOUBLE)
+            this.m_datasize = dpx::kDouble;
+        else {
+            // use 16-bit unsigned integers as a failsafe
+            spec_s.set_format(TypeDesc::UINT16);
+            this.m_datasize = dpx::kWord;
+        }
+
+        // check if the client is giving us raw data to write
+        this.m_rawcolor = spec_s.get_int_attribute("dpx:RawColor")
+                     || spec_s.get_int_attribute("dpx:RawData")  // deprecated
+                     || spec_s.get_int_attribute("oiio:RawColor");
+
+        // see if we'll need to convert color space or not
+        if (this.m_desc == dpx::kRGB || this.m_desc == dpx::kRGBA || spec_s.nchannels == 1) {
+            // shortcut for RGB/RGBA, and for 1-channel images that don't
+            // need to decode color representations.
+            this.m_bytes    = spec_s.scanline_bytes();
+            this.m_rawcolor = true;
+        } else {
+            ((__builtin_expect(bool(0 && "Unsupported color space"), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "dpxoutput.cpp", 537, "prep_subimage", "0 && \"Unsupported color space\""), (void)0));
+            return false;
+        }
+        if (this.m_bytes < 0)
+            this.m_bytes = -this.m_bytes;
+
+        // allocate space for the image data buffer
+        if (allocate)
+            this.m_buf.resize(this.m_bytes * spec_s.height);
+
+        this.m_spec = spec_s;
+        return true;
+    }
+
+    /// Helper function - retrieve libdpx descriptor for string
+    ///
+    dpx::Characteristic get_characteristic_from_string(const std::String& str)
+    {
+        if (Strutil::iequals(str, "User defined"))
+            return dpx::kUserDefined;
+        else if (Strutil::iequals(str, "Printing density"))
+            return dpx::kPrintingDensity;
+        else if (Strutil::iequals(str, "Linear"))
+            return dpx::kLinear;
+        else if (Strutil::iequals(str, "Logarithmic"))
+            return dpx::kLogarithmic;
+        else if (Strutil::iequals(str, "Unspecified video"))
+            return dpx::kUnspecifiedVideo;
+        else if (Strutil::iequals(str, "SMPTE 274M"))
+            return dpx::kSMPTE274M;
+        else if (Strutil::iequals(str, "ITU-R 709-4"))
+            return dpx::kITUR709;
+        else if (Strutil::iequals(str, "ITU-R 601-5 system B or G"))
+            return dpx::kITUR601;
+        else if (Strutil::iequals(str, "ITU-R 601-5 system M"))
+            return dpx::kITUR602;
+        else if (Strutil::iequals(str, "NTSC composite video"))
+            return dpx::kNTSCCompositeVideo;
+        else if (Strutil::iequals(str, "PAL composite video"))
+            return dpx::kPALCompositeVideo;
+        else if (Strutil::iequals(str, "Z depth linear"))
+            return dpx::kZLinear;
+        else if (Strutil::iequals(str, "Z depth homogeneous"))
+            return dpx::kZHomogeneous;
+        else if (Strutil::iequals(str, "ADX"))
+            return dpx::kADX;
+        else
+            return dpx::kUndefinedCharacteristic;
+    }
+
+    /// Helper function - retrieve libdpx descriptor given nchannels and
+    /// the channel names.
+    dpx::Descriptor get_image_descriptor()
+    {
+        const ImageSpec& spec0(this.m_subimage_specs[0]);
+        switch (spec0.nchannels) {
+        case 1: {
+            std::String name = spec0.channelnames.size() ? spec0.channelnames[0]
+                                                         : "";
+            if (spec0.z_channel == 0 || name == "Z")
+                return dpx::kDepth;
+            else if (spec0.alpha_channel == 0 || name == "A")
+                return dpx::kAlpha;
+            else if (name == "R")
+                return dpx::kRed;
+            else if (name == "B")
+                return dpx::kBlue;
+            else if (name == "G")
+                return dpx::kGreen;
+            else
+                return dpx::kLuma;
+        }
+        case 3: return dpx::kRGB;
+        case 4: return dpx::kRGBA;
+        default:
+            if (spec0.nchannels <= 8)
+                return (dpx::Descriptor)((i32)dpx::kUserDefined2Comp
+                                         + spec0.nchannels - 2);
+            return dpx::kUndefinedDescriptor;
+        }
+    }
+
+    /// Helper function - set keycode values from int array
+    ///
+    void set_keycode_values(cspan<i32> array)
+    {
+        // Manufacturer code
+        {
+            std::String ss = Strutil::fmt::format("{:02d}", array[0]);
+            memcpy(this.m_dpx.header.filmManufacturingIdCode, ss.c_str(), 2);
+        }
+
+        // Film type
+        {
+            std::String ss = Strutil::fmt::format("{:02d}", array[1]);
+            memcpy(this.m_dpx.header.filmType, ss.c_str(), 2);
+        }
+
+        // Prefix
+        {
+            std::String ss = Strutil::fmt::format("{:06d}", array[2]);
+            memcpy(this.m_dpx.header.prefix, ss.c_str(), 6);
+        }
+
+        // Count
+        {
+            std::String ss = Strutil::fmt::format("{:04d}", array[3]);
+            memcpy(this.m_dpx.header.count, ss.c_str(), 4);
+        }
+
+        // Perforation Offset
+        {
+            std::String ss = Strutil::fmt::format("{:02d}", array[4]);
+            memcpy(this.m_dpx.header.perfsOffset, ss.c_str(), 2);
+        }
+
+        // Format
+        i32 perfsPerFrame = array[5];
+        i32 perfsPerCount = array[6];
+
+        if (perfsPerFrame == 15 && perfsPerCount == 120) {
+            Strutil::safe_strcpy(this.m_dpx.header.format, "8kimax",
+                                      sizeof(this.m_dpx.header.format));
+        } else if (perfsPerFrame == 8 && perfsPerCount == 64) {
+            Strutil::safe_strcpy(this.m_dpx.header.format, "VistaVision",
+                                      sizeof(this.m_dpx.header.format));
+        } else if (perfsPerFrame == 4 && perfsPerCount == 64) {
+            Strutil::safe_strcpy(this.m_dpx.header.format, "Full Aperture",
+                                      sizeof(this.m_dpx.header.format));
+        } else if (perfsPerFrame == 3 && perfsPerCount == 64) {
+            Strutil::safe_strcpy(this.m_dpx.header.format, "3perf",
+                                      sizeof(this.m_dpx.header.format));
+        } else {
+            Strutil::safe_strcpy(this.m_dpx.header.format, "Unknown",
+                                      sizeof(this.m_dpx.header.format));
+        }
+    }
+};
+
+// Obligatory material to make this a recognizable imageio plugin:
+
+__attribute__((visibility("default"))) ImageOutput*
+dpx_output_imageio_create() { return new DPXOutput; }
+
+// OIIO_EXPORT int dpx_imageio_version = OIIO_PLUGIN_VERSION;   // it's in dpxinput.cpp
+
+__attribute__((visibility("default"))) const char* dpx_output_extensions[] = { "dpx", nullptr };
+} }

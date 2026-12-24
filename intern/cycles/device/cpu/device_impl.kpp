@@ -1,0 +1,319 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/* So ImathMath is included before our kernel_cpu_compat. */
+
+// clang-format off
+
+// clang-format on
+
+namespace ccl {
+class CPUDevice : public Device {
+ public:
+  KernelGlobalsCPU kernel_globals;
+  vector<ThreadKernelGlobalsCPU> kernel_thread_globals_;
+
+  std::UniquePtr<device_vector<KernelImageInfo>> image_info;
+  std::List<std::UniquePtr<device_vector<KernelImageInfo>>> old_image_infos;
+
+  RTCTraversable embree_traversable = nullptr;
+  RTCDevice embree_device;
+
+  CPUDevice() = delete;
+
+  CPUDevice(const DeviceInfo &info_, Stats &stats_, Profiler &profiler_, bool headless_)
+      : Device(info_, stats_, profiler_, headless_)
+  {
+    this.image_info = std::makeUnique<device_vector<KernelImageInfo>>(&this, "image_info", MEM_GLOBAL);
+
+    /* Pick any kernel, all of them are supposed to have same level of microarchitecture
+     * optimization. */
+    if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "51", "CPUDevice").stream() << "Using " << This::get_cpu_kernels().integrator_init_from_camera.get_uarch_name()
+             << " CPU kernels.";
+
+    if (this.info.cpu_threads == 0) {
+      this.info.cpu_threads = TaskScheduler::max_concurrency();
+    }
+
+    this.embree_device = rtcNewDevice("verbose=0");
+  }
+
+  ~CPUDevice() override
+  {
+    rtcReleaseDevice(this.embree_device);
+
+    this.image_info->free();
+  }
+
+  BVHLayoutMask get_bvh_layout_mask(u64) const override
+  {
+    BVHLayoutMask bvh_layout_mask = BVH_LAYOUT_BVH2;
+    bvh_layout_mask |= BVH_LAYOUT_EMBREE;
+    return bvh_layout_mask;
+  }
+
+  void mem_alloc(device_memory &mem) override
+  {
+    if (mem.type == MEM_IMAGE_TEXTURE) {
+      assert(!"mem_alloc not supported for images.");
+    }
+    else if (mem.type == MEM_GLOBAL) {
+      assert(!"mem_alloc not supported for global memory.");
+    }
+    else {
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "device_impl.cpp" ":" "" "" "90", "mem_alloc").stream() << "Buffer allocate: " << mem.log_name() << ", "
+                << string_human_readable_number(mem.memory_size()) << " bytes. ("
+                << string_human_readable_size(mem.memory_size()) << ")";
+
+      if (mem.type == MEM_DEVICE_ONLY) {
+        usize alignment = MIN_ALIGNMENT_DEVICE_MEMORY;
+        void *data = util_aligned_malloc(mem.memory_size(), alignment);
+        mem.device_pointer = (device_ptr)data;
+      }
+      else {
+        assert(!(mem.host_pointer == nullptr && mem.memory_size() > 0));
+        mem.device_pointer = (device_ptr)mem.host_pointer;
+      }
+
+      mem.device_size = mem.memory_size();
+      this.stats.mem_alloc(mem.device_size);
+    }
+  }
+
+  void mem_copy_to(device_memory &mem) override
+  {
+    if (mem.type == MEM_GLOBAL) {
+      this.global_free(mem);
+      this.global_alloc(mem);
+    }
+    else if (mem.type == MEM_IMAGE_TEXTURE) {
+      this.image_free((device_image &)mem);
+      this.image_alloc((device_image &)mem);
+    }
+    else {
+      if (!mem.device_pointer) {
+        this.mem_alloc(mem);
+      }
+
+      /* copy is no-op */
+    }
+  }
+
+  void mem_move_to_host(device_memory &) override
+  {
+    /* no-op */
+  }
+
+  void mem_copy_from(
+      device_memory &mem, const usize y, usize w, const usize h, usize elem) override;
+
+  void mem_zero(device_memory &mem) override
+  {
+    if (!mem.device_pointer) {
+      this.mem_alloc(mem);
+    }
+
+    if (mem.device_pointer) {
+      memset((void *)mem.device_pointer, 0, mem.memory_size());
+    }
+  }
+
+  void mem_free(device_memory &mem) override
+  {
+    if (mem.type == MEM_GLOBAL) {
+      this.global_free(mem);
+    }
+    else if (mem.type == MEM_IMAGE_TEXTURE) {
+      this.image_free((device_image &)mem);
+    }
+    else if (mem.device_pointer) {
+      if (mem.type == MEM_DEVICE_ONLY) {
+        util_aligned_free((void *)mem.device_pointer, mem.memory_size());
+      }
+      mem.device_pointer = 0;
+      this.stats.mem_free(mem.device_size);
+      mem.device_size = 0;
+    }
+  }
+
+  void mem_or_from_device(device_memory &) override
+  {
+    /* Nothing to do data is already in host buffer. */
+  }
+
+  device_ptr mem_alloc_sub_ptr(device_memory &mem, const usize offset, usize /*size*/) override
+  {
+    return (device_ptr)(((char *)mem.device_pointer) + mem.memory_elements_size(offset));
+  }
+
+  void const_copy_to(const char *name, void *host, const usize size) override
+  {
+    if (strcmp(name, "data") == 0) {
+      assert(size <= sizeof(KernelData));
+
+      /* Update scene handle (since it is different for each device on multi devices).
+       * This must be a raw pointer copy since at some points during scene update this
+       * pointer may be invalid. */
+      KernelData *const data = (KernelData *)host;
+      data->device_bvh = this.embree_traversable;
+    }
+
+    /* Update both the main one, and the per-thread globals in case of updates during
+     * render from e.g. the texture cache. */
+    kernel_const_copy(&this.kernel_globals, name, host, size);
+    for (ThreadKernelGlobalsCPU &kg : this.kernel_thread_globals_) {
+      kernel_const_copy(&kg, name, host, size);
+    }
+  }
+
+  void global_alloc(device_memory &mem)
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "device_impl.cpp" ":" "" "" "202", "global_alloc").stream() << "Global memory allocate: " << mem.log_name() << ", "
+              << string_human_readable_number(mem.memory_size()) << " bytes. ("
+              << string_human_readable_size(mem.memory_size()) << ")";
+
+    /* Update both the main one, and the per-thread globals in case of updates during
+     * render from e.g. the texture cache. */
+    kernel_global_memory_copy(&this.kernel_globals, mem.global_name(), mem.host_pointer, mem.data_size);
+    for (ThreadKernelGlobalsCPU &kg : this.kernel_thread_globals_) {
+      kernel_global_memory_copy(&kg, mem.global_name(), mem.host_pointer, mem.data_size);
+    }
+
+    mem.device_pointer = (device_ptr)mem.host_pointer;
+    mem.device_size = mem.memory_size();
+    this.stats.mem_alloc(mem.device_size);
+  }
+
+  void global_free(device_memory &mem)
+  {
+    if (mem.device_pointer) {
+      mem.device_pointer = 0;
+      this.stats.mem_free(mem.device_size);
+      mem.device_size = 0;
+    }
+  }
+
+  void image_alloc(device_image &mem)
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "device_impl.cpp" ":" "" "" "229", "image_alloc").stream() << "Texture allocate: " << mem.log_name() << ", "
+              << string_human_readable_number(mem.memory_size()) << " bytes. ("
+              << string_human_readable_size(mem.memory_size()) << ")";
+
+    mem.device_pointer = (device_ptr)mem.host_pointer;
+    mem.device_size = mem.memory_size();
+    this.stats.mem_alloc(mem.device_size);
+
+    const uint image_info_id = mem.image_info_id;
+    if (image_info_id >= this.image_info->size()) {
+      /* Geometric growth to amortize reallocation cost. */
+      const usize new_size = max(usize(image_info_id) + 128, this.image_info->size() * 2);
+
+      std::UniquePtr<device_vector<KernelImageInfo>> new_info =
+          std::makeUnique<device_vector<KernelImageInfo>>(&this, "image_info", MEM_GLOBAL);
+      new_info->resize(new_size);
+
+      if (this.image_info->size() > 0) {
+        std::copyN(this.image_info->data(), this.image_info->size(), new_info->data());
+      }
+
+      /* Move old vector to backup list to keep memory alive for concurrent access. */
+      this.old_image_infos.push_back(std::move(this.image_info));
+      this.image_info = std::move(new_info);
+
+      /* Update kernel globals pointers immediately. */
+      this.image_info->copy_to_device();
+    }
+
+    /* Assign with the final host pointer in one go, as this is updating memory
+     * that is read by live rendering threads. It works because the smaller array
+     * with same contents for the first part is kept alive.  */
+    KernelImageInfo info = mem.info;
+    info.data = (u64)mem.host_pointer;
+    (*this.image_info)[image_info_id] = info;
+  }
+
+  void image_free(device_image &mem)
+  {
+    if (mem.device_pointer) {
+      mem.device_pointer = 0;
+      this.stats.mem_free(mem.device_size);
+      mem.device_size = 0;
+    }
+  }
+
+  bool has_unified_image_memory_all() const override { return true; }
+
+  void build_bvh(BVH *bvh, Progress &progress, bool refit) override
+  {
+    if (bvh->params.bvh_layout == BVH_LAYOUT_EMBREE ||
+        bvh->params.bvh_layout == BVH_LAYOUT_MULTI_OPTIX_EMBREE ||
+        bvh->params.bvh_layout == BVH_LAYOUT_MULTI_METAL_EMBREE ||
+        bvh->params.bvh_layout == BVH_LAYOUT_MULTI_HIPRT_EMBREE ||
+        bvh->params.bvh_layout == BVH_LAYOUT_MULTI_EMBREEGPU_EMBREE)
+    {
+      BVHEmbree *const bvh_embree = static_cast<BVHEmbree *>(bvh);
+      if (refit) {
+        bvh_embree->refit(progress);
+      }
+      else {
+        bvh_embree->build(progress, &this.stats, this.embree_device);
+      }
+
+      if (bvh->params.top_level) {
+        this.embree_traversable = rtcGetSceneTraversable(bvh_embree->scene);
+      }
+    }
+    else
+    {
+      Device::build_bvh(bvh, progress, refit);
+    }
+  }
+
+  void *get_guiding_device() const override { return nullptr; }
+
+  vector<ThreadKernelGlobalsCPU> *acquire_cpu_kernel_thread_globals() override
+  {
+    assert(this.kernel_thread_globals_.empty());
+
+    this.kernel_thread_globals_.clear();
+    OSLGlobals *osl_globals = this.get_cpu_osl_memory();
+    for (i32 i = 0; i < this.info.cpu_threads; i++) {
+      this.kernel_thread_globals_.emplace_back(this.kernel_globals, osl_globals, this.profiler, i);
+    }
+
+    return &this.kernel_thread_globals_;
+  }
+
+  void release_cpu_kernel_thread_globals() override
+  {
+    this.kernel_thread_globals_.clear();
+    this.old_image_infos.clear();
+  }
+
+  OSLGlobals *get_cpu_osl_memory() override { return nullptr; }
+
+  void set_image_cache_func(KernelImageLoadRequestedCPU image_load_requested_cpu,
+                            KernelImageLoadRequestedGPU) override
+  {
+    this.kernel_globals.image_load_requested_cpu = image_load_requested_cpu;
+  }
+
+ protected:
+  bool load_kernels(u64) override { return true; }
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/* So ImathMath is included before our kernel_cpu_compat. */
+
+namespace ccl {
+void CPUDevice::mem_copy_from(
+    device_memory & /*mem*/, usize /*y*/, usize /*w*/, usize /*h*/, usize /*elem*/)
+{
+  /* no-op */
+}
+}

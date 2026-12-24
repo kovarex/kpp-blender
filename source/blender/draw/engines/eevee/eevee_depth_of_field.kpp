@@ -1,0 +1,977 @@
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * Depth of field post process effect.
+ *
+ * There are 2 methods to achieve this effect.
+ * - The first uses projection matrix offsetting and sample accumulation to give
+ * reference quality depth of field. But this needs many samples to hide the
+ * under-sampling.
+ * - The second one is a post-processing based one. It follows the
+ * implementation described in the presentation
+ * "Life of a Bokeh - SIGGRAPH 2018" from Guillaume Abadie.
+ * There are some difference with our actual implementation that prioritize quality.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::eevee {
+using namespace draw;
+
+/* -------------------------------------------------------------------- */
+/** \name Depth of field
+ * \{ */
+
+struct DepthOfFieldBuffer {
+  /**
+   * Per view history texture for stabilize pass.
+   * Swapped with stabilize_output_tx_ in order to reuse the previous history during DoF
+   * processing.
+   * Note this should be private as its inner working only concerns the Depth Of Field
+   * implementation. The view itself should not touch it.
+   */
+  TextureFromPool stabilize_history_tx_ = {"dof_taa"};
+};
+
+using DepthOfFieldScatterListBuf = draw::StorageArrayBuffer<ScatterRect, 16, true>;
+using DepthOfFieldDataBuf = draw::UniformBuffer<DepthOfFieldData>;
+
+class DepthOfField {
+ private:
+  class Instance &inst_;
+
+  static constexpr GPUSamplerState no_filter = GPUSamplerState::default_sampler();
+  static constexpr GPUSamplerState with_filter = {GPU_SAMPLER_FILTERING_LINEAR};
+
+  /** Input/Output texture references. */
+  gpu::Texture *input_color_tx_ = nullptr;
+  gpu::Texture *output_color_tx_ = nullptr;
+
+  /** Bokeh LUT precompute pass. */
+  TextureFromPool bokeh_gather_lut_tx_ = {"dof_bokeh_gather_lut"};
+  TextureFromPool bokeh_resolve_lut_tx_ = {"dof_bokeh_resolve_lut"};
+  TextureFromPool bokeh_scatter_lut_tx_ = {"dof_bokeh_scatter_lut"};
+  PassSimple bokeh_lut_ps_ = {"BokehLut"};
+
+  /** Outputs half-resolution color and Circle Of Confusion. */
+  TextureFromPool setup_coc_tx_ = {"dof_setup_coc"};
+  TextureFromPool setup_color_tx_ = {"dof_setup_color"};
+  int3 dispatch_setup_size_ = int3(-1);
+  PassSimple setup_ps_ = {"Setup"};
+
+  /* Reduce buffer mip chains with view texture per level. */
+  TextureFromPool reduced_coc_tx_ = {"dof_reduced_coc"};
+  TextureFromPool reduced_color_tx_ = {"dof_reduced_color"};
+  std::Array<gpu::Texture *, DOF_MIP_COUNT> reduced_coc_mip_views_;
+  std::Array<gpu::Texture *, DOF_MIP_COUNT> reduced_color_mip_views_;
+
+  /** Stabilization (flicker attenuation) of Color and CoC output of the setup pass. */
+  TextureFromPool stabilize_output_tx_ = {"dof_taa"};
+  gpu::Texture *stabilize_input_ = nullptr;
+  bool32_t stabilize_valid_history_ = false;
+  int3 dispatch_stabilize_size_ = int3(-1);
+  PassSimple stabilize_ps_ = {"Stabilize"};
+
+  /** 1/4th res color buffer used to speedup the local contrast test in the first reduce pass. */
+  TextureFromPool downsample_tx_ = {"dof_downsample"};
+  int3 dispatch_downsample_size_ = int3(-1);
+  PassSimple downsample_ps_ = {"Downsample"};
+
+  /** Create mip-mapped color & COC textures for gather passes as well as scatter rect list. */
+  DepthOfFieldScatterListBuf scatter_fg_list_buf_;
+  DepthOfFieldScatterListBuf scatter_bg_list_buf_;
+  DrawIndirectBuf scatter_fg_indirect_buf_;
+  DrawIndirectBuf scatter_bg_indirect_buf_;
+  int3 dispatch_reduce_size_ = int3(-1);
+  PassSimple reduce_ps_ = {"Reduce"};
+
+  /** Outputs min & max COC in each 8x8 half res pixel tiles (so 1/16th of full resolution). */
+  SwapChain<TextureFromPool, 2> tiles_fg_tx_;
+  SwapChain<TextureFromPool, 2> tiles_bg_tx_;
+  int3 dispatch_tiles_flatten_size_ = int3(-1);
+  PassSimple tiles_flatten_ps_ = {"TilesFlatten"};
+
+  /** Dilates the min & max CoCs to cover maximum COC values. */
+  i32 tiles_dilate_ring_count_ = -1;
+  i32 tiles_dilate_ring_width_mul_ = -1;
+  int3 dispatch_tiles_dilate_size_ = int3(-1);
+  PassSimple tiles_dilate_minmax_ps_ = {"TilesDilateMinmax"};
+  PassSimple tiles_dilate_minabs_ps_ = {"TilesDilateMinabs"};
+
+  /** Gather convolution for low intensity pixels and low contrast areas. */
+  SwapChain<TextureFromPool, 2> color_bg_tx_;
+  SwapChain<TextureFromPool, 2> color_fg_tx_;
+  SwapChain<TextureFromPool, 2> weight_bg_tx_;
+  SwapChain<TextureFromPool, 2> weight_fg_tx_;
+  TextureFromPool occlusion_tx_ = {"dof_occlusion"};
+  int3 dispatch_gather_size_ = int3(-1);
+  PassSimple gather_fg_ps_ = {"GatherFg"};
+  PassSimple gather_bg_ps_ = {"GatherBg"};
+
+  /** Hole-fill convolution: Gather pass meant to fill areas of foreground dis-occlusion. */
+  TextureFromPool hole_fill_color_tx_ = {"dof_color_hole_fill"};
+  TextureFromPool hole_fill_weight_tx_ = {"dof_weight_hole_fill"};
+  PassSimple hole_fill_ps_ = {"HoleFill"};
+
+  /** Small Filter pass to reduce noise out of gather passes. */
+  int3 dispatch_filter_size_ = int3(-1);
+  PassSimple filter_fg_ps_ = {"FilterFg"};
+  PassSimple filter_bg_ps_ = {"FilterBg"};
+
+  /** Scatter convolution: A quad is emitted for every 4 bright enough half pixels. */
+  Framebuffer scatter_fg_fb_ = {"dof_scatter_fg"};
+  Framebuffer scatter_bg_fb_ = {"dof_scatter_bg"};
+  PassSimple scatter_fg_ps_ = {"ScatterFg"};
+  PassSimple scatter_bg_ps_ = {"ScatterBg"};
+
+  /** Recombine the results and also perform a slight out of focus gather. */
+  gpu::Texture *resolve_stable_color_tx_ = nullptr;
+  int3 dispatch_resolve_size_ = int3(-1);
+  PassSimple resolve_ps_ = {"Resolve"};
+
+  DepthOfFieldDataBuf data_;
+
+  /** Scene settings that are immutable. */
+  f32 user_overblur_ = 0.0f;
+  f32 fx_max_coc_ = 0.0f;
+  /** Use jittered depth of field where we randomize camera location. */
+  bool do_jitter_ = false;
+  /** Enable bokeh lookup texture. */
+  bool use_bokeh_lut_ = false;
+
+  /** Circle of Confusion radius for FX DoF passes. Is in view X direction in [0..1] range. */
+  f32 fx_radius_ = 0.0f;
+  /** Circle of Confusion radius for jittered DoF. Is in view X direction in [0..1] range. */
+  f32 jitter_radius_ = 0.0f;
+  /** Focus distance in view space. */
+  f32 focus_distance_ = 0.0f;
+  /** Extent of the input buffer. */
+  int2 extent_ = int2(0);
+
+  bool enabled_ = false;
+
+ public:
+  implicit DepthOfField(Instance &inst) : inst_(inst) {};
+  ~DepthOfField() {};
+
+  void init()
+  {
+    const SceneEEVEE &sce_eevee = this.inst_.scene->eevee;
+    const Object *camera_object_eval = this.inst_.camera_eval_object;
+    const blender::Camera *camera = (camera_object_eval && camera_object_eval->type == OB_CAMERA) ?
+                                        reinterpret_cast<const blender::Camera *>(
+                                            camera_object_eval->data) :
+                                        nullptr;
+
+    /* TODO: Support depth of field for panoramic camera. */
+    this.enabled_ = camera && (camera->dof.flag & CAM_DOF_ENABLED) != 0 && camera->type != CAM_PANO;
+
+    if (this.enabled_ == false) {
+      /* Set to invalid value for update detection */
+      this.data_.scatter_color_threshold = -1.0f;
+      return;
+    }
+    /* Reminder: These are parameters not interpolated by motion blur. */
+    i32 sce_flag = sce_eevee.flag;
+    this.do_jitter_ = (sce_flag & SCE_EEVEE_DOF_JITTER) != 0;
+    this.user_overblur_ = sce_eevee.bokeh_overblur / 100.0f;
+    this.fx_max_coc_ = sce_eevee.bokeh_max_size;
+    this.data_.scatter_color_threshold = sce_eevee.bokeh_threshold;
+    this.data_.scatter_neighbor_max_color = sce_eevee.bokeh_neighbor_max;
+    this.data_.bokeh_blades = f32(camera->dof.aperture_blades);
+  }
+
+  void sync()
+  {
+    const Camera &camera = this.inst_.camera;
+    const Object *camera_object_eval = this.inst_.camera_eval_object;
+    const blender::Camera *camera_data = (camera_object_eval &&
+                                          camera_object_eval->type == OB_CAMERA) ?
+                                             reinterpret_cast<const blender::Camera *>(
+                                                 camera_object_eval->data) :
+                                             nullptr;
+
+    if (this.inst_.debug_mode == DEBUG_DOF_PLANES) {
+      /* Set debug message even if DOF is not enabled. */
+      this.inst_.info_append(
+          "Debug Mode: Depth Of Field Buffers\n"
+          " - Purple: Gap Fill\n"
+          " - Blue: Background\n"
+          " - Red: Slight Out Of Focus\n"
+          " - Yellow: In Focus\n"
+          " - Green: Foreground\n");
+    }
+
+    if (this.enabled_ == false) {
+      this.jitter_radius_ = 0.0f;
+      this.fx_radius_ = 0.0f;
+      return;
+    }
+
+    float2 anisotropic_scale = {clamp_f(1.0f / camera_data->dof.aperture_ratio, 1e-5f, 1.0f),
+                                clamp_f(camera_data->dof.aperture_ratio, 1e-5f, 1.0f)};
+    this.data_.bokeh_anisotropic_scale = anisotropic_scale;
+    this.data_.bokeh_rotation = camera_data->dof.aperture_rotation;
+    this.focus_distance_ = BKE_camera_object_dof_distance(camera_object_eval);
+    this.data_.bokeh_anisotropic_scale_inv = 1.0f / this.data_.bokeh_anisotropic_scale;
+
+    f32 fstop = max_ff(camera_data->dof.aperture_fstop, 1e-5f);
+
+    f32 aperture = 1.0f / (2.0f * fstop);
+    if (camera.is_perspective()) {
+      aperture *= camera_data->lens * 1e-3f;
+    }
+
+    if (camera.is_orthographic()) {
+      /* FIXME: Why is this needed? Some kind of implicit unit conversion? */
+      aperture *= 0.04f;
+    }
+
+    if (camera_data->dof.aperture_ratio < 1.0) {
+      /* If ratio is scaling the bokeh outwards, we scale the aperture so that
+       * the gather kernel size will encompass the maximum axis. */
+      aperture /= max_ff(camera_data->dof.aperture_ratio, 1e-5f);
+    }
+
+    f32 jitter_radius, fx_radius;
+
+    /* Balance blur radius between fx dof and jitter dof. */
+    if (this.do_jitter_ && (this.inst_.sampling.dof_ring_count_get() > 0) && !camera.is_panoramic() &&
+             !this.inst_.is_viewport())
+    {
+      /* Compute a minimal overblur radius to fill the gaps between the samples.
+       * This is just the simplified form of dividing the area of the bokeh by
+       * the number of samples. */
+      f32 minimal_overblur = 1.0f / sqrtf(this.inst_.sampling.dof_sample_count_get());
+
+      fx_radius = (minimal_overblur + this.user_overblur_) * aperture;
+      /* Avoid dilating the shape. Over-blur only soften. */
+      jitter_radius = max_ff(0.0f, aperture - fx_radius);
+    }
+    else {
+      jitter_radius = 0.0f;
+      fx_radius = aperture;
+    }
+
+    /* Disable post fx if result wouldn't be noticeable. */
+    if (this.fx_max_coc_ <= 0.5f) {
+      fx_radius = 0.0f;
+    }
+
+    this.jitter_radius_ = jitter_radius;
+    this.fx_radius_ = fx_radius;
+
+    if (this.fx_radius_ == 0.0f) {
+      return;
+    }
+
+    int2 max_render_res = this.inst_.film.render_extent_get();
+    int2 half_render_res = math::divide_ceil(max_render_res, int2(2));
+    int2 reduce_size = math::ceil_to_multiple(half_render_res, int2(DOF_REDUCE_GROUP_SIZE));
+
+    this.data_.gather_uv_fac = 1.0f / float2(reduce_size);
+
+    /* Resize the scatter list to contain enough entry to cover half the screen with sprites (which
+     * is unlikely due to local contrast test). */
+    this.data_.scatter_max_rect = (reduce_size.x * reduce_size.y / 4) / 2;
+    this.scatter_fg_list_buf_.resize(this.data_.scatter_max_rect);
+    this.scatter_bg_list_buf_.resize(this.data_.scatter_max_rect);
+
+    this.bokeh_lut_pass_sync();
+    this.setup_pass_sync();
+    this.stabilize_pass_sync();
+    this.downsample_pass_sync();
+    this.reduce_pass_sync();
+    this.tiles_flatten_pass_sync();
+    this.tiles_dilate_pass_sync();
+    this.gather_pass_sync();
+    this.filter_pass_sync();
+    this.scatter_pass_sync();
+    this.hole_fill_pass_sync();
+    this.resolve_pass_sync();
+  }
+
+  /**
+   * Apply Depth Of Field jittering to the view and projection matrices..
+   */
+  void jitter_apply(float4x4 &winmat, float4x4 &viewmat)
+  {
+    if (this.jitter_radius_ == 0.0f) {
+      return;
+    }
+
+    f32 radius, theta;
+    this.inst_.sampling.dof_disk_sample_get(&radius, &theta);
+
+    if (this.data_.bokeh_blades >= 3.0f) {
+      theta = circle_to_polygon_angle(this.data_.bokeh_blades, theta);
+      radius *= circle_to_polygon_radius(this.data_.bokeh_blades, theta);
+    }
+    radius *= this.jitter_radius_;
+    theta += this.data_.bokeh_rotation;
+
+    /* Sample in View Space. */
+    float2 sample = float2(radius * cosf(theta), radius * sinf(theta));
+    sample *= this.data_.bokeh_anisotropic_scale;
+    /* Convert to NDC Space. */
+    float3 jitter = float3(((sample)[0]), ((sample)[1]), -this.focus_distance_);
+    float3 center = float3(0.0f, 0.0f, -this.focus_distance_);
+    mul_project_m4_v3(winmat.ptr(), jitter);
+    mul_project_m4_v3(winmat.ptr(), center);
+
+    const bool is_ortho = (winmat[2][3] != -1.0f);
+    if (is_ortho) {
+      sample *= this.focus_distance_;
+    }
+    /* Translate origin. */
+    sub_v2_v2(viewmat[3], sample);
+    /* Skew winmat Z axis. */
+    add_v2_v2(winmat[2], center - jitter);
+  }
+
+  /**
+   * Will swap input and output texture if rendering happens. The actual output of this function
+   * is in input_tx.
+   */
+  void render(View &view,
+              gpu::Texture **input_tx,
+              gpu::Texture **output_tx,
+              DepthOfFieldBuffer &dof_buffer)
+  {
+    if (this.fx_radius_ == 0.0f) {
+      return;
+    }
+
+    this.input_color_tx_ = *input_tx;
+    this.output_color_tx_ = *output_tx;
+    this.extent_ = {GPU_texture_width(this.input_color_tx_), GPU_texture_height(this.input_color_tx_)};
+
+    {
+      const CameraData &cam_data = this.inst_.camera.data_get();
+      this.data_.camera_type = cam_data.type;
+      /* OPTI(fclem) Could be optimized. */
+      float3 jitter = float3(this.fx_radius_, 0.0f, -this.focus_distance_);
+      float3 center = float3(0.0f, 0.0f, -this.focus_distance_);
+      mul_project_m4_v3(cam_data.winmat.ptr(), jitter);
+      mul_project_m4_v3(cam_data.winmat.ptr(), center);
+      /* Simplify CoC calculation to a simple MADD. */
+      if (this.inst_.camera.is_orthographic()) {
+        this.data_.coc_mul = (center[0] - jitter[0]) * 0.5f * this.extent_[0];
+        this.data_.coc_bias = this.focus_distance_ * this.data_.coc_mul;
+      }
+      else {
+        this.data_.coc_bias = -(center[0] - jitter[0]) * 0.5f * this.extent_[0];
+        this.data_.coc_mul = this.focus_distance_ * this.data_.coc_bias;
+      }
+
+      f32 min_fg_coc = coc_radius_from_camera_depth(this.data_, -cam_data.clip_near);
+      f32 max_bg_coc = coc_radius_from_camera_depth(this.data_, -cam_data.clip_far);
+      if (this.data_.camera_type != CAMERA_ORTHO) {
+        /* Background is at infinity so maximum CoC is the limit of coc_radius_from_camera_depth
+         * at -inf. We only do this for perspective camera since orthographic coc limit is inf. */
+        max_bg_coc = this.data_.coc_bias;
+      }
+      /* Clamp with user defined max. */
+      this.data_.coc_abs_max = min_ff(max_ff(fabsf(min_fg_coc), fabsf(max_bg_coc)), this.fx_max_coc_);
+      /* TODO(fclem): Make this dependent of the quality of the gather pass. */
+      this.data_.scatter_coc_threshold = 4.0f;
+
+      this.update_sample_table();
+
+      this.data_.push_update();
+    }
+
+    /* Acquire reduce texture mip chains, and views for each mip level. */
+    {
+      int2 max_render_res = this.inst_.film.render_extent_get();
+      int2 half_render_res = math::divide_ceil(max_render_res, int2(2));
+      int2 reduce_size = math::ceil_to_multiple(half_render_res, int2(DOF_REDUCE_GROUP_SIZE));
+
+      /* Now we know the maximum render resolution of every view, using depth of field, allocate
+       * reduced buffers. Color needs to be signed format here. See note in shader for explanation */
+      eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_ATTACHMENT |
+                               GPU_TEXTURE_USAGE_SHADER_WRITE;
+      this.reduced_color_tx_.acquire_2d(
+          reduce_size, gpu::TextureFormat::SFLOAT_16_16_16_16, usage, DOF_MIP_COUNT);
+      this.reduced_coc_tx_.acquire_2d(reduce_size, gpu::TextureFormat::SFLOAT_16, usage, DOF_MIP_COUNT);
+
+      /* Set pointers to view textures as TextureFromPool is transient. */
+      this.reduced_color_tx_.ensure_mip_views();
+      this.reduced_coc_tx_.ensure_mip_views();
+      for (i32 i = 0; i < DOF_MIP_COUNT; ++i) {
+        this.reduced_color_mip_views_[i] = this.reduced_color_tx_.mip_view(i);
+        this.reduced_coc_mip_views_[i] = this.reduced_coc_tx_.mip_view(i);
+      }
+    }
+
+    int2 half_res = math::divide_ceil(this.extent_, int2(2));
+    int2 quarter_res = math::divide_ceil(this.extent_, int2(4));
+    int2 tile_res = math::divide_ceil(half_res, int2(DOF_TILES_SIZE));
+
+    this.dispatch_setup_size_ = int3(math::divide_ceil(half_res, int2(DOF_DEFAULT_GROUP_SIZE)), 1);
+    this.dispatch_stabilize_size_ = int3(math::divide_ceil(half_res, int2(DOF_STABILIZE_GROUP_SIZE)), 1);
+    this.dispatch_downsample_size_ = int3(math::divide_ceil(quarter_res, int2(DOF_DEFAULT_GROUP_SIZE)),
+                                          1);
+    this.dispatch_reduce_size_ = int3(math::divide_ceil(half_res, int2(DOF_REDUCE_GROUP_SIZE)), 1);
+    this.dispatch_tiles_flatten_size_ = int3(math::divide_ceil(half_res, int2(DOF_TILES_SIZE)), 1);
+    this.dispatch_tiles_dilate_size_ = int3(
+        math::divide_ceil(tile_res, int2(DOF_TILES_DILATE_GROUP_SIZE)), 1);
+    this.dispatch_gather_size_ = int3(math::divide_ceil(half_res, int2(DOF_GATHER_GROUP_SIZE)), 1);
+    this.dispatch_filter_size_ = int3(math::divide_ceil(half_res, int2(DOF_FILTER_GROUP_SIZE)), 1);
+    this.dispatch_resolve_size_ = int3(math::divide_ceil(this.extent_, int2(DOF_RESOLVE_GROUP_SIZE)), 1);
+
+    if (GPU_type_matches_ex(GPU_DEVICE_ATI, GPU_OS_UNIX, GPU_DRIVER_ANY, GPU_BACKEND_OPENGL)) {
+      /* On Mesa, there is a sync bug which can make a portion of the main pass (usually one shader)
+       * leave blocks of un-initialized memory. Doing a flush seems to alleviate the issue. */
+      GPU_flush();
+    }
+
+    GPU_debug_group_begin("Depth of Field");
+
+    Manager &drw = *this.inst_.manager;
+
+    constexpr eGPUTextureUsage usage_readwrite = GPU_TEXTURE_USAGE_SHADER_READ |
+                                                 GPU_TEXTURE_USAGE_SHADER_WRITE;
+    constexpr eGPUTextureUsage usage_readwrite_attach = usage_readwrite |
+                                                        GPU_TEXTURE_USAGE_ATTACHMENT;
+    {
+      GPU_debug_group_begin("Setup");
+      {
+        this.bokeh_gather_lut_tx_.acquire_2d(int2(DOF_BOKEH_LUT_SIZE), gpu::TextureFormat::SFLOAT_16_16);
+        this.bokeh_scatter_lut_tx_.acquire_2d(int2(DOF_BOKEH_LUT_SIZE), gpu::TextureFormat::SFLOAT_16);
+        this.bokeh_resolve_lut_tx_.acquire_2d(int2(DOF_MAX_SLIGHT_FOCUS_RADIUS * 2 + 1),
+                                              gpu::TextureFormat::SFLOAT_16);
+
+        if (this.use_bokeh_lut_) {
+          drw.submit(this.bokeh_lut_ps_, view);
+        }
+      }
+      {
+        this.setup_color_tx_.acquire_2d(
+            half_res, gpu::TextureFormat::SFLOAT_16_16_16_16, usage_readwrite);
+        this.setup_coc_tx_.acquire_2d(half_res, gpu::TextureFormat::SFLOAT_16);
+
+        drw.submit(this.setup_ps_, view);
+      }
+      {
+        this.stabilize_output_tx_.acquire_2d(half_res, gpu::TextureFormat::SFLOAT_16_16_16_16);
+        this.stabilize_valid_history_ = !dof_buffer.stabilize_history_tx_.acquire_2d(
+            half_res, gpu::TextureFormat::SFLOAT_16_16_16_16);
+
+        if (this.stabilize_valid_history_ == false) {
+          /* Avoid uninitialized memory that can contain NaNs. */
+          dof_buffer.stabilize_history_tx_.clear(float4(0.0f));
+        }
+
+        this.stabilize_input_ = dof_buffer.stabilize_history_tx_;
+        /* Outputs to reduced_*_tx_ mip 0. */
+        drw.submit(this.stabilize_ps_, view);
+
+        /* Swap history and output buffers, and retain the "new" history buffer until
+         * next cycle so we can reuse it as input. */
+        TextureFromPool::swap(this.stabilize_output_tx_, dof_buffer.stabilize_history_tx_);
+        dof_buffer.stabilize_history_tx_.retain();
+        /* Used by stabilize pass. */
+        this.stabilize_output_tx_.release();
+        this.setup_color_tx_.release();
+      }
+      {
+        GPU_debug_group_begin("Tile Prepare");
+
+        /* WARNING: If format changes, make sure dof_tile_* GLSL constants are properly encoded. */
+        this.tiles_fg_tx_.previous().acquire_2d(
+            tile_res, gpu::TextureFormat::UFLOAT_11_11_10, usage_readwrite);
+        this.tiles_bg_tx_.previous().acquire_2d(
+            tile_res, gpu::TextureFormat::UFLOAT_11_11_10, usage_readwrite);
+        this.tiles_fg_tx_.current().acquire_2d(
+            tile_res, gpu::TextureFormat::UFLOAT_11_11_10, usage_readwrite);
+        this.tiles_bg_tx_.current().acquire_2d(
+            tile_res, gpu::TextureFormat::UFLOAT_11_11_10, usage_readwrite);
+
+        drw.submit(this.tiles_flatten_ps_, view);
+
+        /* Used by tile_flatten and stabilize_ps pass. */
+        this.setup_coc_tx_.release();
+
+        /* Error introduced by gather center jittering. */
+        const f32 error_multiplier = 1.0f + 1.0f / (DOF_GATHER_RING_COUNT + 0.5f);
+        i32 dilation_end_radius = ceilf((this.fx_max_coc_ * error_multiplier) / (DOF_TILES_SIZE * 2));
+
+        /* Run dilation twice. One for minmax and one for minabs. */
+        for (i32 pass = 0; pass < 2; pass++) {
+          /* This algorithm produce the exact dilation radius by dividing it in multiple passes. */
+          i32 dilation_radius = 0;
+          while (dilation_radius < dilation_end_radius) {
+            i32 remainder = dilation_end_radius - dilation_radius;
+            /* Do not step over any unvisited tile. */
+            i32 max_multiplier = dilation_radius + 1;
+
+            i32 ring_count = min_ii(DOF_DILATE_RING_COUNT, ceilf(remainder / f32(max_multiplier)));
+            i32 multiplier = min_ii(max_multiplier, floorf(remainder / f32(ring_count)));
+
+            dilation_radius += ring_count * multiplier;
+
+            this.tiles_dilate_ring_count_ = ring_count;
+            this.tiles_dilate_ring_width_mul_ = multiplier;
+
+            this.tiles_fg_tx_.swap();
+            this.tiles_bg_tx_.swap();
+
+            drw.submit((pass == 0) ? this.tiles_dilate_minmax_ps_ : this.tiles_dilate_minabs_ps_, view);
+          }
+        }
+
+        this.tiles_fg_tx_.previous().release();
+        this.tiles_bg_tx_.previous().release();
+
+        GPU_debug_group_end();
+      }
+
+      this.downsample_tx_.acquire_2d(
+          quarter_res, gpu::TextureFormat::SFLOAT_16_16_16_16, usage_readwrite);
+
+      drw.submit(this.downsample_ps_, view);
+
+      this.scatter_fg_indirect_buf_.clear_to_zero();
+      this.scatter_bg_indirect_buf_.clear_to_zero();
+
+      drw.submit(this.reduce_ps_, view);
+
+      /* Used by reduce pass. */
+      this.downsample_tx_.release();
+
+      GPU_debug_group_end();
+    }
+
+    for (i32 is_background = 0; is_background < 2; is_background++) {
+      GPU_debug_group_begin(is_background ? "Background Convolution" : "Foreground Convolution");
+
+      SwapChain<TextureFromPool, 2> &color_tx = is_background ? this.color_bg_tx_ : this.color_fg_tx_;
+      SwapChain<TextureFromPool, 2> &weight_tx = is_background ? this.weight_bg_tx_ : this.weight_fg_tx_;
+      Framebuffer &scatter_fb = is_background ? this.scatter_bg_fb_ : this.scatter_fg_fb_;
+      PassSimple &gather_ps = is_background ? this.gather_bg_ps_ : this.gather_fg_ps_;
+      PassSimple &filter_ps = is_background ? this.filter_bg_ps_ : this.filter_fg_ps_;
+      PassSimple &scatter_ps = is_background ? this.scatter_bg_ps_ : this.scatter_fg_ps_;
+
+      color_tx.current().acquire_2d(
+          half_res, gpu::TextureFormat::SFLOAT_16_16_16_16, usage_readwrite_attach);
+      weight_tx.current().acquire_2d(half_res, gpu::TextureFormat::SFLOAT_16, usage_readwrite);
+      this.occlusion_tx_.acquire_2d(half_res, gpu::TextureFormat::SFLOAT_16_16);
+
+      drw.submit(gather_ps, view);
+
+      {
+        /* Filtering pass. */
+        color_tx.swap();
+        weight_tx.swap();
+
+        color_tx.current().acquire_2d(
+            half_res, gpu::TextureFormat::SFLOAT_16_16_16_16, usage_readwrite_attach);
+        weight_tx.current().acquire_2d(half_res, gpu::TextureFormat::SFLOAT_16, usage_readwrite);
+
+        drw.submit(filter_ps, view);
+
+        color_tx.previous().release();
+        weight_tx.previous().release();
+      }
+
+      GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER);
+
+      scatter_fb.ensure(GPUAttachment    {      nullptr, -1, 0,    }, GPUAttachment { color_tx.current(), -1, 0, });
+
+      if (GPU_type_matches_ex(
+              GPU_DEVICE_ATI, GPU_OS_UNIX, GPU_DRIVER_OPENSOURCE, GPU_BACKEND_OPENGL))
+      {
+        /* WORKAROUND(fclem): Mesa has some synchronization issues between the previous compute
+         * shader and the following graphic pass (see #141198). */
+        GPU_flush();
+      }
+
+      GPU_framebuffer_bind(scatter_fb);
+      drw.submit(scatter_ps, view);
+
+      /* Used by scatter pass. */
+      this.occlusion_tx_.release();
+
+      GPU_debug_group_end();
+    }
+    {
+      GPU_debug_group_begin("Hole Fill");
+
+      this.bokeh_gather_lut_tx_.release();
+      this.bokeh_scatter_lut_tx_.release();
+
+      this.hole_fill_color_tx_.acquire_2d(
+          half_res, gpu::TextureFormat::SFLOAT_16_16_16_16, usage_readwrite);
+      this.hole_fill_weight_tx_.acquire_2d(half_res, gpu::TextureFormat::SFLOAT_16, usage_readwrite);
+
+      drw.submit(this.hole_fill_ps_, view);
+
+      /* NOTE: We do not filter the hole-fill pass as effect is likely to not be noticeable. */
+
+      this.reduced_color_tx_.release();
+      this.reduced_coc_tx_.release();
+
+      GPU_debug_group_end();
+    }
+    {
+      GPU_debug_group_begin("Resolve");
+
+      this.resolve_stable_color_tx_ = dof_buffer.stabilize_history_tx_;
+
+      drw.submit(this.resolve_ps_, view);
+
+      this.color_bg_tx_.current().release();
+      this.color_fg_tx_.current().release();
+      this.weight_bg_tx_.current().release();
+      this.weight_fg_tx_.current().release();
+      this.tiles_fg_tx_.current().release();
+      this.tiles_bg_tx_.current().release();
+      this.hole_fill_color_tx_.release();
+      this.hole_fill_weight_tx_.release();
+      this.bokeh_resolve_lut_tx_.release();
+
+      GPU_debug_group_end();
+    }
+
+    GPU_debug_group_end();
+
+    /* Swap buffers so that next effect has the right input. */
+    std::swap(*input_tx, *output_tx);
+  }
+
+  bool postfx_enabled() const { return this.fx_radius_ > 0.0f; }
+  bool enabled() const { return this.enabled_; }
+
+ private:
+  void bokeh_lut_pass_sync()
+  {
+    const bool has_anisotropy = this.data_.bokeh_anisotropic_scale != float2(1.0f);
+    if (!has_anisotropy && (this.data_.bokeh_blades == 0.0)) {
+      /* No need for LUTs in these cases. */
+      this.use_bokeh_lut_ = false;
+      return;
+    }
+    this.use_bokeh_lut_ = true;
+
+    /* Precompute bokeh texture. */
+    this.bokeh_lut_ps_.init();
+    this.bokeh_lut_ps_.shader_set(this.inst_.shaders.static_shader_get(DOF_BOKEH_LUT));
+    this.bokeh_lut_ps_.bind_ubo("dof_buf", this.data_);
+    this.bokeh_lut_ps_.bind_image("out_gather_lut_img", &this.bokeh_gather_lut_tx_);
+    this.bokeh_lut_ps_.bind_image("out_scatter_lut_img", &this.bokeh_scatter_lut_tx_);
+    this.bokeh_lut_ps_.bind_image("out_resolve_lut_img", &this.bokeh_resolve_lut_tx_);
+    this.bokeh_lut_ps_.dispatch(int3(1, 1, 1));
+  }
+
+  void setup_pass_sync()
+  {
+    RenderBuffers &render_buffers = this.inst_.render_buffers;
+
+    this.setup_ps_.init();
+    this.setup_ps_.shader_set(this.inst_.shaders.static_shader_get(DOF_SETUP));
+    this.setup_ps_.bind_texture("color_tx", &this.input_color_tx_, This::no_filter);
+    this.setup_ps_.bind_texture("depth_tx", &render_buffers.depth_tx, This::no_filter);
+    this.setup_ps_.bind_ubo("dof_buf", this.data_);
+    this.setup_ps_.bind_image("out_color_img", &this.setup_color_tx_);
+    this.setup_ps_.bind_image("out_coc_img", &this.setup_coc_tx_);
+    this.setup_ps_.dispatch(&this.dispatch_setup_size_);
+    this.setup_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+  }
+
+  void stabilize_pass_sync()
+  {
+    RenderBuffers &render_buffers = this.inst_.render_buffers;
+    VelocityModule &velocity = this.inst_.velocity;
+
+    this.stabilize_ps_.init();
+    this.stabilize_ps_.shader_set(this.inst_.shaders.static_shader_get(DOF_STABILIZE));
+    this.stabilize_ps_.bind_ubo("camera_prev", &(*velocity.camera_steps[STEP_PREVIOUS]));
+    this.stabilize_ps_.bind_ubo("camera_curr", &(*velocity.camera_steps[STEP_CURRENT]));
+    /* This is only for temporal stability. The next step is not needed. */
+    this.stabilize_ps_.bind_ubo("camera_next", &(*velocity.camera_steps[STEP_PREVIOUS]));
+    this.stabilize_ps_.bind_texture("coc_tx", &this.setup_coc_tx_, This::no_filter);
+    this.stabilize_ps_.bind_texture("color_tx", &this.setup_color_tx_, This::no_filter);
+    this.stabilize_ps_.bind_texture("velocity_tx", &render_buffers.vector_tx, This::no_filter);
+    this.stabilize_ps_.bind_texture("in_history_tx", &this.stabilize_input_, This::with_filter);
+    this.stabilize_ps_.bind_texture("depth_tx", &render_buffers.depth_tx, This::no_filter);
+    this.stabilize_ps_.bind_ubo("dof_buf", this.data_);
+    this.stabilize_ps_.push_constant("u_use_history", &this.stabilize_valid_history_, 1);
+    this.stabilize_ps_.bind_image("out_coc_img", &this.reduced_coc_mip_views_[0]);
+    this.stabilize_ps_.bind_image("out_color_img", &this.reduced_color_mip_views_[0]);
+    this.stabilize_ps_.bind_image("out_history_img", &this.stabilize_output_tx_);
+    this.stabilize_ps_.dispatch(&this.dispatch_stabilize_size_);
+    this.stabilize_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  }
+
+  void downsample_pass_sync()
+  {
+    this.downsample_ps_.init();
+    this.downsample_ps_.shader_set(this.inst_.shaders.static_shader_get(DOF_DOWNSAMPLE));
+    this.downsample_ps_.bind_texture("color_tx", &this.reduced_color_mip_views_[0], This::no_filter);
+    this.downsample_ps_.bind_texture("coc_tx", &this.reduced_coc_mip_views_[0], This::no_filter);
+    this.downsample_ps_.bind_image("out_color_img", &this.downsample_tx_);
+    this.downsample_ps_.dispatch(&this.dispatch_downsample_size_);
+    this.downsample_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+  }
+
+  void reduce_pass_sync()
+  {
+    this.reduce_ps_.init();
+    this.reduce_ps_.shader_set(this.inst_.shaders.static_shader_get(DOF_REDUCE));
+    this.reduce_ps_.bind_ubo("dof_buf", this.data_);
+    this.reduce_ps_.bind_texture("downsample_tx", &this.downsample_tx_, This::no_filter);
+    this.reduce_ps_.bind_ssbo("scatter_fg_list_buf", this.scatter_fg_list_buf_);
+    this.reduce_ps_.bind_ssbo("scatter_bg_list_buf", this.scatter_bg_list_buf_);
+    this.reduce_ps_.bind_ssbo("scatter_fg_indirect_buf", this.scatter_fg_indirect_buf_);
+    this.reduce_ps_.bind_ssbo("scatter_bg_indirect_buf", this.scatter_bg_indirect_buf_);
+    this.reduce_ps_.bind_image("inout_color_lod0_img", &this.reduced_color_mip_views_[0]);
+    this.reduce_ps_.bind_image("out_color_lod1_img", &this.reduced_color_mip_views_[1]);
+    this.reduce_ps_.bind_image("out_color_lod2_img", &this.reduced_color_mip_views_[2]);
+    this.reduce_ps_.bind_image("out_color_lod3_img", &this.reduced_color_mip_views_[3]);
+    this.reduce_ps_.bind_image("in_coc_lod0_img", &this.reduced_coc_mip_views_[0]);
+    this.reduce_ps_.bind_image("out_coc_lod1_img", &this.reduced_coc_mip_views_[1]);
+    this.reduce_ps_.bind_image("out_coc_lod2_img", &this.reduced_coc_mip_views_[2]);
+    this.reduce_ps_.bind_image("out_coc_lod3_img", &this.reduced_coc_mip_views_[3]);
+    this.reduce_ps_.dispatch(&this.dispatch_reduce_size_);
+    /* NOTE: Command buffer barrier is done automatically by the GPU backend. */
+    this.reduce_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+  }
+
+  void tiles_flatten_pass_sync()
+  {
+    this.tiles_flatten_ps_.init();
+    this.tiles_flatten_ps_.shader_set(this.inst_.shaders.static_shader_get(DOF_TILES_FLATTEN));
+    /* NOTE(fclem): We should use the reduced_coc_tx_ as it is stable, but we need the slight focus
+     * flag from the setup pass. A better way would be to do the brute-force in focus gather without
+     * this. */
+    this.tiles_flatten_ps_.bind_texture("coc_tx", &this.setup_coc_tx_, This::no_filter);
+    this.tiles_flatten_ps_.bind_image("out_tiles_fg_img", &this.tiles_fg_tx_.current());
+    this.tiles_flatten_ps_.bind_image("out_tiles_bg_img", &this.tiles_bg_tx_.current());
+    this.tiles_flatten_ps_.dispatch(&this.dispatch_tiles_flatten_size_);
+    this.tiles_flatten_ps_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  }
+
+  void tiles_dilate_pass_sync()
+  {
+    for (i32 pass = 0; pass < 2; pass++) {
+      PassSimple &drw_pass = (pass == 0) ? this.tiles_dilate_minmax_ps_ : this.tiles_dilate_minabs_ps_;
+      eShaderType sh_type = (pass == 0) ? DOF_TILES_DILATE_MINMAX : DOF_TILES_DILATE_MINABS;
+      drw_pass.init();
+      drw_pass.shader_set(this.inst_.shaders.static_shader_get(sh_type));
+      drw_pass.bind_image("in_tiles_fg_img", &this.tiles_fg_tx_.previous());
+      drw_pass.bind_image("in_tiles_bg_img", &this.tiles_bg_tx_.previous());
+      drw_pass.bind_image("out_tiles_fg_img", &this.tiles_fg_tx_.current());
+      drw_pass.bind_image("out_tiles_bg_img", &this.tiles_bg_tx_.current());
+      drw_pass.push_constant("ring_count", &this.tiles_dilate_ring_count_, 1);
+      drw_pass.push_constant("ring_width_multiplier", &this.tiles_dilate_ring_width_mul_, 1);
+      drw_pass.dispatch(&this.dispatch_tiles_dilate_size_);
+      drw_pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    }
+  }
+
+  void gather_pass_sync()
+  {
+    const GPUSamplerState gather_bilinear = {GPU_SAMPLER_FILTERING_MIPMAP |
+                                             GPU_SAMPLER_FILTERING_LINEAR};
+    const GPUSamplerState gather_nearest = {GPU_SAMPLER_FILTERING_MIPMAP};
+
+    for (i32 pass = 0; pass < 2; pass++) {
+      PassSimple &drw_pass = (pass == 0) ? this.gather_fg_ps_ : this.gather_bg_ps_;
+      SwapChain<TextureFromPool, 2> &color_chain = (pass == 0) ? this.color_fg_tx_ : this.color_bg_tx_;
+      SwapChain<TextureFromPool, 2> &weight_chain = (pass == 0) ? this.weight_fg_tx_ : this.weight_bg_tx_;
+      eShaderType sh_type = (pass == 0) ?
+                                (this.use_bokeh_lut_ ? DOF_GATHER_FOREGROUND_LUT :
+                                                       DOF_GATHER_FOREGROUND) :
+                                (this.use_bokeh_lut_ ? DOF_GATHER_BACKGROUND_LUT : DOF_GATHER_BACKGROUND);
+      drw_pass.init();
+      drw_pass.bind_resources(this.inst_.sampling);
+      drw_pass.shader_set(this.inst_.shaders.static_shader_get(sh_type));
+      drw_pass.bind_ubo("dof_buf", this.data_);
+      drw_pass.bind_texture("color_bilinear_tx", &this.reduced_color_tx_, gather_bilinear);
+      drw_pass.bind_texture("color_tx", &this.reduced_color_tx_, gather_nearest);
+      drw_pass.bind_texture("coc_tx", &this.reduced_coc_tx_, gather_nearest);
+      drw_pass.bind_image("in_tiles_fg_img", &this.tiles_fg_tx_.current());
+      drw_pass.bind_image("in_tiles_bg_img", &this.tiles_bg_tx_.current());
+      drw_pass.bind_image("out_color_img", &color_chain.current());
+      drw_pass.bind_image("out_weight_img", &weight_chain.current());
+      drw_pass.bind_image("out_occlusion_img", &this.occlusion_tx_);
+      drw_pass.bind_texture("bokeh_lut_tx", &this.bokeh_gather_lut_tx_);
+      drw_pass.dispatch(&this.dispatch_gather_size_);
+      drw_pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    }
+  }
+
+  void filter_pass_sync()
+  {
+    for (i32 pass = 0; pass < 2; pass++) {
+      PassSimple &drw_pass = (pass == 0) ? this.filter_fg_ps_ : this.filter_bg_ps_;
+      SwapChain<TextureFromPool, 2> &color_chain = (pass == 0) ? this.color_fg_tx_ : this.color_bg_tx_;
+      SwapChain<TextureFromPool, 2> &weight_chain = (pass == 0) ? this.weight_fg_tx_ : this.weight_bg_tx_;
+      drw_pass.init();
+      drw_pass.shader_set(this.inst_.shaders.static_shader_get(DOF_FILTER));
+      drw_pass.bind_texture("color_tx", &color_chain.previous());
+      drw_pass.bind_texture("weight_tx", &weight_chain.previous());
+      drw_pass.bind_image("out_color_img", &color_chain.current());
+      drw_pass.bind_image("out_weight_img", &weight_chain.current());
+      drw_pass.dispatch(&this.dispatch_filter_size_);
+      drw_pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    }
+  }
+
+  void scatter_pass_sync()
+  {
+    for (i32 pass = 0; pass < 2; pass++) {
+      PassSimple &drw_pass = (pass == 0) ? this.scatter_fg_ps_ : this.scatter_bg_ps_;
+      drw_pass.init();
+      drw_pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_BLEND_ADD_FULL);
+      drw_pass.shader_set(this.inst_.shaders.static_shader_get(DOF_SCATTER));
+      drw_pass.bind_ubo("dof_buf", this.data_);
+      drw_pass.push_constant("use_bokeh_lut", this.use_bokeh_lut_);
+      drw_pass.bind_texture("bokeh_lut_tx", &this.bokeh_scatter_lut_tx_);
+      drw_pass.bind_texture("occlusion_tx", &this.occlusion_tx_);
+      if (pass == 0) {
+        drw_pass.bind_ssbo("scatter_list_buf", this.scatter_fg_list_buf_);
+        drw_pass.draw_procedural_indirect(GPU_PRIM_TRI_STRIP, this.scatter_fg_indirect_buf_);
+        /* Avoid background gather pass writing to the occlusion_tx mid pass. */
+        drw_pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+      }
+      else {
+        drw_pass.bind_ssbo("scatter_list_buf", this.scatter_bg_list_buf_);
+        drw_pass.draw_procedural_indirect(GPU_PRIM_TRI_STRIP, this.scatter_bg_indirect_buf_);
+      }
+    }
+  }
+
+  void hole_fill_pass_sync()
+  {
+    const GPUSamplerState gather_bilinear = {GPU_SAMPLER_FILTERING_MIPMAP |
+                                             GPU_SAMPLER_FILTERING_LINEAR};
+    const GPUSamplerState gather_nearest = {GPU_SAMPLER_FILTERING_MIPMAP};
+
+    this.hole_fill_ps_.init();
+    this.hole_fill_ps_.bind_resources(this.inst_.sampling);
+    this.hole_fill_ps_.shader_set(this.inst_.shaders.static_shader_get(DOF_GATHER_HOLE_FILL));
+    this.hole_fill_ps_.bind_ubo("dof_buf", this.data_);
+    this.hole_fill_ps_.bind_texture("color_bilinear_tx", &this.reduced_color_tx_, gather_bilinear);
+    this.hole_fill_ps_.bind_texture("color_tx", &this.reduced_color_tx_, gather_nearest);
+    this.hole_fill_ps_.bind_texture("coc_tx", &this.reduced_coc_tx_, gather_nearest);
+    this.hole_fill_ps_.bind_image("in_tiles_fg_img", &this.tiles_fg_tx_.current());
+    this.hole_fill_ps_.bind_image("in_tiles_bg_img", &this.tiles_bg_tx_.current());
+    this.hole_fill_ps_.bind_image("out_color_img", &this.hole_fill_color_tx_);
+    this.hole_fill_ps_.bind_image("out_weight_img", &this.hole_fill_weight_tx_);
+    this.hole_fill_ps_.dispatch(&this.dispatch_gather_size_);
+    this.hole_fill_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+  }
+
+  void resolve_pass_sync()
+  {
+    GPUSamplerState with_filter = {GPU_SAMPLER_FILTERING_LINEAR};
+    RenderBuffers &render_buffers = this.inst_.render_buffers;
+    gpu::Shader *sh = this.inst_.shaders.static_shader_get(this.use_bokeh_lut_ ? DOF_RESOLVE_LUT :
+                                                                                 DOF_RESOLVE);
+
+    this.resolve_ps_.init();
+    this.resolve_ps_.specialize_constant(sh, "do_debug_color", this.inst_.debug_mode == DEBUG_DOF_PLANES);
+    this.resolve_ps_.shader_set(sh);
+    this.resolve_ps_.bind_ubo("dof_buf", this.data_);
+    this.resolve_ps_.bind_texture("depth_tx", &render_buffers.depth_tx, This::no_filter);
+    this.resolve_ps_.bind_texture("color_tx", &this.input_color_tx_, This::no_filter);
+    this.resolve_ps_.bind_texture("stable_color_tx", &this.resolve_stable_color_tx_, This::no_filter);
+    this.resolve_ps_.bind_texture("color_bg_tx", &this.color_bg_tx_.current(), with_filter);
+    this.resolve_ps_.bind_texture("color_fg_tx", &this.color_fg_tx_.current(), with_filter);
+    this.resolve_ps_.bind_image("in_tiles_fg_img", &this.tiles_fg_tx_.current());
+    this.resolve_ps_.bind_image("in_tiles_bg_img", &this.tiles_bg_tx_.current());
+    this.resolve_ps_.bind_texture("weight_bg_tx", &this.weight_bg_tx_.current());
+    this.resolve_ps_.bind_texture("weight_fg_tx", &this.weight_fg_tx_.current());
+    this.resolve_ps_.bind_texture("color_hole_fill_tx", &this.hole_fill_color_tx_);
+    this.resolve_ps_.bind_texture("weight_hole_fill_tx", &this.hole_fill_weight_tx_);
+    this.resolve_ps_.bind_texture("bokeh_lut_tx", &this.bokeh_resolve_lut_tx_);
+    this.resolve_ps_.bind_image("out_color_img", &this.output_color_tx_);
+    this.resolve_ps_.bind_resources(this.inst_.sampling);
+    this.resolve_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    this.resolve_ps_.dispatch(&this.dispatch_resolve_size_);
+    this.resolve_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+  }
+
+  /**
+   * Similar to #Film::update_sample_table()
+   * but with constant filter radius and constant sample count.
+   */
+  void update_sample_table()
+  {
+    float2 subpixel_offset = this.inst_.film.pixel_jitter_get();
+    /* Since the film jitter is in full-screen res, divide by 2 to get the jitter in half res. */
+    subpixel_offset *= 0.5;
+
+    /* Same offsets as in dof_spatial_filtering(). */
+    const std::Array<int2, 4> plus_offsets = {int2(-1, 0), int2(0, -1), int2(1, 0), int2(0, 1)};
+
+    const f32 radius = 1.5f;
+    i32 i = 0;
+    for (int2 offset : plus_offsets) {
+      float2 pixel_ofs = float2(offset) - subpixel_offset;
+      this.data_.filter_samples_weight[i++] = film_filter_weight(radius, math::length_squared(pixel_ofs));
+    }
+    this.data_.filter_center_weight = film_filter_weight(radius, math::length_squared(subpixel_offset));
+  }
+};
+
+/** \} */
+}  // namespace blender::eevee
+
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * Depth of field post process effect.
+ *
+ * There are 2 methods to achieve this effect.
+ * - The first uses projection matrix offsetting and sample accumulation to give
+ * reference quality depth of field. But this needs many samples to hide the
+ * under-sampling.
+ * - The second one is a post-processing based one. It follows the
+ * implementation described in the presentation
+ * "Life of a Bokeh - SIGGRAPH 2018" from Guillaume Abadie.
+ * There are some difference with our actual implementation that prioritize quality.
+ */
+
+namespace blender::eevee {
+/* -------------------------------------------------------------------- */
+/** \name Depth of field
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Passes setup.
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Post-FX Rendering.
+ * \{ */
+
+/** \} */
+}  // namespace blender::eevee

@@ -1,0 +1,351 @@
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+private using namespace volk;
+
+namespace blender::gpu {
+template<typename Item> class TimelineResources : Vector<std::Pair<TimelineValue, Item>> {
+  friend class VKDiscardPool;
+
+ public:
+  void append_timeline(TimelineValue timeline, Item item) { this.append(std::Pair(timeline, item)); }
+
+  void update_timeline(TimelineValue timeline)
+  {
+    for (std::Pair<TimelineValue, Item> &pair : this) {
+      pair.first = timeline;
+    }
+  }
+
+  i64 size() const { return static_cast<const Vector<std::Pair<TimelineValue, Item>> &>(this).size(); }
+  bool is_empty() const { return static_cast<const Vector<std::Pair<TimelineValue, Item>> &>(this).is_empty(); }
+
+  /**
+   * Remove all items that are used in a timeline before or equal to the current_timeline.
+   */
+  template<typename Deleter> void remove_old(TimelineValue current_timeline, Deleter deleter)
+  {
+    i64 first_index_to_keep = 0;
+    for (std::Pair<TimelineValue, Item> &item : this) {
+      if (item.first > current_timeline) {
+        break;
+      }
+      deleter(item.second);
+      first_index_to_keep++;
+    }
+
+    if (first_index_to_keep > 0) {
+      this.remove(0, first_index_to_keep);
+    }
+  }
+};
+
+/**
+ * Pool of resources that are discarded, but can still be in used and cannot be destroyed.
+ *
+ * When GPU resources are deleted (`GPU_*_delete`) the GPU handles are kept inside a discard pool.
+ * When we are sure that the resource isn't used on the GPU anymore we can safely destroy it.
+ *
+ * When preparing the next frame, the previous frame can still be rendered. Resources that needs to
+ * be destroyed can only be when the previous frame has been completed and being displayed on the
+ * screen.
+ */
+class VKDiscardPool {
+  friend class VKDevice;
+  friend class VKBackend;
+
+ private:
+  TimelineResources<ResourceHandle> swapchain_images_;
+  TimelineResources<std::Pair<ResourceHandle, VmaAllocation>> images_;
+  TimelineResources<std::Pair<ResourceHandle, VmaAllocation>> buffers_;
+  TimelineResources<VmaAllocation> allocations_;
+  TimelineResources<VkImageView> image_views_;
+  TimelineResources<VkBufferView> buffer_views_;
+  TimelineResources<VkShaderModule> shader_modules_;
+  TimelineResources<VkPipeline> pipelines_;
+  TimelineResources<VkPipelineLayout> pipeline_layouts_;
+  TimelineResources<VkAccelerationStructureKHR> acceleration_structures_;
+  TimelineResources<VkDescriptorPool> descriptor_pools_;
+
+  Mutex mutex_;
+
+  TimelineValue timeline_ = UINT64_MAX;
+
+ public:
+  void deinit(VKDevice &device) { this.destroy_discarded_resources(device, UINT64_MAX); }
+
+  void discard_swapchain_image(ResourceHandle image_handle)
+  {
+    std::ScopedLock mutex(this.mutex_);
+    this.swapchain_images_.append_timeline(this.timeline_, image_handle);
+  }
+
+  /**
+   * Discard an image view that belongs to a resource removed outside the discard flow (e.g. a
+   * swapchain image).
+   */
+  void discard_image_view(VkImageView vk_image_view)
+  {
+    std::ScopedLock mutex(this.mutex_);
+    this.image_views_.append_timeline(this.timeline_, vk_image_view);
+  }
+
+  /**
+   * Discard a batch of resources (and their registered views).
+   *
+   * Scheduling a resource that is already scheduled for destruction is an error (asserted).
+   */
+  void discard_resources(
+      Span<render_graph::VKResourceStateTracker::DiscardableResource> discardable,
+      TimelineValue timeline)
+  {
+    std::ScopedLock mutex(this.mutex_);
+    for (const render_graph::VKResourceStateTracker::DiscardableResource &discardable_resource :
+         discardable)
+    {
+      if (discardable_resource.type == render_graph::VKResourceType::IMAGE) {
+        /* Scheduling the same resource twice is a bug; the tracker pops each resource only once. */
+        assert(std::findIf(this.images_.begin(),
+                         this.images_.end(),
+                         [&](const std::Pair<TimelineValue, std::Pair<ResourceHandle, VmaAllocation>>
+                                 &entry) {
+                           return entry.second.first == discardable_resource.handle;
+                         }) == this.images_.end());
+        for (const VkImageViewOrVkBufferView &view : discardable_resource.views) {
+          this.image_views_.append_timeline(timeline, (view)[::VkImageViewOrVkBufferView::VkImageView]);
+        }
+        this.images_.append_timeline(
+            timeline, std::Pair(discardable_resource.handle, discardable_resource.allocation));
+      }
+      else if (discardable_resource.type == render_graph::VKResourceType::BUFFER) {
+        /* Scheduling the same resource twice is a bug; the tracker pops each resource only once. */
+        assert(std::findIf(this.buffers_.begin(),
+                         this.buffers_.end(),
+                         [&](const std::Pair<TimelineValue, std::Pair<ResourceHandle, VmaAllocation>>
+                                 &entry) {
+                           return entry.second.first == discardable_resource.handle;
+                         }) == this.buffers_.end());
+        for (const VkImageViewOrVkBufferView &view : discardable_resource.views) {
+          this.buffer_views_.append_timeline(timeline, (view)[::VkImageViewOrVkBufferView::VkBufferView]);
+        }
+        this.buffers_.append_timeline(
+            timeline, std::Pair(discardable_resource.handle, discardable_resource.allocation));
+      }
+    }
+  }
+
+  void discard_allocation(VmaAllocation vma_allocation)
+  {
+    std::ScopedLock mutex(this.mutex_);
+    this.allocations_.append_timeline(this.timeline_, vma_allocation);
+  }
+
+  void discard_shader_module(VkShaderModule vk_shader_module)
+  {
+    std::ScopedLock mutex(this.mutex_);
+    this.shader_modules_.append_timeline(this.timeline_, vk_shader_module);
+  }
+
+  void discard_pipeline(VkPipeline vk_pipeline)
+  {
+    std::ScopedLock mutex(this.mutex_);
+    this.pipelines_.append_timeline(this.timeline_, vk_pipeline);
+  }
+
+  void discard_pipeline_layout(VkPipelineLayout vk_pipeline_layout)
+  {
+    std::ScopedLock mutex(this.mutex_);
+    this.pipeline_layouts_.append_timeline(this.timeline_, vk_pipeline_layout);
+  }
+
+  void discard_descriptor_pool_for_reuse(VkDescriptorPool vk_descriptor_pool)
+  {
+    std::ScopedLock mutex(this.mutex_);
+    this.descriptor_pools_.append_timeline(this.timeline_, vk_descriptor_pool);
+  }
+
+  void discard_acceleration_structure(VkAccelerationStructureKHR vk_acceleration_structure)
+  {
+    std::ScopedLock mutex(this.mutex_);
+    this.acceleration_structures_.append_timeline(this.timeline_, vk_acceleration_structure);
+  }
+
+  /**
+   * Move discarded resources from src_pool into this.
+   *
+   * GPU resources that are discarded from the dependency graph are stored in the device orphaned
+   * data. When a swap-chain context list is made active the orphaned data can be merged into a
+   * swap-chain discard pool.
+   *
+   * All moved items will receive a new timeline.
+   *
+   * Function must be externally synced:
+   *
+   * \code{.cc}
+   * {
+   *   std::ScopedLock lock(pool.mutex_get()));
+   *   pool.move_data(src_pool, timeline);
+   * }
+   * \endcode
+   */
+  void move_data(VKDiscardPool &src_pool, TimelineValue timeline)
+  {
+    src_pool.allocations_.update_timeline(timeline);
+    src_pool.buffer_views_.update_timeline(timeline);
+    src_pool.buffers_.update_timeline(timeline);
+    src_pool.image_views_.update_timeline(timeline);
+    src_pool.images_.update_timeline(timeline);
+    src_pool.shader_modules_.update_timeline(timeline);
+    src_pool.pipelines_.update_timeline(timeline);
+    src_pool.pipeline_layouts_.update_timeline(timeline);
+    src_pool.descriptor_pools_.update_timeline(timeline);
+    src_pool.swapchain_images_.update_timeline(timeline);
+    src_pool.acceleration_structures_.update_timeline(timeline);
+
+    this.allocations_.extend(std::move(src_pool.allocations_));
+    this.buffer_views_.extend(std::move(src_pool.buffer_views_));
+    this.buffers_.extend(std::move(src_pool.buffers_));
+    this.image_views_.extend(std::move(src_pool.image_views_));
+    this.images_.extend(std::move(src_pool.images_));
+    this.shader_modules_.extend(std::move(src_pool.shader_modules_));
+    this.pipelines_.extend(std::move(src_pool.pipelines_));
+    this.pipeline_layouts_.extend(std::move(src_pool.pipeline_layouts_));
+    this.descriptor_pools_.extend(std::move(src_pool.descriptor_pools_));
+    this.swapchain_images_.extend(std::move(src_pool.swapchain_images_));
+    this.acceleration_structures_.extend(std::move(src_pool.acceleration_structures_));
+  }
+
+  inline Mutex &mutex_get() { return this.mutex_; }
+
+  void destroy_discarded_resources(VKDevice &device, TimelineValue current_timeline)
+  {
+    std::ScopedLock mutex(this.mutex_);
+
+    this.swapchain_images_.remove_old(current_timeline, [&](ResourceHandle image_handle) {
+      /* Destroy the image's registered views before unregistering it. */
+      for (const VkImageViewOrVkBufferView &view :
+           device.resources.take_views(image_handle))
+      {
+        device.functions.vkDestroyImageView(
+            device.vk_handle(), (view)[::VkImageViewOrVkBufferView::VkImageView], nullptr);
+      }
+      device.resources.remove_swapchain_image(image_handle);
+    });
+    this.image_views_.remove_old(current_timeline, [&](VkImageView vk_image_view) {
+      device.functions.vkDestroyImageView(device.vk_handle(), vk_image_view, nullptr);
+    });
+
+    this.allocations_.remove_old(current_timeline, [&](VmaAllocation vma_allocation) {
+      vmaFreeMemory(device.mem_allocator_get(), vma_allocation);
+    });
+    this.images_.remove_old(
+        current_timeline, [&](std::Pair<ResourceHandle, VmaAllocation> image_allocation) {
+          VkImage vk_image = device.resources.get_vk_image(image_allocation.first);
+          device.resources.remove_image(image_allocation.first);
+          vmaDestroyImage(device.mem_allocator_get(), vk_image, image_allocation.second);
+        });
+    this.buffer_views_.remove_old(current_timeline, [&](VkBufferView vk_buffer_view) {
+      device.functions.vkDestroyBufferView(device.vk_handle(), vk_buffer_view, nullptr);
+    });
+
+    this.buffers_.remove_old(
+        current_timeline, [&](std::Pair<ResourceHandle, VmaAllocation> buffer_allocation) {
+          VkBuffer vk_buffer = device.resources.remove_buffer(buffer_allocation.first);
+          vmaDestroyBuffer(device.mem_allocator_get(), vk_buffer, buffer_allocation.second);
+        });
+
+    this.pipelines_.remove_old(current_timeline, [&](VkPipeline vk_pipeline) {
+      device.functions.vkDestroyPipeline(device.vk_handle(), vk_pipeline, nullptr);
+    });
+
+    this.pipeline_layouts_.remove_old(current_timeline, [&](VkPipelineLayout vk_pipeline_layout) {
+      device.functions.vkDestroyPipelineLayout(device.vk_handle(), vk_pipeline_layout, nullptr);
+    });
+
+    this.shader_modules_.remove_old(current_timeline, [&](VkShaderModule vk_shader_module) {
+      device.functions.vkDestroyShaderModule(device.vk_handle(), vk_shader_module, nullptr);
+    });
+
+    this.descriptor_pools_.remove_old(current_timeline, [&](VkDescriptorPool vk_descriptor_pool) {
+      device.descriptor_pools.recycle(vk_descriptor_pool);
+    });
+
+    this.acceleration_structures_.remove_old(
+        current_timeline, [&](VkAccelerationStructureKHR vk_acceleration_structure) {
+          device.functions.vkDestroyAccelerationStructureKHR(
+              device.vk_handle(), vk_acceleration_structure, nullptr);
+        });
+  }
+
+  /**
+   * Returns the discard pool for the current thread.
+   *
+   * When active thread has a context it uses the context discard pool.
+   * Otherwise a device discard pool is used.
+   */
+  static VKDiscardPool &discard_pool_get()
+  {
+    VKContext *context = VKContext::get();
+    if (context != nullptr) {
+      return context->discard_pool;
+    }
+
+    VKDevice &device = VKBackend::get().device;
+    if (G.is_rendering) {
+      return device.orphaned_data_render;
+    }
+    return device.orphaned_data;
+  }
+
+  friend std::OutStream &operator<<(std::OutStream &os, const VKDiscardPool &discard_pool);
+};
+}  // namespace blender::gpu
+
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender::gpu {
+std::OutStream &operator<<(std::OutStream &os, const VKDiscardPool &discard_pool)
+{
+  if (discard_pool.images_.is_empty() && discard_pool.buffers_.is_empty() &&
+      discard_pool.image_views_.is_empty() && discard_pool.buffer_views_.is_empty() &&
+      discard_pool.shader_modules_.is_empty() && discard_pool.pipeline_layouts_.is_empty() &&
+      discard_pool.descriptor_pools_.is_empty()) { return os; }
+  os << "  Discardable resources: ";
+  if (!discard_pool.allocations_.is_empty()) {
+    os << "VmaAllocation=" << discard_pool.allocations_.size() << " ";
+  }
+  if (!discard_pool.images_.is_empty()) {
+    os << "VkImage=" << discard_pool.images_.size() << " ";
+  }
+  if (!discard_pool.image_views_.is_empty()) {
+    os << "VkImageView=" << discard_pool.image_views_.size() << " ";
+  }
+  if (!discard_pool.buffers_.is_empty()) {
+    os << "VkBuffer=" << discard_pool.buffers_.size() << " ";
+  }
+  if (!discard_pool.buffer_views_.is_empty()) {
+    os << "VkBufferViews=" << discard_pool.buffer_views_.size() << " ";
+  }
+  if (!discard_pool.shader_modules_.is_empty()) {
+    os << "VkShaderModule=" << discard_pool.shader_modules_.size() << " ";
+  }
+  if (!discard_pool.pipeline_layouts_.is_empty()) {
+    os << "VkPipelineLayout=" << discard_pool.pipeline_layouts_.size() << " ";
+  }
+  if (!discard_pool.descriptor_pools_.is_empty()) {
+    os << "VkDescriptorPool=" << discard_pool.descriptor_pools_.size();
+  }
+  return os;
+}
+}  // namespace blender::gpu

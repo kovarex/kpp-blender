@@ -1,0 +1,650 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bli
+ */
+
+// macro written out at its uses: qsort_r
+
+namespace blender {
+/* de-duplicate as we pack */
+// macro written out at its uses: USE_MERGE
+/* use strip-free */
+// macro written out at its uses: USE_FREE_STRIP
+/* slight bias, needed when packing many boxes the _exact_ same size */
+// macro written out at its uses: USE_PACK_BIAS
+
+/* BoxPacker for backing 2D rectangles into a square
+ *
+ * The defined Below are for internal use only */
+struct BoxVert {
+  f32 x;
+  f32 y;
+
+  i32 free; /* vert status */
+  bool used;
+  uint index;
+
+  f32 bias;
+
+  BoxPack *trb; /* top right box */
+  BoxPack *blb; /* bottom left box */
+  BoxPack *brb; /* bottom right box */
+  BoxPack *tlb; /* top left box */
+
+  /* Store last intersecting boxes here
+   * speedup intersection testing */
+  BoxPack *isect_cache[4];
+};
+
+/* free vert flags */
+private const auto EPSILON = 0.0000001f;
+private const auto EPSILON_MERGE = 0.00001f;
+private const auto EPSILON_BIAS = 0.000001f;
+private const auto BLF = 1;
+private const auto TRF = 2;
+private const auto TLF = 4;
+private const auto BRF = 8;
+private const auto CORNERFLAGS = (BLF | TRF | TLF | BRF);
+
+private inline __attribute__((always_inline)) __attribute__((__unused__)) i32 quad_flag(uint q)
+{
+  assert(q < 4);
+  return (1 << q);
+}
+
+private const auto BL = 0;
+private const auto TR = 1;
+private const auto TL = 2;
+private const auto BR = 3;
+
+/* -------------------------------------------------------------------- */
+/** \name Box Accessor Functions
+ * \{ */
+
+private f32 box_xmin_get(const BoxPack *box) { return box->v[BL]->x; }
+private f32 box_xmax_get(const BoxPack *box) { return box->v[TR]->x; }
+private f32 box_ymin_get(const BoxPack *box) { return box->v[BL]->y; }
+private f32 box_ymax_get(const BoxPack *box) { return box->v[TR]->y; }
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Box Placement
+ * \{ */
+
+private inline __attribute__((always_inline)) __attribute__((__unused__)) void box_v34x_update(BoxPack *box)
+{
+  box->v[TL]->x = box->v[BL]->x;
+  box->v[BR]->x = box->v[TR]->x;
+}
+
+private inline __attribute__((always_inline)) __attribute__((__unused__)) void box_v34y_update(BoxPack *box)
+{
+  box->v[TL]->y = box->v[TR]->y;
+  box->v[BR]->y = box->v[BL]->y;
+}
+
+private void box_xmin_set(BoxPack *box, const f32 f)
+{
+  box->v[TR]->x = f + box->w;
+  box->v[BL]->x = f;
+  box_v34x_update(box);
+}
+
+private void box_xmax_set(BoxPack *box, const f32 f)
+{
+  box->v[BL]->x = f - box->w;
+  box->v[TR]->x = f;
+  box_v34x_update(box);
+}
+
+private void box_ymin_set(BoxPack *box, const f32 f)
+{
+  box->v[TR]->y = f + box->h;
+  box->v[BL]->y = f;
+  box_v34y_update(box);
+}
+
+private void box_ymax_set(BoxPack *box, const f32 f)
+{
+  box->v[BL]->y = f - box->h;
+  box->v[TR]->y = f;
+  box_v34y_update(box);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Box Utils
+ * \{ */
+
+private f32 box_area(const BoxPack *box) { return box->w * box->h; }
+
+private bool box_isect(const BoxPack *box_a, const BoxPack *box_b)
+{
+  return !(box_xmin_get(box_a) + EPSILON >= box_xmax_get(box_b) ||
+           box_ymin_get(box_a) + EPSILON >= box_ymax_get(box_b) ||
+           box_xmax_get(box_a) - EPSILON <= box_xmin_get(box_b) ||
+           box_ymax_get(box_a) - EPSILON <= box_ymin_get(box_b));
+}
+
+/** \} */
+
+/* set when used is enabled */
+private void vert_bias_update(BoxVert *v)
+{
+  assert(v->used);
+  v->bias = (v->x * v->y) * EPSILON_BIAS;
+}
+
+/* -------------------------------------------------------------------- */
+/** \name Box/Vert Sorting
+ * \{ */
+
+/* qsort function - sort largest to smallest */
+private i32 box_areasort(const void *p1, const void *p2)
+{
+  const BoxPack *b1 = static_cast<const BoxPack *>(p1);
+  const BoxPack *b2 = static_cast<const BoxPack *>(p2);
+  const f32 a1 = box_area(b1);
+  const f32 a2 = box_area(b2);
+
+  if (a1 < a2) {
+    return 1;
+  }
+  if (a1 > a2) {
+    return -1;
+  }
+  return 0;
+}
+
+/* qsort vertex sorting function
+ * sorts from lower left to top right It uses the current box's width and height
+ * as offsets when sorting, this has the result of not placing boxes outside
+ * the bounds of the existing backed area where possible
+ */
+struct VertSortContext {
+  BoxVert *vertarray;
+  f32 box_width, box_height;
+};
+
+private i32 vertex_sort(const void *p1, const void *p2, void *vs_ctx_p)
+{
+  const VertSortContext *vs_ctx = static_cast<const VertSortContext *>(vs_ctx_p);
+  const BoxVert *v1, *v2;
+  f32 a1, a2;
+
+  v1 = &vs_ctx->vertarray[*(static_cast<const uint *>(p1))];
+  v2 = &vs_ctx->vertarray[*(static_cast<const uint *>(p2))];
+
+  /* push free verts to the end so we can strip */
+  if (v1->free == 0 && v2->free == 0) [[unlikely]] {
+    return 0;
+  }
+  if (v1->free == 0) [[unlikely]] {
+    return 1;
+  }
+  if (v2->free == 0) [[unlikely]] {
+    return -1;
+  }
+
+  a1 = max_ff(v1->x + vs_ctx->box_width, v1->y + vs_ctx->box_height);
+  a2 = max_ff(v2->x + vs_ctx->box_width, v2->y + vs_ctx->box_height);
+
+  a1 += v1->bias;
+  a2 += v2->bias;
+
+  /* sort largest to smallest */
+  if (a1 > a2) {
+    return 1;
+  }
+  if (a1 < a2) {
+    return -1;
+  }
+  return 0;
+}
+
+/** \} */
+
+void BLI_box_pack_2d(
+    BoxPack *boxarray, const uint len, const bool sort_boxes, f32 *r_tot_x, f32 *r_tot_y)
+{
+  uint box_index, verts_pack_len, i, j, k;
+  uint *vertex_pack_indices; /* an array of indices used for sorting verts */
+  bool isect;
+  f32 tot_x = 0.0f, tot_y = 0.0f;
+
+  BoxPack *box, *box_test; /* Current box and another for intersection tests. */
+  BoxVert *vert;           /* The current vert. */
+
+  VertSortContext vs_ctx;
+
+  if (!len) {
+    *r_tot_x = tot_x;
+    *r_tot_y = tot_y;
+    return;
+  }
+
+  if (sort_boxes) {
+    /* Sort boxes, biggest first.
+     * Be careful, qsort is not deterministic! */
+    qsort(boxarray, usize(len), sizeof(BoxPack), box_areasort);
+  }
+
+  /* Add verts to the boxes, these are only used internally. */
+  vert = MEM_new_array_uninitialized<BoxVert>(4 * usize(len), "BoxPack Verts");
+  vertex_pack_indices = MEM_new_array_uninitialized<uint>(3 * usize(len), "BoxPack Indices");
+
+  vs_ctx.vertarray = vert;
+
+  for (box = boxarray, box_index = 0, i = 0; box_index < len; box_index++, box++) {
+    vert->blb = vert->brb = vert->tlb = vert->isect_cache[0] = vert->isect_cache[1] =
+        vert->isect_cache[2] = vert->isect_cache[3] = nullptr;
+    vert->free = CORNERFLAGS & ~TRF;
+    vert->trb = box;
+    vert->used = false;
+    vert->index = i++;
+    box->v[BL] = vert++;
+
+    vert->trb = vert->brb = vert->tlb = vert->isect_cache[0] = vert->isect_cache[1] =
+        vert->isect_cache[2] = vert->isect_cache[3] = nullptr;
+    vert->free = CORNERFLAGS & ~BLF;
+    vert->blb = box;
+    vert->used = false;
+    vert->index = i++;
+    box->v[TR] = vert++;
+
+    vert->trb = vert->blb = vert->tlb = vert->isect_cache[0] = vert->isect_cache[1] =
+        vert->isect_cache[2] = vert->isect_cache[3] = nullptr;
+    vert->free = CORNERFLAGS & ~BRF;
+    vert->brb = box;
+    vert->used = false;
+    vert->index = i++;
+    box->v[TL] = vert++;
+
+    vert->trb = vert->blb = vert->brb = vert->isect_cache[0] = vert->isect_cache[1] =
+        vert->isect_cache[2] = vert->isect_cache[3] = nullptr;
+    vert->free = CORNERFLAGS & ~TLF;
+    vert->tlb = box;
+    vert->used = false;
+    vert->index = i++;
+    box->v[BR] = vert++;
+  }
+  vert = nullptr;
+
+  /* Pack the First box!
+   * then enter the main box-packing loop */
+
+  box = boxarray; /* Get the first box. */
+  /* First time, no boxes packed */
+  box->v[BL]->free = 0; /* Can't use any if these */
+  box->v[BR]->free &= ~(BLF | BRF);
+  box->v[TL]->free &= ~(BLF | TLF);
+
+  tot_x = box->w;
+  tot_y = box->h;
+
+  /* This sets all the vertex locations */
+  box_xmin_set(box, 0.0f);
+  box_ymin_set(box, 0.0f);
+  box->x = box->y = 0.0f;
+
+  for (i = 0; i < 4; i++) {
+    box->v[i]->used = true;
+    vert_bias_update(box->v[i]);
+  }
+
+  for (i = 0; i < 3; i++) {
+    vertex_pack_indices[i] = box->v[i + 1]->index;
+  }
+  verts_pack_len = 3;
+  box++; /* next box, needed for the loop below */
+  /* ...done packing the first box */
+
+  /* Main box-packing loop */
+  for (box_index = 1; box_index < len; box_index++, box++) {
+    /* These floats are used for sorting re-sorting */
+    vs_ctx.box_width = box->w;
+    vs_ctx.box_height = box->h;
+
+    BLI_qsort_r(vertex_pack_indices, usize(verts_pack_len), sizeof(i32), vertex_sort, &vs_ctx);
+
+    /* strip free vertices */
+    i = verts_pack_len - 1;
+    while ((i != 0) && vs_ctx.vertarray[vertex_pack_indices[i]].free == 0) {
+      i--;
+    }
+    verts_pack_len = i + 1;
+
+    /* Pack the box in with the others */
+    /* sort the verts */
+    isect = true;
+
+    for (i = 0; i < verts_pack_len && isect; i++) {
+      vert = &vs_ctx.vertarray[vertex_pack_indices[i]];
+      // printf("\ttesting vert %i %i %i %f %f\n", i,
+      //        vert->free, verts_pack_len, vert->x, vert->y);
+
+      /* This vert has a free quadrant
+       * Test if we can place the box here
+       * `vert->free & quad_flags[j]` - Checks. */
+
+      for (j = 0; (j < 4) && isect; j++) {
+        if (vert->free & quad_flag(j)) {
+          switch (j) {
+            case BL:
+              box_xmax_set(box, vert->x);
+              box_ymax_set(box, vert->y);
+            case TR:
+              box_xmin_set(box, vert->x);
+              box_ymin_set(box, vert->y);
+            case TL:
+              box_xmax_set(box, vert->x);
+              box_ymin_set(box, vert->y);
+            case BR:
+              box_xmin_set(box, vert->x);
+              box_ymax_set(box, vert->y);
+          }
+
+          /* Now we need to check that the box intersects
+           * with any other boxes
+           * Assume no intersection... */
+          isect = false;
+
+          if (/* Constrain boxes to positive X/Y values */
+              box_xmin_get(box) < 0.0f || box_ymin_get(box) < 0.0f ||
+              /* check for last intersected */
+              (vert->isect_cache[j] && box_isect(box, vert->isect_cache[j])))
+          {
+            /* Here we check that the last intersected
+             * box will intersect with this one using
+             * isect_cache that can store a pointer to a
+             * box for each quadrant
+             * big speedup */
+            isect = true;
+          }
+          else {
+            /* do a full search for colliding box
+             * this is really slow, some spatially divided
+             * data-structure would be better */
+            for (box_test = boxarray; box_test != box; box_test++) {
+              if (box_isect(box, box_test)) {
+                /* Store the last intersecting here as cache
+                 * for faster checking next time around */
+                vert->isect_cache[j] = box_test;
+                isect = true;
+                break;
+              }
+            }
+          }
+
+          if (!isect) {
+            /* maintain the total width and height */
+            tot_x = max_ff(box_xmax_get(box), tot_x);
+            tot_y = max_ff(box_ymax_get(box), tot_y);
+
+            /* Place the box */
+            vert->free &= ~quad_flag(j);
+
+            switch (j) {
+              case TR:
+                box->v[BL] = vert;
+                vert->trb = box;
+              case TL:
+                box->v[BR] = vert;
+                vert->tlb = box;
+              case BR:
+                box->v[TL] = vert;
+                vert->brb = box;
+              case BL:
+                box->v[TR] = vert;
+                vert->blb = box;
+            }
+
+            /* Mask free flags for verts that are
+             * on the bottom or side so we don't get
+             * boxes outside the given rectangle ares
+             *
+             * We can use `else if` here because only the first
+             * box can be at the very bottom left corner. */
+            if (box_xmin_get(box) <= 0) {
+              box->v[TL]->free &= ~(TLF | BLF);
+              box->v[BL]->free &= ~(TLF | BLF);
+            }
+            else if (box_ymin_get(box) <= 0) {
+              box->v[BL]->free &= ~(BRF | BLF);
+              box->v[BR]->free &= ~(BRF | BLF);
+            }
+
+            /* The following block of code does a logical
+             * check with 2 adjacent boxes, its possible to
+             * flag verts on one or both of the boxes
+             * as being used by checking the width or
+             * height of both boxes */
+            if (vert->tlb && vert->trb && (((box) == (vert->tlb)) || ((box) == (vert->trb)))) {
+              if (fabsf(vert->tlb->h - vert->trb->h) < EPSILON_MERGE) [[unlikely]] {
+// macro written out at its uses: A
+// macro written out at its uses: B
+const auto MASK = (BLF | BRF);
+                assert((vert->trb->v[TL])->used != (vert->tlb->v[TR])->used);
+                if ((vert->trb->v[TL])->used) {
+                  (vert->trb->v[TL])->free &= (vert->tlb->v[TR])->free & ~MASK;
+                  (vert->tlb->v[TR]) = (vert->trb->v[TL]);
+                }
+                else {
+                  (vert->tlb->v[TR])->free &= (vert->trb->v[TL])->free & ~MASK;
+                  (vert->trb->v[TL]) = (vert->tlb->v[TR]);
+                }
+                assert(((vert->trb->v[TL])->free & MASK) == 0);
+              }
+              else if (vert->tlb->h > vert->trb->h) {
+                vert->trb->v[TL]->free &= ~(TLF | BLF);
+              }
+              else /* if (vert->tlb->h < vert->trb->h) */ {
+                vert->tlb->v[TR]->free &= ~(TRF | BRF);
+              }
+            }
+            else if (vert->blb && vert->brb && (((box) == (vert->blb)) || ((box) == (vert->brb)))) {
+              if (fabsf(vert->blb->h - vert->brb->h) < EPSILON_MERGE) [[unlikely]] {
+// macro written out at its uses: A
+// macro written out at its uses: B
+const auto MASK = (TRF | TLF);
+                assert((vert->blb->v[BR])->used != (vert->brb->v[BL])->used);
+                if ((vert->blb->v[BR])->used) {
+                  (vert->blb->v[BR])->free &= (vert->brb->v[BL])->free & ~MASK;
+                  (vert->brb->v[BL]) = (vert->blb->v[BR]);
+                }
+                else {
+                  (vert->brb->v[BL])->free &= (vert->blb->v[BR])->free & ~MASK;
+                  (vert->blb->v[BR]) = (vert->brb->v[BL]);
+                }
+                assert(((vert->blb->v[BR])->free & MASK) == 0);
+              }
+              else if (vert->blb->h > vert->brb->h) {
+                vert->brb->v[BL]->free &= ~(TLF | BLF);
+              }
+              else /* if (vert->blb->h < vert->brb->h) */ {
+                vert->blb->v[BR]->free &= ~(TRF | BRF);
+              }
+            }
+            /* Horizontal */
+            if (vert->tlb && vert->blb && (((box) == (vert->tlb)) || ((box) == (vert->blb)))) {
+              if (fabsf(vert->tlb->w - vert->blb->w) < EPSILON_MERGE) [[unlikely]] {
+// macro written out at its uses: A
+// macro written out at its uses: B
+const auto MASK = (TRF | BRF);
+                assert((vert->blb->v[TL])->used != (vert->tlb->v[BL])->used);
+                if ((vert->blb->v[TL])->used) {
+                  (vert->blb->v[TL])->free &= (vert->tlb->v[BL])->free & ~MASK;
+                  (vert->tlb->v[BL]) = (vert->blb->v[TL]);
+                }
+                else {
+                  (vert->tlb->v[BL])->free &= (vert->blb->v[TL])->free & ~MASK;
+                  (vert->blb->v[TL]) = (vert->tlb->v[BL]);
+                }
+                assert(((vert->blb->v[TL])->free & MASK) == 0);
+              }
+              else if (vert->tlb->w > vert->blb->w) {
+                vert->blb->v[TL]->free &= ~(TLF | TRF);
+              }
+              else /* if (vert->tlb->w < vert->blb->w) */ {
+                vert->tlb->v[BL]->free &= ~(BLF | BRF);
+              }
+            }
+            else if (vert->trb && vert->brb && (((box) == (vert->trb)) || ((box) == (vert->brb)))) {
+              if (fabsf(vert->trb->w - vert->brb->w) < EPSILON_MERGE) [[unlikely]] {
+// macro written out at its uses: A
+// macro written out at its uses: B
+const auto MASK = (TLF | BLF);
+                assert((vert->brb->v[TR])->used != (vert->trb->v[BR])->used);
+                if ((vert->brb->v[TR])->used) {
+                  (vert->brb->v[TR])->free &= (vert->trb->v[BR])->free & ~MASK;
+                  (vert->trb->v[BR]) = (vert->brb->v[TR]);
+                }
+                else {
+                  (vert->trb->v[BR])->free &= (vert->brb->v[TR])->free & ~MASK;
+                  (vert->brb->v[TR]) = (vert->trb->v[BR]);
+                }
+                assert(((vert->brb->v[TR])->free & MASK) == 0);
+              }
+              else if (vert->trb->w > vert->brb->w) {
+                vert->brb->v[TR]->free &= ~(TLF | TRF);
+              }
+              else /* if (vert->trb->w < vert->brb->w) */ {
+                vert->trb->v[BR]->free &= ~(BLF | BRF);
+              }
+            }
+            /* End logical check */
+
+            for (k = 0; k < 4; k++) {
+              if (box->v[k]->used == false) {
+                box->v[k]->used = true;
+                vert_bias_update(box->v[k]);
+                vertex_pack_indices[verts_pack_len] = box->v[k]->index;
+                verts_pack_len++;
+              }
+            }
+            /* The Box verts are only used internally
+             * Update the box x and y since that's what external
+             * functions will see */
+            box->x = box_xmin_get(box);
+            box->y = box_ymin_get(box);
+          }
+        }
+      }
+    }
+  }
+
+  *r_tot_x = tot_x;
+  *r_tot_y = tot_y;
+
+  /* free all the verts, not really needed because they shouldn't be
+   * touched anymore but accessing the pointers would crash blender */
+  for (box_index = 0; box_index < len; box_index++) {
+    box = boxarray + box_index;
+    box->v[0] = box->v[1] = box->v[2] = box->v[3] = nullptr;
+  }
+  MEM_delete(vertex_pack_indices);
+  MEM_delete(vs_ctx.vertarray);
+}
+
+void BLI_box_pack_2d_fixedarea(ListBaseT<FixedSizeBoxPack> *boxes,
+                               i32 width,
+                               i32 height,
+                               ListBaseT<FixedSizeBoxPack> *packed)
+{
+  ListBaseT<FixedSizeBoxPack> spaces = {nullptr};
+  FixedSizeBoxPack *full_rect = MEM_new_zeroed<FixedSizeBoxPack>("BLI_box_pack_2d_fixedarea");
+  full_rect->w = width;
+  full_rect->h = height;
+
+  BLI_addhead(&spaces, full_rect);
+
+  /* The basic idea of the algorithm is to keep a list of free spaces in the packing area.
+   * Then, for each box to be packed, we try to find a space that can contain it.
+   * The found space is then split into the area that is occupied by the box and the
+   * remaining area, which is reinserted into the free space list.
+   * By inserting the smaller remaining spaces first, the algorithm tries to use these
+   * smaller spaces first instead of "wasting" a large space. */
+  for (FixedSizeBoxPack &box : boxes->items_mutable()) {
+    for (FixedSizeBoxPack &space : spaces) {
+      /* Skip this space if it's too small. */
+      if (box.w > space.w || box.h > space.h) {
+        continue;
+      }
+
+      /* Pack this box into this space. */
+      box.x = space.x;
+      box.y = space.y;
+      BLI_remlink(boxes, &box);
+      BLI_addtail(packed, &box);
+
+      if (box.w == space.w && box.h == space.h) {
+        /* Box exactly fills space, so just remove the space. */
+        BLI_remlink(&spaces, &space);
+        MEM_delete(&space);
+      }
+      else if (box.w == space.w) {
+        /* Box fills the entire width, so we can just contract the box
+         * to the upper part that remains. */
+        space.y += box.h;
+        space.h -= box.h;
+      }
+      else if (box.h == space.h) {
+        /* Box fills the entire height, so we can just contract the box
+         * to the right part that remains. */
+        space.x += box.w;
+        space.w -= box.w;
+      }
+      else {
+        /* Split the remaining L-shaped space into two spaces.
+         * There are two ways to do so, we pick the one that produces the biggest
+         * remaining space:
+         *
+         *  Horizontal Split            Vertical Split
+         * ###################        ###################
+         * #                 #        #       -         #
+         * #      Large      #        # Small -         #
+         * #                 #        #       -         #
+         * #********---------#        #********  Large  #
+         * #  Box  *  Small  #        #  Box  *         #
+         * #       *         #        #       *         #
+         * ###################        ###################
+         */
+        i32 area_hsplit_large = space.w * (space.h - box.h);
+        i32 area_vsplit_large = (space.w - box.w) * space.h;
+
+        /* Perform split. This space becomes the larger space,
+         * while the new smaller space is inserted _before_ it. */
+        FixedSizeBoxPack *new_space = MEM_new_zeroed<FixedSizeBoxPack>("BLI_box_pack_2d_fixedarea");
+        if (area_hsplit_large > area_vsplit_large) {
+          new_space->x = space.x + box.w;
+          new_space->y = space.y;
+          new_space->w = space.w - box.w;
+          new_space->h = box.h;
+
+          space.y += box.h;
+          space.h -= box.h;
+        }
+        else {
+          new_space->x = space.x;
+          new_space->y = space.y + box.h;
+          new_space->w = box.w;
+          new_space->h = space.h - box.h;
+
+          space.x += box.w;
+          space.w -= box.w;
+        }
+        BLI_addhead(&spaces, new_space);
+      }
+
+      break;
+    }
+  }
+
+  spaces.free_no_destruct();
+}
+}  // namespace blender

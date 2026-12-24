@@ -1,0 +1,502 @@
+/* SPDX-FileCopyrightText: 2025 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/* The volume octree is used to determine the necessary step size when rendering the volume. One
+ * volume per object per shader is built, and a node splits in eight when the density difference
+ * inside the node exceeds a certain threshold. */
+
+// macro written out at its uses: __OCTREE_H__
+
+namespace ccl {
+class OctreeNode {
+public:
+  /* Bounding box of the node. */
+  BoundBox bbox;
+
+  /* Depth of the node in the octree. */
+  i32 depth;
+
+  /* Minimal and maximal volume density inside the node. */
+  Extrema<f32> sigma = {0.0f, 0.0f};
+
+  OctreeNode() : bbox(BoundBox::empty), depth(0) {}
+  OctreeNode(BoundBox bbox_, i32 depth_) : bbox(bbox_), depth(depth_) {}
+  virtual ~OctreeNode() = default;
+
+  /* Visualize node. */
+  void visualize(std::String &str) const;
+};
+
+class OctreeInternalNode : public OctreeNode {
+public:
+  OctreeInternalNode() = delete;
+
+  implicit OctreeInternalNode(OctreeNode &node) : children_(8)
+  {
+    this.bbox = node.bbox;
+    this.depth = node.depth;
+    this.sigma = node.sigma;
+  }
+
+  vector<std::SharedPtr<OctreeNode>> children_;
+};
+
+class Octree {
+ public:
+  Octree() = delete;
+  implicit Octree(const BoundBox &bbox);
+  ~Octree() = default;
+
+  /* Build the octree according to the volume density. */
+  void build(Device *, Progress &, const Object *, const Shader *);
+
+  /* Convert the octree into an array of nodes for uploading to the kernel. */
+  void flatten(KernelOctreeNode *, const i32, const std::SharedPtr<OctreeNode> &, i32 &) const;
+  void set_flattened(const bool = true);
+  bool is_flattened() const;
+
+  /* Flatten a 3D coordinate in the grid to a 1D index. */
+  i32 flatten_index(i32 x, i32 y, i32 z) const;
+  /* Convert from index to the position of the lower left corner of the voxel. */
+  float3 index_to_position(i32 x, i32 y, i32 z) const;
+  /* Size of a voxel. */
+  float3 voxel_size() const;
+
+  i32 get_num_nodes() const;
+  std::SharedPtr<OctreeNode> get_root() const;
+  bool is_built() const;
+
+  /* Draw octree nodes as empty boxes with Blender Python API. */
+  void visualize(std::OutFileStream &file, const std::String object_name) const;
+
+ private:
+  /* The bounding box of the octree is divided into a regular grid with the same resolution in each
+   * dimension. */
+  i32 resolution_;
+  /* Extrema of volume densities in the grid. */
+  vector<Extrema<f32>> sigmas_;
+  /* Compute the extrema of all the `sigmas_` in a coordinate bounding box defined by `index_min`
+   * and `index_max`. */
+  Extrema<f32> get_extrema(const int3 index_min, const int3 index_max) const;
+  /* Randomly sample positions inside the grid to evaluate the shader for the density. */
+  void evaluate_volume_density(Device *, Progress &, const Object *, const Shader *);
+  /* Convert from position in object space to grid index space. */
+  float3 position_to_index_scale_;
+  float3 index_to_position_scale_;
+  float3 position_to_index(const float3 p) const;
+  int3 position_to_floor_index(const float3 p) const;
+  int3 position_to_ceil_index(const float3 p) const;
+
+  /* Whether a node should be split into child nodes. */
+  bool should_split(std::SharedPtr<OctreeNode> &node) const;
+  /* Scale the node size so that the octree has the similar subdivision levels in viewport and
+   * final render. */
+  f32 volume_scale(const Object *object) const;
+  f32 scale_;
+  /* Recursively build a node and its child nodes. */
+  void recursive_build(std::SharedPtr<OctreeNode> &);
+  /* Turn a node into an internal node. */
+  std::SharedPtr<OctreeInternalNode> make_internal(std::SharedPtr<OctreeNode> &node);
+
+  /* Root node. */
+  std::SharedPtr<OctreeNode> root_;
+
+  /* Bounding box min of the octree, used for computing the indices. */
+  float3 bbox_min;
+
+  /* Whether the octree is already built. */
+  bool is_built_;
+
+  /* Whether the octree is already flattened into an array. */
+  bool is_flattened_;
+
+  /* Number of nodes in the octree. Incremented while building the tree.  */
+  std::Atomic<i32> num_nodes_ = 1;
+
+  /* Task pool for building the octree in parallel. */
+  TaskPool task_pool_;
+};
+}
+
+/* SPDX-FileCopyrightText: 2025 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+inline __attribute__((always_inline)) i32 Octree::flatten_index(i32 x, i32 y, i32 z) const
+{
+  return x + this.resolution_ * (y + z * this.resolution_);
+}
+
+Extrema<f32> Octree::get_extrema(const int3 index_min, const int3 index_max) const
+{
+  const blocked_range3d<i32> range(
+      index_min.x, index_max.x, 32, index_min.y, index_max.y, 32, index_min.z, index_max.z, 32);
+
+  const Extrema<f32> identity = {FLT_MAX, -FLT_MAX};
+
+  auto reduction_func = [&](const blocked_range3d<i32> &r, Extrema<f32> init) -> Extrema<f32> {
+    for (i32 z = r.cols().begin(); z < r.cols().end(); ++z) {
+      for (i32 y = r.rows().begin(); y < r.rows().end(); ++y) {
+        for (i32 x = r.pages().begin(); x < r.pages().end(); ++x) {
+          init = merge(init, this.sigmas_[this.flatten_index(x, y, z)]);
+        }
+      }
+    }
+    return init;
+  };
+
+  auto join_func = [](Extrema<f32> a, Extrema<f32> b) -> Extrema<f32> {
+    return merge(a, b);
+  };
+
+  return parallel_reduce(range, identity, reduction_func, join_func);
+}
+
+inline __attribute__((always_inline)) float3 Octree::position_to_index(const float3 p) const
+{
+  return (p - this.bbox_min) * this.position_to_index_scale_;
+}
+
+int3 Octree::position_to_floor_index(const float3 p) const
+{
+  const float3 index = round(this.position_to_index(p));
+  return clamp(make_int3(i32(index.x), i32(index.y), i32(index.z)), 0, this.resolution_ - 1);
+}
+
+int3 Octree::position_to_ceil_index(const float3 p) const
+{
+  if (any_zero(this.position_to_index_scale_)) {
+    /* Octree with degenerate shape, force max index. */
+    return make_int3(this.resolution_);
+  }
+  const float3 index = round(this.position_to_index(p));
+  return clamp(make_int3(i32(index.x), i32(index.y), i32(index.z)), 1, this.resolution_);
+}
+
+inline __attribute__((always_inline)) float3 Octree::index_to_position(i32 x, i32 y, i32 z) const
+{
+  return this.bbox_min + make_float3(x, y, z) * this.index_to_position_scale_;
+}
+
+inline __attribute__((always_inline)) float3 Octree::voxel_size() const { return this.index_to_position_scale_; }
+
+bool Octree::should_split(std::SharedPtr<OctreeNode> &node) const
+{
+  const int3 index_min = this.position_to_floor_index(node->bbox.min);
+  const int3 index_max = this.position_to_ceil_index(node->bbox.max);
+  node->sigma = this.get_extrema(index_min, index_max);
+
+  const float3 bbox_size = node->bbox.size();
+  if (any_zero(bbox_size)) {
+    /* Octree with degenerate shape, can happen for implicit volume. */
+    return false;
+  }
+
+  /* The threshold is set so that ideally only one sample needs to be taken per node. Value taken
+   * from "Volume Rendering for Pixar's Elemental". */
+  return (node->sigma.range() * len(bbox_size) * this.scale_ > 1.442f &&
+          node->depth < VOLUME_OCTREE_MAX_DEPTH);
+}
+
+/* Fill in coordinates for shading the volume density. */
+private void fill_shader_input(device_vector<KernelShaderEvalInput> &d_input,
+                               const Octree *octree,
+                               const Object *object,
+                               const Shader *shader,
+                              const i32 resolution)
+{
+  const i32 object_id = object->get_device_index();
+  const uint shader_id = shader->id;
+
+  KernelShaderEvalInput *d_input_data = d_input.data();
+
+  const float3 voxel_size = octree->voxel_size();
+  /* Dilate the voxel in case we miss features at the boundary. */
+  const float3 pad = 0.2f * voxel_size;
+  const float3 padded_size = voxel_size + pad * 2.0f;
+
+  const blocked_range3d<i32> range(0, resolution, 8, 0, resolution, 8, 0, resolution, 8);
+  parallel_for(range, [&](const blocked_range3d<i32> &r) {
+    for (i32 z = r.cols().begin(); z < r.cols().end(); ++z) {
+      for (i32 y = r.rows().begin(); y < r.rows().end(); ++y) {
+        for (i32 x = r.pages().begin(); x < r.pages().end(); ++x) {
+          const i32 offset = octree->flatten_index(x, y, z);
+          const float3 p = octree->index_to_position(x, y, z);
+
+          KernelShaderEvalInput in;
+          in.object = object_id;
+          in.prim = __float_as_int(p.x - pad.x);
+          in.u = p.y - pad.y;
+          in.v = p.z - pad.z;
+          d_input_data[offset * 2] = in;
+
+          in.object = shader_id;
+          in.prim = __float_as_int(padded_size.x);
+          in.u = padded_size.y;
+          in.v = padded_size.z;
+          d_input_data[offset * 2 + 1] = in;
+        }
+      }
+    }
+  });
+}
+
+/* Read back the volume density. */
+private void read_shader_output(const device_vector<f32> &d_output,
+                                const Octree *octree,
+                                const i32 num_channels,
+                                const i32 resolution,
+                                vector<Extrema<f32>> &sigmas)
+{
+  const f32 *d_output_data = d_output.data();
+  const blocked_range3d<i32> range(0, resolution, 32, 0, resolution, 32, 0, resolution, 32);
+
+  parallel_for(range, [&](const blocked_range3d<i32> &r) {
+    for (i32 z = r.cols().begin(); z < r.cols().end(); ++z) {
+      for (i32 y = r.rows().begin(); y < r.rows().end(); ++y) {
+        for (i32 x = r.pages().begin(); x < r.pages().end(); ++x) {
+          const i32 index = octree->flatten_index(x, y, z);
+          sigmas[index].min = d_output_data[index * num_channels + 0];
+          sigmas[index].max = d_output_data[index * num_channels + 1];
+        }
+      }
+    }
+  });
+}
+
+void Octree::evaluate_volume_density(Device *device,
+                                     Progress &progress,
+                                     const Object *object,
+                                     const Shader *shader)
+{
+  /* For heterogeneous volume, the grid resolution is 2^max_depth in each 3D dimension;
+   * for homogeneous volume, only one grid is needed. */
+  this.resolution_ = VolumeManager::is_homogeneous_volume(object, shader) ?
+                    1 :
+                    power_of_2(VOLUME_OCTREE_MAX_DEPTH);
+  this.index_to_position_scale_ = this.root_->bbox.size() / f32(this.resolution_);
+  this.position_to_index_scale_ = safe_divide(one_float3(), this.index_to_position_scale_);
+
+  /* Initialize density field. */
+  /* TODO(weizhen): maybe lower the resolution depending on the object size. */
+  const i32 size = this.resolution_ * this.resolution_ * this.resolution_;
+  this.sigmas_.resize(size);
+  parallel_for(0, size, [&](i32 i) { this.sigmas_[i] = {0.0f, 0.0f}; });
+
+  /* Min and max. */
+  const i32 num_channels = 2;
+
+  /* Need the size of two `KernelShaderEvalInput`s per voxel for evaluating the shader. */
+  const i32 num_inputs = size * 2;
+
+  /* Evaluate shader on device. */
+  ShaderEval shader_eval(device, progress);
+  shader_eval.eval(
+      SHADER_EVAL_VOLUME_DENSITY,
+      num_inputs,
+      num_channels,
+      [&](device_vector<KernelShaderEvalInput> &d_input) {
+        fill_shader_input(d_input, &this, object, shader, this.resolution_);
+        return size;
+      },
+      [&](device_vector<f32> &d_output) {
+        read_shader_output(d_output, &this, num_channels, this.resolution_, this.sigmas_);
+      });
+}
+
+f32 Octree::volume_scale(const Object *object) const
+{
+  const Geometry *geom = object->get_geometry();
+  if (geom->is_volume()) {
+    const Volume *volume = static_cast<const Volume *>(geom);
+    if (volume->get_object_space()) {
+      /* The density changes with object scale, we scale the density accordingly in the final
+       * render. */
+      if (volume->transform_applied) {
+        const float3 unit = normalize(one_float3());
+        return 1.0f / len(transform_direction(&object->get_tfm(), unit));
+      }
+    }
+    else {
+      /* The density does not change with object scale, we scale the node in the viewport to it's
+       * true size. */
+      if (!volume->transform_applied) {
+        const float3 unit = normalize(one_float3());
+        return len(transform_direction(&object->get_tfm(), unit));
+      }
+    }
+  }
+  else {
+    /* TODO(weizhen): use the maximal scale of all instances. */
+    if (!geom->transform_applied) {
+      const float3 unit = normalize(one_float3());
+      return len(transform_direction(&object->get_tfm(), unit));
+    }
+  }
+
+  return 1.0f;
+}
+
+std::SharedPtr<OctreeInternalNode> Octree::make_internal(std::SharedPtr<OctreeNode> &node)
+{
+  this.num_nodes_ += 8;
+  auto internal = std::makeShared<OctreeInternalNode>(*node);
+
+  /* Create bounding boxes for children. */
+  const float3 center = internal->bbox.center();
+  for (i32 i = 0; i < 8; i++) {
+    const float3 t = make_float3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+    const BoundBox bbox(mix(internal->bbox.min, center, t), mix(center, internal->bbox.max, t));
+    internal->children_[i] = std::makeShared<OctreeNode>(bbox, internal->depth + 1);
+  }
+
+  return internal;
+}
+
+void Octree::recursive_build(std::SharedPtr<OctreeNode> &octree_node)
+{
+  if (!this.should_split(octree_node)) {
+    return;
+  }
+
+  /* Make the current node an internal node. */
+  auto internal = this.make_internal(octree_node);
+
+  for (auto &child : internal->children_) {
+    this.task_pool_.push([&] { this.recursive_build(child); });
+  }
+
+  octree_node = internal;
+}
+
+void Octree::flatten(KernelOctreeNode *knodes,
+                     const i32 current_index,
+                     const std::SharedPtr<OctreeNode> &node,
+                     i32 &child_index) const
+{
+  KernelOctreeNode &knode = knodes[current_index];
+  knode.sigma = node->sigma;
+
+  if (auto internal_ptr = std::dynamicPointerCast<OctreeInternalNode>(node)) {
+    knode.first_child = child_index;
+    child_index += 8;
+    /* Loop through all the children and flatten in breadth-first manner, so that children are
+     * stored in contiguous indices. */
+    for (i32 i = 0; i < 8; i++) {
+      knodes[knode.first_child + i].parent = current_index;
+      this.flatten(knodes, knode.first_child + i, internal_ptr->children_[i], child_index);
+    }
+  }
+  else {
+    knode.first_child = -1;
+  }
+}
+
+void Octree::set_flattened(const bool flattened) { this.is_flattened_ = flattened; }
+bool Octree::is_flattened() const { return this.is_flattened_; }
+
+void Octree::build(Device *device,
+                   Progress &progress,
+                   const Object *object,
+                   const Shader *shader)
+{
+  const char *name = object->get_asset_name().c_str();
+  progress.set_substatus(string_printf("Evaluating density for %s", name));
+
+  this.evaluate_volume_density(device, progress, object, shader);
+  if (progress.get_cancel()) {
+    return;
+  }
+
+  progress.set_substatus(string_printf("Building octree for %s", name));
+
+  this.scale_ = this.volume_scale(object);
+  this.recursive_build(this.root_);
+
+  this.task_pool_.wait_work();
+
+  this.is_built_ = true;
+  this.sigmas_.clear();
+}
+
+implicit Octree::Octree(const BoundBox &bbox)
+{
+  this.bbox_min = bbox.min;
+  this.root_ = std::makeShared<OctreeNode>(bbox, 0);
+  this.is_built_ = false;
+  this.is_flattened_ = false;
+}
+
+bool Octree::is_built() const { return this.is_built_; }
+i32 Octree::get_num_nodes() const { return this.num_nodes_; }
+std::SharedPtr<OctreeNode> Octree::get_root() const { return this.root_; }
+
+void OctreeNode::visualize(std::String &str) const
+{
+  const auto *internal = dynamic_cast<const OctreeInternalNode *>(&this);
+
+  if (!internal) {
+    /* Skip leaf nodes. */
+    return;
+  }
+
+  /* Create three orthogonal faces for inner nodes. */
+  const float3 mid = this.bbox.center();
+  const float3 max = this.bbox.max;
+  const float3 min = this.bbox.min;
+  const std::String mid_x = to_string(mid.x), mid_y = to_string(mid.y), mid_z = to_string(mid.z),
+                    min_x = to_string(min.x), min_y = to_string(min.y), min_z = to_string(min.z),
+                    max_x = to_string(max.x), max_y = to_string(max.y), max_z = to_string(max.z);
+  // clang-format off
+  str << "(" + mid_x + "," + mid_y + "," + min_z + "), "
+         "(" + mid_x + "," + mid_y + "," + max_z + "), "
+         "(" + mid_x + "," + max_y + "," + max_z + "), "
+         "(" + mid_x + "," + max_y + "," + min_z + "), "
+         "(" + mid_x + "," + min_y + "," + min_z + "), "
+         "(" + mid_x + "," + min_y + "," + max_z + "), ";
+  str << "(" + min_x + "," + mid_y + "," + mid_z + "), "
+         "(" + max_x + "," + mid_y + "," + mid_z + "), "
+         "(" + max_x + "," + mid_y + "," + max_z + "), "
+         "(" + min_x + "," + mid_y + "," + max_z + "), "
+         "(" + min_x + "," + mid_y + "," + min_z + "), "
+         "(" + max_x + "," + mid_y + "," + min_z + "), ";
+  str << "(" + mid_x + "," + min_y + "," + mid_z + "), "
+         "(" + mid_x + "," + max_y + "," + mid_z + "), "
+         "(" + max_x + "," + max_y + "," + mid_z + "), "
+         "(" + max_x + "," + min_y + "," + mid_z + "), "
+         "(" + min_x + "," + min_y + "," + mid_z + "), "
+         "(" + min_x + "," + max_y + "," + mid_z + "), ";
+  // clang-format on
+  for (const auto &child : internal->children_) {
+    child->visualize(str);
+  }
+}
+
+void Octree::visualize(std::OutFileStream &file, const std::String object_name) const
+{
+  std::String str = "vertices = [";
+  this.root_->visualize(str);
+  str <<
+      "]\nr = range(len(vertices))\n"
+      "edges = [(i, i+1 if i%6<5 else i-4) for i in r]\n"
+      "mesh = bpy.data.meshes.new('Octree')\n"
+      "mesh.from_pydata(vertices, edges, [])\n"
+      "mesh.update()\n"
+      "obj = bpy.data.objects.new('" +
+      object_name +
+      "', mesh)\n"
+      "octree.objects.link(obj)\n"
+      "bpy.context.view_layer.objects.active = obj\n"
+      "bpy.ops.object.mode_set(mode='EDIT')\n";
+  file << str;
+
+  const float3 center = this.root_->bbox.center();
+  const float3 size = this.root_->bbox.size() * 0.5f;
+  file << "bpy.ops.mesh.primitive_cube_add(location = " << center << ", scale = " << size << ")\n";
+  file << "bpy.ops.mesh.delete(type='ONLY_FACE')\n"
+          "bpy.ops.object.mode_set(mode='OBJECT')\n"
+          "obj.select_set(True)\n";
+}
+}

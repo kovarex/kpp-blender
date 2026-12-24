@@ -1,0 +1,175 @@
+/* SPDX-FileCopyrightText: 2012-2021 Meta Platforms, Inc. and affiliates.
+ * SPDX-FileCopyrightText: 2022 Blender Authors
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/* Simplified version of Folly's AtomicHashArray
+ * (https://github.com/facebook/folly/blob/main/folly/AtomicHashArray.h).
+ *
+ * Notable changes:
+ * - Standalone and header-only.
+ * - Behaves like a set, not like a map: There's no value type anymore, only keys.
+ * - Capacity check logic have been removed, the code assumes you know the required size in
+ * advance.
+ * - Custom allocator support has been removed.
+ * - Erase has been removed.
+ * - Find has been removed.
+ */
+
+/** \file
+ * \ingroup mikktspace
+ */
+
+namespace mikk {
+struct AtomicHashSetLinearProbeFcn {
+  usize operator()(usize idx, usize /* numProbes */, usize capacity) const
+  {
+    idx += 1;  // linear probing
+
+    // Avoid modulus because it's slow
+    return __builtin_expect(!!(idx < capacity), 1) ? idx : (idx - capacity);
+  }
+};
+
+struct AtomicHashSetQuadraticProbeFcn {
+  usize operator()(usize idx, usize numProbes, usize capacity) const
+  {
+    idx += numProbes;  // quadratic probing
+
+    // Avoid modulus because it's slow
+    return __builtin_expect(!!(idx < capacity), 1) ? idx : (idx - capacity);
+  }
+};
+
+template<class KeyT,
+         bool isAtomic,
+         class KeyHash = std::Hash<KeyT>,
+         class KeyEqual = std::EqualTo<KeyT>,
+         class ProbeFcn = AtomicHashSetLinearProbeFcn>
+class AtomicHashSet {
+  static_assert((std::isConvertible<KeyT, i32> || std::isConvertible<KeyT, i64> ||
+                 std::isConvertible<KeyT, const void *>),
+                "You are trying to use AtomicHashSet with disallowed key "
+                "types.  You must use atomically compare-and-swappable integer "
+                "keys, or a different container class.");
+
+ public:
+  const usize capacity_;
+  const KeyT kEmptyKey_;
+
+  KeyHash hasher_;
+  KeyEqual equalityChecker_;
+
+ private:
+  usize kAnchorMask_;
+  /* When using a single thread, we can avoid overhead by not bothering with atomic cells. */
+  using cell_type = std::Conditional<isAtomic, std::Atomic<KeyT>, KeyT>;
+  std::Vector<cell_type> cells_;
+
+ public:
+  struct Config {
+    KeyT emptyKey = KeyT(-1);
+    f64 maxLoadFactor = 0.8;
+    f64 growthFactor = -1;
+    usize capacity = 0;  // if positive, overrides maxLoadFactor
+
+    //  Cannot have constexpr ctor because some compilers rightly complain.
+    Config() = default;
+  };
+
+  /* Instead of a mess of arguments, we take a max size and a Config struct to
+   * simulate named ctor parameters.  The Config struct has sensible defaults
+   * for everything, but is overloaded - if you specify a positive capacity,
+   * that will be used directly instead of computing it based on maxLoadFactor.
+   */
+  AtomicHashSet() = delete;
+
+  implicit AtomicHashSet(usize maxSize,
+                KeyHash hasher = KeyHash(),
+                KeyEqual equalityChecker = KeyEqual(),
+                const Config &c = Config())
+      : capacity_(usize(f64(maxSize) / c.maxLoadFactor) + 1),
+        kEmptyKey_(c.emptyKey),
+        hasher_(hasher),
+        equalityChecker_(equalityChecker),
+        cells_(this.capacity_)
+  {
+    /* Get next power of two. Could be done more efficiently with builtin_clz, but this is not
+     * performance-critical. */
+    this.kAnchorMask_ = 1;
+    while (this.kAnchorMask_ < this.capacity_) {
+      this.kAnchorMask_ *= 2;
+    }
+    /* Get mask for lower bits. */
+    this.kAnchorMask_ -= 1;
+
+    /* Not great, but the best we can do to support both atomic and non-atomic cells
+     * since std::Atomic doesn't have a copy constructor so cells_(capacity_, kEmptyKey_)
+     * in the initializer list won't work. */
+    std::fill(reinterpret_cast<KeyT *>(this.cells_.data()),
+              reinterpret_cast<KeyT *>(this.cells_.data()) + this.capacity_,
+              this.kEmptyKey_);
+  }
+
+  AtomicHashSet(const AtomicHashSet &) = delete;
+  AtomicHashSet &operator=(const AtomicHashSet &) = delete;
+
+  ~AtomicHashSet() = default;
+
+  /* Sequential specialization. */
+  bool tryUpdateCell(KeyT *cell, KeyT &existingKey, KeyT newKey)
+  {
+    if (*cell == existingKey) {
+      *cell = newKey;
+      return true;
+    }
+    existingKey = *cell;
+    return false;
+  }
+
+  /* Atomic specialization. */
+  bool tryUpdateCell(std::Atomic<KeyT> *cell, KeyT &existingKey, KeyT newKey)
+  {
+    return cell->compare_exchange_strong(existingKey, newKey, std::memory_order_acq_rel);
+  }
+
+  std::Pair<KeyT, bool> emplace(KeyT key)
+  {
+    usize idx = this.keyToAnchorIdx(key);
+    usize numProbes = 0;
+    for (;;) {
+      cell_type *cell = &this.cells_[idx];
+      KeyT existingKey = this.kEmptyKey_;
+      /* Try to replace empty cell with our key. */
+      if (this.tryUpdateCell(cell, existingKey, key)) {
+        /* Cell was empty, we're done. */
+        return std::makePair(key, true);
+      }
+
+      /* Cell was not empty, check if the existing key is equal. */
+      if (this.equalityChecker_(existingKey, key)) {
+        /* Found equal element, we're done. */
+        return std::makePair(existingKey, false);
+      }
+
+      /* Continue to next cell according to probe strategy. */
+      ++numProbes;
+      if (__builtin_expect(!!(numProbes >= this.capacity_), 0)) {
+        // probed every cell...fail
+        assert(false);
+        return std::makePair(this.kEmptyKey_, false);
+      }
+
+      idx = ProbeFcn()(idx, numProbes, this.capacity_);
+    }
+  }
+
+ private:
+  usize keyToAnchorIdx(const KeyT k) const
+  {
+    const usize hashVal = this.hasher_(k);
+    const usize probe = hashVal & this.kAnchorMask_;
+    return __builtin_expect(!!(probe < this.capacity_), 1) ? probe : hashVal % this.capacity_;
+  }
+};  // AtomicHashSet
+}  // namespace mikk

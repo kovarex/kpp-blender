@@ -1,0 +1,310 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/* TODO(sergey): The integrator folder might not be the best. Is easy to move files around if the
+ * better place is figured out. */
+
+namespace ccl {
+/* Implementation of a specific denoising algorithm.
+ *
+ * This class takes care of breaking down denoising algorithm into a series of device calls or to
+ * calls of an external API to denoise given input.
+ *
+ * TODO(sergey): Are we better with device or a queue here? */
+class Denoiser {
+ public:
+  /* Create denoiser for the given path trace device.
+   *
+   * Notes:
+   * - The denoiser must be configured. This means that `params.use` must be true.
+   *   This is checked in debug builds.
+   * - The device might be MultiDevice.
+   * - If Denoiser from params is not supported by provided denoise device, then Blender will
+   *   fallback on the OIDN CPU denoising and use provided cpu_fallback_device.
+   * - Specifying the graphics interop device helps pick a more efficient denoising device.*/
+  static std::UniquePtr<Denoiser> create(Device *denoiser_device,
+                                         Device *cpu_fallback_device,
+                                         const DenoiseParams &params,
+                                         const GraphicsInteropDevice &interop_device)
+  {
+    Device *single_denoiser_device;
+    const DenoiseParams effective_denoiser_params = get_effective_denoise_params(
+        denoiser_device, cpu_fallback_device, params, interop_device, single_denoiser_device);
+
+    const bool is_cpu_denoiser_device = single_denoiser_device->info.type == DEVICE_CPU;
+    if (is_cpu_denoiser_device == false) {
+    }
+
+    if (!openimagedenoise_supported()) {
+      return nullptr;
+    }
+
+    /* Used preference CPU when possible, and fallback on CPU fallback device otherwise. */
+    return std::makeUnique<OIDNDenoiser>(is_cpu_denoiser_device ? single_denoiser_device :
+                                                                  cpu_fallback_device,
+                                         effective_denoiser_params);
+  }
+
+  virtual ~Denoiser() = default;
+
+  void set_params(const DenoiseParams &params)
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((params.type)==(this.params_.type)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "denoiser.cpp" ":" "" "" "261", "set_params").stream() << "Failed " << "" "" "params.type" << " (" << params.type << ") " << "" "" "==" << " " << "" "" "params_.type" << " (" << this.params_.type << ") ";
+
+    if (params.type == this.params_.type) {
+      this.params_ = params;
+    }
+    else {
+      if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "denoiser.cpp" ":" "" "" "267", "set_params").stream() << "Attempt to change denoiser type.";
+    }
+  }
+
+  const DenoiseParams &get_params() const { return this.params_; }
+
+  static bool is_device_supported(DenoiserType type, [[maybe_unused]] const DeviceInfo &denoise_device_info)
+  {
+    switch (type) {
+      default:
+        return false;
+    }
+  }
+
+  /* Recommended type for viewport denoising. */
+  static DenoiserType automatic_viewport_denoiser_type(const DeviceInfo &denoise_device_info)
+  {
+    (void)denoise_device_info;
+
+    return DENOISER_NONE;
+  }
+
+  /* Create devices and load kernels needed for denoising.
+   * The progress is used to communicate state when kernels actually needs to be loaded.
+   *
+   * NOTE: The `progress` is an optional argument, can be nullptr. */
+  virtual bool load_kernels(Progress *progress)
+  {
+    /* If we have successfully loaded kernels once, then there is no need to repeat this again. */
+    if (this.denoise_kernels_are_loaded_) {
+      return this.denoise_kernels_are_loaded_;
+    }
+
+    if (progress) {
+      progress->set_status("Loading denoising kernels (may take a few minutes the first time)");
+    }
+
+    if (!this.denoiser_device_) {
+      this.set_error("No device available to denoise on");
+      return false;
+    }
+
+    /* Only need denoising feature, everything else is unused. */
+    if (!this.denoiser_device_->load_kernels(KERNEL_FEATURE_DENOISING)) {
+      std::String message = this.denoiser_device_->error_message();
+      if (message.empty()) {
+        message = "Failed loading denoising kernel, see console for errors";
+      }
+      this.set_error(message);
+      return false;
+    }
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "denoiser.cpp" ":" "" "" "302", "load_kernels").stream() << "Will denoise on " << this.denoiser_device_->info.description << " ("
+              << this.denoiser_device_->info.id << ")";
+
+    this.denoise_kernels_are_loaded_ = true;
+    return true;
+  }
+
+  /* Denoise the entire buffer.
+   *
+   * Buffer parameters denotes an effective parameters used during rendering. It could be
+   * a lower resolution render into a bigger allocated buffer, which is used in viewport during
+   * navigation and non-unit pixel size. Use that instead of render_buffers->params.
+   *
+   * The buffer might be coming from a "foreign" device from what this denoise is created for.
+   * This means that in general case the denoiser will make sure the input data is available on
+   * the denoiser device, perform denoising, and put data back to the device where the buffer
+   * came from.
+   *
+   * The `num_samples` corresponds to the number of samples in the render buffers. It is used
+   * to scale buffers down to the "final" value in algorithms which don't do automatic exposure,
+   * or which needs "final" value for data passes.
+   *
+   * The `allow_inplace_modification` means that the denoiser is allowed to do in-place
+   * modification of the input passes (scaling them down i.e.). This will lower the memory
+   * footprint of the denoiser but will make input passes "invalid" (from path tracer) point of
+   * view.
+   *
+   * Returns true when all passes are denoised. Will return false if there is a denoiser error (for
+   * example, caused by misconfigured denoiser) or when user requested to cancel rendering. */
+  virtual bool denoise_buffer(const BufferParams &buffer_params,
+                              const BufferParams &denoised_buffer_params,
+                              RenderBuffers *render_buffers,
+                              i32 num_samples,
+                              bool allow_inplace_modification,
+                              float2 pixel_jitter = {}) = 0;
+
+  /* Get a device which is used to perform actual denoising.
+   *
+   * Notes:
+   *
+   * - The device can be different from the path tracing device. This happens, for example, when
+   *   using OptiX denoiser and rendering on CPU.
+   *
+   * - No threading safety is ensured in this call. This means, that it is up to caller to ensure
+   *   that there is no threading-conflict between denoising task lazily initializing the device
+   *   and access to this device happen. */
+  Device *get_denoiser_device() const { return this.denoiser_device_; }
+
+  std::Function<bool(void)> is_cancelled_cb;
+
+  bool is_cancelled() const
+  {
+    if (!this.is_cancelled_cb) {
+      return false;
+    }
+    return this.is_cancelled_cb();
+  }
+
+  void set_error(const std::String &error) { this.denoiser_device_->set_error(error); }
+
+ protected:
+  Denoiser() = delete;
+
+  Denoiser(Device *denoiser_device, const DenoiseParams &params)
+      : denoiser_device_(denoiser_device), denoise_kernels_are_loaded_(false), params_(params)
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !(this.denoiser_device_))), 0)) LogMessage(LOG_LEVEL_DFATAL, "denoiser.cpp" ":" "" "" "255", "Denoiser").stream() << "" "" "denoiser_device_" << " ";
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !(params.use))), 0)) LogMessage(LOG_LEVEL_DFATAL, "denoiser.cpp" ":" "" "" "256", "Denoiser").stream() << "" "" "params.use" << " ";
+  }
+
+  Device *denoiser_device_;
+  bool denoise_kernels_are_loaded_;
+  DenoiseParams params_;
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Check whether given device is single (not a MultiDevice). */
+private bool is_single_device(const Device *device)
+{
+  if (device->info.type == DEVICE_MULTI) {
+    /* Assume multi-device is never created with a single sub-device.
+     * If one requests such configuration it should be checked on the session level. */
+    return false;
+  }
+
+  if (!device->info.multi_devices.empty()) {
+    /* Some configurations will use multi_devices, but keep the type of an individual device.
+     * This does simplify checks for homogeneous setups, but here we really need a single device.
+     */
+    return false;
+  }
+
+  return true;
+}
+
+/* Find best suitable device to perform denoiser on. Will iterate over possible sub-devices of
+ * multi-device. */
+private Device *find_best_device(Device *device,
+                                 const DenoiserType type,
+                                 const GraphicsInteropDevice &interop_device)
+{
+  Device *best_device = nullptr;
+
+  device->foreach_device([&](Device *sub_device) {
+    if ((sub_device->info.denoisers & type) == 0) {
+      return;
+    }
+
+    if (!best_device) {
+      best_device = sub_device;
+    }
+    else {
+      /* Prefer non-CPU devices over CPU for performance reasons. */
+      if (sub_device->info.type != DEVICE_CPU && best_device->info.type == DEVICE_CPU) {
+        best_device = sub_device;
+      }
+
+      /* Prefer a device that can use graphics interop for faster display update. */
+      if (sub_device->should_use_graphics_interop(interop_device) &&
+          !best_device->should_use_graphics_interop(interop_device)) { best_device = sub_device; }
+
+      /* TODO(sergey): Choose fastest device from available ones. Taking into account performance
+       * of the device and data transfer cost. */
+    }
+  });
+
+  return best_device;
+}
+
+bool use_optix_denoiser(Device *denoiser_device, const DenoiseParams &params)
+{
+  (void)denoiser_device;
+  (void)params;
+  return false;
+}
+
+bool use_gpu_oidn_denoiser(Device *denoiser_device, const DenoiseParams &params)
+{
+  (void)denoiser_device;
+  (void)params;
+  return false;
+}
+
+bool use_dlss_denoiser(Device *denoiser_device, const DenoiseParams &params)
+{
+  (void)denoiser_device;
+  (void)params;
+  return false;
+}
+
+DenoiseParams get_effective_denoise_params(Device *denoiser_device,
+                                           Device *cpu_fallback_device,
+                                           const DenoiseParams &params,
+                                           const GraphicsInteropDevice &interop_device,
+                                           Device *&single_denoiser_device)
+{
+  if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !(params.use))), 0)) LogMessage(LOG_LEVEL_DFATAL, "denoiser.cpp" ":" "" "" "124", "get_effective_denoise_params").stream() << "" "" "params.use" << " ";
+
+  DenoiseParams effective_denoise_params = params;
+
+  single_denoiser_device = nullptr;
+  if (is_single_device(denoiser_device)) {
+    /* Simple case: denoising happens on a single device. */
+    single_denoiser_device = denoiser_device;
+  }
+  else {
+    /* Find best device from the ones which are proposed for denoising.
+     * The choice is expected to be between a few GPUs, or between a GPU and a CPU
+     * or between a few GPUs and a CPU. */
+    single_denoiser_device = find_best_device(denoiser_device, params.type, interop_device);
+  }
+  /* Ensure that we have a device to be used later in the code below. */
+  if (single_denoiser_device == nullptr) {
+    single_denoiser_device = cpu_fallback_device;
+  }
+
+  const bool is_cpu_denoiser_device = single_denoiser_device->info.type == DEVICE_CPU;
+  if (is_cpu_denoiser_device == false) {
+    if (use_optix_denoiser(single_denoiser_device, effective_denoise_params) ||
+        use_gpu_oidn_denoiser(single_denoiser_device, effective_denoise_params) ||
+        use_dlss_denoiser(single_denoiser_device, effective_denoise_params))
+    {
+      /* Denoising parameters are correct and there is no need to fall back to CPU OIDN. */
+      return effective_denoise_params;
+    }
+  }
+
+  /* Always fallback to OIDN on CPU. */
+  effective_denoise_params.type = DENOISER_OPENIMAGEDENOISE;
+  effective_denoise_params.use_gpu = false;
+  effective_denoise_params.upscale_factor = 1.0f;
+
+  return effective_denoise_params;
+}
+}

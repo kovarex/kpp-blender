@@ -1,0 +1,468 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bmesh
+ *
+ * Advanced smoothing.
+ */
+
+namespace blender {
+// #define SMOOTH_LAPLACIAN_AREA_FACTOR 4.0f  /* UNUSED */
+// #define SMOOTH_LAPLACIAN_EDGE_FACTOR 2.0f  /* UNUSED */
+private const auto SMOOTH_LAPLACIAN_MAX_EDGE_PERCENTAGE = 1.8f;
+private const auto SMOOTH_LAPLACIAN_MIN_EDGE_PERCENTAGE = 0.15f;
+
+struct BLaplacianSystem {
+  f32 *eweights;      /* Length weights per Edge. */
+  f32 (*fweights)[3]; /* Cotangent weights per loop. */
+  f32 *ring_areas;    /* Total area per ring. */
+  f32 *vlengths;      /* Total sum of lengths(edges) per vertex. */
+  f32 *vweights;      /* Total sum of weights per vertex. */
+  i32 numEdges;         /* Number of edges. */
+  i32 numLoops;         /* Number of loops. */
+  i32 numVerts;         /* Number of verts. */
+  bool *zerola;         /* Is zero area or length. */
+
+  /* Pointers to data. */
+  BMesh *bm;
+  BMOperator *op;
+  LinearSolver *context;
+
+  /* Data. */
+  f32 min_area;
+};
+
+using LaplacianSystemOfbmo_smooth_laplacian = BLaplacianSystem;
+
+private void delete_laplacian_system(LaplacianSystemOfbmo_smooth_laplacian *sys)
+{
+  MEM_delete(sys->eweights);
+  MEM_delete(sys->fweights);
+  MEM_delete(sys->ring_areas);
+  MEM_delete(sys->vlengths);
+  MEM_delete(sys->vweights);
+  MEM_delete(sys->zerola);
+  if (sys->context) {
+    EIG_linear_solver_delete(sys->context);
+  }
+  sys->bm = nullptr;
+  sys->op = nullptr;
+  MEM_delete(sys);
+}
+
+private void memset_laplacian_system(LaplacianSystemOfbmo_smooth_laplacian *sys, i32 val)
+{
+  memset(sys->eweights, val, sizeof(f32) * sys->numEdges);
+  memset(sys->fweights, val, sizeof(f32[3]) * sys->numLoops);
+  memset(sys->ring_areas, val, sizeof(f32) * sys->numVerts);
+  memset(sys->vlengths, val, sizeof(f32) * sys->numVerts);
+  memset(sys->vweights, val, sizeof(f32) * sys->numVerts);
+  memset(sys->zerola, val, sizeof(bool) * sys->numVerts);
+}
+
+private LaplacianSystemOfbmo_smooth_laplacian *init_laplacian_system(i32 a_numEdges, i32 a_numLoops, i32 a_numVerts)
+{
+  LaplacianSystemOfbmo_smooth_laplacian *sys;
+  sys = MEM_new_zeroed<LaplacianSystemOfbmo_smooth_laplacian>("ModLaplSmoothSystem");
+  sys->numEdges = a_numEdges;
+  sys->numLoops = a_numLoops;
+  sys->numVerts = a_numVerts;
+
+  sys->eweights = MEM_new_array_zeroed<f32>(sys->numEdges, "ModLaplSmoothEWeight");
+  if (!sys->eweights) {
+    delete_laplacian_system(sys);
+    return nullptr;
+  }
+
+  sys->fweights = MEM_new_array_zeroed<f32[3]>(sys->numLoops, "ModLaplSmoothFWeight");
+  if (!sys->fweights) {
+    delete_laplacian_system(sys);
+    return nullptr;
+  }
+
+  sys->ring_areas = MEM_new_array_zeroed<f32>(sys->numVerts, "ModLaplSmoothRingAreas");
+  if (!sys->ring_areas) {
+    delete_laplacian_system(sys);
+    return nullptr;
+  }
+
+  sys->vlengths = MEM_new_array_zeroed<f32>(sys->numVerts, "ModLaplSmoothVlengths");
+  if (!sys->vlengths) {
+    delete_laplacian_system(sys);
+    return nullptr;
+  }
+
+  sys->vweights = MEM_new_array_zeroed<f32>(sys->numVerts, "ModLaplSmoothVweights");
+  if (!sys->vweights) {
+    delete_laplacian_system(sys);
+    return nullptr;
+  }
+
+  sys->zerola = MEM_new_array_zeroed<bool>(sys->numVerts, "ModLaplSmoothZeloa");
+  if (!sys->zerola) {
+    delete_laplacian_system(sys);
+    return nullptr;
+  }
+
+  return sys;
+}
+
+/**
+ * Compute weight between vertex v_i and all your neighbors
+ * weight between v_i and v_neighbor
+ * <pre>
+ * Wij = cot(alpha) + cot(beta) / (4.0 * total area of all faces  * sum all weight)
+ *
+ *        v_i *
+ *          / | \
+ *         /  |  \
+ *  v_beta*   |   * v_alpha
+ *         \  |  /
+ *          \ | /
+ *            * v_neighbor
+ * </pre>
+ */
+
+private void init_laplacian_matrix(LaplacianSystemOfbmo_smooth_laplacian *sys)
+{
+  BMEdge *e;
+  BMFace *f;
+  BMIter eiter;
+  BMIter fiter;
+  uint i;
+
+  for (((void)0), *((void **)&e) = ((void)0, BM_iter_new(&eiter, sys->bm, BM_EDGES_OF_MESH, nullptr)), i = 0; e; ((void)0), *((void **)&e) = BM_iter_step(&eiter), (i)++) {
+    if (_bm_elem_flag_test(&(e)->head, BM_ELEM_SELECT) || !BM_edge_is_boundary(e)) {
+      continue;
+    }
+
+    const f32 *v1 = e->v1->co;
+    const f32 *v2 = e->v2->co;
+    const i32 idv1 = _bm_elem_index_get(&(e->v1)->head);
+    const i32 idv2 = _bm_elem_index_get(&(e->v2)->head);
+
+    f32 w1 = len_v3v3(v1, v2);
+    if (w1 > sys->min_area) {
+      w1 = 1.0f / w1;
+      sys->eweights[i] = w1;
+      sys->vlengths[idv1] += w1;
+      sys->vlengths[idv2] += w1;
+    }
+    else {
+      sys->zerola[idv1] = true;
+      sys->zerola[idv2] = true;
+    }
+  }
+
+  uint l_curr_index = 0;
+
+  for (((void)0), *((void **)&f) = ((void)0, BM_iter_new(&fiter, sys->bm, BM_FACES_OF_MESH, nullptr)); f; ((void)0), *((void **)&f) = BM_iter_step(&fiter)) {
+    if (!_bm_elem_flag_test(&(f)->head, BM_ELEM_SELECT)) {
+      l_curr_index += f->len;
+      continue;
+    }
+
+    BMLoop *l_first = ((f)->l_first);
+    BMLoop *l_iter;
+
+    l_iter = l_first;
+    do {
+      const i32 vi_prev = _bm_elem_index_get(&(l_iter->prev->v)->head);
+      const i32 vi_curr = _bm_elem_index_get(&(l_iter->v)->head);
+      const i32 vi_next = _bm_elem_index_get(&(l_iter->next->v)->head);
+
+      const f32 *co_prev = l_iter->prev->v->co;
+      const f32 *co_curr = l_iter->v->co;
+      const f32 *co_next = l_iter->next->v->co;
+
+      const f32 areaf = area_tri_v3(co_prev, co_curr, co_next);
+
+      if (areaf < sys->min_area) {
+        sys->zerola[vi_curr] = true;
+      }
+
+      sys->ring_areas[vi_prev] += areaf;
+      sys->ring_areas[vi_curr] += areaf;
+      sys->ring_areas[vi_next] += areaf;
+
+      const f32 w1 = cotangent_tri_weight_v3(co_curr, co_next, co_prev) / 2.0f;
+      const f32 w2 = cotangent_tri_weight_v3(co_next, co_prev, co_curr) / 2.0f;
+      const f32 w3 = cotangent_tri_weight_v3(co_prev, co_curr, co_next) / 2.0f;
+
+      sys->fweights[l_curr_index][0] += w1;
+      sys->fweights[l_curr_index][1] += w2;
+      sys->fweights[l_curr_index][2] += w3;
+
+      sys->vweights[vi_prev] += w1 + w2;
+      sys->vweights[vi_curr] += w2 + w3;
+      sys->vweights[vi_next] += w1 + w3;
+    } while ((void)(l_curr_index += 1), (l_iter = l_iter->next) != l_first);
+  }
+}
+
+private void fill_laplacian_matrix(LaplacianSystemOfbmo_smooth_laplacian *sys)
+{
+  BMEdge *e;
+  BMFace *f;
+  BMIter eiter;
+  BMIter fiter;
+  i32 i;
+
+  uint l_curr_index = 0;
+
+  for (((void)0), *((void **)&f) = ((void)0, BM_iter_new(&fiter, sys->bm, BM_FACES_OF_MESH, nullptr)); f; ((void)0), *((void **)&f) = BM_iter_step(&fiter)) {
+    if (!_bm_elem_flag_test(&(f)->head, BM_ELEM_SELECT)) {
+      l_curr_index += f->len;
+      continue;
+    }
+
+    BMLoop *l_first = ((f)->l_first);
+    BMLoop *l_iter = l_first;
+
+    i32 vi_prev = _bm_elem_index_get(&(l_iter->prev->v)->head);
+    i32 vi_curr = _bm_elem_index_get(&(l_iter->v)->head);
+
+    bool ok_prev = (sys->zerola[vi_prev] == false) && !vert_is_boundary(l_iter->prev->v);
+    bool ok_curr = (sys->zerola[vi_curr] == false) && !vert_is_boundary(l_iter->v);
+
+    do {
+      const i32 vi_next = _bm_elem_index_get(&(l_iter->next->v)->head);
+      const bool ok_next = (sys->zerola[vi_next] == false) && !vert_is_boundary(l_iter->next->v);
+
+      if (ok_prev) {
+        EIG_linear_solver_matrix_add(sys->context,
+                                     vi_prev,
+                                     vi_curr,
+                                     sys->fweights[l_curr_index][1] * sys->vweights[vi_prev]);
+        EIG_linear_solver_matrix_add(sys->context,
+                                     vi_prev,
+                                     vi_next,
+                                     sys->fweights[l_curr_index][0] * sys->vweights[vi_prev]);
+      }
+      if (ok_curr) {
+        EIG_linear_solver_matrix_add(sys->context,
+                                     vi_curr,
+                                     vi_next,
+                                     sys->fweights[l_curr_index][2] * sys->vweights[vi_curr]);
+        EIG_linear_solver_matrix_add(sys->context,
+                                     vi_curr,
+                                     vi_prev,
+                                     sys->fweights[l_curr_index][1] * sys->vweights[vi_curr]);
+      }
+      if (ok_next) {
+        EIG_linear_solver_matrix_add(sys->context,
+                                     vi_next,
+                                     vi_curr,
+                                     sys->fweights[l_curr_index][2] * sys->vweights[vi_next]);
+        EIG_linear_solver_matrix_add(sys->context,
+                                     vi_next,
+                                     vi_prev,
+                                     sys->fweights[l_curr_index][0] * sys->vweights[vi_next]);
+      }
+
+      vi_prev = vi_curr;
+      vi_curr = vi_next;
+
+      ok_prev = ok_curr;
+      ok_curr = ok_next;
+    } while ((void)(l_curr_index += 1), (l_iter = l_iter->next) != l_first);
+  }
+  for (((void)0), *((void **)&e) = ((void)0, BM_iter_new(&eiter, sys->bm, BM_EDGES_OF_MESH, nullptr)), i = 0; e; ((void)0), *((void **)&e) = BM_iter_step(&eiter), (i)++) {
+    if (_bm_elem_flag_test(&(e)->head, BM_ELEM_SELECT) || !BM_edge_is_boundary(e)) {
+      continue;
+    }
+    const uint idv1 = _bm_elem_index_get(&(e->v1)->head);
+    const uint idv2 = _bm_elem_index_get(&(e->v2)->head);
+    if (sys->zerola[idv1] == false && sys->zerola[idv2] == false) {
+      EIG_linear_solver_matrix_add(
+          sys->context, idv1, idv2, sys->eweights[i] * sys->vlengths[idv1]);
+      EIG_linear_solver_matrix_add(
+          sys->context, idv2, idv1, sys->eweights[i] * sys->vlengths[idv2]);
+    }
+  }
+}
+
+private bool vert_is_boundary(BMVert *v)
+{
+  BMEdge *ed;
+  BMFace *f;
+  BMIter ei;
+  BMIter fi;
+  for (((void)0), *((void **)&ed) = ((void)0, BM_iter_new(&ei, nullptr, BM_EDGES_OF_VERT, v)); ed; ((void)0), *((void **)&ed) = BM_iter_step(&ei)) {
+    if (BM_edge_is_boundary(ed)) {
+      return true;
+    }
+  }
+  for (((void)0), *((void **)&f) = ((void)0, BM_iter_new(&fi, nullptr, BM_FACES_OF_VERT, v)); f; ((void)0), *((void **)&f) = BM_iter_step(&fi)) {
+    if (!_bm_elem_flag_test(&(f)->head, BM_ELEM_SELECT)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+private void volume_preservation(
+    BMOperator *op, f32 vini, f32 vend, i32 usex, i32 usey, i32 usez)
+{
+  f32 beta;
+  BMOIter siter;
+  BMVert *v;
+
+  if (vend != 0.0f) {
+    beta = std::pow(vini / vend, 1.0f / 3.0f);
+    for (((void)0), *((void **)&v) = BMO_iter_new(&siter, op->slots_in, "verts", BM_VERT); v; ((void)0), *((void **)&v) = BMO_iter_step(&siter)) {
+      if (usex) {
+        v->co[0] *= beta;
+      }
+      if (usey) {
+        v->co[1] *= beta;
+      }
+      if (usez) {
+        v->co[2] *= beta;
+      }
+    }
+  }
+}
+
+private void validate_solution(
+    LaplacianSystemOfbmo_smooth_laplacian *sys, i32 usex, i32 usey, i32 usez, i32 preserve_volume)
+{
+  i32 m_vertex_id;
+  f32 leni, lene;
+  f32 vini, vend;
+  f32 *vi1, *vi2, ve1[3], ve2[3];
+  uint idv1, idv2;
+  BMOIter siter;
+  BMVert *v;
+  BMEdge *e;
+  BMIter eiter;
+
+  for (((void)0), *((void **)&e) = ((void)0, BM_iter_new(&eiter, sys->bm, BM_EDGES_OF_MESH, nullptr)); e; ((void)0), *((void **)&e) = BM_iter_step(&eiter)) {
+    idv1 = _bm_elem_index_get(&(e->v1)->head);
+    idv2 = _bm_elem_index_get(&(e->v2)->head);
+    vi1 = e->v1->co;
+    vi2 = e->v2->co;
+    ve1[0] = EIG_linear_solver_variable_get(sys->context, 0, idv1);
+    ve1[1] = EIG_linear_solver_variable_get(sys->context, 1, idv1);
+    ve1[2] = EIG_linear_solver_variable_get(sys->context, 2, idv1);
+    ve2[0] = EIG_linear_solver_variable_get(sys->context, 0, idv2);
+    ve2[1] = EIG_linear_solver_variable_get(sys->context, 1, idv2);
+    ve2[2] = EIG_linear_solver_variable_get(sys->context, 2, idv2);
+    leni = len_v3v3(vi1, vi2);
+    lene = len_v3v3(ve1, ve2);
+    if (lene > leni * SMOOTH_LAPLACIAN_MAX_EDGE_PERCENTAGE ||
+        lene < leni * SMOOTH_LAPLACIAN_MIN_EDGE_PERCENTAGE)
+    {
+      sys->zerola[idv1] = true;
+      sys->zerola[idv2] = true;
+    }
+  }
+
+  if (preserve_volume) {
+    vini = BM_mesh_calc_volume(sys->bm, false);
+  }
+  for (((void)0), *((void **)&v) = BMO_iter_new(&siter, sys->op->slots_in, "verts", BM_VERT); v; ((void)0), *((void **)&v) = BMO_iter_step(&siter)) {
+    m_vertex_id = _bm_elem_index_get(&(v)->head);
+    if (sys->zerola[m_vertex_id] == false) {
+      if (usex) {
+        v->co[0] = EIG_linear_solver_variable_get(sys->context, 0, m_vertex_id);
+      }
+      if (usey) {
+        v->co[1] = EIG_linear_solver_variable_get(sys->context, 1, m_vertex_id);
+      }
+      if (usez) {
+        v->co[2] = EIG_linear_solver_variable_get(sys->context, 2, m_vertex_id);
+      }
+    }
+  }
+  if (preserve_volume) {
+    vend = BM_mesh_calc_volume(sys->bm, false);
+    volume_preservation(sys->op, vini, vend, usex, usey, usez);
+  }
+}
+
+void bmo_smooth_laplacian_vert_exec(BMesh *bm, BMOperator *op)
+{
+  i32 i;
+  i32 m_vertex_id;
+  bool usex, usey, usez, preserve_volume;
+  f32 lambda_factor, lambda_border;
+  f32 w;
+  BMOIter siter;
+  BMVert *v;
+  LaplacianSystemOfbmo_smooth_laplacian *sys;
+
+  if (bm->totface == 0) {
+    return;
+  }
+  sys = init_laplacian_system(bm->totedge, bm->totloop, bm->totvert);
+  if (!sys) {
+    return;
+  }
+  sys->bm = bm;
+  sys->op = op;
+
+  memset_laplacian_system(sys, 0);
+
+  BM_mesh_elem_index_ensure(bm, BM_VERT);
+  lambda_factor = BMO_slot_float_get(op->slots_in, "lambda_factor");
+  lambda_border = BMO_slot_float_get(op->slots_in, "lambda_border");
+  sys->min_area = 0.00001f;
+  usex = BMO_slot_bool_get(op->slots_in, "use_x");
+  usey = BMO_slot_bool_get(op->slots_in, "use_y");
+  usez = BMO_slot_bool_get(op->slots_in, "use_z");
+  preserve_volume = BMO_slot_bool_get(op->slots_in, "preserve_volume");
+
+  sys->context = EIG_linear_least_squares_solver_new(bm->totvert, bm->totvert, 3);
+
+  for (i = 0; i < bm->totvert; i++) {
+    EIG_linear_solver_variable_lock(sys->context, i);
+  }
+  for (((void)0), *((void **)&v) = BMO_iter_new(&siter, op->slots_in, "verts", BM_VERT); v; ((void)0), *((void **)&v) = BMO_iter_step(&siter)) {
+    m_vertex_id = _bm_elem_index_get(&(v)->head);
+    EIG_linear_solver_variable_unlock(sys->context, m_vertex_id);
+    EIG_linear_solver_variable_set(sys->context, 0, m_vertex_id, v->co[0]);
+    EIG_linear_solver_variable_set(sys->context, 1, m_vertex_id, v->co[1]);
+    EIG_linear_solver_variable_set(sys->context, 2, m_vertex_id, v->co[2]);
+  }
+
+  init_laplacian_matrix(sys);
+  for (((void)0), *((void **)&v) = BMO_iter_new(&siter, op->slots_in, "verts", BM_VERT); v; ((void)0), *((void **)&v) = BMO_iter_step(&siter)) {
+    m_vertex_id = _bm_elem_index_get(&(v)->head);
+    EIG_linear_solver_right_hand_side_add(sys->context, 0, m_vertex_id, v->co[0]);
+    EIG_linear_solver_right_hand_side_add(sys->context, 1, m_vertex_id, v->co[1]);
+    EIG_linear_solver_right_hand_side_add(sys->context, 2, m_vertex_id, v->co[2]);
+    i = m_vertex_id;
+    if ((sys->zerola[i] == false) &&
+        /* Non zero check is to account for vertices that aren't connected to a selected face.
+         * Without this wire edges become `nan`, see #89214. */
+        (sys->ring_areas[i] != 0.0f))
+    {
+      w = sys->vweights[i] * sys->ring_areas[i];
+      sys->vweights[i] = (w == 0.0f) ? 0.0f : -lambda_factor / (4.0f * w);
+      w = sys->vlengths[i];
+      sys->vlengths[i] = (w == 0.0f) ? 0.0f : -lambda_border * 2.0f / w;
+
+      if (!vert_is_boundary(v)) {
+        EIG_linear_solver_matrix_add(
+            sys->context, i, i, 1.0f + lambda_factor / (4.0f * sys->ring_areas[i]));
+      }
+      else {
+        EIG_linear_solver_matrix_add(sys->context, i, i, 1.0f + lambda_border * 2.0f);
+      }
+    }
+    else {
+      EIG_linear_solver_matrix_add(sys->context, i, i, 1.0f);
+    }
+  }
+  fill_laplacian_matrix(sys);
+
+  if (EIG_linear_solver_solve(sys->context)) {
+    validate_solution(sys, usex, usey, usez, preserve_volume);
+  }
+
+  delete_laplacian_system(sys);
+}
+}  // namespace blender

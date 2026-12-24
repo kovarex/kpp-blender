@@ -1,0 +1,1159 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/*
+ * SPDX-License-Identifier: MIT
+ * Original code is copyright (c) 2013 Inigo Quilez.
+ *
+ * Smooth Voronoi:
+ *
+ * - https://wiki.blender.org/wiki/User:OmarSquircleArt/GSoC2019/Documentation/Smooth_Voronoi
+ *
+ * Distance To Edge based on:
+ *
+ * - https://www.iquilezles.org/www/articles/voronoilines/voronoilines.htm
+ * - https://www.shadertoy.com/view/ldl3W8
+ *
+ * With optimization to change -2..2 scan window to -1..1 for better performance,
+ * as explained in https://www.shadertoy.com/view/llG3zy.
+ */
+
+struct VoronoiParams {
+  f32 scale;
+  f32 detail;
+  f32 roughness;
+  f32 lacunarity;
+  f32 smoothness;
+  f32 exponent;
+  f32 randomness;
+  f32 max_distance;
+  bool normalize;
+  NodeVoronoiFeature feature;
+  NodeVoronoiDistanceMetric metric;
+};
+
+struct VoronoiOutput {
+  f32 distance = 0.0f;
+  float3 color = zero_float3();
+  float4 position = zero_float4();
+};
+
+/* ***** Distances ***** */
+
+inline f32 voronoi_distance(const f32 a, const f32 b) { return fabsf(b - a); }
+
+template<typename T>
+inline f32 voronoi_distance(const T a, const T b, const  VoronoiParams &params)
+{
+  if (params.metric == NODE_VORONOI_EUCLIDEAN) {
+    return distance(a, b);
+  }
+  if (params.metric == NODE_VORONOI_MANHATTAN) {
+    return reduce_add(fabs(a - b));
+  }
+  if (params.metric == NODE_VORONOI_CHEBYCHEV) {
+    return reduce_max(fabs(a - b));
+  }
+  if (params.metric == NODE_VORONOI_MINKOWSKI) {
+    return powf(reduce_add(power(fabs(a - b), params.exponent)), 1.0f / params.exponent);
+  }
+  return 0.0f;
+}
+
+/* Possibly cheaper/faster version of Voronoi distance, in a way that does not change
+ * logic of "which distance is the closest?". */
+template<typename T>
+inline f32 voronoi_distance_bound(const T a,
+                                         const T b,
+                                         const  VoronoiParams &params)
+{
+  if (params.metric == NODE_VORONOI_EUCLIDEAN) {
+    return len_squared(a - b);
+  }
+  if (params.metric == NODE_VORONOI_MANHATTAN) {
+    return reduce_add(fabs(a - b));
+  }
+  if (params.metric == NODE_VORONOI_CHEBYCHEV) {
+    return reduce_max(fabs(a - b));
+  }
+  if (params.metric == NODE_VORONOI_MINKOWSKI) {
+    return reduce_add(power(fabs(a - b), params.exponent));
+  }
+  return 0.0f;
+}
+
+/* **** 1D Voronoi **** */
+
+inline float4 voronoi_position(const f32 coord) { return make_float4(0.0f, 0.0f, 0.0f, coord); }
+
+inline VoronoiOutput voronoi_f1(const  VoronoiParams &params, const f32 coord)
+{
+  const f32 cellPosition = floorf(coord);
+  const f32 localPosition = coord - cellPosition;
+
+  f32 minDistance = FLT_MAX;
+  f32 targetOffset = 0.0f;
+  f32 targetPosition = 0.0f;
+  for (i32 i = -1; i <= 1; i++) {
+    const f32 cellOffset = i;
+    const f32 pointPosition = cellOffset +
+                                hash_float_to_float(cellPosition + cellOffset) * params.randomness;
+    const f32 distanceToPoint = voronoi_distance(pointPosition, localPosition);
+    if (distanceToPoint < minDistance) {
+      targetOffset = cellOffset;
+      minDistance = distanceToPoint;
+      targetPosition = pointPosition;
+    }
+  }
+
+  VoronoiOutput octave;
+  octave.distance = minDistance;
+  octave.color = hash_float_to_float3(cellPosition + targetOffset);
+  octave.position = voronoi_position(targetPosition + cellPosition);
+  return octave;
+}
+
+inline VoronoiOutput voronoi_smooth_f1(const  VoronoiParams &params,
+                                              const f32 coord)
+{
+  const f32 cellPosition = floorf(coord);
+  const f32 localPosition = coord - cellPosition;
+
+  f32 smoothDistance = 0.0f;
+  f32 smoothPosition = 0.0f;
+  float3 smoothColor = make_float3(0.0f, 0.0f, 0.0f);
+  f32 h = -1.0f;
+  for (i32 i = -2; i <= 2; i++) {
+    const f32 cellOffset = i;
+    const f32 pointPosition = cellOffset +
+                                hash_float_to_float(cellPosition + cellOffset) * params.randomness;
+    const f32 distanceToPoint = voronoi_distance(pointPosition, localPosition);
+    h = h == -1.0f ?
+            1.0f :
+            smoothstep(
+                0.0f, 1.0f, 0.5f + 0.5f * (smoothDistance - distanceToPoint) / params.smoothness);
+    f32 correctionFactor = params.smoothness * h * (1.0f - h);
+    smoothDistance = mix(smoothDistance, distanceToPoint, h) - correctionFactor;
+    correctionFactor /= 1.0f + 3.0f * params.smoothness;
+    const float3 cellColor = hash_float_to_float3(cellPosition + cellOffset);
+    smoothColor = mix(smoothColor, cellColor, h) - correctionFactor;
+    smoothPosition = mix(smoothPosition, pointPosition, h) - correctionFactor;
+  }
+
+  VoronoiOutput octave;
+  octave.distance = smoothDistance;
+  octave.color = smoothColor;
+  octave.position = voronoi_position(cellPosition + smoothPosition);
+  return octave;
+}
+
+inline VoronoiOutput voronoi_f2(const  VoronoiParams &params, const f32 coord)
+{
+  const f32 cellPosition = floorf(coord);
+  const f32 localPosition = coord - cellPosition;
+
+  f32 distanceF1 = FLT_MAX;
+  f32 distanceF2 = FLT_MAX;
+  f32 offsetF1 = 0.0f;
+  f32 positionF1 = 0.0f;
+  f32 offsetF2 = 0.0f;
+  f32 positionF2 = 0.0f;
+  for (i32 i = -1; i <= 1; i++) {
+    const f32 cellOffset = i;
+    const f32 pointPosition = cellOffset +
+                                hash_float_to_float(cellPosition + cellOffset) * params.randomness;
+    const f32 distanceToPoint = voronoi_distance(pointPosition, localPosition);
+    if (distanceToPoint < distanceF1) {
+      distanceF2 = distanceF1;
+      distanceF1 = distanceToPoint;
+      offsetF2 = offsetF1;
+      offsetF1 = cellOffset;
+      positionF2 = positionF1;
+      positionF1 = pointPosition;
+    }
+    else if (distanceToPoint < distanceF2) {
+      distanceF2 = distanceToPoint;
+      offsetF2 = cellOffset;
+      positionF2 = pointPosition;
+    }
+  }
+
+  VoronoiOutput octave;
+  octave.distance = distanceF2;
+  octave.color = hash_float_to_float3(cellPosition + offsetF2);
+  octave.position = voronoi_position(positionF2 + cellPosition);
+  return octave;
+}
+
+inline f32 voronoi_distance_to_edge(const  VoronoiParams &params,
+                                           const f32 coord)
+{
+  const f32 cellPosition = floorf(coord);
+  const f32 localPosition = coord - cellPosition;
+
+  const f32 midPointPosition = hash_float_to_float(cellPosition) * params.randomness;
+  const f32 leftPointPosition = -1.0f +
+                                  hash_float_to_float(cellPosition - 1.0f) * params.randomness;
+  const f32 rightPointPosition = 1.0f +
+                                   hash_float_to_float(cellPosition + 1.0f) * params.randomness;
+  const f32 distanceToMidLeft = fabsf((midPointPosition + leftPointPosition) / 2.0f -
+                                      localPosition);
+  const f32 distanceToMidRight = fabsf((midPointPosition + rightPointPosition) / 2.0f -
+                                       localPosition);
+
+  return min(distanceToMidLeft, distanceToMidRight);
+}
+
+inline f32 voronoi_n_sphere_radius(const  VoronoiParams &params,
+                                          const f32 coord)
+{
+  const f32 cellPosition = floorf(coord);
+  const f32 localPosition = coord - cellPosition;
+
+  f32 closestPoint = 0.0f;
+  f32 closestPointOffset = 0.0f;
+  f32 minDistance = FLT_MAX;
+  for (i32 i = -1; i <= 1; i++) {
+    const f32 cellOffset = i;
+    const f32 pointPosition = cellOffset +
+                                hash_float_to_float(cellPosition + cellOffset) * params.randomness;
+    const f32 distanceToPoint = fabsf(pointPosition - localPosition);
+    if (distanceToPoint < minDistance) {
+      minDistance = distanceToPoint;
+      closestPoint = pointPosition;
+      closestPointOffset = cellOffset;
+    }
+  }
+
+  minDistance = FLT_MAX;
+  f32 closestPointToClosestPoint = 0.0f;
+  for (i32 i = -1; i <= 1; i++) {
+    if (i == 0) {
+      continue;
+    }
+    const f32 cellOffset = i + closestPointOffset;
+    const f32 pointPosition = cellOffset +
+                                hash_float_to_float(cellPosition + cellOffset) * params.randomness;
+    const f32 distanceToPoint = fabsf(closestPoint - pointPosition);
+    if (distanceToPoint < minDistance) {
+      minDistance = distanceToPoint;
+      closestPointToClosestPoint = pointPosition;
+    }
+  }
+
+  return fabsf(closestPointToClosestPoint - closestPoint) / 2.0f;
+}
+
+/* **** 2D Voronoi **** */
+
+inline float4 voronoi_position(const float2 coord) { return make_float4(coord.x, coord.y, 0.0f, 0.0f); }
+
+inline VoronoiOutput voronoi_f1(const  VoronoiParams &params, const float2 coord)
+{
+  const float2 cellPosition_f = floor(coord);
+  const float2 localPosition = coord - cellPosition_f;
+  const int2 cellPosition = make_int2(cellPosition_f);
+
+  f32 minDistance = FLT_MAX;
+  int2 targetOffset = make_int2(0);
+  float2 targetPosition = make_float2(0.0f, 0.0f);
+  for (i32 j = -1; j <= 1; j++) {
+    for (i32 i = -1; i <= 1; i++) {
+      const int2 cellOffset = make_int2(i, j);
+      const float2 pointPosition = make_float2(cellOffset) +
+                                   hash_int2_to_float2(cellPosition + cellOffset) *
+                                       params.randomness;
+      const f32 distanceToPoint = voronoi_distance_bound(pointPosition, localPosition, params);
+      if (distanceToPoint < minDistance) {
+        targetOffset = cellOffset;
+        minDistance = distanceToPoint;
+        targetPosition = pointPosition;
+      }
+    }
+  }
+
+  VoronoiOutput octave;
+  octave.distance = voronoi_distance(targetPosition, localPosition, params);
+  octave.color = hash_int2_to_float3(cellPosition + targetOffset);
+  octave.position = voronoi_position(targetPosition + cellPosition_f);
+  return octave;
+}
+
+inline VoronoiOutput voronoi_smooth_f1(const  VoronoiParams &params,
+                                              const float2 coord)
+{
+  const float2 cellPosition_f = floor(coord);
+  const float2 localPosition = coord - cellPosition_f;
+  const int2 cellPosition = make_int2(cellPosition_f);
+
+  f32 smoothDistance = 0.0f;
+  float3 smoothColor = make_float3(0.0f, 0.0f, 0.0f);
+  float2 smoothPosition = make_float2(0.0f, 0.0f);
+  f32 h = -1.0f;
+  for (i32 j = -2; j <= 2; j++) {
+    for (i32 i = -2; i <= 2; i++) {
+      const int2 cellOffset = make_int2(i, j);
+      const float2 pointPosition = make_float2(cellOffset) +
+                                   hash_int2_to_float2(cellPosition + cellOffset) *
+                                       params.randomness;
+      const f32 distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
+      h = h == -1.0f ?
+              1.0f :
+              smoothstep(0.0f,
+                         1.0f,
+                         0.5f + 0.5f * (smoothDistance - distanceToPoint) / params.smoothness);
+      f32 correctionFactor = params.smoothness * h * (1.0f - h);
+      smoothDistance = mix(smoothDistance, distanceToPoint, h) - correctionFactor;
+      correctionFactor /= 1.0f + 3.0f * params.smoothness;
+      const float3 cellColor = hash_int2_to_float3(cellPosition + cellOffset);
+      smoothColor = mix(smoothColor, cellColor, h) - correctionFactor;
+      smoothPosition = mix(smoothPosition, pointPosition, h) - correctionFactor;
+    }
+  }
+
+  VoronoiOutput octave;
+  octave.distance = smoothDistance;
+  octave.color = smoothColor;
+  octave.position = voronoi_position(cellPosition_f + smoothPosition);
+  return octave;
+}
+
+inline VoronoiOutput voronoi_f2(const  VoronoiParams &params, const float2 coord)
+{
+  const float2 cellPosition_f = floor(coord);
+  const float2 localPosition = coord - cellPosition_f;
+  const int2 cellPosition = make_int2(cellPosition_f);
+
+  f32 distanceF1 = FLT_MAX;
+  f32 distanceF2 = FLT_MAX;
+  int2 offsetF1 = make_int2(0);
+  float2 positionF1 = make_float2(0.0f, 0.0f);
+  int2 offsetF2 = make_int2(0);
+  float2 positionF2 = make_float2(0.0f, 0.0f);
+  for (i32 j = -1; j <= 1; j++) {
+    for (i32 i = -1; i <= 1; i++) {
+      const int2 cellOffset = make_int2(i, j);
+      const float2 pointPosition = make_float2(cellOffset) +
+                                   hash_int2_to_float2(cellPosition + cellOffset) *
+                                       params.randomness;
+      const f32 distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
+      if (distanceToPoint < distanceF1) {
+        distanceF2 = distanceF1;
+        distanceF1 = distanceToPoint;
+        offsetF2 = offsetF1;
+        offsetF1 = cellOffset;
+        positionF2 = positionF1;
+        positionF1 = pointPosition;
+      }
+      else if (distanceToPoint < distanceF2) {
+        distanceF2 = distanceToPoint;
+        offsetF2 = cellOffset;
+        positionF2 = pointPosition;
+      }
+    }
+  }
+
+  VoronoiOutput octave;
+  octave.distance = distanceF2;
+  octave.color = hash_int2_to_float3(cellPosition + offsetF2);
+  octave.position = voronoi_position(positionF2 + cellPosition_f);
+  return octave;
+}
+
+inline f32 voronoi_distance_to_edge(const  VoronoiParams &params,
+                                           const float2 coord)
+{
+  const float2 cellPosition_f = floor(coord);
+  const float2 localPosition = coord - cellPosition_f;
+  const int2 cellPosition = make_int2(cellPosition_f);
+
+  float2 vectorToClosest = make_float2(0.0f, 0.0f);
+  f32 minDistance = FLT_MAX;
+  for (i32 j = -1; j <= 1; j++) {
+    for (i32 i = -1; i <= 1; i++) {
+      const int2 cellOffset = make_int2(i, j);
+      const float2 vectorToPoint = make_float2(cellOffset) +
+                                   hash_int2_to_float2(cellPosition + cellOffset) *
+                                       params.randomness -
+                                   localPosition;
+      const f32 distanceToPoint = dot(vectorToPoint, vectorToPoint);
+      if (distanceToPoint < minDistance) {
+        minDistance = distanceToPoint;
+        vectorToClosest = vectorToPoint;
+      }
+    }
+  }
+
+  minDistance = FLT_MAX;
+  for (i32 j = -1; j <= 1; j++) {
+    for (i32 i = -1; i <= 1; i++) {
+      const int2 cellOffset = make_int2(i, j);
+      const float2 vectorToPoint = make_float2(cellOffset) +
+                                   hash_int2_to_float2(cellPosition + cellOffset) *
+                                       params.randomness -
+                                   localPosition;
+      const float2 perpendicularToEdge = vectorToPoint - vectorToClosest;
+      if (dot(perpendicularToEdge, perpendicularToEdge) > 0.0001f) {
+        const f32 distanceToEdge = dot((vectorToClosest + vectorToPoint) / 2.0f,
+                                       normalize(perpendicularToEdge));
+        minDistance = min(minDistance, distanceToEdge);
+      }
+    }
+  }
+
+  return minDistance;
+}
+
+inline f32 voronoi_n_sphere_radius(const  VoronoiParams &params,
+                                          const float2 coord)
+{
+  const float2 cellPosition_f = floor(coord);
+  const float2 localPosition = coord - cellPosition_f;
+  const int2 cellPosition = make_int2(cellPosition_f);
+
+  float2 closestPoint = make_float2(0.0f, 0.0f);
+  int2 closestPointOffset = make_int2(0);
+  f32 minDistanceSq = FLT_MAX;
+  for (i32 j = -1; j <= 1; j++) {
+    for (i32 i = -1; i <= 1; i++) {
+      const int2 cellOffset = make_int2(i, j);
+      const float2 pointPosition = make_float2(cellOffset) +
+                                   hash_int2_to_float2(cellPosition + cellOffset) *
+                                       params.randomness;
+      const f32 distanceToPointSq = len_squared(pointPosition - localPosition);
+      if (distanceToPointSq < minDistanceSq) {
+        minDistanceSq = distanceToPointSq;
+        closestPoint = pointPosition;
+        closestPointOffset = cellOffset;
+      }
+    }
+  }
+
+  minDistanceSq = FLT_MAX;
+  float2 closestPointToClosestPoint = make_float2(0.0f, 0.0f);
+  for (i32 j = -1; j <= 1; j++) {
+    for (i32 i = -1; i <= 1; i++) {
+      if (i == 0 && j == 0) {
+        continue;
+      }
+      const int2 cellOffset = make_int2(i, j) + closestPointOffset;
+      const float2 pointPosition = make_float2(cellOffset) +
+                                   hash_int2_to_float2(cellPosition + cellOffset) *
+                                       params.randomness;
+      const f32 distanceToPointSq = len_squared(closestPoint - pointPosition);
+      if (distanceToPointSq < minDistanceSq) {
+        minDistanceSq = distanceToPointSq;
+        closestPointToClosestPoint = pointPosition;
+      }
+    }
+  }
+
+  return distance(closestPointToClosestPoint, closestPoint) / 2.0f;
+}
+
+/* **** 3D Voronoi **** */
+
+inline float4 voronoi_position(const float3 coord) { return make_float4(coord); }
+
+inline VoronoiOutput voronoi_f1(const  VoronoiParams &params, const float3 coord)
+{
+  const float3 cellPosition_f = floor(coord);
+  const float3 localPosition = coord - cellPosition_f;
+  const int3 cellPosition = make_int3(cellPosition_f);
+
+  f32 minDistance = FLT_MAX;
+  int3 targetOffset = make_int3(0);
+  float3 targetPosition = make_float3(0.0f, 0.0f, 0.0f);
+  for (i32 k = -1; k <= 1; k++) {
+    for (i32 j = -1; j <= 1; j++) {
+      for (i32 i = -1; i <= 1; i++) {
+        const int3 cellOffset = make_int3(i, j, k);
+        const float3 pointPosition = make_float3(cellOffset) +
+                                     hash_int3_to_float3(cellPosition + cellOffset) *
+                                         params.randomness;
+        const f32 distanceToPoint = voronoi_distance_bound(pointPosition, localPosition, params);
+        if (distanceToPoint < minDistance) {
+          targetOffset = cellOffset;
+          minDistance = distanceToPoint;
+          targetPosition = pointPosition;
+        }
+      }
+    }
+  }
+
+  VoronoiOutput octave;
+  octave.distance = voronoi_distance(targetPosition, localPosition, params);
+  octave.color = hash_int3_to_float3(cellPosition + targetOffset);
+  octave.position = voronoi_position(targetPosition + cellPosition_f);
+  return octave;
+}
+
+inline VoronoiOutput voronoi_smooth_f1(const  VoronoiParams &params,
+                                              const float3 coord)
+{
+  const float3 cellPosition_f = floor(coord);
+  const float3 localPosition = coord - cellPosition_f;
+  const int3 cellPosition = make_int3(cellPosition_f);
+
+  f32 smoothDistance = 0.0f;
+  float3 smoothColor = make_float3(0.0f, 0.0f, 0.0f);
+  float3 smoothPosition = make_float3(0.0f, 0.0f, 0.0f);
+  f32 h = -1.0f;
+  for (i32 k = -2; k <= 2; k++) {
+    for (i32 j = -2; j <= 2; j++) {
+      for (i32 i = -2; i <= 2; i++) {
+        const int3 cellOffset = make_int3(i, j, k);
+        const float3 pointPosition = make_float3(cellOffset) +
+                                     hash_int3_to_float3(cellPosition + cellOffset) *
+                                         params.randomness;
+        const f32 distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
+        h = h == -1.0f ?
+                1.0f :
+                smoothstep(0.0f,
+                           1.0f,
+                           0.5f + 0.5f * (smoothDistance - distanceToPoint) / params.smoothness);
+        f32 correctionFactor = params.smoothness * h * (1.0f - h);
+        smoothDistance = mix(smoothDistance, distanceToPoint, h) - correctionFactor;
+        correctionFactor /= 1.0f + 3.0f * params.smoothness;
+        const float3 cellColor = hash_int3_to_float3(cellPosition + cellOffset);
+        smoothColor = mix(smoothColor, cellColor, h) - correctionFactor;
+        smoothPosition = mix(smoothPosition, pointPosition, h) - correctionFactor;
+      }
+    }
+  }
+
+  VoronoiOutput octave;
+  octave.distance = smoothDistance;
+  octave.color = smoothColor;
+  octave.position = voronoi_position(cellPosition_f + smoothPosition);
+  return octave;
+}
+
+inline VoronoiOutput voronoi_f2(const  VoronoiParams &params, const float3 coord)
+{
+  const float3 cellPosition_f = floor(coord);
+  const float3 localPosition = coord - cellPosition_f;
+  const int3 cellPosition = make_int3(cellPosition_f);
+
+  f32 distanceF1 = FLT_MAX;
+  f32 distanceF2 = FLT_MAX;
+  int3 offsetF1 = make_int3(0);
+  float3 positionF1 = make_float3(0.0f, 0.0f, 0.0f);
+  int3 offsetF2 = make_int3(0);
+  float3 positionF2 = make_float3(0.0f, 0.0f, 0.0f);
+  for (i32 k = -1; k <= 1; k++) {
+    for (i32 j = -1; j <= 1; j++) {
+      for (i32 i = -1; i <= 1; i++) {
+        const int3 cellOffset = make_int3(i, j, k);
+        const float3 pointPosition = make_float3(cellOffset) +
+                                     hash_int3_to_float3(cellPosition + cellOffset) *
+                                         params.randomness;
+        const f32 distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
+        if (distanceToPoint < distanceF1) {
+          distanceF2 = distanceF1;
+          distanceF1 = distanceToPoint;
+          offsetF2 = offsetF1;
+          offsetF1 = cellOffset;
+          positionF2 = positionF1;
+          positionF1 = pointPosition;
+        }
+        else if (distanceToPoint < distanceF2) {
+          distanceF2 = distanceToPoint;
+          offsetF2 = cellOffset;
+          positionF2 = pointPosition;
+        }
+      }
+    }
+  }
+
+  VoronoiOutput octave;
+  octave.distance = distanceF2;
+  octave.color = hash_int3_to_float3(cellPosition + offsetF2);
+  octave.position = voronoi_position(positionF2 + cellPosition_f);
+  return octave;
+}
+
+inline f32 voronoi_distance_to_edge(const  VoronoiParams &params,
+                                           const float3 coord)
+{
+  const float3 cellPosition_f = floor(coord);
+  const float3 localPosition = coord - cellPosition_f;
+  const int3 cellPosition = make_int3(cellPosition_f);
+
+  float3 vectorToClosest = make_float3(0.0f, 0.0f, 0.0f);
+  f32 minDistance = FLT_MAX;
+  for (i32 k = -1; k <= 1; k++) {
+    for (i32 j = -1; j <= 1; j++) {
+      for (i32 i = -1; i <= 1; i++) {
+        const int3 cellOffset = make_int3(i, j, k);
+        const float3 vectorToPoint = make_float3(cellOffset) +
+                                     hash_int3_to_float3(cellPosition + cellOffset) *
+                                         params.randomness -
+                                     localPosition;
+        const f32 distanceToPoint = dot(vectorToPoint, vectorToPoint);
+        if (distanceToPoint < minDistance) {
+          minDistance = distanceToPoint;
+          vectorToClosest = vectorToPoint;
+        }
+      }
+    }
+  }
+
+  minDistance = FLT_MAX;
+  for (i32 k = -1; k <= 1; k++) {
+    for (i32 j = -1; j <= 1; j++) {
+      for (i32 i = -1; i <= 1; i++) {
+        const int3 cellOffset = make_int3(i, j, k);
+        const float3 vectorToPoint = make_float3(cellOffset) +
+                                     hash_int3_to_float3(cellPosition + cellOffset) *
+                                         params.randomness -
+                                     localPosition;
+        const float3 perpendicularToEdge = vectorToPoint - vectorToClosest;
+        if (dot(perpendicularToEdge, perpendicularToEdge) > 0.0001f) {
+          const f32 distanceToEdge = dot((vectorToClosest + vectorToPoint) / 2.0f,
+                                         normalize(perpendicularToEdge));
+          minDistance = min(minDistance, distanceToEdge);
+        }
+      }
+    }
+  }
+
+  return minDistance;
+}
+
+inline f32 voronoi_n_sphere_radius(const  VoronoiParams &params,
+                                          const float3 coord)
+{
+  const float3 cellPosition_f = floor(coord);
+  const float3 localPosition = coord - cellPosition_f;
+  const int3 cellPosition = make_int3(cellPosition_f);
+
+  float3 closestPoint = make_float3(0.0f, 0.0f, 0.0f);
+  int3 closestPointOffset = make_int3(0);
+  f32 minDistanceSq = FLT_MAX;
+  for (i32 k = -1; k <= 1; k++) {
+    for (i32 j = -1; j <= 1; j++) {
+      for (i32 i = -1; i <= 1; i++) {
+        const int3 cellOffset = make_int3(i, j, k);
+        const float3 pointPosition = make_float3(cellOffset) +
+                                     hash_int3_to_float3(cellPosition + cellOffset) *
+                                         params.randomness;
+        const f32 distanceToPointSq = len_squared(pointPosition - localPosition);
+        if (distanceToPointSq < minDistanceSq) {
+          minDistanceSq = distanceToPointSq;
+          closestPoint = pointPosition;
+          closestPointOffset = cellOffset;
+        }
+      }
+    }
+  }
+
+  minDistanceSq = FLT_MAX;
+  float3 closestPointToClosestPoint = make_float3(0.0f, 0.0f, 0.0f);
+  for (i32 k = -1; k <= 1; k++) {
+    for (i32 j = -1; j <= 1; j++) {
+      for (i32 i = -1; i <= 1; i++) {
+        if (i == 0 && j == 0 && k == 0) {
+          continue;
+        }
+        const int3 cellOffset = make_int3(i, j, k) + closestPointOffset;
+        const float3 pointPosition = make_float3(cellOffset) +
+                                     hash_int3_to_float3(cellPosition + cellOffset) *
+                                         params.randomness;
+        const f32 distanceToPointSq = len_squared(closestPoint - pointPosition);
+        if (distanceToPointSq < minDistanceSq) {
+          minDistanceSq = distanceToPointSq;
+          closestPointToClosestPoint = pointPosition;
+        }
+      }
+    }
+  }
+
+  return distance(closestPointToClosestPoint, closestPoint) / 2.0f;
+}
+
+/* **** 4D Voronoi **** */
+
+inline float4 voronoi_position(const float4 coord) { return coord; }
+
+inline VoronoiOutput voronoi_f1(const  VoronoiParams &params, const float4 coord)
+{
+  const float4 cellPosition_f = floor(coord);
+  const float4 localPosition = coord - cellPosition_f;
+  const int4 cellPosition = make_int4(cellPosition_f);
+
+  f32 minDistance = FLT_MAX;
+  int4 targetOffset = zero_int4();
+  float4 targetPosition = zero_float4();
+  for (i32 u = -1; u <= 1; u++) {
+    for (i32 k = -1; k <= 1; k++) {
+      for (i32 j = -1; j <= 1; j++) {
+        for (i32 i = -1; i <= 1; i++) {
+          const int4 cellOffset = make_int4(i, j, k, u);
+          const float4 pointPosition = make_float4(cellOffset) +
+                                       hash_int4_to_float4(cellPosition + cellOffset) *
+                                           params.randomness;
+          const f32 distanceToPoint = voronoi_distance_bound(
+              pointPosition, localPosition, params);
+          if (distanceToPoint < minDistance) {
+            targetOffset = cellOffset;
+            minDistance = distanceToPoint;
+            targetPosition = pointPosition;
+          }
+        }
+      }
+    }
+  }
+
+  VoronoiOutput octave;
+  octave.distance = voronoi_distance(targetPosition, localPosition, params);
+  octave.color = hash_int4_to_float3(cellPosition + targetOffset);
+  octave.position = voronoi_position(targetPosition + cellPosition_f);
+  return octave;
+}
+
+inline VoronoiOutput voronoi_smooth_f1(const  VoronoiParams &params,
+                                              const float4 coord)
+{
+  const float4 cellPosition_f = floor(coord);
+  const float4 localPosition = coord - cellPosition_f;
+  const int4 cellPosition = make_int4(cellPosition_f);
+
+  f32 smoothDistance = 0.0f;
+  float3 smoothColor = make_float3(0.0f, 0.0f, 0.0f);
+  float4 smoothPosition = zero_float4();
+  f32 h = -1.0f;
+  for (i32 u = -2; u <= 2; u++) {
+    for (i32 k = -2; k <= 2; k++) {
+      for (i32 j = -2; j <= 2; j++) {
+        for (i32 i = -2; i <= 2; i++) {
+          const int4 cellOffset = make_int4(i, j, k, u);
+          const float4 pointPosition = make_float4(cellOffset) +
+                                       hash_int4_to_float4(cellPosition + cellOffset) *
+                                           params.randomness;
+          const f32 distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
+          h = h == -1.0f ?
+                  1.0f :
+                  smoothstep(0.0f,
+                             1.0f,
+                             0.5f + 0.5f * (smoothDistance - distanceToPoint) / params.smoothness);
+          f32 correctionFactor = params.smoothness * h * (1.0f - h);
+          smoothDistance = mix(smoothDistance, distanceToPoint, h) - correctionFactor;
+          correctionFactor /= 1.0f + 3.0f * params.smoothness;
+          const float3 cellColor = hash_int4_to_float3(cellPosition + cellOffset);
+          smoothColor = mix(smoothColor, cellColor, h) - correctionFactor;
+          smoothPosition = mix(smoothPosition, pointPosition, h) - correctionFactor;
+        }
+      }
+    }
+  }
+
+  VoronoiOutput octave;
+  octave.distance = smoothDistance;
+  octave.color = smoothColor;
+  octave.position = voronoi_position(cellPosition_f + smoothPosition);
+  return octave;
+}
+
+inline VoronoiOutput voronoi_f2(const  VoronoiParams &params, const float4 coord)
+{
+  const float4 cellPosition_f = floor(coord);
+  const float4 localPosition = coord - cellPosition_f;
+  const int4 cellPosition = make_int4(cellPosition_f);
+
+  f32 distanceF1 = FLT_MAX;
+  f32 distanceF2 = FLT_MAX;
+  int4 offsetF1 = zero_int4();
+  float4 positionF1 = zero_float4();
+  int4 offsetF2 = zero_int4();
+  float4 positionF2 = zero_float4();
+  for (i32 u = -1; u <= 1; u++) {
+    for (i32 k = -1; k <= 1; k++) {
+      for (i32 j = -1; j <= 1; j++) {
+        for (i32 i = -1; i <= 1; i++) {
+          const int4 cellOffset = make_int4(i, j, k, u);
+          const float4 pointPosition = make_float4(cellOffset) +
+                                       hash_int4_to_float4(cellPosition + cellOffset) *
+                                           params.randomness;
+          const f32 distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
+          if (distanceToPoint < distanceF1) {
+            distanceF2 = distanceF1;
+            distanceF1 = distanceToPoint;
+            offsetF2 = offsetF1;
+            offsetF1 = cellOffset;
+            positionF2 = positionF1;
+            positionF1 = pointPosition;
+          }
+          else if (distanceToPoint < distanceF2) {
+            distanceF2 = distanceToPoint;
+            offsetF2 = cellOffset;
+            positionF2 = pointPosition;
+          }
+        }
+      }
+    }
+  }
+
+  VoronoiOutput octave;
+  octave.distance = distanceF2;
+  octave.color = hash_int4_to_float3(cellPosition + offsetF2);
+  octave.position = voronoi_position(positionF2 + cellPosition_f);
+  return octave;
+}
+
+inline f32 voronoi_distance_to_edge(const  VoronoiParams &params,
+                                           const float4 coord)
+{
+  const float4 cellPosition_f = floor(coord);
+  const float4 localPosition = coord - cellPosition_f;
+  const int4 cellPosition = make_int4(cellPosition_f);
+
+  float4 vectorToClosest = zero_float4();
+  f32 minDistance = FLT_MAX;
+  for (i32 u = -1; u <= 1; u++) {
+    for (i32 k = -1; k <= 1; k++) {
+      for (i32 j = -1; j <= 1; j++) {
+        for (i32 i = -1; i <= 1; i++) {
+          const int4 cellOffset = make_int4(i, j, k, u);
+          const float4 vectorToPoint = make_float4(cellOffset) +
+                                       hash_int4_to_float4(cellPosition + cellOffset) *
+                                           params.randomness -
+                                       localPosition;
+          const f32 distanceToPoint = dot(vectorToPoint, vectorToPoint);
+          if (distanceToPoint < minDistance) {
+            minDistance = distanceToPoint;
+            vectorToClosest = vectorToPoint;
+          }
+        }
+      }
+    }
+  }
+
+  minDistance = FLT_MAX;
+  for (i32 u = -1; u <= 1; u++) {
+    for (i32 k = -1; k <= 1; k++) {
+      for (i32 j = -1; j <= 1; j++) {
+        for (i32 i = -1; i <= 1; i++) {
+          const int4 cellOffset = make_int4(i, j, k, u);
+          const float4 vectorToPoint = make_float4(cellOffset) +
+                                       hash_int4_to_float4(cellPosition + cellOffset) *
+                                           params.randomness -
+                                       localPosition;
+          const float4 perpendicularToEdge = vectorToPoint - vectorToClosest;
+          if (dot(perpendicularToEdge, perpendicularToEdge) > 0.0001f) {
+            const f32 distanceToEdge = dot((vectorToClosest + vectorToPoint) / 2.0f,
+                                           normalize(perpendicularToEdge));
+            minDistance = min(minDistance, distanceToEdge);
+          }
+        }
+      }
+    }
+  }
+
+  return minDistance;
+}
+
+inline f32 voronoi_n_sphere_radius(const  VoronoiParams &params,
+                                          const float4 coord)
+{
+  const float4 cellPosition_f = floor(coord);
+  const float4 localPosition = coord - cellPosition_f;
+  const int4 cellPosition = make_int4(cellPosition_f);
+
+  float4 closestPoint = zero_float4();
+  int4 closestPointOffset = zero_int4();
+  f32 minDistanceSq = FLT_MAX;
+  for (i32 u = -1; u <= 1; u++) {
+    for (i32 k = -1; k <= 1; k++) {
+      for (i32 j = -1; j <= 1; j++) {
+        for (i32 i = -1; i <= 1; i++) {
+          const int4 cellOffset = make_int4(i, j, k, u);
+          const float4 pointPosition = make_float4(cellOffset) +
+                                       hash_int4_to_float4(cellPosition + cellOffset) *
+                                           params.randomness;
+          const f32 distanceToPointSq = len_squared(pointPosition - localPosition);
+          if (distanceToPointSq < minDistanceSq) {
+            minDistanceSq = distanceToPointSq;
+            closestPoint = pointPosition;
+            closestPointOffset = cellOffset;
+          }
+        }
+      }
+    }
+  }
+
+  minDistanceSq = FLT_MAX;
+  float4 closestPointToClosestPoint = zero_float4();
+  for (i32 u = -1; u <= 1; u++) {
+    for (i32 k = -1; k <= 1; k++) {
+      for (i32 j = -1; j <= 1; j++) {
+        for (i32 i = -1; i <= 1; i++) {
+          if (i == 0 && j == 0 && k == 0 && u == 0) {
+            continue;
+          }
+          const int4 cellOffset = make_int4(i, j, k, u) + closestPointOffset;
+          const float4 pointPosition = make_float4(cellOffset) +
+                                       hash_int4_to_float4(cellPosition + cellOffset) *
+                                           params.randomness;
+          const f32 distanceToPointSq = len_squared(closestPoint - pointPosition);
+          if (distanceToPointSq < minDistanceSq) {
+            minDistanceSq = distanceToPointSq;
+            closestPointToClosestPoint = pointPosition;
+          }
+        }
+      }
+    }
+  }
+
+  return distance(closestPointToClosestPoint, closestPoint) / 2.0f;
+}
+
+/* **** Fractal Voronoi **** */
+
+/* The fractalization logic is the same as for fBM Noise, except that some additions are replaced
+ * by lerps. */
+template<typename T>
+inline VoronoiOutput fractal_voronoi_x_fx(const  VoronoiParams &params,
+                                                 const T coord)
+{
+  f32 amplitude = 1.0f;
+  f32 max_amplitude = 0.0f;
+  f32 scale = 1.0f;
+
+  VoronoiOutput output;
+  const bool zero_input = params.detail == 0.0f || params.roughness == 0.0f;
+
+  for (i32 i = 0; i <= ceilf(params.detail); ++i) {
+    VoronoiOutput octave = (params.feature == NODE_VORONOI_F2) ?
+                               voronoi_f2(params, coord * scale) :
+                           (params.feature == NODE_VORONOI_SMOOTH_F1 &&
+                            params.smoothness != 0.0f) ?
+                               voronoi_smooth_f1(params, coord * scale) :
+                               voronoi_f1(params, coord * scale);
+
+    if (zero_input) {
+      max_amplitude = 1.0f;
+      output = octave;
+      break;
+    }
+    if (i <= params.detail) {
+      max_amplitude += amplitude;
+      output.distance += octave.distance * amplitude;
+      output.color += octave.color * amplitude;
+      output.position = mix(output.position, octave.position / scale, amplitude);
+      scale *= params.lacunarity;
+      amplitude *= params.roughness;
+    }
+    else {
+      const f32 remainder = params.detail - floorf(params.detail);
+      if (remainder != 0.0f) {
+        max_amplitude = mix(max_amplitude, max_amplitude + amplitude, remainder);
+        output.distance = mix(
+            output.distance, output.distance + octave.distance * amplitude, remainder);
+        output.color = mix(output.color, output.color + octave.color * amplitude, remainder);
+        output.position = mix(
+            output.position, mix(output.position, octave.position / scale, amplitude), remainder);
+      }
+    }
+  }
+
+  if (params.normalize) {
+    output.distance /= max_amplitude * params.max_distance;
+    output.color /= max_amplitude;
+  }
+
+  output.position = safe_divide(output.position, params.scale);
+
+  return output;
+}
+
+/* The fractalization logic is the same as for fBM Noise, except that some additions are replaced
+ * by lerps. */
+template<typename T>
+inline f32 fractal_voronoi_distance_to_edge(const  VoronoiParams &params,
+                                                   const T coord)
+{
+  f32 amplitude = 1.0f;
+  f32 max_amplitude = params.max_distance;
+  f32 scale = 1.0f;
+  f32 distance = 8.0f;
+
+  const bool zero_input = params.detail == 0.0f || params.roughness == 0.0f;
+
+  for (i32 i = 0; i <= ceilf(params.detail); ++i) {
+    const f32 octave_distance = voronoi_distance_to_edge(params, coord * scale);
+
+    if (zero_input) {
+      distance = octave_distance;
+      break;
+    }
+    if (i <= params.detail) {
+      max_amplitude = mix(max_amplitude, params.max_distance / scale, amplitude);
+      distance = mix(distance, min(distance, octave_distance / scale), amplitude);
+      scale *= params.lacunarity;
+      amplitude *= params.roughness;
+    }
+    else {
+      const f32 remainder = params.detail - floorf(params.detail);
+      if (remainder != 0.0f) {
+        const f32 lerp_amplitude = mix(max_amplitude, params.max_distance / scale, amplitude);
+        max_amplitude = mix(max_amplitude, lerp_amplitude, remainder);
+        const f32 lerp_distance = mix(
+            distance, min(distance, octave_distance / scale), amplitude);
+        distance = mix(distance, min(distance, lerp_distance), remainder);
+      }
+    }
+  }
+
+  if (params.normalize) {
+    distance /= max_amplitude;
+  }
+
+  return distance;
+}
+
+inline void svm_voronoi_output( f32 *__restrict stack,
+                                      const  SVMNodeTexVoronoi &__restrict node,
+                                      const f32 distance,
+                                      const float3 color,
+                                      const float3 position,
+                                      const f32 w,
+                                      const f32 radius)
+{
+  if (stack_valid(node.distance_offset)) {
+    stack_store_float(stack, node.distance_offset, distance);
+  }
+  if (stack_valid(node.color_offset)) {
+    stack_store_float3(stack, node.color_offset, color);
+  }
+  if (stack_valid(node.position_offset)) {
+    stack_store_float3(stack, node.position_offset, position);
+  }
+  if (stack_valid(node.w_out_offset)) {
+    stack_store_float(stack, node.w_out_offset, w);
+  }
+  if (stack_valid(node.radius_offset)) {
+    stack_store_float(stack, node.radius_offset, radius);
+  }
+}
+
+template<u64 node_feature_mask>
+inline void svm_node_tex_voronoi(
+     f32 *__restrict stack, const  SVMNodeTexVoronoi &__restrict node)
+{
+  /* Read from stack. */
+  float3 coord = stack_load_float3(stack, node.coord);
+  f32 w = stack_load(stack, node.w);
+
+  VoronoiParams params;
+  params.feature = node.feature;
+  params.metric = node.metric;
+  params.scale = stack_load(stack, node.scale);
+  params.detail = stack_load(stack, node.detail);
+  params.roughness = stack_load(stack, node.roughness);
+  params.lacunarity = stack_load(stack, node.lacunarity);
+  params.smoothness = stack_load(stack, node.smoothness);
+  params.exponent = stack_load(stack, node.exponent);
+  params.randomness = stack_load(stack, node.randomness);
+  params.max_distance = 0.0f;
+  params.normalize = node.normalize;
+
+  params.detail = clamp(params.detail, 0.0f, 15.0f);
+  params.roughness = clamp(params.roughness, 0.0f, 1.0f);
+  params.randomness = clamp(params.randomness, 0.0f, 1.0f);
+  params.smoothness = clamp(params.smoothness / 2.0f, 0.0f, 0.5f);
+
+  coord *= params.scale;
+  w *= params.scale;
+
+  /* Compute output, specialized for each dimension. */
+  switch (params.feature) {
+    case NODE_VORONOI_DISTANCE_TO_EDGE: {
+      f32 distance = 0.0f;
+      params.max_distance = 0.5f + 0.5f * params.randomness;
+      switch (node.dimensions) {
+        case 1:
+          distance = fractal_voronoi_distance_to_edge(params, w);
+        case 2:
+          distance = fractal_voronoi_distance_to_edge(params, make_float2(coord));
+        case 3:
+          distance = fractal_voronoi_distance_to_edge(params, coord);
+        case 4:
+          distance = fractal_voronoi_distance_to_edge(params, make_float4(coord, w));
+        default:
+          assert(0);
+      }
+
+      svm_voronoi_output(stack, node, distance, zero_float3(), zero_float3(), 0.0f, 0.0f);
+    }
+    case NODE_VORONOI_N_SPHERE_RADIUS: {
+      f32 radius = 0.0f;
+      switch (node.dimensions) {
+        case 1:
+          radius = voronoi_n_sphere_radius(params, w);
+        case 2:
+          radius = voronoi_n_sphere_radius(params, make_float2(coord));
+        case 3:
+          radius = voronoi_n_sphere_radius(params, coord);
+        case 4:
+          radius = voronoi_n_sphere_radius(params, make_float4(coord, w));
+        default:
+          assert(0);
+      }
+
+      svm_voronoi_output(stack, node, 0.0f, zero_float3(), zero_float3(), 0.0f, radius);
+    }
+    default: {
+      VoronoiOutput output;
+      switch (node.dimensions) {
+        case 1:
+          params.max_distance = (0.5f + 0.5f * params.randomness) *
+                                ((params.feature == NODE_VORONOI_F2) ? 2.0f : 1.0f);
+          output = fractal_voronoi_x_fx(params, w);
+        case 2:
+          if constexpr ((node_feature_mask & (KERNEL_FEATURE_NODE_VORONOI_EXTRA)) != 0U) {
+            params.max_distance = voronoi_distance(zero_float2(),
+                                                   make_float2(0.5f + 0.5f * params.randomness,
+                                                               0.5f + 0.5f * params.randomness),
+                                                   params) *
+                                  ((params.feature == NODE_VORONOI_F2) ? 2.0f : 1.0f);
+            output = fractal_voronoi_x_fx(params, make_float2(coord));
+          }
+        case 3:
+          if constexpr ((node_feature_mask & (KERNEL_FEATURE_NODE_VORONOI_EXTRA)) != 0U) {
+            params.max_distance = voronoi_distance(zero_float3(),
+                                                   make_float3(0.5f + 0.5f * params.randomness,
+                                                               0.5f + 0.5f * params.randomness,
+                                                               0.5f + 0.5f * params.randomness),
+                                                   params) *
+                                  ((params.feature == NODE_VORONOI_F2) ? 2.0f : 1.0f);
+            output = fractal_voronoi_x_fx(params, coord);
+          }
+        case 4:
+          if constexpr ((node_feature_mask & (KERNEL_FEATURE_NODE_VORONOI_EXTRA)) != 0U) {
+            params.max_distance = voronoi_distance(zero_float4(),
+                                                   make_float4(0.5f + 0.5f * params.randomness,
+                                                               0.5f + 0.5f * params.randomness,
+                                                               0.5f + 0.5f * params.randomness,
+                                                               0.5f + 0.5f * params.randomness),
+                                                   params) *
+                                  ((params.feature == NODE_VORONOI_F2) ? 2.0f : 1.0f);
+            output = fractal_voronoi_x_fx(params, make_float4(coord, w));
+          }
+        default:
+          assert(0);
+      }
+
+      svm_voronoi_output(stack,
+                         node,
+                         output.distance,
+                         output.color,
+                         make_float3(output.position),
+                         output.position.w,
+                         0.0f);
+    }
+  }
+}
+}

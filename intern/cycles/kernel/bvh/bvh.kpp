@@ -1,0 +1,2952 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/* Device specific acceleration structures for ray tracing. */
+
+// macro written out at its uses: __BVH2__
+
+// macro written out at its uses: IF_USING_EMBREE
+// macro written out at its uses: IF_NOT_USING_EMBREE
+
+namespace ccl {
+/* --------------------------------------------------------------------
+ * Transparent shadow BVH traversal, recording multiple intersections.
+ */
+
+// macro written out at its uses: BVH_FUNCTION_NAME
+// macro written out at its uses: BVH_FUNCTION_FEATURES
+// shadow_all.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2009-2012 Intel Corporation
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from NVIDIA Corporation. */
+
+// macro written out at its uses: NODE_INTERSECT
+
+/* This is a template BVH traversal function, where various features can be
+ * enabled/disabled. This way we can compile optimized versions for each case
+ * without new features slowing things down.
+ *
+ * BVH_HAIR: hair curve rendering
+ * BVH_POINTCLOUD: point cloud rendering
+ * BVH_MOTION: motion blur rendering
+ */
+
+inline
+    void BVH_bvh_intersect_shadow_all(KernelGlobals kg,
+                                     const  Ray *__restrict ray,
+                                      BVHShadowAllPayload &__restrict payload)
+{
+  /* todo:
+   * - likely and unlikely for if() statements
+   * - test restrict attribute for pointers
+   */
+
+  /* traversal stack in CUDA thread-local memory */
+  i32 traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = ENTRYPOINT_SENTINEL;
+
+  /* traversal variables in registers */
+  i32 stack_ptr = 0;
+  i32 node_addr = (kg->data).bvh.root;
+
+  /* ray parameters in registers */
+  float3 P = ray->P;
+  float3 dir = bvh_clamp_direction(ray->D);
+  float3 idir = bvh_inverse_direction(dir);
+  f32 tmin = ray->tmin;
+  i32 object = OBJECT_NONE;
+
+  /* Max distance in world space. May be dynamically reduced when max number of recorded hits is
+   * exceeded and we no longer need to find hits beyond the max distance found. */
+  const f32 tmax = ray->tmax;
+
+  const uint visibility = payload.base.ray_visibility;
+
+  /* traversal loop */
+  do {
+    do {
+      /* traverse internal nodes */
+      while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
+        i32 node_addr_child1, traverse_mask;
+        f32 dist[2];
+        float4 cnodes = (kg->bvh_nodes.fetch(node_addr + 0));
+
+        traverse_mask = bvh_aligned_node_intersect(kg,
+                                                   P,
+                                       idir,
+                                       tmin,
+                                       tmax,
+                                       node_addr,
+                                       visibility,
+                                       dist);
+
+        node_addr = __float_as_int(cnodes.z);
+        node_addr_child1 = __float_as_int(cnodes.w);
+
+        if (traverse_mask == 3) {
+          /* Both children were intersected, push the farther one. */
+          bool is_closest_child1 = (dist[1] < dist[0]);
+          if (is_closest_child1) {
+            i32 tmp = node_addr;
+            node_addr = node_addr_child1;
+            node_addr_child1 = tmp;
+          }
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = node_addr_child1;
+        }
+        else {
+          /* One child was intersected. */
+          if (traverse_mask == 2) {
+            node_addr = node_addr_child1;
+          }
+          else if (traverse_mask == 0) {
+            /* Neither child was intersected. */
+            node_addr = traversal_stack[stack_ptr];
+            --stack_ptr;
+          }
+        }
+      }
+
+      /* if node is leaf, fetch triangle list */
+      if (node_addr < 0) {
+        float4 leaf = (kg->bvh_leaf_nodes.fetch((-node_addr - 1)));
+        i32 prim_addr = __float_as_int(leaf.x);
+
+        if (prim_addr >= 0) {
+          const i32 prim_addr2 = __float_as_int(leaf.y);
+          const uint type = __float_as_int(leaf.w);
+
+          /* pop */
+          node_addr = traversal_stack[stack_ptr];
+          --stack_ptr;
+
+          /* primitive intersection */
+          for (; prim_addr < prim_addr2; prim_addr++) {
+            assert(((kg->prim_type.fetch(prim_addr)) & PRIMITIVE_ALL) ==
+                          (type & PRIMITIVE_ALL));
+            bool hit;
+
+            /* todo: specialized intersect functions which don't fill in
+             * isect unless needed and check SD_HAS_TRANSPARENT_SHADOW?
+             * might give a few % performance improvement */
+            Intersection isect ;
+
+            const i32 prim_object = (object == OBJECT_NONE) ?
+                                        (kg->prim_object.fetch(prim_addr)) :
+                                        object;
+            const i32 prim = (kg->prim_index.fetch(prim_addr));
+            if (intersection_skip_self_shadow(ray->self, prim_object, prim)) {
+              continue;
+            }
+
+            if (intersection_skip_shadow_link(kg, ray->self, prim_object)) {
+              continue;
+            }
+
+            switch (type & PRIMITIVE_ALL) {
+              case PRIMITIVE_TRIANGLE: {
+                hit = triangle_intersect(
+                    kg, &isect, P, dir, tmin, tmax, visibility, prim_object, prim, prim_addr);
+              }
+              case PRIMITIVE_POINT, PRIMITIVE_MOTION_POINT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    hit = false;
+                    break;
+                  }
+                }
+
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                hit = point_intersect(
+                    kg, &isect, P, dir, tmin, tmax, prim_object, prim, ray->time, point_type);
+              }
+              case PRIMITIVE_GSPLAT, PRIMITIVE_MOTION_GSPLAT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    hit = false;
+                    break;
+                  }
+                }
+
+                /* TODO(sergey): Accumulate throughput instead of recording intersection. */
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                hit = gsplat_intersect(
+                    kg, &isect, P, dir, tmin, tmax, prim_object, prim, ray->time, point_type);
+              }
+              default: {
+                hit = false;
+              }
+            }
+
+            if (hit) {
+              if (!bvh_shadow_all_anyhit_filter<ISECT_TEST_NONE>(kg,
+                                                                 payload.state,
+                                                                 payload,
+                                                                 payload.base.ray_self,
+                                                                 payload.base.ray_visibility,
+                                                                 isect)) { return; }
+            }
+          }
+        }
+        else {
+          /* instance push */
+          object = (kg->prim_object.fetch(-prim_addr - 1));
+
+          bvh_instance_push(kg, object, ray, &P, &dir, &idir);
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = ENTRYPOINT_SENTINEL;
+
+          node_addr = (kg->object_node.fetch(object));
+        }
+      }
+    } while (node_addr != ENTRYPOINT_SENTINEL);
+
+    if (stack_ptr >= 0) {
+      assert(object != OBJECT_NONE);
+
+      /* Instance pop. */
+      bvh_instance_pop(ray, &P, &dir, &idir);
+
+      object = OBJECT_NONE;
+      node_addr = traversal_stack[stack_ptr];
+      --stack_ptr;
+    }
+  } while (node_addr != ENTRYPOINT_SENTINEL);
+}
+
+inline __attribute__((always_inline)) void bvh_intersect_shadow_all(KernelGlobals kg,
+                                                                           const  Ray *__restrict ray,
+                                          BVHShadowAllPayload &__restrict payload)
+{
+  BVH_bvh_intersect_shadow_all(kg, ray, payload);
+}
+
+// (the end of shadow_all.h)
+
+// macro written out at its uses: BVH_FUNCTION_NAME
+// macro written out at its uses: BVH_FUNCTION_FEATURES
+// shadow_all.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2009-2012 Intel Corporation
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from NVIDIA Corporation. */
+
+// macro written out at its uses: NODE_INTERSECT
+
+/* This is a template BVH traversal function, where various features can be
+ * enabled/disabled. This way we can compile optimized versions for each case
+ * without new features slowing things down.
+ *
+ * BVH_HAIR: hair curve rendering
+ * BVH_POINTCLOUD: point cloud rendering
+ * BVH_MOTION: motion blur rendering
+ */
+
+inline
+    void BVH_bvh_intersect_shadow_all_hair(KernelGlobals kg,
+                                     const  Ray *__restrict ray,
+                                      BVHShadowAllPayload &__restrict payload)
+{
+  /* todo:
+   * - likely and unlikely for if() statements
+   * - test restrict attribute for pointers
+   */
+
+  /* traversal stack in CUDA thread-local memory */
+  i32 traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = ENTRYPOINT_SENTINEL;
+
+  /* traversal variables in registers */
+  i32 stack_ptr = 0;
+  i32 node_addr = (kg->data).bvh.root;
+
+  /* ray parameters in registers */
+  float3 P = ray->P;
+  float3 dir = bvh_clamp_direction(ray->D);
+  float3 idir = bvh_inverse_direction(dir);
+  f32 tmin = ray->tmin;
+  i32 object = OBJECT_NONE;
+
+  /* Max distance in world space. May be dynamically reduced when max number of recorded hits is
+   * exceeded and we no longer need to find hits beyond the max distance found. */
+  const f32 tmax = ray->tmax;
+
+  const uint visibility = payload.base.ray_visibility;
+
+  /* traversal loop */
+  do {
+    do {
+      /* traverse internal nodes */
+      while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
+        i32 node_addr_child1, traverse_mask;
+        f32 dist[2];
+        float4 cnodes = (kg->bvh_nodes.fetch(node_addr + 0));
+
+        traverse_mask = bvh_node_intersect(kg,
+                                           P,
+                                           dir,
+                                           idir,
+                                           tmin,
+                                           tmax,
+                                           node_addr,
+                                           visibility,
+                                           dist);
+
+        node_addr = __float_as_int(cnodes.z);
+        node_addr_child1 = __float_as_int(cnodes.w);
+
+        if (traverse_mask == 3) {
+          /* Both children were intersected, push the farther one. */
+          bool is_closest_child1 = (dist[1] < dist[0]);
+          if (is_closest_child1) {
+            i32 tmp = node_addr;
+            node_addr = node_addr_child1;
+            node_addr_child1 = tmp;
+          }
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = node_addr_child1;
+        }
+        else {
+          /* One child was intersected. */
+          if (traverse_mask == 2) {
+            node_addr = node_addr_child1;
+          }
+          else if (traverse_mask == 0) {
+            /* Neither child was intersected. */
+            node_addr = traversal_stack[stack_ptr];
+            --stack_ptr;
+          }
+        }
+      }
+
+      /* if node is leaf, fetch triangle list */
+      if (node_addr < 0) {
+        float4 leaf = (kg->bvh_leaf_nodes.fetch((-node_addr - 1)));
+        i32 prim_addr = __float_as_int(leaf.x);
+
+        if (prim_addr >= 0) {
+          const i32 prim_addr2 = __float_as_int(leaf.y);
+          const uint type = __float_as_int(leaf.w);
+
+          /* pop */
+          node_addr = traversal_stack[stack_ptr];
+          --stack_ptr;
+
+          /* primitive intersection */
+          for (; prim_addr < prim_addr2; prim_addr++) {
+            assert(((kg->prim_type.fetch(prim_addr)) & PRIMITIVE_ALL) ==
+                          (type & PRIMITIVE_ALL));
+            bool hit;
+
+            /* todo: specialized intersect functions which don't fill in
+             * isect unless needed and check SD_HAS_TRANSPARENT_SHADOW?
+             * might give a few % performance improvement */
+            Intersection isect ;
+
+            const i32 prim_object = (object == OBJECT_NONE) ?
+                                        (kg->prim_object.fetch(prim_addr)) :
+                                        object;
+            const i32 prim = (kg->prim_index.fetch(prim_addr));
+            if (intersection_skip_self_shadow(ray->self, prim_object, prim)) {
+              continue;
+            }
+
+            if (intersection_skip_shadow_link(kg, ray->self, prim_object)) {
+              continue;
+            }
+
+            switch (type & PRIMITIVE_ALL) {
+              case PRIMITIVE_TRIANGLE: {
+                hit = triangle_intersect(
+                    kg, &isect, P, dir, tmin, tmax, visibility, prim_object, prim, prim_addr);
+              }
+              case PRIMITIVE_CURVE_THICK, PRIMITIVE_MOTION_CURVE_THICK, PRIMITIVE_CURVE_RIBBON, PRIMITIVE_MOTION_CURVE_RIBBON, PRIMITIVE_CURVE_THICK_LINEAR, PRIMITIVE_MOTION_CURVE_THICK_LINEAR: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    hit = false;
+                    break;
+                  }
+                }
+
+                const i32 curve_type = (kg->prim_type.fetch(prim_addr));
+                hit = curve_intersect(
+                    kg, &isect, P, dir, tmin, tmax, prim_object, prim, ray->time, curve_type);
+              }
+              case PRIMITIVE_POINT, PRIMITIVE_MOTION_POINT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    hit = false;
+                    break;
+                  }
+                }
+
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                hit = point_intersect(
+                    kg, &isect, P, dir, tmin, tmax, prim_object, prim, ray->time, point_type);
+              }
+              case PRIMITIVE_GSPLAT, PRIMITIVE_MOTION_GSPLAT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    hit = false;
+                    break;
+                  }
+                }
+
+                /* TODO(sergey): Accumulate throughput instead of recording intersection. */
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                hit = gsplat_intersect(
+                    kg, &isect, P, dir, tmin, tmax, prim_object, prim, ray->time, point_type);
+              }
+              default: {
+                hit = false;
+              }
+            }
+
+            if (hit) {
+              if (!bvh_shadow_all_anyhit_filter<ISECT_TEST_NONE>(kg,
+                                                                 payload.state,
+                                                                 payload,
+                                                                 payload.base.ray_self,
+                                                                 payload.base.ray_visibility,
+                                                                 isect)) { return; }
+            }
+          }
+        }
+        else {
+          /* instance push */
+          object = (kg->prim_object.fetch(-prim_addr - 1));
+
+          bvh_instance_push(kg, object, ray, &P, &dir, &idir);
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = ENTRYPOINT_SENTINEL;
+
+          node_addr = (kg->object_node.fetch(object));
+        }
+      }
+    } while (node_addr != ENTRYPOINT_SENTINEL);
+
+    if (stack_ptr >= 0) {
+      assert(object != OBJECT_NONE);
+
+      /* Instance pop. */
+      bvh_instance_pop(ray, &P, &dir, &idir);
+
+      object = OBJECT_NONE;
+      node_addr = traversal_stack[stack_ptr];
+      --stack_ptr;
+    }
+  } while (node_addr != ENTRYPOINT_SENTINEL);
+}
+
+inline __attribute__((always_inline)) void bvh_intersect_shadow_all_hair(KernelGlobals kg,
+                                                                                const  Ray *__restrict ray,
+                                          BVHShadowAllPayload &__restrict payload)
+{
+  BVH_bvh_intersect_shadow_all_hair(kg, ray, payload);
+}
+
+// (the end of shadow_all.h)
+
+// macro written out at its uses: BVH_FUNCTION_NAME
+// macro written out at its uses: BVH_FUNCTION_FEATURES
+// shadow_all.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2009-2012 Intel Corporation
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from NVIDIA Corporation. */
+
+// macro written out at its uses: NODE_INTERSECT
+
+/* This is a template BVH traversal function, where various features can be
+ * enabled/disabled. This way we can compile optimized versions for each case
+ * without new features slowing things down.
+ *
+ * BVH_HAIR: hair curve rendering
+ * BVH_POINTCLOUD: point cloud rendering
+ * BVH_MOTION: motion blur rendering
+ */
+
+inline
+    void BVH_bvh_intersect_shadow_all_motion(KernelGlobals kg,
+                                     const  Ray *__restrict ray,
+                                      BVHShadowAllPayload &__restrict payload)
+{
+  /* todo:
+   * - likely and unlikely for if() statements
+   * - test restrict attribute for pointers
+   */
+
+  /* traversal stack in CUDA thread-local memory */
+  i32 traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = ENTRYPOINT_SENTINEL;
+
+  /* traversal variables in registers */
+  i32 stack_ptr = 0;
+  i32 node_addr = (kg->data).bvh.root;
+
+  /* ray parameters in registers */
+  float3 P = ray->P;
+  float3 dir = bvh_clamp_direction(ray->D);
+  float3 idir = bvh_inverse_direction(dir);
+  f32 tmin = ray->tmin;
+  i32 object = OBJECT_NONE;
+
+  /* Max distance in world space. May be dynamically reduced when max number of recorded hits is
+   * exceeded and we no longer need to find hits beyond the max distance found. */
+  const f32 tmax = ray->tmax;
+
+  const uint visibility = payload.base.ray_visibility;
+
+  /* traversal loop */
+  do {
+    do {
+      /* traverse internal nodes */
+      while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
+        i32 node_addr_child1, traverse_mask;
+        f32 dist[2];
+        float4 cnodes = (kg->bvh_nodes.fetch(node_addr + 0));
+
+        traverse_mask = bvh_aligned_node_intersect(kg,
+                                                   P,
+                                       idir,
+                                       tmin,
+                                       tmax,
+                                       node_addr,
+                                       visibility,
+                                       dist);
+
+        node_addr = __float_as_int(cnodes.z);
+        node_addr_child1 = __float_as_int(cnodes.w);
+
+        if (traverse_mask == 3) {
+          /* Both children were intersected, push the farther one. */
+          bool is_closest_child1 = (dist[1] < dist[0]);
+          if (is_closest_child1) {
+            i32 tmp = node_addr;
+            node_addr = node_addr_child1;
+            node_addr_child1 = tmp;
+          }
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = node_addr_child1;
+        }
+        else {
+          /* One child was intersected. */
+          if (traverse_mask == 2) {
+            node_addr = node_addr_child1;
+          }
+          else if (traverse_mask == 0) {
+            /* Neither child was intersected. */
+            node_addr = traversal_stack[stack_ptr];
+            --stack_ptr;
+          }
+        }
+      }
+
+      /* if node is leaf, fetch triangle list */
+      if (node_addr < 0) {
+        float4 leaf = (kg->bvh_leaf_nodes.fetch((-node_addr - 1)));
+        i32 prim_addr = __float_as_int(leaf.x);
+
+        if (prim_addr >= 0) {
+          const i32 prim_addr2 = __float_as_int(leaf.y);
+          const uint type = __float_as_int(leaf.w);
+
+          /* pop */
+          node_addr = traversal_stack[stack_ptr];
+          --stack_ptr;
+
+          /* primitive intersection */
+          for (; prim_addr < prim_addr2; prim_addr++) {
+            assert(((kg->prim_type.fetch(prim_addr)) & PRIMITIVE_ALL) ==
+                          (type & PRIMITIVE_ALL));
+            bool hit;
+
+            /* todo: specialized intersect functions which don't fill in
+             * isect unless needed and check SD_HAS_TRANSPARENT_SHADOW?
+             * might give a few % performance improvement */
+            Intersection isect ;
+
+            const i32 prim_object = (object == OBJECT_NONE) ?
+                                        (kg->prim_object.fetch(prim_addr)) :
+                                        object;
+            const i32 prim = (kg->prim_index.fetch(prim_addr));
+            if (intersection_skip_self_shadow(ray->self, prim_object, prim)) {
+              continue;
+            }
+
+            if (intersection_skip_shadow_link(kg, ray->self, prim_object)) {
+              continue;
+            }
+
+            switch (type & PRIMITIVE_ALL) {
+              case PRIMITIVE_TRIANGLE: {
+                hit = triangle_intersect(
+                    kg, &isect, P, dir, tmin, tmax, visibility, prim_object, prim, prim_addr);
+              }
+              case PRIMITIVE_MOTION_TRIANGLE: {
+                hit = motion_triangle_intersect(kg,
+                                                &isect,
+                                                P,
+                                                dir,
+                                                tmin,
+                                                tmax,
+                                                ray->time,
+                                                visibility,
+                                                prim_object,
+                                                prim,
+                                                prim_addr);
+              }
+              case PRIMITIVE_POINT, PRIMITIVE_MOTION_POINT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    hit = false;
+                    break;
+                  }
+                }
+
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                hit = point_intersect(
+                    kg, &isect, P, dir, tmin, tmax, prim_object, prim, ray->time, point_type);
+              }
+              case PRIMITIVE_GSPLAT, PRIMITIVE_MOTION_GSPLAT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    hit = false;
+                    break;
+                  }
+                }
+
+                /* TODO(sergey): Accumulate throughput instead of recording intersection. */
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                hit = gsplat_intersect(
+                    kg, &isect, P, dir, tmin, tmax, prim_object, prim, ray->time, point_type);
+              }
+              default: {
+                hit = false;
+              }
+            }
+
+            if (hit) {
+              if (!bvh_shadow_all_anyhit_filter<ISECT_TEST_NONE>(kg,
+                                                                 payload.state,
+                                                                 payload,
+                                                                 payload.base.ray_self,
+                                                                 payload.base.ray_visibility,
+                                                                 isect)) { return; }
+            }
+          }
+        }
+        else {
+          /* instance push */
+          object = (kg->prim_object.fetch(-prim_addr - 1));
+
+          bvh_instance_motion_push(kg, object, ray, &P, &dir, &idir);
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = ENTRYPOINT_SENTINEL;
+
+          node_addr = (kg->object_node.fetch(object));
+        }
+      }
+    } while (node_addr != ENTRYPOINT_SENTINEL);
+
+    if (stack_ptr >= 0) {
+      assert(object != OBJECT_NONE);
+
+      /* Instance pop. */
+      bvh_instance_pop(ray, &P, &dir, &idir);
+
+      object = OBJECT_NONE;
+      node_addr = traversal_stack[stack_ptr];
+      --stack_ptr;
+    }
+  } while (node_addr != ENTRYPOINT_SENTINEL);
+}
+
+inline __attribute__((always_inline)) void bvh_intersect_shadow_all_motion(KernelGlobals kg,
+                                                                                  const  Ray *__restrict ray,
+                                          BVHShadowAllPayload &__restrict payload)
+{
+  BVH_bvh_intersect_shadow_all_motion(kg, ray, payload);
+}
+
+// (the end of shadow_all.h)
+
+// macro written out at its uses: BVH_FUNCTION_NAME
+// macro written out at its uses: BVH_FUNCTION_FEATURES
+// shadow_all.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2009-2012 Intel Corporation
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from NVIDIA Corporation. */
+
+// macro written out at its uses: NODE_INTERSECT
+
+/* This is a template BVH traversal function, where various features can be
+ * enabled/disabled. This way we can compile optimized versions for each case
+ * without new features slowing things down.
+ *
+ * BVH_HAIR: hair curve rendering
+ * BVH_POINTCLOUD: point cloud rendering
+ * BVH_MOTION: motion blur rendering
+ */
+
+inline
+    void BVH_bvh_intersect_shadow_all_hair_motion(KernelGlobals kg,
+                                     const  Ray *__restrict ray,
+                                      BVHShadowAllPayload &__restrict payload)
+{
+  /* todo:
+   * - likely and unlikely for if() statements
+   * - test restrict attribute for pointers
+   */
+
+  /* traversal stack in CUDA thread-local memory */
+  i32 traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = ENTRYPOINT_SENTINEL;
+
+  /* traversal variables in registers */
+  i32 stack_ptr = 0;
+  i32 node_addr = (kg->data).bvh.root;
+
+  /* ray parameters in registers */
+  float3 P = ray->P;
+  float3 dir = bvh_clamp_direction(ray->D);
+  float3 idir = bvh_inverse_direction(dir);
+  f32 tmin = ray->tmin;
+  i32 object = OBJECT_NONE;
+
+  /* Max distance in world space. May be dynamically reduced when max number of recorded hits is
+   * exceeded and we no longer need to find hits beyond the max distance found. */
+  const f32 tmax = ray->tmax;
+
+  const uint visibility = payload.base.ray_visibility;
+
+  /* traversal loop */
+  do {
+    do {
+      /* traverse internal nodes */
+      while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
+        i32 node_addr_child1, traverse_mask;
+        f32 dist[2];
+        float4 cnodes = (kg->bvh_nodes.fetch(node_addr + 0));
+
+        traverse_mask = bvh_node_intersect(kg,
+                                           P,
+                                           dir,
+                                           idir,
+                                           tmin,
+                                           tmax,
+                                           node_addr,
+                                           visibility,
+                                           dist);
+
+        node_addr = __float_as_int(cnodes.z);
+        node_addr_child1 = __float_as_int(cnodes.w);
+
+        if (traverse_mask == 3) {
+          /* Both children were intersected, push the farther one. */
+          bool is_closest_child1 = (dist[1] < dist[0]);
+          if (is_closest_child1) {
+            i32 tmp = node_addr;
+            node_addr = node_addr_child1;
+            node_addr_child1 = tmp;
+          }
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = node_addr_child1;
+        }
+        else {
+          /* One child was intersected. */
+          if (traverse_mask == 2) {
+            node_addr = node_addr_child1;
+          }
+          else if (traverse_mask == 0) {
+            /* Neither child was intersected. */
+            node_addr = traversal_stack[stack_ptr];
+            --stack_ptr;
+          }
+        }
+      }
+
+      /* if node is leaf, fetch triangle list */
+      if (node_addr < 0) {
+        float4 leaf = (kg->bvh_leaf_nodes.fetch((-node_addr - 1)));
+        i32 prim_addr = __float_as_int(leaf.x);
+
+        if (prim_addr >= 0) {
+          const i32 prim_addr2 = __float_as_int(leaf.y);
+          const uint type = __float_as_int(leaf.w);
+
+          /* pop */
+          node_addr = traversal_stack[stack_ptr];
+          --stack_ptr;
+
+          /* primitive intersection */
+          for (; prim_addr < prim_addr2; prim_addr++) {
+            assert(((kg->prim_type.fetch(prim_addr)) & PRIMITIVE_ALL) ==
+                          (type & PRIMITIVE_ALL));
+            bool hit;
+
+            /* todo: specialized intersect functions which don't fill in
+             * isect unless needed and check SD_HAS_TRANSPARENT_SHADOW?
+             * might give a few % performance improvement */
+            Intersection isect ;
+
+            const i32 prim_object = (object == OBJECT_NONE) ?
+                                        (kg->prim_object.fetch(prim_addr)) :
+                                        object;
+            const i32 prim = (kg->prim_index.fetch(prim_addr));
+            if (intersection_skip_self_shadow(ray->self, prim_object, prim)) {
+              continue;
+            }
+
+            if (intersection_skip_shadow_link(kg, ray->self, prim_object)) {
+              continue;
+            }
+
+            switch (type & PRIMITIVE_ALL) {
+              case PRIMITIVE_TRIANGLE: {
+                hit = triangle_intersect(
+                    kg, &isect, P, dir, tmin, tmax, visibility, prim_object, prim, prim_addr);
+              }
+              case PRIMITIVE_MOTION_TRIANGLE: {
+                hit = motion_triangle_intersect(kg,
+                                                &isect,
+                                                P,
+                                                dir,
+                                                tmin,
+                                                tmax,
+                                                ray->time,
+                                                visibility,
+                                                prim_object,
+                                                prim,
+                                                prim_addr);
+              }
+              case PRIMITIVE_CURVE_THICK, PRIMITIVE_MOTION_CURVE_THICK, PRIMITIVE_CURVE_RIBBON, PRIMITIVE_MOTION_CURVE_RIBBON, PRIMITIVE_CURVE_THICK_LINEAR, PRIMITIVE_MOTION_CURVE_THICK_LINEAR: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    hit = false;
+                    break;
+                  }
+                }
+
+                const i32 curve_type = (kg->prim_type.fetch(prim_addr));
+                hit = curve_intersect(
+                    kg, &isect, P, dir, tmin, tmax, prim_object, prim, ray->time, curve_type);
+              }
+              case PRIMITIVE_POINT, PRIMITIVE_MOTION_POINT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    hit = false;
+                    break;
+                  }
+                }
+
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                hit = point_intersect(
+                    kg, &isect, P, dir, tmin, tmax, prim_object, prim, ray->time, point_type);
+              }
+              case PRIMITIVE_GSPLAT, PRIMITIVE_MOTION_GSPLAT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    hit = false;
+                    break;
+                  }
+                }
+
+                /* TODO(sergey): Accumulate throughput instead of recording intersection. */
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                hit = gsplat_intersect(
+                    kg, &isect, P, dir, tmin, tmax, prim_object, prim, ray->time, point_type);
+              }
+              default: {
+                hit = false;
+              }
+            }
+
+            if (hit) {
+              if (!bvh_shadow_all_anyhit_filter<ISECT_TEST_NONE>(kg,
+                                                                 payload.state,
+                                                                 payload,
+                                                                 payload.base.ray_self,
+                                                                 payload.base.ray_visibility,
+                                                                 isect)) { return; }
+            }
+          }
+        }
+        else {
+          /* instance push */
+          object = (kg->prim_object.fetch(-prim_addr - 1));
+
+          bvh_instance_motion_push(kg, object, ray, &P, &dir, &idir);
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = ENTRYPOINT_SENTINEL;
+
+          node_addr = (kg->object_node.fetch(object));
+        }
+      }
+    } while (node_addr != ENTRYPOINT_SENTINEL);
+
+    if (stack_ptr >= 0) {
+      assert(object != OBJECT_NONE);
+
+      /* Instance pop. */
+      bvh_instance_pop(ray, &P, &dir, &idir);
+
+      object = OBJECT_NONE;
+      node_addr = traversal_stack[stack_ptr];
+      --stack_ptr;
+    }
+  } while (node_addr != ENTRYPOINT_SENTINEL);
+}
+
+inline __attribute__((always_inline)) void bvh_intersect_shadow_all_hair_motion(KernelGlobals kg,
+                                                                                       const  Ray *__restrict ray,
+                                          BVHShadowAllPayload &__restrict payload)
+{
+  BVH_bvh_intersect_shadow_all_hair_motion(kg, ray, payload);
+}
+
+// (the end of shadow_all.h)
+
+inline __attribute__((always_inline)) void scene_intersect_shadow_all_bvh2(
+    KernelGlobals kg,
+    const  Ray *__restrict ray,
+     BVHShadowAllPayload &__restrict payload)
+{
+  if ((kg->data).bvh.have_motion) {
+    if ((kg->data).bvh.have_curves) {
+      bvh_intersect_shadow_all_hair_motion(kg, ray, payload);
+      return;
+    }
+    bvh_intersect_shadow_all_motion(kg, ray, payload);
+    return;
+  }
+
+  if ((kg->data).bvh.have_curves) {
+    bvh_intersect_shadow_all_hair(kg, ray, payload);
+    return;
+  }
+  bvh_intersect_shadow_all(kg, ray, payload);
+}
+
+inline __attribute__((always_inline)) void scene_intersect_shadow_all(KernelGlobals kg,
+                                                                             IntegratorShadowState state,
+                                                                             const  Ray *ray,
+                                                                             const uint visibility,
+                                                                             const uint max_transparent_hits,
+                                                      uint *num_recorded_hits,
+                                                      float3 *throughput)
+{
+  /* OptiX does not perform well with conditional trace calls, so it handles the validity of the
+   * ray in the scene_intersect_shadow_all_optix(). */
+  if (!intersection_ray_valid(ray)) {
+    *num_recorded_hits = 0;
+    *throughput = one_float3();
+    return;
+  }
+
+  BVHShadowAllPayload payload;
+
+  /* A bit of a tricky initialization:
+   * - Some backends require extra ray information for custom motion blur intersection.
+   * - Some backends utilize registers to pass commonly accessed data to the trace calls. */
+  ((payload).base).ray_self = ray->self;
+  ((payload).base).ray_visibility = visibility;
+
+  payload.state = state;
+  payload.max_transparent_hits = max_transparent_hits;
+  payload.max_record_isect_t = ray->tmax;
+
+  {
+    if ((kg->data).device_bvh) {
+      kernel_embree_intersect_shadow_all(kg, ray, payload);
+      *num_recorded_hits = payload.num_recorded_hits;
+      *throughput = payload.throughput;
+      return;
+    }
+  }
+
+  {
+    scene_intersect_shadow_all_bvh2(kg, ray, payload);
+
+    *num_recorded_hits = payload.num_recorded_hits;
+    *throughput = payload.throughput;
+
+    return;
+  }
+
+  assert(false);
+}
+
+// ------------------------------------------------------------------------------------------------
+
+/* BVH2
+ *
+ * Bounding volume hierarchy for ray tracing, when no native acceleration
+ * structure is available for the device.
+ *
+ * We compile different variations of the same BVH traversal function for
+ * faster rendering when some types of primitives are not needed, using #includes
+ * to work around the lack of C++ templates in OpenCL.
+ *
+ * Originally based on "Understanding the Efficiency of Ray Traversal on GPUs",
+ * the code has been extended and modified to support more primitives and work
+ * with CPU and various GPU kernel languages. */
+
+/* Regular BVH traversal */
+
+// macro written out at its uses: BVH_FUNCTION_NAME
+// macro written out at its uses: BVH_FUNCTION_FEATURES
+// traversal.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2009-2012 Intel Corporation
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from NVIDIA Corporation. */
+
+// macro written out at its uses: NODE_INTERSECT
+
+/* This is a template BVH traversal function, where various features can be
+ * enabled/disabled. This way we can compile optimized versions for each case
+ * without new features slowing things down.
+ *
+ * BVH_HAIR: hair curve rendering
+ * BVH_POINTCLOUD: point cloud rendering
+ * BVH_MOTION: motion blur rendering
+ */
+
+inline bool BVH_bvh_intersect(KernelGlobals kg,
+                                                     const  Ray *ray,
+                                                      Intersection *isect,
+                                                     const uint visibility)
+{
+  /* todo:
+   * - test if pushing distance on the stack helps (for non shadow rays)
+   * - separate version for shadow rays
+   * - likely and unlikely for if() statements
+   * - test restrict attribute for pointers
+   */
+
+  /* traversal stack in CUDA thread-local memory */
+  i32 traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = ENTRYPOINT_SENTINEL;
+
+  /* traversal variables in registers */
+  i32 stack_ptr = 0;
+  i32 node_addr = (kg->data).bvh.root;
+
+  /* ray parameters in registers */
+  float3 P = ray->P;
+  float3 dir = bvh_clamp_direction(ray->D);
+  float3 idir = bvh_inverse_direction(dir);
+  const f32 tmin = ray->tmin;
+  i32 object = OBJECT_NONE;
+
+  isect->t = ray->tmax;
+  isect->u = 0.0f;
+  isect->v = 0.0f;
+  isect->prim = PRIM_NONE;
+  isect->object = OBJECT_NONE;
+
+  /* traversal loop */
+  do {
+    do {
+      /* traverse internal nodes */
+      while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
+        i32 node_addr_child1, traverse_mask;
+        f32 dist[2];
+        float4 cnodes = (kg->bvh_nodes.fetch(node_addr + 0));
+
+        {
+          traverse_mask = bvh_aligned_node_intersect(kg,
+                                                     P,
+                                         idir,
+                                         tmin,
+                                         isect->t,
+                                         node_addr,
+                                         visibility,
+                                         dist);
+        }
+
+        node_addr = __float_as_int(cnodes.z);
+        node_addr_child1 = __float_as_int(cnodes.w);
+
+        if (traverse_mask == 3) {
+          /* Both children were intersected, push the farther one. */
+          bool is_closest_child1 = (dist[1] < dist[0]);
+          if (is_closest_child1) {
+            i32 tmp = node_addr;
+            node_addr = node_addr_child1;
+            node_addr_child1 = tmp;
+          }
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = node_addr_child1;
+        }
+        else {
+          /* One child was intersected. */
+          if (traverse_mask == 2) {
+            node_addr = node_addr_child1;
+          }
+          else if (traverse_mask == 0) {
+            /* Neither child was intersected. */
+            node_addr = traversal_stack[stack_ptr];
+            --stack_ptr;
+          }
+        }
+      }
+
+      /* if node is leaf, fetch triangle list */
+      if (node_addr < 0) {
+        float4 leaf = (kg->bvh_leaf_nodes.fetch((-node_addr - 1)));
+        i32 prim_addr = __float_as_int(leaf.x);
+
+        if (prim_addr >= 0) {
+          const i32 prim_addr2 = __float_as_int(leaf.y);
+          const uint type = __float_as_int(leaf.w);
+
+          /* pop */
+          node_addr = traversal_stack[stack_ptr];
+          --stack_ptr;
+
+          /* primitive intersection */
+          for (; prim_addr < prim_addr2; prim_addr++) {
+            const i32 prim_object = (object == OBJECT_NONE) ?
+                                        (kg->prim_object.fetch(prim_addr)) :
+                                        object;
+            const i32 prim = (kg->prim_index.fetch(prim_addr));
+            if (intersection_skip_self_shadow(ray->self, prim_object, prim)) {
+              continue;
+            }
+
+            if (intersection_skip_shadow_link(kg, ray->self, prim_object)) {
+              continue;
+            }
+
+            switch (type & PRIMITIVE_ALL) {
+              case PRIMITIVE_TRIANGLE: {
+                if (triangle_intersect(kg,
+                                       isect,
+                                       P,
+                                       dir,
+                                       tmin,
+                                       isect->t,
+                                       visibility,
+                                       prim_object,
+                                       prim,
+                                       prim_addr))
+                {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE) {
+                    return true;
+                  }
+                }
+              }
+              case PRIMITIVE_POINT, PRIMITIVE_MOTION_POINT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    break;
+                  }
+                }
+
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                const bool hit = point_intersect(
+                    kg, isect, P, dir, tmin, isect->t, prim_object, prim, ray->time, point_type);
+                if (hit) {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE)
+                    return true;
+                }
+              }
+              case PRIMITIVE_GSPLAT, PRIMITIVE_MOTION_GSPLAT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    break;
+                  }
+                }
+
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                const bool hit = gsplat_intersect(
+                    kg, isect, P, dir, tmin, isect->t, prim_object, prim, ray->time, point_type);
+                if (hit) {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE)
+                    return true;
+                }
+              }
+            }
+          }
+        }
+        else {
+          /* instance push */
+          object = (kg->prim_object.fetch(-prim_addr - 1));
+
+          bvh_instance_push(kg, object, ray, &P, &dir, &idir);
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = ENTRYPOINT_SENTINEL;
+
+          node_addr = (kg->object_node.fetch(object));
+        }
+      }
+    } while (node_addr != ENTRYPOINT_SENTINEL);
+
+    if (stack_ptr >= 0) {
+      assert(object != OBJECT_NONE);
+
+      /* instance pop */
+      bvh_instance_pop(ray, &P, &dir, &idir);
+
+      object = OBJECT_NONE;
+      node_addr = traversal_stack[stack_ptr];
+      --stack_ptr;
+    }
+  } while (node_addr != ENTRYPOINT_SENTINEL);
+
+  return (isect->prim != PRIM_NONE);
+}
+
+inline __attribute__((always_inline)) bool bvh_intersect(KernelGlobals kg,
+                                                                const  Ray *ray,
+                                          Intersection *isect,
+                                         const uint visibility) { return BVH_bvh_intersect(kg, ray, isect, visibility); }
+
+// (the end of traversal.h)
+
+// macro written out at its uses: BVH_FUNCTION_NAME
+// macro written out at its uses: BVH_FUNCTION_FEATURES
+// traversal.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2009-2012 Intel Corporation
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from NVIDIA Corporation. */
+
+// macro written out at its uses: NODE_INTERSECT
+
+/* This is a template BVH traversal function, where various features can be
+ * enabled/disabled. This way we can compile optimized versions for each case
+ * without new features slowing things down.
+ *
+ * BVH_HAIR: hair curve rendering
+ * BVH_POINTCLOUD: point cloud rendering
+ * BVH_MOTION: motion blur rendering
+ */
+
+inline bool BVH_bvh_intersect_hair(KernelGlobals kg,
+                                                     const  Ray *ray,
+                                                      Intersection *isect,
+                                                     const uint visibility)
+{
+  /* todo:
+   * - test if pushing distance on the stack helps (for non shadow rays)
+   * - separate version for shadow rays
+   * - likely and unlikely for if() statements
+   * - test restrict attribute for pointers
+   */
+
+  /* traversal stack in CUDA thread-local memory */
+  i32 traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = ENTRYPOINT_SENTINEL;
+
+  /* traversal variables in registers */
+  i32 stack_ptr = 0;
+  i32 node_addr = (kg->data).bvh.root;
+
+  /* ray parameters in registers */
+  float3 P = ray->P;
+  float3 dir = bvh_clamp_direction(ray->D);
+  float3 idir = bvh_inverse_direction(dir);
+  const f32 tmin = ray->tmin;
+  i32 object = OBJECT_NONE;
+
+  isect->t = ray->tmax;
+  isect->u = 0.0f;
+  isect->v = 0.0f;
+  isect->prim = PRIM_NONE;
+  isect->object = OBJECT_NONE;
+
+  /* traversal loop */
+  do {
+    do {
+      /* traverse internal nodes */
+      while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
+        i32 node_addr_child1, traverse_mask;
+        f32 dist[2];
+        float4 cnodes = (kg->bvh_nodes.fetch(node_addr + 0));
+
+        {
+          traverse_mask = bvh_node_intersect(kg,
+                                             P,
+                                             dir,
+                                             idir,
+                                             tmin,
+                                             isect->t,
+                                             node_addr,
+                                             visibility,
+                                             dist);
+        }
+
+        node_addr = __float_as_int(cnodes.z);
+        node_addr_child1 = __float_as_int(cnodes.w);
+
+        if (traverse_mask == 3) {
+          /* Both children were intersected, push the farther one. */
+          bool is_closest_child1 = (dist[1] < dist[0]);
+          if (is_closest_child1) {
+            i32 tmp = node_addr;
+            node_addr = node_addr_child1;
+            node_addr_child1 = tmp;
+          }
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = node_addr_child1;
+        }
+        else {
+          /* One child was intersected. */
+          if (traverse_mask == 2) {
+            node_addr = node_addr_child1;
+          }
+          else if (traverse_mask == 0) {
+            /* Neither child was intersected. */
+            node_addr = traversal_stack[stack_ptr];
+            --stack_ptr;
+          }
+        }
+      }
+
+      /* if node is leaf, fetch triangle list */
+      if (node_addr < 0) {
+        float4 leaf = (kg->bvh_leaf_nodes.fetch((-node_addr - 1)));
+        i32 prim_addr = __float_as_int(leaf.x);
+
+        if (prim_addr >= 0) {
+          const i32 prim_addr2 = __float_as_int(leaf.y);
+          const uint type = __float_as_int(leaf.w);
+
+          /* pop */
+          node_addr = traversal_stack[stack_ptr];
+          --stack_ptr;
+
+          /* primitive intersection */
+          for (; prim_addr < prim_addr2; prim_addr++) {
+            const i32 prim_object = (object == OBJECT_NONE) ?
+                                        (kg->prim_object.fetch(prim_addr)) :
+                                        object;
+            const i32 prim = (kg->prim_index.fetch(prim_addr));
+            if (intersection_skip_self_shadow(ray->self, prim_object, prim)) {
+              continue;
+            }
+
+            if (intersection_skip_shadow_link(kg, ray->self, prim_object)) {
+              continue;
+            }
+
+            switch (type & PRIMITIVE_ALL) {
+              case PRIMITIVE_TRIANGLE: {
+                if (triangle_intersect(kg,
+                                       isect,
+                                       P,
+                                       dir,
+                                       tmin,
+                                       isect->t,
+                                       visibility,
+                                       prim_object,
+                                       prim,
+                                       prim_addr))
+                {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE) {
+                    return true;
+                  }
+                }
+              }
+              case PRIMITIVE_CURVE_THICK, PRIMITIVE_MOTION_CURVE_THICK, PRIMITIVE_CURVE_RIBBON, PRIMITIVE_MOTION_CURVE_RIBBON, PRIMITIVE_CURVE_THICK_LINEAR, PRIMITIVE_MOTION_CURVE_THICK_LINEAR: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    break;
+                  }
+                }
+
+                const i32 curve_type = (kg->prim_type.fetch(prim_addr));
+                const bool hit = curve_intersect(
+                    kg, isect, P, dir, tmin, isect->t, prim_object, prim, ray->time, curve_type);
+                if (hit) {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE)
+                    return true;
+                }
+              }
+              case PRIMITIVE_POINT, PRIMITIVE_MOTION_POINT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    break;
+                  }
+                }
+
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                const bool hit = point_intersect(
+                    kg, isect, P, dir, tmin, isect->t, prim_object, prim, ray->time, point_type);
+                if (hit) {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE)
+                    return true;
+                }
+              }
+              case PRIMITIVE_GSPLAT, PRIMITIVE_MOTION_GSPLAT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    break;
+                  }
+                }
+
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                const bool hit = gsplat_intersect(
+                    kg, isect, P, dir, tmin, isect->t, prim_object, prim, ray->time, point_type);
+                if (hit) {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE)
+                    return true;
+                }
+              }
+            }
+          }
+        }
+        else {
+          /* instance push */
+          object = (kg->prim_object.fetch(-prim_addr - 1));
+
+          bvh_instance_push(kg, object, ray, &P, &dir, &idir);
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = ENTRYPOINT_SENTINEL;
+
+          node_addr = (kg->object_node.fetch(object));
+        }
+      }
+    } while (node_addr != ENTRYPOINT_SENTINEL);
+
+    if (stack_ptr >= 0) {
+      assert(object != OBJECT_NONE);
+
+      /* instance pop */
+      bvh_instance_pop(ray, &P, &dir, &idir);
+
+      object = OBJECT_NONE;
+      node_addr = traversal_stack[stack_ptr];
+      --stack_ptr;
+    }
+  } while (node_addr != ENTRYPOINT_SENTINEL);
+
+  return (isect->prim != PRIM_NONE);
+}
+
+inline __attribute__((always_inline)) bool bvh_intersect_hair(KernelGlobals kg,
+                                                                     const  Ray *ray,
+                                          Intersection *isect,
+                                         const uint visibility) { return BVH_bvh_intersect_hair(kg, ray, isect, visibility); }
+
+// (the end of traversal.h)
+
+// macro written out at its uses: BVH_FUNCTION_NAME
+// macro written out at its uses: BVH_FUNCTION_FEATURES
+// traversal.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2009-2012 Intel Corporation
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from NVIDIA Corporation. */
+
+// macro written out at its uses: NODE_INTERSECT
+
+/* This is a template BVH traversal function, where various features can be
+ * enabled/disabled. This way we can compile optimized versions for each case
+ * without new features slowing things down.
+ *
+ * BVH_HAIR: hair curve rendering
+ * BVH_POINTCLOUD: point cloud rendering
+ * BVH_MOTION: motion blur rendering
+ */
+
+inline bool BVH_bvh_intersect_motion(KernelGlobals kg,
+                                                     const  Ray *ray,
+                                                      Intersection *isect,
+                                                     const uint visibility)
+{
+  /* todo:
+   * - test if pushing distance on the stack helps (for non shadow rays)
+   * - separate version for shadow rays
+   * - likely and unlikely for if() statements
+   * - test restrict attribute for pointers
+   */
+
+  /* traversal stack in CUDA thread-local memory */
+  i32 traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = ENTRYPOINT_SENTINEL;
+
+  /* traversal variables in registers */
+  i32 stack_ptr = 0;
+  i32 node_addr = (kg->data).bvh.root;
+
+  /* ray parameters in registers */
+  float3 P = ray->P;
+  float3 dir = bvh_clamp_direction(ray->D);
+  float3 idir = bvh_inverse_direction(dir);
+  const f32 tmin = ray->tmin;
+  i32 object = OBJECT_NONE;
+
+  isect->t = ray->tmax;
+  isect->u = 0.0f;
+  isect->v = 0.0f;
+  isect->prim = PRIM_NONE;
+  isect->object = OBJECT_NONE;
+
+  /* traversal loop */
+  do {
+    do {
+      /* traverse internal nodes */
+      while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
+        i32 node_addr_child1, traverse_mask;
+        f32 dist[2];
+        float4 cnodes = (kg->bvh_nodes.fetch(node_addr + 0));
+
+        {
+          traverse_mask = bvh_aligned_node_intersect(kg,
+                                                     P,
+                                         idir,
+                                         tmin,
+                                         isect->t,
+                                         node_addr,
+                                         visibility,
+                                         dist);
+        }
+
+        node_addr = __float_as_int(cnodes.z);
+        node_addr_child1 = __float_as_int(cnodes.w);
+
+        if (traverse_mask == 3) {
+          /* Both children were intersected, push the farther one. */
+          bool is_closest_child1 = (dist[1] < dist[0]);
+          if (is_closest_child1) {
+            i32 tmp = node_addr;
+            node_addr = node_addr_child1;
+            node_addr_child1 = tmp;
+          }
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = node_addr_child1;
+        }
+        else {
+          /* One child was intersected. */
+          if (traverse_mask == 2) {
+            node_addr = node_addr_child1;
+          }
+          else if (traverse_mask == 0) {
+            /* Neither child was intersected. */
+            node_addr = traversal_stack[stack_ptr];
+            --stack_ptr;
+          }
+        }
+      }
+
+      /* if node is leaf, fetch triangle list */
+      if (node_addr < 0) {
+        float4 leaf = (kg->bvh_leaf_nodes.fetch((-node_addr - 1)));
+        i32 prim_addr = __float_as_int(leaf.x);
+
+        if (prim_addr >= 0) {
+          const i32 prim_addr2 = __float_as_int(leaf.y);
+          const uint type = __float_as_int(leaf.w);
+
+          /* pop */
+          node_addr = traversal_stack[stack_ptr];
+          --stack_ptr;
+
+          /* primitive intersection */
+          for (; prim_addr < prim_addr2; prim_addr++) {
+            const i32 prim_object = (object == OBJECT_NONE) ?
+                                        (kg->prim_object.fetch(prim_addr)) :
+                                        object;
+            const i32 prim = (kg->prim_index.fetch(prim_addr));
+            if (intersection_skip_self_shadow(ray->self, prim_object, prim)) {
+              continue;
+            }
+
+            if (intersection_skip_shadow_link(kg, ray->self, prim_object)) {
+              continue;
+            }
+
+            switch (type & PRIMITIVE_ALL) {
+              case PRIMITIVE_TRIANGLE: {
+                if (triangle_intersect(kg,
+                                       isect,
+                                       P,
+                                       dir,
+                                       tmin,
+                                       isect->t,
+                                       visibility,
+                                       prim_object,
+                                       prim,
+                                       prim_addr))
+                {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE) {
+                    return true;
+                  }
+                }
+              }
+              case PRIMITIVE_MOTION_TRIANGLE: {
+                if (motion_triangle_intersect(kg,
+                                              isect,
+                                              P,
+                                              dir,
+                                              tmin,
+                                              isect->t,
+                                              ray->time,
+                                              visibility,
+                                              prim_object,
+                                              prim,
+                                              prim_addr))
+                {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE)
+                    return true;
+                }
+              }
+              case PRIMITIVE_POINT, PRIMITIVE_MOTION_POINT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    break;
+                  }
+                }
+
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                const bool hit = point_intersect(
+                    kg, isect, P, dir, tmin, isect->t, prim_object, prim, ray->time, point_type);
+                if (hit) {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE)
+                    return true;
+                }
+              }
+              case PRIMITIVE_GSPLAT, PRIMITIVE_MOTION_GSPLAT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    break;
+                  }
+                }
+
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                const bool hit = gsplat_intersect(
+                    kg, isect, P, dir, tmin, isect->t, prim_object, prim, ray->time, point_type);
+                if (hit) {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE)
+                    return true;
+                }
+              }
+            }
+          }
+        }
+        else {
+          /* instance push */
+          object = (kg->prim_object.fetch(-prim_addr - 1));
+
+          bvh_instance_motion_push(kg, object, ray, &P, &dir, &idir);
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = ENTRYPOINT_SENTINEL;
+
+          node_addr = (kg->object_node.fetch(object));
+        }
+      }
+    } while (node_addr != ENTRYPOINT_SENTINEL);
+
+    if (stack_ptr >= 0) {
+      assert(object != OBJECT_NONE);
+
+      /* instance pop */
+      bvh_instance_pop(ray, &P, &dir, &idir);
+
+      object = OBJECT_NONE;
+      node_addr = traversal_stack[stack_ptr];
+      --stack_ptr;
+    }
+  } while (node_addr != ENTRYPOINT_SENTINEL);
+
+  return (isect->prim != PRIM_NONE);
+}
+
+inline __attribute__((always_inline)) bool bvh_intersect_motion(KernelGlobals kg,
+                                                                       const  Ray *ray,
+                                          Intersection *isect,
+                                         const uint visibility) { return BVH_bvh_intersect_motion(kg, ray, isect, visibility); }
+
+// (the end of traversal.h)
+
+// macro written out at its uses: BVH_FUNCTION_NAME
+// macro written out at its uses: BVH_FUNCTION_FEATURES
+// traversal.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2009-2012 Intel Corporation
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from NVIDIA Corporation. */
+
+// macro written out at its uses: NODE_INTERSECT
+
+/* This is a template BVH traversal function, where various features can be
+ * enabled/disabled. This way we can compile optimized versions for each case
+ * without new features slowing things down.
+ *
+ * BVH_HAIR: hair curve rendering
+ * BVH_POINTCLOUD: point cloud rendering
+ * BVH_MOTION: motion blur rendering
+ */
+
+inline bool BVH_bvh_intersect_hair_motion(KernelGlobals kg,
+                                                     const  Ray *ray,
+                                                      Intersection *isect,
+                                                     const uint visibility)
+{
+  /* todo:
+   * - test if pushing distance on the stack helps (for non shadow rays)
+   * - separate version for shadow rays
+   * - likely and unlikely for if() statements
+   * - test restrict attribute for pointers
+   */
+
+  /* traversal stack in CUDA thread-local memory */
+  i32 traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = ENTRYPOINT_SENTINEL;
+
+  /* traversal variables in registers */
+  i32 stack_ptr = 0;
+  i32 node_addr = (kg->data).bvh.root;
+
+  /* ray parameters in registers */
+  float3 P = ray->P;
+  float3 dir = bvh_clamp_direction(ray->D);
+  float3 idir = bvh_inverse_direction(dir);
+  const f32 tmin = ray->tmin;
+  i32 object = OBJECT_NONE;
+
+  isect->t = ray->tmax;
+  isect->u = 0.0f;
+  isect->v = 0.0f;
+  isect->prim = PRIM_NONE;
+  isect->object = OBJECT_NONE;
+
+  /* traversal loop */
+  do {
+    do {
+      /* traverse internal nodes */
+      while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
+        i32 node_addr_child1, traverse_mask;
+        f32 dist[2];
+        float4 cnodes = (kg->bvh_nodes.fetch(node_addr + 0));
+
+        {
+          traverse_mask = bvh_node_intersect(kg,
+                                             P,
+                                             dir,
+                                             idir,
+                                             tmin,
+                                             isect->t,
+                                             node_addr,
+                                             visibility,
+                                             dist);
+        }
+
+        node_addr = __float_as_int(cnodes.z);
+        node_addr_child1 = __float_as_int(cnodes.w);
+
+        if (traverse_mask == 3) {
+          /* Both children were intersected, push the farther one. */
+          bool is_closest_child1 = (dist[1] < dist[0]);
+          if (is_closest_child1) {
+            i32 tmp = node_addr;
+            node_addr = node_addr_child1;
+            node_addr_child1 = tmp;
+          }
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = node_addr_child1;
+        }
+        else {
+          /* One child was intersected. */
+          if (traverse_mask == 2) {
+            node_addr = node_addr_child1;
+          }
+          else if (traverse_mask == 0) {
+            /* Neither child was intersected. */
+            node_addr = traversal_stack[stack_ptr];
+            --stack_ptr;
+          }
+        }
+      }
+
+      /* if node is leaf, fetch triangle list */
+      if (node_addr < 0) {
+        float4 leaf = (kg->bvh_leaf_nodes.fetch((-node_addr - 1)));
+        i32 prim_addr = __float_as_int(leaf.x);
+
+        if (prim_addr >= 0) {
+          const i32 prim_addr2 = __float_as_int(leaf.y);
+          const uint type = __float_as_int(leaf.w);
+
+          /* pop */
+          node_addr = traversal_stack[stack_ptr];
+          --stack_ptr;
+
+          /* primitive intersection */
+          for (; prim_addr < prim_addr2; prim_addr++) {
+            const i32 prim_object = (object == OBJECT_NONE) ?
+                                        (kg->prim_object.fetch(prim_addr)) :
+                                        object;
+            const i32 prim = (kg->prim_index.fetch(prim_addr));
+            if (intersection_skip_self_shadow(ray->self, prim_object, prim)) {
+              continue;
+            }
+
+            if (intersection_skip_shadow_link(kg, ray->self, prim_object)) {
+              continue;
+            }
+
+            switch (type & PRIMITIVE_ALL) {
+              case PRIMITIVE_TRIANGLE: {
+                if (triangle_intersect(kg,
+                                       isect,
+                                       P,
+                                       dir,
+                                       tmin,
+                                       isect->t,
+                                       visibility,
+                                       prim_object,
+                                       prim,
+                                       prim_addr))
+                {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE) {
+                    return true;
+                  }
+                }
+              }
+              case PRIMITIVE_MOTION_TRIANGLE: {
+                if (motion_triangle_intersect(kg,
+                                              isect,
+                                              P,
+                                              dir,
+                                              tmin,
+                                              isect->t,
+                                              ray->time,
+                                              visibility,
+                                              prim_object,
+                                              prim,
+                                              prim_addr))
+                {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE)
+                    return true;
+                }
+              }
+              case PRIMITIVE_CURVE_THICK, PRIMITIVE_MOTION_CURVE_THICK, PRIMITIVE_CURVE_RIBBON, PRIMITIVE_MOTION_CURVE_RIBBON, PRIMITIVE_CURVE_THICK_LINEAR, PRIMITIVE_MOTION_CURVE_THICK_LINEAR: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    break;
+                  }
+                }
+
+                const i32 curve_type = (kg->prim_type.fetch(prim_addr));
+                const bool hit = curve_intersect(
+                    kg, isect, P, dir, tmin, isect->t, prim_object, prim, ray->time, curve_type);
+                if (hit) {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE)
+                    return true;
+                }
+              }
+              case PRIMITIVE_POINT, PRIMITIVE_MOTION_POINT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    break;
+                  }
+                }
+
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                const bool hit = point_intersect(
+                    kg, isect, P, dir, tmin, isect->t, prim_object, prim, ray->time, point_type);
+                if (hit) {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE)
+                    return true;
+                }
+              }
+              case PRIMITIVE_GSPLAT, PRIMITIVE_MOTION_GSPLAT: {
+                if ((type & PRIMITIVE_MOTION) && (kg->data).bvh.use_bvh_steps) {
+                  const float2 prim_time = (kg->prim_time.fetch(prim_addr));
+                  if (ray->time < prim_time.x || ray->time > prim_time.y) {
+                    break;
+                  }
+                }
+
+                const i32 point_type = (kg->prim_type.fetch(prim_addr));
+                const bool hit = gsplat_intersect(
+                    kg, isect, P, dir, tmin, isect->t, prim_object, prim, ray->time, point_type);
+                if (hit) {
+                  /* shadow ray early termination */
+                  if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE)
+                    return true;
+                }
+              }
+            }
+          }
+        }
+        else {
+          /* instance push */
+          object = (kg->prim_object.fetch(-prim_addr - 1));
+
+          bvh_instance_motion_push(kg, object, ray, &P, &dir, &idir);
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = ENTRYPOINT_SENTINEL;
+
+          node_addr = (kg->object_node.fetch(object));
+        }
+      }
+    } while (node_addr != ENTRYPOINT_SENTINEL);
+
+    if (stack_ptr >= 0) {
+      assert(object != OBJECT_NONE);
+
+      /* instance pop */
+      bvh_instance_pop(ray, &P, &dir, &idir);
+
+      object = OBJECT_NONE;
+      node_addr = traversal_stack[stack_ptr];
+      --stack_ptr;
+    }
+  } while (node_addr != ENTRYPOINT_SENTINEL);
+
+  return (isect->prim != PRIM_NONE);
+}
+
+inline __attribute__((always_inline)) bool bvh_intersect_hair_motion(KernelGlobals kg,
+                                                                            const  Ray *ray,
+                                          Intersection *isect,
+                                         const uint visibility)
+{
+  return BVH_bvh_intersect_hair_motion(kg, ray, isect, visibility);
+}
+
+// (the end of traversal.h)
+
+inline __attribute__((always_inline)) bool scene_intersect(KernelGlobals kg,
+                                                                  const  Ray *ray,
+                                                                  const uint visibility,
+                                           Intersection *isect)
+{
+  if (!intersection_ray_valid(ray)) {
+    return false;
+  }
+
+  {
+    if ((kg->data).device_bvh) {
+      return kernel_embree_intersect(kg, ray, visibility, isect);
+    }
+  }
+
+  {
+    if ((kg->data).bvh.have_motion) {
+      if ((kg->data).bvh.have_curves) {
+        return bvh_intersect_hair_motion(kg, ray, isect, visibility);
+      }
+
+      return bvh_intersect_motion(kg, ray, isect, visibility);
+    }
+
+    if ((kg->data).bvh.have_curves) {
+      return bvh_intersect_hair(kg, ray, isect, visibility);
+    }
+
+    return bvh_intersect(kg, ray, isect, visibility);
+  }
+
+  assert(false);
+  return false;
+}
+
+inline __attribute__((always_inline)) bool scene_intersect_shadow(KernelGlobals kg,
+                                                                         const  Ray *ray,
+                                                                         const uint visibility)
+{
+  Intersection isect;
+  return scene_intersect(kg, ray, visibility, &isect);
+}
+
+/* Single object BVH traversal, for SSS/AO/bevel. */
+
+// macro written out at its uses: BVH_FUNCTION_NAME
+// macro written out at its uses: BVH_FUNCTION_FEATURES
+// local.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2009-2012 Intel Corporation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted from code by Intel & NVIDIA. */
+
+// macro written out at its uses: NODE_INTERSECT
+
+/* This is a template BVH traversal function for finding local intersections
+ * around the shading point, for subsurface scattering and bevel. We disable
+ * various features for performance, and for instanced objects avoid traversing
+ * other parts of the scene.
+ *
+ * BVH_MOTION: motion blur rendering
+ */
+
+inline
+    bool BVH_bvh_intersect_local(KernelGlobals kg,
+                                     const  Ray *ray,
+                                      LocalIntersection *local_isect,
+                                     const i32 local_object,
+                                      uint *lcg_state,
+                                     const i32 max_hits)
+{
+  /* todo:
+   * - test if pushing distance on the stack helps (for non shadow rays)
+   * - separate version for shadow rays
+   * - likely and unlikely for if() statements
+   * - test restrict attribute for pointers
+   */
+
+  /* traversal stack in CUDA thread-local memory */
+  i32 traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = ENTRYPOINT_SENTINEL;
+
+  /* traversal variables in registers */
+  i32 stack_ptr = 0;
+  i32 node_addr = (kg->object_node.fetch(local_object));
+
+  /* ray parameters in registers */
+  float3 P = ray->P;
+  float3 dir = bvh_clamp_direction(ray->D);
+  float3 idir = bvh_inverse_direction(dir);
+  f32 tmin = ray->tmin;
+  i32 object = OBJECT_NONE;
+  f32 isect_t = ray->tmax;
+
+  if (local_isect != nullptr) {
+    local_isect->num_hits = 0;
+  }
+  assert((local_isect == nullptr) == (max_hits == 0));
+
+  const uint object_flag = (kg->object_flag.fetch(local_object));
+  if (!(object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+    bvh_instance_push(kg, local_object, ray, &P, &dir, &idir);
+    object = local_object;
+  }
+
+  /* traversal loop */
+  do {
+    do {
+      /* traverse internal nodes */
+      while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
+        i32 node_addr_child1, traverse_mask;
+        f32 dist[2];
+        float4 cnodes = (kg->bvh_nodes.fetch(node_addr + 0));
+
+        traverse_mask = bvh_node_intersect(kg,
+                                           P,
+                                           dir,
+                                           idir,
+                                           tmin,
+                                           isect_t,
+                                           node_addr,
+                                           PATH_RAY_VISIBILITY_OBJECT_ALL,
+                                           dist);
+
+        node_addr = __float_as_int(cnodes.z);
+        node_addr_child1 = __float_as_int(cnodes.w);
+
+        if (traverse_mask == 3) {
+          /* Both children were intersected, push the farther one. */
+          bool is_closest_child1 = (dist[1] < dist[0]);
+          if (is_closest_child1) {
+            i32 tmp = node_addr;
+            node_addr = node_addr_child1;
+            node_addr_child1 = tmp;
+          }
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = node_addr_child1;
+        }
+        else {
+          /* One child was intersected. */
+          if (traverse_mask == 2) {
+            node_addr = node_addr_child1;
+          }
+          else if (traverse_mask == 0) {
+            /* Neither child was intersected. */
+            node_addr = traversal_stack[stack_ptr];
+            --stack_ptr;
+          }
+        }
+      }
+
+      /* if node is leaf, fetch triangle list */
+      if (node_addr < 0) {
+        float4 leaf = (kg->bvh_leaf_nodes.fetch((-node_addr - 1)));
+        i32 prim_addr = __float_as_int(leaf.x);
+
+        const i32 prim_addr2 = __float_as_int(leaf.y);
+        const uint type = __float_as_int(leaf.w);
+
+        /* pop */
+        node_addr = traversal_stack[stack_ptr];
+        --stack_ptr;
+
+        /* primitive intersection */
+        switch (type & PRIMITIVE_ALL) {
+          case PRIMITIVE_TRIANGLE: {
+            /* intersect ray against primitive */
+            for (; prim_addr < prim_addr2; prim_addr++) {
+              assert(((kg->prim_type.fetch(prim_addr)) & PRIMITIVE_ALL) ==
+                            (type & PRIMITIVE_ALL));
+
+              /* Only intersect with matching object, for instanced objects we
+               * already know we are only intersecting the right object. */
+              if (object == OBJECT_NONE) {
+                if ((kg->prim_object.fetch(prim_addr)) != local_object) {
+                  continue;
+                }
+              }
+
+              /* Skip self intersection. */
+              const i32 prim = (kg->prim_index.fetch(prim_addr));
+              if (intersection_skip_self_local(ray->self, prim)) {
+                continue;
+              }
+
+              if (triangle_intersect_local(kg,
+                                           local_isect,
+                                           P,
+                                           dir,
+                                           local_object,
+                                           prim,
+                                           tmin,
+                                           isect_t,
+                                           lcg_state,
+                                           max_hits)) { return true; }
+            }
+          }
+          default: {
+          }
+        }
+      }
+    } while (node_addr != ENTRYPOINT_SENTINEL);
+  } while (node_addr != ENTRYPOINT_SENTINEL);
+
+  return false;
+}
+
+inline __attribute__((always_inline)) bool bvh_intersect_local(KernelGlobals kg,
+                                                                      const  Ray *ray,
+                                          LocalIntersection *local_isect,
+                                         const i32 local_object,
+                                          uint *lcg_state,
+                                         const i32 max_hits)
+{
+  return BVH_bvh_intersect_local(kg, ray, local_isect, local_object, lcg_state, max_hits);
+}
+
+// (the end of local.h)
+
+// macro written out at its uses: BVH_FUNCTION_NAME
+// macro written out at its uses: BVH_FUNCTION_FEATURES
+// local.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2009-2012 Intel Corporation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted from code by Intel & NVIDIA. */
+
+// macro written out at its uses: NODE_INTERSECT
+
+/* This is a template BVH traversal function for finding local intersections
+ * around the shading point, for subsurface scattering and bevel. We disable
+ * various features for performance, and for instanced objects avoid traversing
+ * other parts of the scene.
+ *
+ * BVH_MOTION: motion blur rendering
+ */
+
+inline
+    bool BVH_bvh_intersect_local_motion(KernelGlobals kg,
+                                     const  Ray *ray,
+                                      LocalIntersection *local_isect,
+                                     const i32 local_object,
+                                      uint *lcg_state,
+                                     const i32 max_hits)
+{
+  /* todo:
+   * - test if pushing distance on the stack helps (for non shadow rays)
+   * - separate version for shadow rays
+   * - likely and unlikely for if() statements
+   * - test restrict attribute for pointers
+   */
+
+  /* traversal stack in CUDA thread-local memory */
+  i32 traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = ENTRYPOINT_SENTINEL;
+
+  /* traversal variables in registers */
+  i32 stack_ptr = 0;
+  i32 node_addr = (kg->object_node.fetch(local_object));
+
+  /* ray parameters in registers */
+  float3 P = ray->P;
+  float3 dir = bvh_clamp_direction(ray->D);
+  float3 idir = bvh_inverse_direction(dir);
+  f32 tmin = ray->tmin;
+  i32 object = OBJECT_NONE;
+  f32 isect_t = ray->tmax;
+
+  if (local_isect != nullptr) {
+    local_isect->num_hits = 0;
+  }
+  assert((local_isect == nullptr) == (max_hits == 0));
+
+  const uint object_flag = (kg->object_flag.fetch(local_object));
+  if (!(object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+    bvh_instance_motion_push(kg, local_object, ray, &P, &dir, &idir);
+    object = local_object;
+  }
+
+  /* traversal loop */
+  do {
+    do {
+      /* traverse internal nodes */
+      while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
+        i32 node_addr_child1, traverse_mask;
+        f32 dist[2];
+        float4 cnodes = (kg->bvh_nodes.fetch(node_addr + 0));
+
+        traverse_mask = bvh_node_intersect(kg,
+                                           P,
+                                           dir,
+                                           idir,
+                                           tmin,
+                                           isect_t,
+                                           node_addr,
+                                           PATH_RAY_VISIBILITY_OBJECT_ALL,
+                                           dist);
+
+        node_addr = __float_as_int(cnodes.z);
+        node_addr_child1 = __float_as_int(cnodes.w);
+
+        if (traverse_mask == 3) {
+          /* Both children were intersected, push the farther one. */
+          bool is_closest_child1 = (dist[1] < dist[0]);
+          if (is_closest_child1) {
+            i32 tmp = node_addr;
+            node_addr = node_addr_child1;
+            node_addr_child1 = tmp;
+          }
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = node_addr_child1;
+        }
+        else {
+          /* One child was intersected. */
+          if (traverse_mask == 2) {
+            node_addr = node_addr_child1;
+          }
+          else if (traverse_mask == 0) {
+            /* Neither child was intersected. */
+            node_addr = traversal_stack[stack_ptr];
+            --stack_ptr;
+          }
+        }
+      }
+
+      /* if node is leaf, fetch triangle list */
+      if (node_addr < 0) {
+        float4 leaf = (kg->bvh_leaf_nodes.fetch((-node_addr - 1)));
+        i32 prim_addr = __float_as_int(leaf.x);
+
+        const i32 prim_addr2 = __float_as_int(leaf.y);
+        const uint type = __float_as_int(leaf.w);
+
+        /* pop */
+        node_addr = traversal_stack[stack_ptr];
+        --stack_ptr;
+
+        /* primitive intersection */
+        switch (type & PRIMITIVE_ALL) {
+          case PRIMITIVE_TRIANGLE: {
+            /* intersect ray against primitive */
+            for (; prim_addr < prim_addr2; prim_addr++) {
+              assert(((kg->prim_type.fetch(prim_addr)) & PRIMITIVE_ALL) ==
+                            (type & PRIMITIVE_ALL));
+
+              /* Only intersect with matching object, for instanced objects we
+               * already know we are only intersecting the right object. */
+              if (object == OBJECT_NONE) {
+                if ((kg->prim_object.fetch(prim_addr)) != local_object) {
+                  continue;
+                }
+              }
+
+              /* Skip self intersection. */
+              const i32 prim = (kg->prim_index.fetch(prim_addr));
+              if (intersection_skip_self_local(ray->self, prim)) {
+                continue;
+              }
+
+              if (triangle_intersect_local(kg,
+                                           local_isect,
+                                           P,
+                                           dir,
+                                           local_object,
+                                           prim,
+                                           tmin,
+                                           isect_t,
+                                           lcg_state,
+                                           max_hits)) { return true; }
+            }
+          }
+          case PRIMITIVE_MOTION_TRIANGLE: {
+            /* intersect ray against primitive */
+            for (; prim_addr < prim_addr2; prim_addr++) {
+              assert(((kg->prim_type.fetch(prim_addr)) & PRIMITIVE_ALL) ==
+                            (type & PRIMITIVE_ALL));
+
+              /* Only intersect with matching object, for instanced objects we
+               * already know we are only intersecting the right object. */
+              if (object == OBJECT_NONE) {
+                if ((kg->prim_object.fetch(prim_addr)) != local_object) {
+                  continue;
+                }
+              }
+
+              /* Skip self intersection. */
+              const i32 prim = (kg->prim_index.fetch(prim_addr));
+              if (intersection_skip_self_local(ray->self, prim)) {
+                continue;
+              }
+
+              if (motion_triangle_intersect_local(kg,
+                                                  local_isect,
+                                                  P,
+                                                  dir,
+                                                  ray->time,
+                                                  local_object,
+                                                  prim,
+                                                  tmin,
+                                                  isect_t,
+                                                  lcg_state,
+                                                  max_hits)) { return true; }
+            }
+          }
+          default: {
+          }
+        }
+      }
+    } while (node_addr != ENTRYPOINT_SENTINEL);
+  } while (node_addr != ENTRYPOINT_SENTINEL);
+
+  return false;
+}
+
+inline __attribute__((always_inline)) bool bvh_intersect_local_motion(KernelGlobals kg,
+                                                                             const  Ray *ray,
+                                          LocalIntersection *local_isect,
+                                         const i32 local_object,
+                                          uint *lcg_state,
+                                         const i32 max_hits)
+{
+  return BVH_bvh_intersect_local_motion(kg, ray, local_isect, local_object, lcg_state, max_hits);
+}
+
+// (the end of local.h)
+
+template<bool single_hit = false>
+inline __attribute__((always_inline)) bool scene_intersect_local(KernelGlobals kg,
+                                                                        const  Ray *ray,
+                                                 LocalIntersection *local_isect,
+                                                const i32 local_object,
+                                                 uint *lcg_state,
+                                                const i32 max_hits)
+{
+  if (!intersection_ray_valid(ray)) {
+    if (local_isect) {
+      local_isect->num_hits = 0;
+    }
+    return false;
+  }
+
+  {
+    if ((kg->data).device_bvh) {
+      return kernel_embree_intersect_local(
+          kg, ray, local_isect, local_object, lcg_state, max_hits);
+    }
+  }
+
+  {
+    if ((kg->data).bvh.have_motion) {
+      return bvh_intersect_local_motion(kg, ray, local_isect, local_object, lcg_state, max_hits);
+    }
+    return bvh_intersect_local(kg, ray, local_isect, local_object, lcg_state, max_hits);
+  }
+
+  assert(false);
+  return false;
+}
+
+/* Volume BVH traversal, for initializing or updating the volume stack. */
+
+/* Volume BVH traversal, for initializing or updating the volume stack.
+ * Variation that records multiple intersections at once. */
+
+// macro written out at its uses: BVH_FUNCTION_NAME
+// macro written out at its uses: BVH_FUNCTION_FEATURES
+// volume_all.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2009-2012 Intel Corporation
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from NVIDIA Corporation. */
+
+// macro written out at its uses: NODE_INTERSECT
+
+/* This is a template BVH traversal function for volumes, where
+ * various features can be enabled/disabled. This way we can compile optimized
+ * versions for each case without new features slowing things down.
+ *
+ * BVH_MOTION: motion blur rendering
+ */
+
+inline
+    uint BVH_bvh_intersect_volume_all(KernelGlobals kg,
+                                     const  Ray *ray,
+                                     Intersection *isect_array,
+                                     const uint max_hits,
+                                     const uint visibility)
+{
+  /* todo:
+   * - test if pushing distance on the stack helps (for non shadow rays)
+   * - separate version for shadow rays
+   * - likely and unlikely for if() statements
+   * - test restrict attribute for pointers
+   */
+
+  /* traversal stack in CUDA thread-local memory */
+  i32 traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = ENTRYPOINT_SENTINEL;
+
+  /* traversal variables in registers */
+  i32 stack_ptr = 0;
+  i32 node_addr = (kg->data).bvh.root;
+
+  /* ray parameters in registers */
+  float3 P = ray->P;
+  float3 dir = bvh_clamp_direction(ray->D);
+  float3 idir = bvh_inverse_direction(dir);
+  const f32 tmin = ray->tmin;
+  i32 object = OBJECT_NONE;
+  f32 isect_t = ray->tmax;
+
+  uint num_hits = 0;
+  isect_array->t = ray->tmax;
+
+  /* traversal loop */
+  do {
+    do {
+      /* traverse internal nodes */
+      while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
+        i32 node_addr_child1, traverse_mask;
+        f32 dist[2];
+        float4 cnodes = (kg->bvh_nodes.fetch(node_addr + 0));
+
+        traverse_mask = bvh_node_intersect(kg,
+                                           P,
+                                           dir,
+                                           idir,
+                                           tmin,
+                                           isect_t,
+                                           node_addr,
+                                           visibility,
+                                           dist);
+
+        node_addr = __float_as_int(cnodes.z);
+        node_addr_child1 = __float_as_int(cnodes.w);
+
+        if (traverse_mask == 3) {
+          /* Both children were intersected, push the farther one. */
+          bool is_closest_child1 = (dist[1] < dist[0]);
+          if (is_closest_child1) {
+            i32 tmp = node_addr;
+            node_addr = node_addr_child1;
+            node_addr_child1 = tmp;
+          }
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = node_addr_child1;
+        }
+        else {
+          /* One child was intersected. */
+          if (traverse_mask == 2) {
+            node_addr = node_addr_child1;
+          }
+          else if (traverse_mask == 0) {
+            /* Neither child was intersected. */
+            node_addr = traversal_stack[stack_ptr];
+            --stack_ptr;
+          }
+        }
+      }
+
+      /* if node is leaf, fetch triangle list */
+      if (node_addr < 0) {
+        float4 leaf = (kg->bvh_leaf_nodes.fetch((-node_addr - 1)));
+        i32 prim_addr = __float_as_int(leaf.x);
+
+        if (prim_addr >= 0) {
+          const i32 prim_addr2 = __float_as_int(leaf.y);
+          const uint type = __float_as_int(leaf.w);
+          bool hit;
+
+          /* pop */
+          node_addr = traversal_stack[stack_ptr];
+          --stack_ptr;
+
+          /* primitive intersection */
+          switch (type & PRIMITIVE_ALL) {
+            case PRIMITIVE_TRIANGLE: {
+              /* intersect ray against primitive */
+              for (; prim_addr < prim_addr2; prim_addr++) {
+                assert(((kg->prim_type.fetch(prim_addr)) & PRIMITIVE_ALL) ==
+                              (type & PRIMITIVE_ALL));
+                /* only primitives from volume object */
+                const i32 prim_object = (object == OBJECT_NONE) ?
+                                            (kg->prim_object.fetch(prim_addr)) :
+                                            object;
+                const i32 prim = (kg->prim_index.fetch(prim_addr));
+                if (bvh_volume_anyhit_triangle_filter<false>(
+                        kg, prim_object, prim, ray->self, visibility)) { continue; }
+                hit = triangle_intersect(kg,
+                                         isect_array,
+                                         P,
+                                         dir,
+                                         tmin,
+                                         isect_t,
+                                         visibility,
+                                         prim_object,
+                                         prim,
+                                         prim_addr);
+                if (hit) {
+                  /* Move on to next entry in intersections array. */
+                  isect_array++;
+                  num_hits++;
+                  isect_array->t = isect_t;
+                  if (num_hits == max_hits) {
+                    return num_hits;
+                  }
+                }
+              }
+            }
+            default: {
+            }
+          }
+        }
+        else {
+          /* instance push */
+          object = (kg->prim_object.fetch(-prim_addr - 1));
+          const uint object_flag = (kg->object_flag.fetch(object));
+          if (object_flag & SD_OBJECT_HAS_VOLUME) {
+            bvh_instance_push(kg, object, ray, &P, &dir, &idir);
+
+            isect_array->t = isect_t;
+
+            ++stack_ptr;
+            assert(stack_ptr < BVH_STACK_SIZE);
+            traversal_stack[stack_ptr] = ENTRYPOINT_SENTINEL;
+
+            node_addr = (kg->object_node.fetch(object));
+          }
+          else {
+            /* pop */
+            object = OBJECT_NONE;
+            node_addr = traversal_stack[stack_ptr];
+            --stack_ptr;
+          }
+        }
+      }
+    } while (node_addr != ENTRYPOINT_SENTINEL);
+
+    if (stack_ptr >= 0) {
+      assert(object != OBJECT_NONE);
+
+      /* Instance pop. */
+      bvh_instance_pop(ray, &P, &dir, &idir);
+
+      object = OBJECT_NONE;
+      node_addr = traversal_stack[stack_ptr];
+      --stack_ptr;
+    }
+  } while (node_addr != ENTRYPOINT_SENTINEL);
+
+  return num_hits;
+}
+
+inline __attribute__((always_inline)) uint bvh_intersect_volume_all(KernelGlobals kg,
+                                                                           const  Ray *ray,
+                                                                           Intersection *isect_array,
+                                                                           const uint max_hits,
+                                                                           const uint visibility)
+{
+  return BVH_bvh_intersect_volume_all(kg, ray, isect_array, max_hits, visibility);
+}
+
+// (the end of volume_all.h)
+
+// macro written out at its uses: BVH_FUNCTION_NAME
+// macro written out at its uses: BVH_FUNCTION_FEATURES
+// volume_all.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2009-2012 Intel Corporation
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from NVIDIA Corporation. */
+
+// macro written out at its uses: NODE_INTERSECT
+
+/* This is a template BVH traversal function for volumes, where
+ * various features can be enabled/disabled. This way we can compile optimized
+ * versions for each case without new features slowing things down.
+ *
+ * BVH_MOTION: motion blur rendering
+ */
+
+inline
+    uint BVH_bvh_intersect_volume_all_motion(KernelGlobals kg,
+                                     const  Ray *ray,
+                                     Intersection *isect_array,
+                                     const uint max_hits,
+                                     const uint visibility)
+{
+  /* todo:
+   * - test if pushing distance on the stack helps (for non shadow rays)
+   * - separate version for shadow rays
+   * - likely and unlikely for if() statements
+   * - test restrict attribute for pointers
+   */
+
+  /* traversal stack in CUDA thread-local memory */
+  i32 traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = ENTRYPOINT_SENTINEL;
+
+  /* traversal variables in registers */
+  i32 stack_ptr = 0;
+  i32 node_addr = (kg->data).bvh.root;
+
+  /* ray parameters in registers */
+  float3 P = ray->P;
+  float3 dir = bvh_clamp_direction(ray->D);
+  float3 idir = bvh_inverse_direction(dir);
+  const f32 tmin = ray->tmin;
+  i32 object = OBJECT_NONE;
+  f32 isect_t = ray->tmax;
+
+  uint num_hits = 0;
+  isect_array->t = ray->tmax;
+
+  /* traversal loop */
+  do {
+    do {
+      /* traverse internal nodes */
+      while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
+        i32 node_addr_child1, traverse_mask;
+        f32 dist[2];
+        float4 cnodes = (kg->bvh_nodes.fetch(node_addr + 0));
+
+        traverse_mask = bvh_node_intersect(kg,
+                                           P,
+                                           dir,
+                                           idir,
+                                           tmin,
+                                           isect_t,
+                                           node_addr,
+                                           visibility,
+                                           dist);
+
+        node_addr = __float_as_int(cnodes.z);
+        node_addr_child1 = __float_as_int(cnodes.w);
+
+        if (traverse_mask == 3) {
+          /* Both children were intersected, push the farther one. */
+          bool is_closest_child1 = (dist[1] < dist[0]);
+          if (is_closest_child1) {
+            i32 tmp = node_addr;
+            node_addr = node_addr_child1;
+            node_addr_child1 = tmp;
+          }
+
+          ++stack_ptr;
+          assert(stack_ptr < BVH_STACK_SIZE);
+          traversal_stack[stack_ptr] = node_addr_child1;
+        }
+        else {
+          /* One child was intersected. */
+          if (traverse_mask == 2) {
+            node_addr = node_addr_child1;
+          }
+          else if (traverse_mask == 0) {
+            /* Neither child was intersected. */
+            node_addr = traversal_stack[stack_ptr];
+            --stack_ptr;
+          }
+        }
+      }
+
+      /* if node is leaf, fetch triangle list */
+      if (node_addr < 0) {
+        float4 leaf = (kg->bvh_leaf_nodes.fetch((-node_addr - 1)));
+        i32 prim_addr = __float_as_int(leaf.x);
+
+        if (prim_addr >= 0) {
+          const i32 prim_addr2 = __float_as_int(leaf.y);
+          const uint type = __float_as_int(leaf.w);
+          bool hit;
+
+          /* pop */
+          node_addr = traversal_stack[stack_ptr];
+          --stack_ptr;
+
+          /* primitive intersection */
+          switch (type & PRIMITIVE_ALL) {
+            case PRIMITIVE_TRIANGLE: {
+              /* intersect ray against primitive */
+              for (; prim_addr < prim_addr2; prim_addr++) {
+                assert(((kg->prim_type.fetch(prim_addr)) & PRIMITIVE_ALL) ==
+                              (type & PRIMITIVE_ALL));
+                /* only primitives from volume object */
+                const i32 prim_object = (object == OBJECT_NONE) ?
+                                            (kg->prim_object.fetch(prim_addr)) :
+                                            object;
+                const i32 prim = (kg->prim_index.fetch(prim_addr));
+                if (bvh_volume_anyhit_triangle_filter<false>(
+                        kg, prim_object, prim, ray->self, visibility)) { continue; }
+                hit = triangle_intersect(kg,
+                                         isect_array,
+                                         P,
+                                         dir,
+                                         tmin,
+                                         isect_t,
+                                         visibility,
+                                         prim_object,
+                                         prim,
+                                         prim_addr);
+                if (hit) {
+                  /* Move on to next entry in intersections array. */
+                  isect_array++;
+                  num_hits++;
+                  isect_array->t = isect_t;
+                  if (num_hits == max_hits) {
+                    return num_hits;
+                  }
+                }
+              }
+            }
+            case PRIMITIVE_MOTION_TRIANGLE: {
+              /* intersect ray against primitive */
+              for (; prim_addr < prim_addr2; prim_addr++) {
+                assert(((kg->prim_type.fetch(prim_addr)) & PRIMITIVE_ALL) ==
+                              (type & PRIMITIVE_ALL));
+                /* only primitives from volume object */
+                const i32 prim_object = (object == OBJECT_NONE) ?
+                                            (kg->prim_object.fetch(prim_addr)) :
+                                            object;
+                const i32 prim = (kg->prim_index.fetch(prim_addr));
+                if (bvh_volume_anyhit_triangle_filter<false>(
+                        kg, prim_object, prim, ray->self, visibility)) { continue; }
+                hit = motion_triangle_intersect(kg,
+                                                isect_array,
+                                                P,
+                                                dir,
+                                                tmin,
+                                                isect_t,
+                                                ray->time,
+                                                visibility,
+                                                prim_object,
+                                                prim,
+                                                prim_addr);
+                if (hit) {
+                  /* Move on to next entry in intersections array. */
+                  isect_array++;
+                  num_hits++;
+                  isect_array->t = isect_t;
+                  if (num_hits == max_hits) {
+                    return num_hits;
+                  }
+                }
+              }
+            }
+            default: {
+            }
+          }
+        }
+        else {
+          /* instance push */
+          object = (kg->prim_object.fetch(-prim_addr - 1));
+          const uint object_flag = (kg->object_flag.fetch(object));
+          if (object_flag & SD_OBJECT_HAS_VOLUME) {
+            bvh_instance_motion_push(kg, object, ray, &P, &dir, &idir);
+
+            isect_array->t = isect_t;
+
+            ++stack_ptr;
+            assert(stack_ptr < BVH_STACK_SIZE);
+            traversal_stack[stack_ptr] = ENTRYPOINT_SENTINEL;
+
+            node_addr = (kg->object_node.fetch(object));
+          }
+          else {
+            /* pop */
+            object = OBJECT_NONE;
+            node_addr = traversal_stack[stack_ptr];
+            --stack_ptr;
+          }
+        }
+      }
+    } while (node_addr != ENTRYPOINT_SENTINEL);
+
+    if (stack_ptr >= 0) {
+      assert(object != OBJECT_NONE);
+
+      /* Instance pop. */
+      bvh_instance_pop(ray, &P, &dir, &idir);
+
+      object = OBJECT_NONE;
+      node_addr = traversal_stack[stack_ptr];
+      --stack_ptr;
+    }
+  } while (node_addr != ENTRYPOINT_SENTINEL);
+
+  return num_hits;
+}
+
+inline __attribute__((always_inline)) uint bvh_intersect_volume_all_motion(KernelGlobals kg,
+                                                                                  const  Ray *ray,
+                                                                                  Intersection *isect_array,
+                                                                                  const uint max_hits,
+                                                                                  const uint visibility)
+{
+  return BVH_bvh_intersect_volume_all_motion(kg, ray, isect_array, max_hits, visibility);
+}
+
+// (the end of volume_all.h)
+
+inline __attribute__((always_inline)) uint scene_intersect_volume(KernelGlobals kg,
+                                                                         const  Ray *ray,
+                                                  Intersection *isect,
+                                                 const uint max_hits,
+                                                 const uint visibility)
+{
+  if (!intersection_ray_valid(ray)) {
+    return false;
+  }
+
+  {
+    if ((kg->data).device_bvh) {
+      return kernel_embree_intersect_volume(kg, ray, isect, max_hits, visibility);
+    }
+  }
+
+  {
+    if ((kg->data).bvh.have_motion) {
+      return bvh_intersect_volume_all_motion(kg, ray, isect, max_hits, visibility);
+    }
+
+    return bvh_intersect_volume_all(kg, ray, isect, max_hits, visibility);
+  }
+
+  assert(false);
+  return false;
+}
+}

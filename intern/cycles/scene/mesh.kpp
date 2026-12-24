@@ -1,0 +1,1698 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Mesh */
+
+class Mesh : public Geometry {
+ protected:
+  Mesh(const NodeType *node_type, Type geom_type_)
+      : Geometry(node_type, geom_type_), subd_attributes(&this, ATTR_PRIM_SUBD)
+  {
+    this.face_offset = 0;
+    this.corner_offset = 0;
+
+    this.num_subd_added_verts = 0;
+    this.num_subd_faces = 0;
+
+    this.subdivision_type = SUBDIVISION_NONE;
+
+    this.add_builtin_attributes();
+  }
+
+ public:
+  static const NodeType *get_node_type();
+  template<typename T> static const NodeType *register_type();
+  static std::UniquePtr<Node> create(const NodeType *type);
+  static const NodeType *node_type_;
+  static thread_mutex node_type_mutex_;
+
+  /* Vertices. */
+  usize num_verts() const
+  {
+    const Attribute *attr = this.attributes.find(ATTR_STD_POSITION);
+    return attr ? attr->size : 0;
+  }
+
+  /* Mesh Triangle */
+  struct Triangle {
+    i32 v[3];
+
+    void bounds_grow(const packed_float3 *verts, BoundBox &bounds) const
+    {
+      bounds.grow(verts[this.v[0]]);
+      bounds.grow(verts[this.v[1]]);
+      bounds.grow(verts[this.v[2]]);
+    }
+
+    void motion_verts(const Attribute *attr_P,
+                      const usize num_steps,
+                      const f32 time,
+                      float3 r_verts[3]) const
+    {
+      /* Figure out which steps we need to fetch and their interpolation factor. */
+      const usize max_step = num_steps - 1;
+      const usize step = min((usize)(time * max_step), max_step - 1);
+      const f32 t = time * max_step - step;
+      /* Fetch vertex coordinates. */
+      float3 curr_verts[3];
+      float3 next_verts[3];
+      this.verts_for_step(attr_P, step, curr_verts);
+      this.verts_for_step(attr_P, step + 1, next_verts);
+      /* Interpolate between steps. */
+      r_verts[0] = (1.0f - t) * curr_verts[0] + t * next_verts[0];
+      r_verts[1] = (1.0f - t) * curr_verts[1] + t * next_verts[1];
+      r_verts[2] = (1.0f - t) * curr_verts[2] + t * next_verts[2];
+    }
+
+    void verts_for_step(const Attribute *attr_P, const usize step, float3 r_verts[3]) const
+    {
+      const packed_float3 *vert_step = attr_P->data_at_time_step<packed_float3>(
+          step, attr_P->num_motion_steps());
+      r_verts[0] = vert_step[this.v[0]];
+      r_verts[1] = vert_step[this.v[1]];
+      r_verts[2] = vert_step[this.v[2]];
+    }
+
+    float3 compute_normal(const packed_float3 *verts) const
+    {
+      const float3 v0 = verts[this.v[0]];
+      const float3 v1 = verts[this.v[1]];
+      const float3 v2 = verts[this.v[2]];
+      const float3 norm = cross(v1 - v0, v2 - v0);
+      const f32 normlen = len(norm);
+      if (normlen == 0.0f) {
+        return make_float3(1.0f, 0.0f, 0.0f);
+      }
+      return norm / normlen;
+    }
+
+    bool valid(const packed_float3 *verts) const
+    {
+      return isfinite_safe(float3(verts[this.v[0]])) && isfinite_safe(float3(verts[this.v[1]])) &&
+             isfinite_safe(float3(verts[this.v[2]]));
+    }
+  };
+
+  Triangle get_triangle(const usize i) const
+  {
+    Triangle tri = {{this.triangles[i * 3 + 0], this.triangles[i * 3 + 1], this.triangles[i * 3 + 2]}};
+    return tri;
+  }
+
+  usize num_triangles() const { return this.triangles.size() / 3; }
+
+  /* Mesh SubdFace */
+  struct SubdFace {
+    i32 start_corner;
+    i32 num_corners;
+    i32 shader;
+    bool smooth;
+    i32 ptex_offset;
+
+    bool is_quad() { return this.num_corners == 4; }
+
+    float3 normal(const Mesh *mesh) const
+    {
+      const packed_float3 *verts =
+          mesh->subd_attributes.find(ATTR_STD_POSITION)->data<packed_float3>();
+      const float3 v0 = verts[mesh->subd_face_corners[this.start_corner + 0]];
+      const float3 v1 = verts[mesh->subd_face_corners[this.start_corner + 1]];
+      const float3 v2 = verts[mesh->subd_face_corners[this.start_corner + 2]];
+
+      return safe_normalize(cross(v1 - v0, v2 - v0));
+    }
+
+    i32 num_ptex_faces() const { return this.num_corners == 4 ? 1 : this.num_corners; }
+  };
+
+  struct SubdEdgeCrease {
+    i32 v[2];
+    f32 crease;
+  };
+
+  SubdEdgeCrease get_subd_crease(const usize i) const
+  {
+    SubdEdgeCrease s;
+    s.v[0] = this.subd_creases_edge[i * 2];
+    s.v[1] = this.subd_creases_edge[i * 2 + 1];
+    s.crease = this.subd_creases_weight[i];
+    return s;
+  }
+
+  bool need_tessellation()
+  {
+    return (this.subdivision_type != SUBDIVISION_NONE) &&
+           (this.position_is_modified() || this.subd_dicing_rate_is_modified() ||
+                 this.subd_adaptive_space_is_modified() || this.subd_objecttoworld_is_modified() ||
+                 this.subd_max_level_is_modified());
+  }
+
+  enum SubdivisionType {
+    SUBDIVISION_NONE,
+    SUBDIVISION_LINEAR,
+    SUBDIVISION_CATMULL_CLARK,
+  };
+
+  enum SubdivisionBoundaryInterpolation {
+    SUBDIVISION_BOUNDARY_NONE,
+    SUBDIVISION_BOUNDARY_EDGE_ONLY,
+    SUBDIVISION_BOUNDARY_EDGE_AND_CORNER,
+  };
+
+  enum SubdivisionFVarInterpolation {
+    SUBDIVISION_FVAR_LINEAR_NONE,
+    SUBDIVISION_FVAR_LINEAR_CORNERS_ONLY,
+    SUBDIVISION_FVAR_LINEAR_CORNERS_PLUS1,
+    SUBDIVISION_FVAR_LINEAR_CORNERS_PLUS2,
+    SUBDIVISION_FVAR_LINEAR_BOUNDARIES,
+    SUBDIVISION_FVAR_LINEAR_ALL,
+  };
+
+  enum SubdivisionAdaptiveSpace {
+    SUBDIVISION_ADAPTIVE_SPACE_PIXEL,
+    SUBDIVISION_ADAPTIVE_SPACE_OBJECT,
+  };
+
+  protected: SubdivisionType subdivision_type;
+
+  public: const SocketType *get_subdivision_type_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subdivision_type"));
+    return socket;
+  }
+
+  bool subdivision_type_is_modified() const
+  {
+    const SocketType *socket = this.get_subdivision_type_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subdivision_type_modified()
+  {
+    const SocketType *socket = this.get_subdivision_type_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  SubdivisionType const &get_subdivision_type() const
+  {
+    const SocketType *socket = this.get_subdivision_type_socket();
+    return This::get_socket_value<SubdivisionType>(&this, *socket);
+  }
+
+  void set_subdivision_type(SubdivisionType value)
+  {
+    const SocketType *socket = this.get_subdivision_type_socket();
+    this.set(*socket, value);
+  }
+
+  protected: SubdivisionBoundaryInterpolation subdivision_boundary_interpolation;
+
+  public: const SocketType *get_subdivision_boundary_interpolation_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subdivision_boundary_interpolation"));
+    return socket;
+  }
+
+  bool subdivision_boundary_interpolation_is_modified() const
+  {
+    const SocketType *socket = this.get_subdivision_boundary_interpolation_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subdivision_boundary_interpolation_modified()
+  {
+    const SocketType *socket = this.get_subdivision_boundary_interpolation_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  SubdivisionBoundaryInterpolation const &get_subdivision_boundary_interpolation() const
+  {
+    const SocketType *socket = this.get_subdivision_boundary_interpolation_socket();
+    return This::get_socket_value<SubdivisionBoundaryInterpolation>(&this, *socket);
+  }
+
+  void set_subdivision_boundary_interpolation(SubdivisionBoundaryInterpolation value)
+  {
+    const SocketType *socket = this.get_subdivision_boundary_interpolation_socket();
+    this.set(*socket, value);
+  }
+
+  protected: SubdivisionFVarInterpolation subdivision_fvar_interpolation;
+
+  public: const SocketType *get_subdivision_fvar_interpolation_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subdivision_fvar_interpolation"));
+    return socket;
+  }
+
+  bool subdivision_fvar_interpolation_is_modified() const
+  {
+    const SocketType *socket = this.get_subdivision_fvar_interpolation_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subdivision_fvar_interpolation_modified()
+  {
+    const SocketType *socket = this.get_subdivision_fvar_interpolation_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  SubdivisionFVarInterpolation const &get_subdivision_fvar_interpolation() const
+  {
+    const SocketType *socket = this.get_subdivision_fvar_interpolation_socket();
+    return This::get_socket_value<SubdivisionFVarInterpolation>(&this, *socket);
+  }
+
+  void set_subdivision_fvar_interpolation(SubdivisionFVarInterpolation value)
+  {
+    const SocketType *socket = this.get_subdivision_fvar_interpolation_socket();
+    this.set(*socket, value);
+  }
+
+  /* Mesh Data */
+  protected: array<i32> triangles;
+
+  public: const SocketType *get_triangles_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("triangles"));
+    return socket;
+  }
+
+  bool triangles_is_modified() const { const SocketType *socket = this.get_triangles_socket(); return this.socket_is_modified(*socket); }
+
+  void tag_triangles_modified()
+  {
+    const SocketType *socket = this.get_triangles_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  array<i32> const &get_triangles() const
+  {
+    const SocketType *socket = this.get_triangles_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  void set_triangles(array<i32> &value) { const SocketType *socket = this.get_triangles_socket(); this.set(*socket, value); }
+
+  array<i32> &get_triangles()
+  {
+    const SocketType *socket = this.get_triangles_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  protected: array<i32> shader;
+
+  public: const SocketType *get_shader_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("shader"));
+    return socket;
+  }
+
+  bool shader_is_modified() const { const SocketType *socket = this.get_shader_socket(); return this.socket_is_modified(*socket); }
+  void tag_shader_modified() { const SocketType *socket = this.get_shader_socket(); this.socket_modified.set(socket->modified_flag_bit); }
+
+  array<i32> const &get_shader() const
+  {
+    const SocketType *socket = this.get_shader_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  void set_shader(array<i32> &value) { const SocketType *socket = this.get_shader_socket(); this.set(*socket, value); }
+  array<i32> &get_shader() { const SocketType *socket = this.get_shader_socket(); return This::get_socket_value<array<i32>>(&this, *socket); }
+  protected: array<bool> smooth;
+
+  public: const SocketType *get_smooth_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("smooth"));
+    return socket;
+  }
+
+  bool smooth_is_modified() const { const SocketType *socket = this.get_smooth_socket(); return this.socket_is_modified(*socket); }
+  void tag_smooth_modified() { const SocketType *socket = this.get_smooth_socket(); this.socket_modified.set(socket->modified_flag_bit); }
+
+  array<bool> const &get_smooth() const
+  {
+    const SocketType *socket = this.get_smooth_socket();
+    return This::get_socket_value<array<bool>>(&this, *socket);
+  }
+
+  void set_smooth(array<bool> &value) { const SocketType *socket = this.get_smooth_socket(); this.set(*socket, value); }
+
+  array<bool> &get_smooth()
+  {
+    const SocketType *socket = this.get_smooth_socket();
+    return This::get_socket_value<array<bool>>(&this, *socket);
+  }
+
+  /* SubdFaces */
+  protected: array<i32> subd_start_corner;
+
+  public: const SocketType *get_subd_start_corner_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subd_start_corner"));
+    return socket;
+  }
+
+  bool subd_start_corner_is_modified() const
+  {
+    const SocketType *socket = this.get_subd_start_corner_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subd_start_corner_modified()
+  {
+    const SocketType *socket = this.get_subd_start_corner_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  array<i32> const &get_subd_start_corner() const
+  {
+    const SocketType *socket = this.get_subd_start_corner_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  void set_subd_start_corner(array<i32> &value)
+  {
+    const SocketType *socket = this.get_subd_start_corner_socket();
+    this.set(*socket, value);
+  }
+
+  array<i32> &get_subd_start_corner()
+  {
+    const SocketType *socket = this.get_subd_start_corner_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  protected: array<i32> subd_num_corners;
+
+  public: const SocketType *get_subd_num_corners_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subd_num_corners"));
+    return socket;
+  }
+
+  bool subd_num_corners_is_modified() const
+  {
+    const SocketType *socket = this.get_subd_num_corners_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subd_num_corners_modified()
+  {
+    const SocketType *socket = this.get_subd_num_corners_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  array<i32> const &get_subd_num_corners() const
+  {
+    const SocketType *socket = this.get_subd_num_corners_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  void set_subd_num_corners(array<i32> &value)
+  {
+    const SocketType *socket = this.get_subd_num_corners_socket();
+    this.set(*socket, value);
+  }
+
+  array<i32> &get_subd_num_corners()
+  {
+    const SocketType *socket = this.get_subd_num_corners_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  protected: array<i32> subd_shader;
+
+  public: const SocketType *get_subd_shader_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subd_shader"));
+    return socket;
+  }
+
+  bool subd_shader_is_modified() const
+  {
+    const SocketType *socket = this.get_subd_shader_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subd_shader_modified()
+  {
+    const SocketType *socket = this.get_subd_shader_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  array<i32> const &get_subd_shader() const
+  {
+    const SocketType *socket = this.get_subd_shader_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  void set_subd_shader(array<i32> &value) { const SocketType *socket = this.get_subd_shader_socket(); this.set(*socket, value); }
+
+  array<i32> &get_subd_shader()
+  {
+    const SocketType *socket = this.get_subd_shader_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  protected: array<bool> subd_smooth;
+
+  public: const SocketType *get_subd_smooth_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subd_smooth"));
+    return socket;
+  }
+
+  bool subd_smooth_is_modified() const
+  {
+    const SocketType *socket = this.get_subd_smooth_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subd_smooth_modified()
+  {
+    const SocketType *socket = this.get_subd_smooth_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  array<bool> const &get_subd_smooth() const
+  {
+    const SocketType *socket = this.get_subd_smooth_socket();
+    return This::get_socket_value<array<bool>>(&this, *socket);
+  }
+
+  void set_subd_smooth(array<bool> &value) { const SocketType *socket = this.get_subd_smooth_socket(); this.set(*socket, value); }
+
+  array<bool> &get_subd_smooth()
+  {
+    const SocketType *socket = this.get_subd_smooth_socket();
+    return This::get_socket_value<array<bool>>(&this, *socket);
+  }
+
+  protected: array<i32> subd_ptex_offset;
+
+  public: const SocketType *get_subd_ptex_offset_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subd_ptex_offset"));
+    return socket;
+  }
+
+  bool subd_ptex_offset_is_modified() const
+  {
+    const SocketType *socket = this.get_subd_ptex_offset_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subd_ptex_offset_modified()
+  {
+    const SocketType *socket = this.get_subd_ptex_offset_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  array<i32> const &get_subd_ptex_offset() const
+  {
+    const SocketType *socket = this.get_subd_ptex_offset_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  void set_subd_ptex_offset(array<i32> &value)
+  {
+    const SocketType *socket = this.get_subd_ptex_offset_socket();
+    this.set(*socket, value);
+  }
+
+  array<i32> &get_subd_ptex_offset()
+  {
+    const SocketType *socket = this.get_subd_ptex_offset_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  protected: array<i32> subd_face_corners;
+
+  public: const SocketType *get_subd_face_corners_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subd_face_corners"));
+    return socket;
+  }
+
+  bool subd_face_corners_is_modified() const
+  {
+    const SocketType *socket = this.get_subd_face_corners_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subd_face_corners_modified()
+  {
+    const SocketType *socket = this.get_subd_face_corners_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  array<i32> const &get_subd_face_corners() const
+  {
+    const SocketType *socket = this.get_subd_face_corners_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  void set_subd_face_corners(array<i32> &value)
+  {
+    const SocketType *socket = this.get_subd_face_corners_socket();
+    this.set(*socket, value);
+  }
+
+  array<i32> &get_subd_face_corners()
+  {
+    const SocketType *socket = this.get_subd_face_corners_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  protected: array<i32> subd_creases_edge;
+
+  public: const SocketType *get_subd_creases_edge_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subd_creases_edge"));
+    return socket;
+  }
+
+  bool subd_creases_edge_is_modified() const
+  {
+    const SocketType *socket = this.get_subd_creases_edge_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subd_creases_edge_modified()
+  {
+    const SocketType *socket = this.get_subd_creases_edge_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  array<i32> const &get_subd_creases_edge() const
+  {
+    const SocketType *socket = this.get_subd_creases_edge_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  void set_subd_creases_edge(array<i32> &value)
+  {
+    const SocketType *socket = this.get_subd_creases_edge_socket();
+    this.set(*socket, value);
+  }
+
+  array<i32> &get_subd_creases_edge()
+  {
+    const SocketType *socket = this.get_subd_creases_edge_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  protected: array<f32> subd_creases_weight;
+
+  public: const SocketType *get_subd_creases_weight_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subd_creases_weight"));
+    return socket;
+  }
+
+  bool subd_creases_weight_is_modified() const
+  {
+    const SocketType *socket = this.get_subd_creases_weight_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subd_creases_weight_modified()
+  {
+    const SocketType *socket = this.get_subd_creases_weight_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  array<f32> const &get_subd_creases_weight() const
+  {
+    const SocketType *socket = this.get_subd_creases_weight_socket();
+    return This::get_socket_value<array<f32>>(&this, *socket);
+  }
+
+  void set_subd_creases_weight(array<f32> &value)
+  {
+    const SocketType *socket = this.get_subd_creases_weight_socket();
+    this.set(*socket, value);
+  }
+
+  array<f32> &get_subd_creases_weight()
+  {
+    const SocketType *socket = this.get_subd_creases_weight_socket();
+    return This::get_socket_value<array<f32>>(&this, *socket);
+  }
+
+  protected: array<i32> subd_vert_creases;
+
+  public: const SocketType *get_subd_vert_creases_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subd_vert_creases"));
+    return socket;
+  }
+
+  bool subd_vert_creases_is_modified() const
+  {
+    const SocketType *socket = this.get_subd_vert_creases_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subd_vert_creases_modified()
+  {
+    const SocketType *socket = this.get_subd_vert_creases_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  array<i32> const &get_subd_vert_creases() const
+  {
+    const SocketType *socket = this.get_subd_vert_creases_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  void set_subd_vert_creases(array<i32> &value)
+  {
+    const SocketType *socket = this.get_subd_vert_creases_socket();
+    this.set(*socket, value);
+  }
+
+  array<i32> &get_subd_vert_creases()
+  {
+    const SocketType *socket = this.get_subd_vert_creases_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  protected: array<f32> subd_vert_creases_weight;
+
+  public: const SocketType *get_subd_vert_creases_weight_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subd_vert_creases_weight"));
+    return socket;
+  }
+
+  bool subd_vert_creases_weight_is_modified() const
+  {
+    const SocketType *socket = this.get_subd_vert_creases_weight_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subd_vert_creases_weight_modified()
+  {
+    const SocketType *socket = this.get_subd_vert_creases_weight_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  array<f32> const &get_subd_vert_creases_weight() const
+  {
+    const SocketType *socket = this.get_subd_vert_creases_weight_socket();
+    return This::get_socket_value<array<f32>>(&this, *socket);
+  }
+
+  void set_subd_vert_creases_weight(array<f32> &value)
+  {
+    const SocketType *socket = this.get_subd_vert_creases_weight_socket();
+    this.set(*socket, value);
+  }
+
+  array<f32> &get_subd_vert_creases_weight()
+  {
+    const SocketType *socket = this.get_subd_vert_creases_weight_socket();
+    return This::get_socket_value<array<f32>>(&this, *socket);
+  }
+
+  /* Subdivisions parameters */
+  protected: SubdivisionAdaptiveSpace subd_adaptive_space;
+
+  public: const SocketType *get_subd_adaptive_space_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subd_adaptive_space"));
+    return socket;
+  }
+
+  bool subd_adaptive_space_is_modified() const
+  {
+    const SocketType *socket = this.get_subd_adaptive_space_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subd_adaptive_space_modified()
+  {
+    const SocketType *socket = this.get_subd_adaptive_space_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  SubdivisionAdaptiveSpace const &get_subd_adaptive_space() const
+  {
+    const SocketType *socket = this.get_subd_adaptive_space_socket();
+    return This::get_socket_value<SubdivisionAdaptiveSpace>(&this, *socket);
+  }
+
+  void set_subd_adaptive_space(SubdivisionAdaptiveSpace value)
+  {
+    const SocketType *socket = this.get_subd_adaptive_space_socket();
+    this.set(*socket, value);
+  }
+
+  protected: f32 subd_dicing_rate;
+
+  public: const SocketType *get_subd_dicing_rate_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subd_dicing_rate"));
+    return socket;
+  }
+
+  bool subd_dicing_rate_is_modified() const
+  {
+    const SocketType *socket = this.get_subd_dicing_rate_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subd_dicing_rate_modified()
+  {
+    const SocketType *socket = this.get_subd_dicing_rate_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  f32 const &get_subd_dicing_rate() const
+  {
+    const SocketType *socket = this.get_subd_dicing_rate_socket();
+    return This::get_socket_value<f32>(&this, *socket);
+  }
+
+  void set_subd_dicing_rate(f32 value) { const SocketType *socket = this.get_subd_dicing_rate_socket(); this.set(*socket, value); }
+  protected: i32 subd_max_level;
+
+  public: const SocketType *get_subd_max_level_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subd_max_level"));
+    return socket;
+  }
+
+  bool subd_max_level_is_modified() const
+  {
+    const SocketType *socket = this.get_subd_max_level_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subd_max_level_modified()
+  {
+    const SocketType *socket = this.get_subd_max_level_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  i32 const &get_subd_max_level() const
+  {
+    const SocketType *socket = this.get_subd_max_level_socket();
+    return This::get_socket_value<i32>(&this, *socket);
+  }
+
+  void set_subd_max_level(i32 value) { const SocketType *socket = this.get_subd_max_level_socket(); this.set(*socket, value); }
+  protected: Transform subd_objecttoworld;
+
+  public: const SocketType *get_subd_objecttoworld_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("subd_objecttoworld"));
+    return socket;
+  }
+
+  bool subd_objecttoworld_is_modified() const
+  {
+    const SocketType *socket = this.get_subd_objecttoworld_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_subd_objecttoworld_modified()
+  {
+    const SocketType *socket = this.get_subd_objecttoworld_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  Transform const &get_subd_objecttoworld() const
+  {
+    const SocketType *socket = this.get_subd_objecttoworld_socket();
+    return This::get_socket_value<Transform>(&this, *socket);
+  }
+
+  void set_subd_objecttoworld(Transform value)
+  {
+    const SocketType *socket = this.get_subd_objecttoworld_socket();
+    this.set(*socket, value);
+  }
+
+  AttributeSet subd_attributes;
+
+  /* BVH */
+  usize face_offset;
+  usize corner_offset;
+
+ private:
+  usize num_subd_added_verts;
+  usize num_subd_faces;
+
+  friend class BVH2;
+  friend class BVHBuild;
+  friend class BVHSpatialSplit;
+  friend class DiagSplit;
+  friend class EdgeDice;
+  friend class GeometryManager;
+  friend class ObjectManager;
+
+  std::UniquePtr<SubdParams> subd_params;
+
+ public:
+  /* Functions */
+  Mesh() : Mesh(This::get_node_type(), Geometry::MESH) {}
+
+  void resize_mesh(const i32 numverts, const i32 numtris)
+  {
+    Attribute *attr_P = this.attributes.add(ATTR_STD_POSITION);
+    attr_P->resize(numverts);
+    this.triangles.resize(numtris * 3);
+    this.shader.resize(numtris);
+    this.smooth.resize(numtris);
+
+    this.attributes.resize();
+  }
+
+  void resize_subd_faces(const i32 numfaces, const i32 numcorners)
+  {
+    this.subd_start_corner.resize(numfaces);
+    this.subd_num_corners.resize(numfaces);
+    this.subd_shader.resize(numfaces);
+    this.subd_smooth.resize(numfaces);
+    this.subd_ptex_offset.resize(numfaces);
+    this.subd_face_corners.resize(numcorners);
+    this.num_subd_faces = numfaces;
+
+    this.subd_attributes.resize();
+  }
+
+  void reserve_subd_creases(const usize num_creases)
+  {
+    this.subd_creases_edge.reserve(num_creases * 2);
+    this.subd_creases_weight.reserve(num_creases);
+  }
+
+  void clear_non_sockets()
+  {
+    Geometry::clear(true);
+
+    this.num_subd_added_verts = 0;
+    this.num_subd_faces = 0;
+  }
+
+  void clear(bool preserve_shaders = false) override { this.clear(preserve_shaders, false); }
+
+  void add_edge_crease(const i32 v0, const i32 v1, const f32 weight)
+  {
+    this.subd_creases_edge.push_back_slow(v0);
+    this.subd_creases_edge.push_back_slow(v1);
+    this.subd_creases_weight.push_back_slow(weight);
+
+    this.tag_subd_creases_edge_modified();
+    this.tag_subd_creases_edge_modified();
+    this.tag_subd_creases_weight_modified();
+  }
+
+  void add_vertex_crease(const i32 v, const f32 weight)
+  {
+    this.subd_vert_creases.push_back_slow(v);
+    this.subd_vert_creases_weight.push_back_slow(weight);
+
+    this.tag_subd_vert_creases_modified();
+    this.tag_subd_vert_creases_weight_modified();
+  }
+
+  void copy_center_to_motion_step(const i32 motion_step)
+  {
+    const i32 attr_step = motion_step + 1;
+    for (AttributeSet *attr_set : {&this.attributes, &this.subd_attributes}) {
+      Attribute *attr_P = attr_set->find(ATTR_STD_POSITION);
+      if (attr_P && attr_P->has_motion()) {
+        const packed_float3 *P = attr_P->data<packed_float3>();
+        std::copyN(P, attr_P->size, attr_P->data_for_write<packed_float3>(attr_step));
+      }
+
+      Attribute *attr_N = attr_set->find(ATTR_STD_VERTEX_NORMAL);
+      if (attr_N && attr_N->has_motion()) {
+        const packed_normal *N = attr_N->data<packed_normal>();
+        std::copyN(N, attr_N->size, attr_N->data_for_write<packed_normal>(attr_step));
+      }
+    }
+
+    Attribute *attr_cN = this.attributes.find(ATTR_STD_CORNER_NORMAL);
+    if (attr_cN && attr_cN->has_motion()) {
+      const usize numcorners = this.triangles.size();
+      const packed_normal *N = attr_cN->data<packed_normal>();
+      std::copyN(N, numcorners, attr_cN->data_for_write<packed_normal>(attr_step));
+    }
+  }
+
+  void compute_bounds() override
+  {
+    BoundBox bnds = BoundBox::empty;
+    const usize verts_size = this.num_verts();
+    const packed_float3 *verts = this.get_position();
+
+    if (verts_size > 0) {
+      for (usize i = 0; i < verts_size; i++) {
+        bnds.grow(verts[i]);
+      }
+
+      Attribute *attr_P = this.attributes.find(ATTR_STD_POSITION);
+      if (this.use_motion_blur && attr_P->has_motion()) {
+        for (i32 attr_step = 1; attr_step < attr_P->num_motion_steps(); attr_step++) {
+          const packed_float3 *vert_step = attr_P->data<packed_float3>(attr_step);
+          for (usize i = 0; i < verts_size; i++) {
+            bnds.grow(vert_step[i]);
+          }
+        }
+      }
+
+      if (!bnds.valid()) {
+        bnds = BoundBox::empty;
+
+        /* skip nan or inf coordinates */
+        for (usize i = 0; i < verts_size; i++) {
+          bnds.grow_safe(verts[i]);
+        }
+
+        if (this.use_motion_blur && attr_P->has_motion()) {
+          for (i32 attr_step = 1; attr_step < attr_P->num_motion_steps(); attr_step++) {
+            const packed_float3 *vert_step = attr_P->data<packed_float3>(attr_step);
+            for (usize i = 0; i < verts_size; i++) {
+              bnds.grow_safe(vert_step[i]);
+            }
+          }
+        }
+      }
+    }
+
+    if (!bnds.valid()) {
+      /* empty mesh */
+      bnds.grow(zero_float3());
+    }
+
+    this.bounds = bnds;
+  }
+
+  void apply_transform(const Transform &tfm, const bool apply_to_motion) override
+  {
+    this.transform_normal = transform_transposed_inverse(tfm);
+
+    /* apply to mesh vertices */
+    packed_float3 *verts = this.get_position_for_write();
+    const usize num_verts = this.num_verts();
+    for (usize i = 0; i < num_verts; i++) {
+      verts[i] = transform_point(&tfm, verts[i]);
+    }
+
+    this.tag_position_modified();
+
+    Attribute *attr_vN = this.attributes.find(ATTR_STD_VERTEX_NORMAL);
+    if (attr_vN) {
+      const Transform ntfm = this.transform_normal;
+      const usize num_verts = this.num_verts();
+      packed_normal *vN = attr_vN->data_for_write<packed_normal>();
+
+      for (usize i = 0; i < num_verts; i++) {
+        vN[i] = packed_normal(normalize(transform_direction(&ntfm, vN[i].decode())));
+      }
+    }
+
+    Attribute *attr_cN = this.attributes.find(ATTR_STD_CORNER_NORMAL);
+    if (attr_cN) {
+      const Transform ntfm = this.transform_normal;
+      const usize num_corners = this.triangles.size();
+      packed_normal *cN = attr_cN->data_for_write<packed_normal>();
+
+      for (usize i = 0; i < num_corners; i++) {
+        cN[i] = packed_normal(normalize(transform_direction(&ntfm, cN[i].decode())));
+      }
+    }
+
+    Attribute *attr_uN = this.attributes.find(ATTR_STD_NORMAL_UNDISPLACED);
+    if (attr_uN) {
+      const Transform ntfm = this.transform_normal;
+      const usize size = attr_uN->buffer_size(&this, ATTR_PRIM_GEOMETRY) / sizeof(packed_normal);
+      packed_normal *uN = attr_uN->data_for_write<packed_normal>();
+
+      for (usize i = 0; i < size; i++) {
+        uN[i] = packed_normal(normalize(transform_direction(&ntfm, uN[i].decode())));
+      }
+    }
+
+    if (apply_to_motion) {
+      Attribute *attr_P = this.attributes.find(ATTR_STD_POSITION);
+
+      if (attr_P->has_motion()) {
+        const usize num_verts = this.num_verts();
+        for (i32 step = 1; step <= i32(attr_P->motion.size()); step++) {
+          packed_float3 *vert_step = attr_P->data_for_write<packed_float3>(step);
+          for (usize i = 0; i < num_verts; i++) {
+            vert_step[i] = transform_point(&tfm, vert_step[i]);
+          }
+        }
+      }
+
+      Attribute *attr_mN = this.attributes.find(ATTR_STD_VERTEX_NORMAL);
+
+      if (attr_mN && attr_mN->has_motion()) {
+        const Transform ntfm = this.transform_normal;
+        const usize num_verts = this.num_verts();
+        for (i32 step = 1; step <= i32(attr_mN->motion.size()); step++) {
+          packed_normal *normal_step = attr_mN->data_for_write<packed_normal>(step);
+          for (usize i = 0; i < num_verts; i++) {
+            normal_step[i] = packed_normal(
+                normalize(transform_direction(&ntfm, normal_step[i].decode())));
+          }
+        }
+      }
+
+      Attribute *attr_mcN = this.attributes.find(ATTR_STD_CORNER_NORMAL);
+
+      if (attr_mcN && attr_mcN->has_motion()) {
+        const Transform ntfm = this.transform_normal;
+        const usize nc = this.triangles.size();
+        for (i32 step = 1; step <= i32(attr_mcN->motion.size()); step++) {
+          packed_normal *normal_step = attr_mcN->data_for_write<packed_normal>(step);
+          for (usize i = 0; i < nc; i++) {
+            normal_step[i] = packed_normal(
+                normalize(transform_direction(&ntfm, normal_step[i].decode())));
+          }
+        }
+      }
+    }
+  }
+
+  void add_vertex_normals()
+  {
+    Attribute *attr_cN = this.attributes.find(ATTR_STD_CORNER_NORMAL);
+    if (attr_cN) {
+      /* Not needed if we already have corner normals overriding these.
+       * If there is motion blur without motion corner normals we can't
+       * render correctly, discard corner normals. */
+      if (this.has_motion_blur() && !attr_cN->has_motion()) {
+        this.attributes.remove(ATTR_STD_CORNER_NORMAL);
+      }
+      else {
+        return;
+      }
+    }
+
+    const bool flip = this.transform_negative_scaled;
+    const usize verts_size = this.num_verts();
+    const usize triangles_size = this.num_triangles();
+
+    /* static vertex normals */
+    if (!this.attributes.find(ATTR_STD_VERTEX_NORMAL) && triangles_size) {
+      /* get attributes */
+      Attribute *attr_vN = this.attributes.add(ATTR_STD_VERTEX_NORMAL);
+
+      const packed_float3 *verts_ptr = this.get_position();
+      packed_normal *vN = attr_vN->data_for_write<packed_normal>();
+
+      /* compute vertex normals */
+      vector<float3> vN_float(verts_size, zero_float3());
+
+      for (usize i = 0; i < triangles_size; i++) {
+        const float3 fN = this.get_triangle(i).compute_normal(verts_ptr);
+        for (usize j = 0; j < 3; j++) {
+          vN_float[this.get_triangle(i).v[j]] += fN;
+        }
+      }
+
+      if (flip) {
+        for (usize i = 0; i < verts_size; i++) {
+          vN[i] = packed_normal(-normalize(vN_float[i]));
+        }
+      }
+      else {
+        for (usize i = 0; i < verts_size; i++) {
+          vN[i] = packed_normal(normalize(vN_float[i]));
+        }
+      }
+    }
+
+    /* motion vertex normals */
+    Attribute *attr_P = this.attributes.find(ATTR_STD_POSITION);
+    Attribute *attr_N = this.attributes.find(ATTR_STD_VERTEX_NORMAL);
+
+    if (this.has_motion_blur() && attr_P->has_motion() && !(attr_N && attr_N->has_motion()) &&
+             triangles_size)
+    {
+      if (!attr_N) {
+        attr_N = this.attributes.add(ATTR_STD_VERTEX_NORMAL);
+      }
+      attr_N->add_motion(&this);
+
+      for (i32 attr_step = 1; attr_step < attr_P->num_motion_steps(); attr_step++) {
+        const packed_float3 *mP = attr_P->data<packed_float3>(attr_step);
+        packed_normal *mN = attr_N->data_for_write<packed_normal>(attr_step);
+
+        /* compute */
+        vector<float3> mN_float(verts_size, zero_float3());
+
+        for (usize i = 0; i < triangles_size; i++) {
+          const Triangle tri = this.get_triangle(i);
+          const float3 fN = tri.compute_normal(mP);
+          for (usize j = 0; j < 3; j++) {
+            mN_float[tri.v[j]] += fN;
+          }
+        }
+
+        if (flip) {
+          for (usize i = 0; i < verts_size; i++) {
+            mN[i] = packed_normal(-normalize(mN_float[i]));
+          }
+        }
+        else {
+          for (usize i = 0; i < verts_size; i++) {
+            mN[i] = packed_normal(normalize(mN_float[i]));
+          }
+        }
+      }
+    }
+
+    /* subd vertex normals */
+    if (!this.subd_attributes.find(ATTR_STD_VERTEX_NORMAL) && this.get_num_subd_faces()) {
+      /* get attributes */
+      Attribute *attr_vN = this.subd_attributes.add(ATTR_STD_VERTEX_NORMAL);
+      packed_normal *vN = attr_vN->data_for_write<packed_normal>();
+
+      /* compute vertex normals */
+      vector<float3> vN_float(verts_size, zero_float3());
+
+      for (usize i = 0; i < this.get_num_subd_faces(); i++) {
+        const SubdFace face = this.get_subd_face(i);
+        const float3 fN = face.normal(&this);
+
+        for (usize j = 0; j < face.num_corners; j++) {
+          const usize corner = this.subd_face_corners[face.start_corner + j];
+          vN_float[corner] += fN;
+        }
+      }
+
+      if (flip) {
+        for (usize i = 0; i < verts_size; i++) {
+          vN[i] = packed_normal(-normalize(vN_float[i]));
+        }
+      }
+      else {
+        for (usize i = 0; i < verts_size; i++) {
+          vN[i] = packed_normal(normalize(vN_float[i]));
+        }
+      }
+    }
+  }
+
+  void add_undisplaced(Scene *scene)
+  {
+    if (this.need_attribute(scene, ATTR_STD_POSITION_UNDISPLACED) &&
+             !this.attributes.find(ATTR_STD_POSITION_UNDISPLACED))
+    {
+      /* Copy position to attribute. */
+      Attribute *attr = this.attributes.add(ATTR_STD_POSITION_UNDISPLACED);
+
+      usize size = attr->buffer_size(&this, ATTR_PRIM_GEOMETRY) / sizeof(packed_float3);
+      std::copyN(this.get_position(), size, attr->data_for_write<packed_float3>());
+    }
+
+    if (this.need_attribute(scene, ATTR_STD_NORMAL_UNDISPLACED) &&
+             !this.attributes.find(ATTR_STD_NORMAL_UNDISPLACED))
+    {
+      /* Copy corner or vertex normal to attribute, using the matching element type
+       * so the kernel reads and interpolates it correctly. */
+      Attribute *attr_N = this.attributes.find(ATTR_STD_CORNER_NORMAL);
+      if (!attr_N) {
+        attr_N = this.attributes.find(ATTR_STD_VERTEX_NORMAL);
+      }
+      if (attr_N) {
+        Attribute *attr = this.attributes.add(
+            ustring(Attribute::standard_name(ATTR_STD_NORMAL_UNDISPLACED)),
+            TypeNormal,
+            attr_N->element);
+        attr->std = ATTR_STD_NORMAL_UNDISPLACED;
+
+        usize size = attr->buffer_size(&this, ATTR_PRIM_GEOMETRY) / sizeof(packed_normal);
+        std::copyN(attr_N->data<packed_normal>(), size, attr->data_for_write<packed_normal>());
+      }
+    }
+  }
+
+  void update_generated(Scene *scene)
+  {
+    if (!this.num_triangles() && !this.num_subd_faces) {
+      return;
+    }
+
+    AttributeSet &attrs = this.num_subd_faces ? this.subd_attributes : this.attributes;
+
+    /* apply generated attributes if needed or missing */
+    if (this.need_attribute(scene, ATTR_STD_GENERATED) && !attrs.find(ATTR_STD_GENERATED)) {
+      const Attribute *attr_P = attrs.find(ATTR_STD_POSITION);
+      if (attr_P) {
+        const usize verts_size = attr_P->size;
+        const packed_float3 *verts = attr_P->data<packed_float3>();
+        Attribute *attr_generated = attrs.add(ATTR_STD_GENERATED);
+        packed_float3 *generated = attr_generated->data_for_write<packed_float3>();
+        for (usize i = 0; i < verts_size; ++i) {
+          generated[i] = verts[i];
+        }
+      }
+    }
+  }
+
+  void update_tangents(Scene *scene, bool undisplaced)
+  {
+    if (!this.num_triangles()) {
+      return;
+    }
+
+    assert(this.attributes.find(ATTR_STD_VERTEX_NORMAL) || this.attributes.find(ATTR_STD_CORNER_NORMAL));
+
+    std::Set<ustring> uv_maps;
+    Attribute *attr_std_uv = this.attributes.find(ATTR_STD_UV);
+
+    AttributeStandard tangent_std = (undisplaced) ? ATTR_STD_UV_TANGENT_UNDISPLACED :
+                                                    ATTR_STD_UV_TANGENT;
+    AttributeStandard tangent_sign_std = (undisplaced) ? ATTR_STD_UV_TANGENT_SIGN_UNDISPLACED :
+                                                         ATTR_STD_UV_TANGENT_SIGN;
+    const char *tangent_postfix = (undisplaced) ? ".undisplaced_tangent" : ".tangent";
+    const char *tangent_sign_postfix = (undisplaced) ? ".undisplaced_tangent_sign" : ".tangent_sign";
+
+    /* Standard UVs. */
+    if ((this.need_attribute(scene, tangent_std) || this.need_attribute(scene, tangent_sign_std)) &&
+        !this.attributes.find(tangent_std))
+    {
+      mikk_compute_tangents(attr_std_uv,
+                            &this,
+                            true,
+                            tangent_std,
+                            tangent_sign_std,
+                            tangent_postfix,
+                            tangent_sign_postfix); /* sign */
+    }
+
+    /* now generate for any other UVs requested */
+    for (Attribute &attr : this.attributes.attributes) {
+      if (!(attr.type == TypeFloat2 && attr.element == ATTR_ELEMENT_CORNER)) {
+        continue;
+      }
+
+      const ustring tangent_name = ustring(attr.name.string() + tangent_postfix);
+      const ustring tangent_sign_name = ustring(attr.name.string() + tangent_sign_postfix);
+
+      if ((this.need_attribute(scene, tangent_name) || this.need_attribute(scene, tangent_sign_name)) &&
+          !this.attributes.find(tangent_name))
+      {
+        mikk_compute_tangents(&attr,
+                              &this,
+                              true,
+                              tangent_std,
+                              tangent_sign_std,
+                              tangent_postfix,
+                              tangent_sign_postfix); /* sign */
+      }
+    }
+  }
+
+  void get_uv_tiles(ustring map, std::HashSet<i32> &tiles) override
+  {
+    Attribute *attr;
+    Attribute *subd_attr;
+
+    if (map.empty()) {
+      attr = this.attributes.find(ATTR_STD_UV);
+      subd_attr = this.subd_attributes.find(ATTR_STD_UV);
+    }
+    else {
+      attr = this.attributes.find(map);
+      subd_attr = this.subd_attributes.find(map);
+    }
+
+    if (attr) {
+      attr->get_uv_tiles(&this, ATTR_PRIM_GEOMETRY, tiles);
+    }
+    if (subd_attr) {
+      subd_attr->get_uv_tiles(&this, ATTR_PRIM_SUBD, tiles);
+    }
+  }
+
+  void pack_shaders(Scene *scene, uint *tri_shader)
+  {
+    uint shader_id = 0;
+    uint last_shader = -1;
+    bool last_smooth = false;
+
+    const usize triangles_size = this.num_triangles();
+    const i32 *shader_ptr = this.shader.data();
+
+    /* Corner normals override the smooth flag, as the flatness is already
+     * encoded in the corner normals and we always interpolate them. */
+    const bool use_corner_normals = this.attributes.find(ATTR_STD_CORNER_NORMAL) != nullptr;
+    const bool *smooth_ptr = (use_corner_normals) ? nullptr : this.smooth.data();
+    const bool smooth_constant = (use_corner_normals) ? true : false;
+
+    for (usize i = 0; i < triangles_size; i++) {
+      const i32 new_shader = shader_ptr ? shader_ptr[i] : INT_MAX;
+      const bool new_smooth = smooth_ptr ? smooth_ptr[i] : smooth_constant;
+
+      if (new_shader != last_shader || last_smooth != new_smooth) {
+        last_shader = new_shader;
+        last_smooth = new_smooth;
+        Shader *shader = (last_shader < this.used_shaders.size()) ?
+                             static_cast<Shader *>(this.used_shaders[last_shader]) :
+                             scene->default_surface;
+        shader_id = scene->shader_manager->get_shader_id(shader, last_smooth);
+      }
+
+      tri_shader[i] = shader_id;
+    }
+  }
+
+  void pack_triangles(packed_uint3 *tri_vindex)
+  {
+    const usize triangles_size = this.num_triangles();
+    const i32 *p_tris = this.triangles.data();
+    i32 off = 0;
+    for (usize i = 0; i < triangles_size; i++) {
+      tri_vindex[i] = make_packed_uint3(p_tris[off + 0], p_tris[off + 1], p_tris[off + 2]);
+      off += 3;
+    }
+  }
+
+  bool has_motion_blur() const override
+  {
+    Attribute *attr_P = this.attributes.find(ATTR_STD_POSITION);
+    Attribute *subd_attr_P = this.subd_attributes.find(ATTR_STD_POSITION);
+    return this.use_motion_blur &&
+           (attr_P->has_motion() || (this.get_subdivision_type() != Mesh::SUBDIVISION_NONE &&
+                                     subd_attr_P && subd_attr_P->has_motion()));
+  }
+
+  PrimitiveType primitive_type() const override
+  {
+    return this.has_motion_blur() ? PRIMITIVE_MOTION_TRIANGLE : PRIMITIVE_TRIANGLE;
+  }
+
+  void tessellate(SubdParams &params);
+
+  SubdFace get_subd_face(const usize index) const
+  {
+    Mesh::SubdFace s;
+    s.shader = this.subd_shader[index];
+    s.num_corners = this.subd_num_corners[index];
+    s.smooth = this.subd_smooth[index];
+    s.ptex_offset = this.subd_ptex_offset[index];
+    s.start_corner = this.subd_start_corner[index];
+    return s;
+  }
+
+  usize get_num_subd_faces() const { return this.num_subd_faces; }
+  void set_num_subd_faces(const usize num_subd_faces_) { this.num_subd_faces = num_subd_faces_; }
+  usize get_num_subd_base_verts() const { return this.num_verts() - this.num_subd_added_verts; }
+
+ protected:
+  void clear(bool preserve_shaders, bool preserve_voxel_data)
+  {
+    Geometry::clear(preserve_shaders);
+
+    /* clear all verts and triangles */
+    this.triangles.clear();
+    this.shader.clear();
+    this.smooth.clear();
+
+    this.subd_start_corner.clear();
+    this.subd_num_corners.clear();
+    this.subd_shader.clear();
+    this.subd_smooth.clear();
+    this.subd_ptex_offset.clear();
+    this.subd_face_corners.clear();
+
+    this.subd_creases_edge.clear();
+    this.subd_creases_weight.clear();
+
+    this.subd_attributes.clear();
+    this.attributes.clear(preserve_voxel_data);
+    this.add_builtin_attributes();
+
+    this.subdivision_type = SubdivisionType::SUBDIVISION_NONE;
+
+    this.clear_non_sockets();
+  }
+
+  void add_builtin_attributes() { this.attributes.add(ATTR_STD_POSITION); }
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Tangent Space */
+
+struct MikkMeshWrapper {
+  MikkMeshWrapper() = delete;
+
+  MikkMeshWrapper(const Mesh *mesh,
+                  const packed_normal *vertex_normal,
+                  const packed_normal *corner_normal,
+                  const float2 *uv,
+                  packed_float3 *tangent,
+                  f32 *tangent_sign)
+      : mesh(mesh),
+        position(mesh->get_position()),
+        vertex_normal(vertex_normal),
+        corner_normal(corner_normal),
+        uv(uv),
+        tangent(tangent),
+        tangent_sign(tangent_sign)
+  {
+  }
+
+  i32 GetNumFaces() { return this.mesh->num_triangles(); }
+
+  i32 GetNumVerticesOfFace(const i32 /*face_num*/)
+  {
+    return 3;
+  }
+
+  i32 CornerIndex(const i32 face_num, const i32 vert_num) { return face_num * 3 + vert_num; }
+
+  i32 VertexIndex(const i32 face_num, const i32 vert_num)
+  {
+    const i32 corner = this.CornerIndex(face_num, vert_num);
+    return this.mesh->get_triangles()[corner];
+  }
+
+  mikk::float3 GetPosition(const i32 face_num, const i32 vert_num)
+  {
+    const float3 vP = float3(this.position[this.VertexIndex(face_num, vert_num)]);
+    return mikk::float3(vP.x, vP.y, vP.z);
+  }
+
+  mikk::float3 GetTexCoord(const i32 face_num, const i32 vert_num)
+  {
+    /* TODO: Check whether introducing a template boolean in order to
+     * turn this into a constexpr is worth it. */
+    if (this.has_uv()) {
+      const i32 corner_index = this.CornerIndex(face_num, vert_num);
+      const float2 tfuv = this.uv[corner_index];
+      return mikk::float3(tfuv.x, tfuv.y, 1.0f);
+    }
+    /* revert to vertex position */
+    const float3 vP = float3(this.position[this.VertexIndex(face_num, vert_num)]);
+    const float2 uv = map_to_sphere(vP);
+    return mikk::float3(uv.x, uv.y, 1.0f);
+  }
+
+  mikk::float3 GetNormal(const i32 face_num, const i32 vert_num)
+  {
+    float3 vN;
+    if (this.mesh->get_smooth()[face_num]) {
+      vN = ((this.corner_normal) ? this.corner_normal[this.CornerIndex(face_num, vert_num)] :
+                              this.vertex_normal[this.VertexIndex(face_num, vert_num)])
+               .decode();
+    }
+    else {
+      const Mesh::Triangle tri = this.mesh->get_triangle(face_num);
+      vN = tri.compute_normal(this.position);
+    }
+    return mikk::float3(vN.x, vN.y, vN.z);
+  }
+
+  void SetTangentSpace(const i32 face_num, const i32 vert_num, mikk::float3 T, bool orientation)
+  {
+    const i32 corner_index = this.CornerIndex(face_num, vert_num);
+    this.tangent[corner_index] = packed_float3(make_float3(T.x, T.y, T.z));
+    if (this.tangent_sign != nullptr) {
+      this.tangent_sign[corner_index] = orientation ? 1.0f : -1.0f;
+    }
+  }
+
+  bool has_uv() const { return this.uv != nullptr; }
+
+  const Mesh *mesh;
+  const packed_float3 *position;
+
+  const packed_normal *vertex_normal;
+  const packed_normal *corner_normal;
+  const float2 *uv;
+
+  packed_float3 *tangent;
+  f32 *tangent_sign;
+};
+
+private void mikk_compute_tangents(Attribute *attr_uv,
+                                   Mesh *mesh,
+                                   const bool need_sign,
+                                   const AttributeStandard tangent_std,
+                                   const AttributeStandard tangent_sign_std,
+                                   const char *tangent_postfix,
+                                   const char *tangent_sign_postfix)
+{
+  /* Create tangent attributes. */
+  AttributeSet &attributes = mesh->attributes;
+
+  Attribute *attr_vN = attributes.find(ATTR_STD_VERTEX_NORMAL);
+  Attribute *attr_cN = attributes.find(ATTR_STD_CORNER_NORMAL);
+  if (attr_vN == nullptr && attr_cN == nullptr) {
+    /* no normals */
+    return;
+  }
+
+  const packed_normal *vertex_normal = attr_vN ? attr_vN->data<packed_normal>() : nullptr;
+  const packed_normal *corner_normal = attr_cN ? attr_cN->data<packed_normal>() : nullptr;
+  const float2 *uv = (attr_uv) ? attr_uv->data<float2>() : nullptr;
+
+  const ustring name = ustring((attr_uv) ? attr_uv->name.string() + tangent_postfix :
+                                           Attribute::standard_name(tangent_std));
+  Attribute *attr;
+  if (attr_uv == nullptr || attr_uv->std == ATTR_STD_UV) {
+    attr = attributes.add(tangent_std, name);
+  }
+  else {
+    attr = attributes.add(name, TypeVector, ATTR_ELEMENT_CORNER);
+  }
+  packed_float3 *tangent = attr->data_for_write<packed_float3>();
+  /* Create bitangent sign attribute. */
+  f32 *tangent_sign = nullptr;
+  if (need_sign) {
+    const ustring name_sign = ustring((attr_uv) ? attr_uv->name.string() + tangent_sign_postfix :
+                                                  Attribute::standard_name(tangent_sign_std));
+    Attribute *attr_sign;
+    if (attr_uv == nullptr || attr_uv->std == ATTR_STD_UV) {
+      attr_sign = attributes.add(tangent_sign_std, name_sign);
+    }
+    else {
+      attr_sign = attributes.add(name_sign, TypeFloat, ATTR_ELEMENT_CORNER);
+    }
+    tangent_sign = attr_sign->data_for_write<f32>();
+  }
+
+  MikkMeshWrapper userdata(mesh, vertex_normal, corner_normal, uv, tangent, tangent_sign);
+  /* Compute tangents. */
+  mikk::Mikktspace(userdata).genTangSpace();
+}
+
+/* Triangle */
+
+/* SubdFace */
+
+/* Mesh */
+
+const NodeType *Mesh::node_type_ = nullptr;
+thread_mutex Mesh::node_type_mutex_;
+bool Mesh_register_on_init = NodeType::register_on_init(Mesh::get_node_type);
+std::UniquePtr<Node> Mesh::create(const NodeType *) { return std::makeUnique<Mesh>(); }
+
+const NodeType *Mesh::get_node_type()
+{
+  if (This::node_type_ == nullptr)
+  {
+    thread_scoped_lock lock(This::node_type_mutex_);
+    if (This::node_type_ == nullptr)
+    {
+      This::node_type_ = Mesh::register_type<Mesh>();
+    }
+  }
+  return This::node_type_;
+}
+
+template<typename T> const NodeType *Mesh::register_type()
+{
+  NodeType *type = NodeType::add("mesh", This::create, NodeType::NONE, Geometry::get_node_base_type());
+
+  { static array<i32> defval = array<i32>(); static_assert(std::isSame<decltype(T::triangles), array<i32>>); type->register_input(ustring("triangles"), ustring("Triangles"), SocketType::INT_ARRAY, offsetof(T, triangles), &defval, nullptr, nullptr, 0); };
+  { static array<i32> defval = array<i32>(); static_assert(std::isSame<decltype(T::shader), array<i32>>); type->register_input(ustring("shader"), ustring("Shader"), SocketType::INT_ARRAY, offsetof(T, shader), &defval, nullptr, nullptr, 0); };
+  { static array<bool> defval = array<bool>(); static_assert(std::isSame<decltype(T::smooth), array<bool>>); type->register_input(ustring("smooth"), ustring("Smooth"), SocketType::BOOLEAN_ARRAY, offsetof(T, smooth), &defval, nullptr, nullptr, 0); };
+
+  static NodeEnum subdivision_type_enum;
+  subdivision_type_enum.insert("none", SUBDIVISION_NONE);
+  subdivision_type_enum.insert("linear", SUBDIVISION_LINEAR);
+  subdivision_type_enum.insert("catmull_clark", SUBDIVISION_CATMULL_CLARK);
+  { static i32 defval = SUBDIVISION_NONE; assert((sizeof(T::subdivision_type)) == sizeof(i32)); type->register_input(ustring("subdivision_type"), ustring("Subdivision Type"), SocketType::ENUM, offsetof(T, subdivision_type), &defval, &subdivision_type_enum, nullptr); };
+
+  static NodeEnum subdivision_boundary_interpolation_enum;
+  subdivision_boundary_interpolation_enum.insert("none", SUBDIVISION_BOUNDARY_NONE);
+  subdivision_boundary_interpolation_enum.insert("edge_only", SUBDIVISION_BOUNDARY_EDGE_ONLY);
+  subdivision_boundary_interpolation_enum.insert("edge_and_corner",
+                                                 SUBDIVISION_BOUNDARY_EDGE_AND_CORNER);
+  { static i32 defval = SUBDIVISION_BOUNDARY_EDGE_AND_CORNER; assert((sizeof(T::subdivision_boundary_interpolation)) == sizeof(i32)); type->register_input(ustring("subdivision_boundary_interpolation"), ustring("Subdivision Boundary Interpolation"), SocketType::ENUM, offsetof(T, subdivision_boundary_interpolation), &defval, &subdivision_boundary_interpolation_enum, nullptr); };
+
+  static NodeEnum subdivision_fvar_interpolation_enum;
+  subdivision_fvar_interpolation_enum.insert("none", SUBDIVISION_FVAR_LINEAR_NONE);
+  subdivision_fvar_interpolation_enum.insert("corners_only", SUBDIVISION_FVAR_LINEAR_CORNERS_ONLY);
+  subdivision_fvar_interpolation_enum.insert("corners_plus1",
+                                             SUBDIVISION_FVAR_LINEAR_CORNERS_PLUS1);
+  subdivision_fvar_interpolation_enum.insert("corners_plus2",
+                                             SUBDIVISION_FVAR_LINEAR_CORNERS_PLUS2);
+  subdivision_fvar_interpolation_enum.insert("boundaries", SUBDIVISION_FVAR_LINEAR_BOUNDARIES);
+  subdivision_fvar_interpolation_enum.insert("all", SUBDIVISION_FVAR_LINEAR_ALL);
+  { static i32 defval = SUBDIVISION_FVAR_LINEAR_BOUNDARIES; assert((sizeof(T::subdivision_fvar_interpolation)) == sizeof(i32)); type->register_input(ustring("subdivision_fvar_interpolation"), ustring("Subdivision Face-Varying Interpolation"), SocketType::ENUM, offsetof(T, subdivision_fvar_interpolation), &defval, &subdivision_fvar_interpolation_enum, nullptr); };
+
+  { static array<i32> defval = array<i32>(); static_assert(std::isSame<decltype(T::subd_vert_creases), array<i32>>); type->register_input(ustring("subd_vert_creases"), ustring("Subdivision Vertex Crease"), SocketType::INT_ARRAY, offsetof(T, subd_vert_creases), &defval, nullptr, nullptr, 0); };
+  { static array<f32> defval = array<f32>(); static_assert(std::isSame<decltype(T::subd_vert_creases_weight), array<f32>>); type->register_input(ustring("subd_vert_creases_weight"), ustring("Subdivision Vertex Crease Weights"), SocketType::FLOAT_ARRAY, offsetof(T, subd_vert_creases_weight), &defval, nullptr, nullptr, 0); };
+  { static array<i32> defval = array<i32>(); static_assert(std::isSame<decltype(T::subd_creases_edge), array<i32>>); type->register_input(ustring("subd_creases_edge"), ustring("Subdivision Crease Edges"), SocketType::INT_ARRAY, offsetof(T, subd_creases_edge), &defval, nullptr, nullptr, 0); };
+  { static array<f32> defval = array<f32>(); static_assert(std::isSame<decltype(T::subd_creases_weight), array<f32>>); type->register_input(ustring("subd_creases_weight"), ustring("Subdivision Crease Weights"), SocketType::FLOAT_ARRAY, offsetof(T, subd_creases_weight), &defval, nullptr, nullptr, 0); };
+  { static array<i32> defval = array<i32>(); static_assert(std::isSame<decltype(T::subd_face_corners), array<i32>>); type->register_input(ustring("subd_face_corners"), ustring("Subdivision Face Corners"), SocketType::INT_ARRAY, offsetof(T, subd_face_corners), &defval, nullptr, nullptr, 0); };
+  { static array<i32> defval = array<i32>(); static_assert(std::isSame<decltype(T::subd_start_corner), array<i32>>); type->register_input(ustring("subd_start_corner"), ustring("Subdivision Face Start Corner"), SocketType::INT_ARRAY, offsetof(T, subd_start_corner), &defval, nullptr, nullptr, 0); };
+  { static array<i32> defval = array<i32>(); static_assert(std::isSame<decltype(T::subd_num_corners), array<i32>>); type->register_input(ustring("subd_num_corners"), ustring("Subdivision Face Corner Count"), SocketType::INT_ARRAY, offsetof(T, subd_num_corners), &defval, nullptr, nullptr, 0); };
+  { static array<i32> defval = array<i32>(); static_assert(std::isSame<decltype(T::subd_shader), array<i32>>); type->register_input(ustring("subd_shader"), ustring("Subdivision Face Shader"), SocketType::INT_ARRAY, offsetof(T, subd_shader), &defval, nullptr, nullptr, 0); };
+  { static array<bool> defval = array<bool>(); static_assert(std::isSame<decltype(T::subd_smooth), array<bool>>); type->register_input(ustring("subd_smooth"), ustring("Subdivision Face Smooth"), SocketType::BOOLEAN_ARRAY, offsetof(T, subd_smooth), &defval, nullptr, nullptr, 0); };
+  { static array<i32> defval = array<i32>(); static_assert(std::isSame<decltype(T::subd_ptex_offset), array<i32>>); type->register_input(ustring("subd_ptex_offset"), ustring("Subdivision Face PTex Offset"), SocketType::INT_ARRAY, offsetof(T, subd_ptex_offset), &defval, nullptr, nullptr, 0); };
+
+  /* Subdivisions parameters */
+  static NodeEnum subd_adaptive_space_enum;
+  subd_adaptive_space_enum.insert("pixel", SUBDIVISION_ADAPTIVE_SPACE_PIXEL);
+  subd_adaptive_space_enum.insert("object", SUBDIVISION_ADAPTIVE_SPACE_OBJECT);
+
+  { static i32 defval = SUBDIVISION_ADAPTIVE_SPACE_PIXEL; assert((sizeof(T::subd_adaptive_space)) == sizeof(i32)); type->register_input(ustring("subd_adaptive_space"), ustring("Subdivision Adaptive Space"), SocketType::ENUM, offsetof(T, subd_adaptive_space), &defval, &subd_adaptive_space_enum, nullptr); };
+  { static f32 defval = 1.0f; static_assert(std::isSame<decltype(T::subd_dicing_rate), f32>); type->register_input(ustring("subd_dicing_rate"), ustring("Subdivision Dicing Rate"), SocketType::FLOAT, offsetof(T, subd_dicing_rate), &defval, nullptr, nullptr, 0); }
+  { static i32 defval = 1; static_assert(std::isSame<decltype(T::subd_max_level), i32>); type->register_input(ustring("subd_max_level"), ustring("Max Subdivision Level"), SocketType::INT, offsetof(T, subd_max_level), &defval, nullptr, nullptr, 0); };
+  { static Transform defval = transform_identity(); static_assert(std::isSame<decltype(T::subd_objecttoworld), Transform>); type->register_input(ustring("subd_objecttoworld"), ustring("Subdivision Object Transform"), SocketType::TRANSFORM, offsetof(T, subd_objecttoworld), &defval, nullptr, nullptr, 0); };
+
+  return type;
+}
+}

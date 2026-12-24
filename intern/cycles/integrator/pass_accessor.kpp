@@ -1,0 +1,440 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Helper class which allows to access pass data.
+ * Is designed in a way that it is created once when the pass data is known, and then pixels gets
+ * progressively update from various render buffers. */
+class PassAccessor {
+ public:
+  class PassAccessInfo {
+   public:
+    PassAccessInfo() = default;
+
+    PassAccessInfo(const BufferPass &pass)
+        : type(pass.type),
+          mode(pass.mode),
+          include_albedo(pass.include_albedo),
+          is_lightgroup(!pass.lightgroup.empty()),
+          offset(pass.offset)
+    {
+    }
+
+    PassType type = PASS_NONE;
+    PassMode mode = PassMode::NOISY;
+    bool include_albedo = false;
+    bool is_lightgroup = false;
+    i32 offset = -1;
+
+    bool use_sample_count = true;
+
+    /* For the shadow catcher matte pass: whether to approximate shadow catcher pass into its
+     * matte pass, so that both artificial objects and shadows can be alpha-overed onto a backdrop.
+     */
+    bool use_approximate_shadow_catcher = false;
+
+    /* When approximate shadow catcher matte is used alpha-over the result on top of background. */
+    bool use_approximate_shadow_catcher_background = false;
+
+    bool show_active_pixels = false;
+  };
+
+  class Destination {
+   public:
+    Destination() = default;
+
+    Destination(f32 *pixels, const i32 num_components)
+        : pixels(pixels), num_components(num_components)
+    {
+    }
+
+    /* Destination will be initialized with the number of components which is native for the given
+     * pass type. */
+    Destination(const PassType pass_type, const PassMode pass_mode)
+    {
+      const PassInfo pass_info = Pass::get_info(pass_type, pass_mode);
+      this.num_components = pass_info.num_components;
+    }
+
+    /* CPU-side pointers. only usable by the `PassAccessorCPU`. */
+    f32 *pixels = nullptr;
+    half4 *pixels_half_rgba = nullptr;
+
+    /* Device-side pointers. */
+    device_ptr d_pixels = 0;
+    device_ptr d_pixels_half_rgba = 0;
+
+    /* Number of components per pixel in the floating-point destination.
+     * Is ignored for half4 destination (where number of components is implied to be 4). */
+    i32 num_components = 0;
+
+    /* Offset in pixels from the beginning of pixels storage.
+     * Allows to get pixels of render buffer into a partial slice of the destination. */
+    i32 offset = 0;
+
+    /* Offset in floats from the beginning of pixels storage.
+     * Is ignored for half4 destination. */
+    i32 pixel_offset = 0;
+
+    /* Number of floats per pixel. When zero is the same as `num_components`.
+     *
+     * NOTE: Is ignored for half4 destination, as the half4 pixels are always 4-component
+     * half-floats. */
+    i32 pixel_stride = 0;
+
+    /* Row stride in pixel elements:
+     *  - For the float destination stride is a number of floats per row.
+     *  - For the half4 destination stride is a number of half4 per row. */
+    i32 stride = 0;
+  };
+
+  class Source {
+   public:
+    Source() = default;
+
+    Source(const f32 *pixels, const i32 num_components)
+        : pixels(pixels), num_components(num_components)
+    {
+    }
+
+    /* CPU-side pointers. only usable by the `PassAccessorCPU`. */
+    const f32 *pixels = nullptr;
+    i32 num_components = 0;
+
+    /* Offset in pixels from the beginning of pixels storage.
+     * Allows to get pixels of render buffer into a partial slice of the destination. */
+    i32 offset = 0;
+  };
+
+  PassAccessor() = delete;
+
+  PassAccessor(const PassAccessInfo &pass_access_info,
+               const f32 exposure,
+               const i32 num_samples)
+      : pass_access_info_(pass_access_info), exposure_(exposure), num_samples_(num_samples)
+  {
+  }
+
+  virtual ~PassAccessor() = default;
+
+  /* Get pass data from the given render buffers, perform needed filtering, and store result into
+   * the pixels.
+   * The result is stored sequentially starting from the very beginning of the pixels memory. */
+  bool get_render_tile_pixels(const RenderBuffers *render_buffers,
+                              const Destination &destination) const
+  {
+    if (render_buffers == nullptr || render_buffers->buffer.data() == nullptr) {
+      return false;
+    }
+
+    return this.get_render_tile_pixels(render_buffers, render_buffers->params, destination);
+  }
+
+  bool get_render_tile_pixels(const RenderBuffers *render_buffers,
+                              const BufferParams &buffer_params,
+                              const Destination &destination) const
+  {
+    if (render_buffers == nullptr || render_buffers->buffer.data() == nullptr) {
+      return false;
+    }
+
+    const PassType type = this.pass_access_info_.type;
+    const PassMode mode = this.pass_access_info_.mode;
+    const PassInfo pass_info = Pass::get_info(
+        type, mode, this.pass_access_info_.include_albedo, this.pass_access_info_.is_lightgroup);
+    i32 num_written_components = pass_info.num_components;
+
+    if (pass_info.num_components == 1) {
+      if (is_volume_guiding_pass(type)) {
+        this.get_pass_rgbe(render_buffers, buffer_params, destination);
+        num_written_components = 3;
+      }
+      /* Single channel passes. */
+      else if (mode == PassMode::DENOISED) {
+        /* Denoised passes store their final pixels, no need in special calculation. */
+        this.get_pass_float(render_buffers, buffer_params, destination);
+      }
+      else if (type == PASS_DEPTH) {
+        this.get_pass_depth(render_buffers, buffer_params, destination);
+      }
+      else if (type == PASS_MIST) {
+        this.get_pass_mist(render_buffers, buffer_params, destination);
+      }
+      else if (type == PASS_VOLUME_MAJORANT) {
+        this.get_pass_volume_majorant(render_buffers, buffer_params, destination);
+      }
+      else if (type == PASS_SAMPLE_COUNT) {
+        this.get_pass_sample_count(render_buffers, buffer_params, destination);
+      }
+      else {
+        this.get_pass_float(render_buffers, buffer_params, destination);
+      }
+    }
+    else if (type == PASS_MOTION) {
+      /* Motion pass. */
+      if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((destination.num_components)==(4)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "pass_accessor.cpp" ":" "" "" "160", "get_render_tile_pixels").stream() << "Failed " << "" "" "destination.num_components" << " (" << destination.num_components << ") " << "" "" "==" << " " << "" "" "4" << " (" << 4 << ") " << "Motion pass must have 4 components";
+      this.get_pass_motion(render_buffers, buffer_params, destination);
+    }
+    else if (type == PASS_CRYPTOMATTE) {
+      /* Cryptomatte pass. */
+      if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((destination.num_components)==(4)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "pass_accessor.cpp" ":" "" "" "165", "get_render_tile_pixels").stream() << "Failed " << "" "" "destination.num_components" << " (" << destination.num_components << ") " << "" "" "==" << " " << "" "" "4" << " (" << 4 << ") " << "Cryptomatte pass must have 4 components";
+      this.get_pass_cryptomatte(render_buffers, buffer_params, destination);
+    }
+    else {
+      /* RGB, RGBA and vector passes. */
+      if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !(destination.num_components == 3 || destination.num_components == 4))), 0)) LogMessage(LOG_LEVEL_DFATAL, "pass_accessor.cpp" ":" "" "" "170", "get_render_tile_pixels").stream() << "" "" "destination.num_components == 3 || destination.num_components == 4" << " "
+          << pass_type_as_string(type) << " pass must have 3 or 4 components";
+
+      if (type == PASS_SHADOW_CATCHER_MATTE && this.pass_access_info_.use_approximate_shadow_catcher) {
+        /* Denoised matte with shadow needs to do calculation (will use denoised shadow catcher pass
+         * to approximate shadow with). */
+        this.get_pass_shadow_catcher_matte_with_shadow(render_buffers, buffer_params, destination);
+      }
+      else if (type == PASS_SHADOW_CATCHER && mode != PassMode::DENOISED) {
+        /* Shadow catcher pass. */
+        this.get_pass_shadow_catcher(render_buffers, buffer_params, destination);
+      }
+      else if ((pass_info.divide_type != PASS_NONE || pass_info.direct_type != PASS_NONE ||
+                pass_info.indirect_type != PASS_NONE) &&
+               mode != PassMode::DENOISED)
+      {
+        /* RGB lighting passes that need to divide out color and/or sum direct and indirect.
+         * These can also optionally write alpha like the combined pass. */
+        this.get_pass_light_path(render_buffers, buffer_params, destination);
+        num_written_components = 4;
+      }
+      else {
+        /* Passes that need no special computation, or denoised passes that already
+         * had the computation done. */
+        if (pass_info.num_components == 3) {
+          this.get_pass_float3(render_buffers, buffer_params, destination);
+
+          /* Use alpha for colors passes. */
+          if (type == PASS_DIFFUSE_COLOR || type == PASS_GLOSSY_COLOR ||
+              type == PASS_TRANSMISSION_COLOR) { num_written_components = destination.num_components; }
+        }
+        else if (pass_info.num_components == 4) {
+          if (destination.num_components == 3) {
+            /* Special case for denoiser access of RGBA passes ignoring alpha channel. */
+            this.get_pass_float3(render_buffers, buffer_params, destination);
+          }
+          else if (type == PASS_COMBINED || type == PASS_SHADOW_CATCHER ||
+                   type == PASS_SHADOW_CATCHER_MATTE)
+          {
+            /* Passes with transparency as 4th component. */
+            this.get_pass_combined(render_buffers, buffer_params, destination);
+          }
+          else {
+            /* Passes with alpha as 4th component. */
+            this.get_pass_float4(render_buffers, buffer_params, destination);
+          }
+        }
+      }
+    }
+
+    pad_pixels(buffer_params, destination, num_written_components);
+
+    return true;
+  }
+
+  /* Set pass data for the given render buffers. Used for baking to read from passes. */
+  bool set_render_tile_pixels(RenderBuffers *render_buffers, const Source &source)
+  {
+    if (render_buffers == nullptr || render_buffers->buffer.data() == nullptr) {
+      return false;
+    }
+
+    const PassInfo pass_info = Pass::get_info(this.pass_access_info_.type,
+                                              this.pass_access_info_.mode,
+                                              this.pass_access_info_.include_albedo,
+                                              this.pass_access_info_.is_lightgroup);
+
+    const BufferParams &buffer_params = render_buffers->params;
+
+    f32 *buffer_data = render_buffers->buffer.data();
+    const i32 size = buffer_params.width * buffer_params.height;
+
+    const i32 out_stride = buffer_params.pass_stride;
+    const i32 in_stride = source.num_components;
+    const i32 num_components_to_copy = min(source.num_components, pass_info.num_components);
+
+    f32 *out = buffer_data + this.pass_access_info_.offset;
+    const f32 *in = source.pixels + source.offset * in_stride;
+
+    for (i32 i = 0; i < size; i++, out += out_stride, in += in_stride) {
+      memcpy(out, in, sizeof(f32) * num_components_to_copy);
+    }
+
+    return true;
+  }
+
+  const PassAccessInfo &get_pass_access_info() const { return this.pass_access_info_; }
+
+ protected:
+  virtual void init_kernel_film_convert(KernelFilmConvert *kfilm_convert,
+                                        const BufferParams &buffer_params,
+                                        const Destination &destination) const
+  {
+    const PassType type = this.pass_access_info_.type;
+    const PassMode mode = this.pass_access_info_.mode;
+    const PassInfo pass_info = Pass::get_info(
+        type, mode, this.pass_access_info_.include_albedo, this.pass_access_info_.is_lightgroup);
+
+    kfilm_convert->pass_offset = this.pass_access_info_.offset;
+    kfilm_convert->pass_stride = buffer_params.pass_stride;
+
+    kfilm_convert->pass_use_exposure = pass_info.use_exposure;
+    kfilm_convert->pass_use_filter = pass_info.use_filter;
+
+    /* TODO(sergey): Some of the passes needs to become denoised when denoised pass is accessed. */
+    if (pass_info.direct_type != PASS_NONE) {
+      kfilm_convert->pass_offset = buffer_params.get_pass_offset(pass_info.direct_type);
+    }
+    kfilm_convert->pass_indirect = buffer_params.get_pass_offset(pass_info.indirect_type);
+    kfilm_convert->pass_divide = buffer_params.get_pass_offset(pass_info.divide_type);
+
+    kfilm_convert->pass_combined = buffer_params.get_pass_offset(PASS_COMBINED);
+    kfilm_convert->pass_sample_count = buffer_params.get_pass_offset(PASS_SAMPLE_COUNT);
+    kfilm_convert->pass_adaptive_aux_buffer = buffer_params.get_pass_offset(
+        PASS_ADAPTIVE_AUX_BUFFER);
+    kfilm_convert->pass_motion_weight = buffer_params.get_pass_offset(PASS_MOTION_WEIGHT);
+    kfilm_convert->pass_shadow_catcher = buffer_params.get_pass_offset(PASS_SHADOW_CATCHER, mode);
+    kfilm_convert->pass_shadow_catcher_sample_count = buffer_params.get_pass_offset(
+        PASS_SHADOW_CATCHER_SAMPLE_COUNT);
+    kfilm_convert->pass_shadow_catcher_matte = buffer_params.get_pass_offset(
+        PASS_SHADOW_CATCHER_MATTE, mode);
+
+    /* Background is not denoised, so always use noisy pass. */
+    kfilm_convert->pass_background = buffer_params.get_pass_offset(PASS_BACKGROUND);
+
+    /* If we have a sample count pass, we must perform the division in the kernel instead
+     * (unless the sample count pass is the one being read). */
+    const bool divide_by_samples = (type == PASS_SAMPLE_COUNT) ||
+                                   (kfilm_convert->pass_sample_count == PASS_UNUSED);
+    if (pass_info.use_filter && divide_by_samples) {
+      kfilm_convert->scale = this.num_samples_ != 0 ? pass_info.scale / this.num_samples_ : 0.0f;
+    }
+    else {
+      kfilm_convert->scale = pass_info.scale;
+
+      if (!this.pass_access_info_.use_sample_count) {
+        kfilm_convert->pass_use_filter = false;
+      }
+    }
+
+    if (pass_info.use_exposure) {
+      kfilm_convert->exposure = this.exposure_;
+    }
+    else {
+      kfilm_convert->exposure = 1.0f;
+    }
+
+    kfilm_convert->scale_exposure = kfilm_convert->scale * kfilm_convert->exposure;
+
+    kfilm_convert->use_approximate_shadow_catcher = this.pass_access_info_.use_approximate_shadow_catcher;
+    kfilm_convert->use_approximate_shadow_catcher_background =
+        this.pass_access_info_.use_approximate_shadow_catcher_background;
+    kfilm_convert->show_active_pixels = this.pass_access_info_.show_active_pixels;
+
+    kfilm_convert->num_components = destination.num_components;
+    kfilm_convert->pixel_stride = destination.pixel_stride ? destination.pixel_stride :
+                                                             destination.num_components;
+
+    kfilm_convert->is_denoised = (mode == PassMode::DENOISED);
+  }
+
+  /* Float (scalar) passes. */
+  virtual void get_pass_depth(const RenderBuffers *render_buffers, const BufferParams &buffer_params, const Destination &destination) const = 0;
+  virtual void get_pass_mist(const RenderBuffers *render_buffers, const BufferParams &buffer_params, const Destination &destination) const = 0;
+  virtual void get_pass_volume_majorant(const RenderBuffers *render_buffers, const BufferParams &buffer_params, const Destination &destination) const = 0;
+  virtual void get_pass_sample_count(const RenderBuffers *render_buffers, const BufferParams &buffer_params, const Destination &destination) const = 0;
+  virtual void get_pass_float(const RenderBuffers *render_buffers, const BufferParams &buffer_params, const Destination &destination) const = 0;
+
+  /* Float3 passes. */
+  virtual void get_pass_light_path(const RenderBuffers *render_buffers, const BufferParams &buffer_params, const Destination &destination) const = 0;
+  virtual void get_pass_shadow_catcher(const RenderBuffers *render_buffers, const BufferParams &buffer_params, const Destination &destination) const = 0;
+  virtual void get_pass_rgbe(const RenderBuffers *render_buffers, const BufferParams &buffer_params, const Destination &destination) const = 0;
+  virtual void get_pass_float3(const RenderBuffers *render_buffers, const BufferParams &buffer_params, const Destination &destination) const = 0;
+
+  /* Float4 passes. */
+  virtual void get_pass_motion(const RenderBuffers *render_buffers, const BufferParams &buffer_params, const Destination &destination) const = 0;
+  virtual void get_pass_cryptomatte(const RenderBuffers *render_buffers, const BufferParams &buffer_params, const Destination &destination) const = 0;
+  virtual void get_pass_shadow_catcher_matte_with_shadow(const RenderBuffers *render_buffers, const BufferParams &buffer_params, const Destination &destination) const = 0;
+  virtual void get_pass_combined(const RenderBuffers *render_buffers, const BufferParams &buffer_params, const Destination &destination) const = 0;
+  virtual void get_pass_float4(const RenderBuffers *render_buffers, const BufferParams &buffer_params, const Destination &destination) const = 0;
+
+  PassAccessInfo pass_access_info_;
+
+  f32 exposure_ = 0.0f;
+  i32 num_samples_ = 0;
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* --------------------------------------------------------------------
+ * Pass input information.
+ */
+
+/* --------------------------------------------------------------------
+ * Pass destination.
+ */
+
+/* --------------------------------------------------------------------
+ * Pass source.
+ */
+
+/* --------------------------------------------------------------------
+ * Pass accessor.
+ */
+
+private void pad_pixels(const BufferParams &buffer_params,
+                        const PassAccessor::Destination &destination,
+                        const i32 src_num_components)
+{
+  /* When requesting a single channel pass as RGBA, or RGB pass as RGBA,
+   * fill in the additional components for convenience. */
+  const i32 dest_num_components = destination.num_components;
+
+  if (src_num_components >= dest_num_components) {
+    return;
+  }
+
+  const usize size = static_cast<usize>(buffer_params.width) * buffer_params.height;
+  if (destination.pixels) {
+    const usize pixel_stride = destination.pixel_stride ? destination.pixel_stride :
+                                                           destination.num_components;
+
+    f32 *pixel = destination.pixels + pixel_stride * destination.offset;
+
+    for (usize i = 0; i < size; i++, pixel += dest_num_components) {
+      if (dest_num_components >= 3 && src_num_components == 1) {
+        pixel[1] = pixel[0];
+        pixel[2] = pixel[0];
+      }
+      if (dest_num_components >= 4) {
+        pixel[3] = 1.0f;
+      }
+    }
+  }
+
+  if (destination.pixels_half_rgba) {
+    const half one = float_to_half_display(1.0f);
+    half4 *pixel = destination.pixels_half_rgba + destination.offset;
+
+    for (usize i = 0; i < size; i++, pixel++) {
+      if (dest_num_components >= 3 && src_num_components == 1) {
+        pixel[0].y = pixel[0].x;
+        pixel[0].z = pixel[0].x;
+      }
+      if (dest_num_components >= 4) {
+        pixel[0].w = one;
+      }
+    }
+  }
+}
+}

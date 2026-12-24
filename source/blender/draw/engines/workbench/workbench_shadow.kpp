@@ -1,0 +1,497 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup draw_engine
+ *
+ * Shadow:
+ *
+ * Use stencil shadow buffer to cast a sharp shadow over opaque surfaces.
+ *
+ * After the main pre-pass we render shadow volumes using custom depth & stencil states to
+ * set the stencil of shadowed area to anything but 0.
+ *
+ * Then the shading pass will shade the areas with stencil not equal 0 differently.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::workbench {
+void ShadowPass::ShadowView::setup(View &view, float3 light_direction, bool force_fail_method)
+{
+  this.force_fail_method_ = force_fail_method;
+  this.light_direction_ = light_direction;
+  this.sync(view.viewmat(), view.winmat());
+
+  /* Prepare frustum extruded in the negative light direction,
+   * so we can test regular bounding boxes against it for culling. */
+
+  /* Frustum Corners indices
+   * Z  Y
+   * | /
+   * |/
+   * .-----X
+   *     3----------7
+   *    /|         /|
+   *   / |        / |
+   *  0----------4  |
+   *  |  |       |  |
+   *  |  2-------|--6
+   *  | /        | /
+   *  |/         |/
+   *  1----------5
+   */
+
+  /* Frustum Planes indices */
+  const i32 x_neg = 0; /* Left */
+  const i32 x_pos = 5; /* Right */
+  const i32 y_neg = 1; /* Bottom */
+  const i32 y_pos = 3; /* Top */
+  const i32 z_pos = 4; /* Near */
+  const i32 z_neg = 2; /* Far */
+
+  const int3 corner_faces[8] = {
+      {x_neg, y_neg, z_pos},
+      {x_neg, y_neg, z_neg},
+      {x_neg, y_pos, z_neg},
+      {x_neg, y_pos, z_pos},
+      {x_pos, y_neg, z_pos},
+      {x_pos, y_neg, z_neg},
+      {x_pos, y_pos, z_neg},
+      {x_pos, y_pos, z_pos},
+  };
+
+  const int2 edge_faces[12] = {
+      {x_neg, y_neg},
+      {x_neg, z_neg},
+      {x_neg, y_pos},
+      {x_neg, z_pos},
+      {y_neg, x_pos},
+      {z_neg, x_pos},
+      {y_pos, x_pos},
+      {z_pos, x_pos},
+      {y_neg, z_pos},
+      {z_neg, y_neg},
+      {y_pos, z_neg},
+      {z_pos, y_pos},
+  };
+
+  const int2 edge_corners[12] = {
+      {0, 1},
+      {1, 2},
+      {2, 3},
+      {3, 0},
+      {4, 5},
+      {5, 6},
+      {6, 7},
+      {7, 4},
+      {0, 4},
+      {1, 5},
+      {2, 6},
+      {3, 7},
+  };
+
+  std::Array<float3, 8> frustum_corners = this.frustum_corners_get();
+  std::Array<float4, 6> frustum_planes = this.frustum_planes_get();
+
+  float3 frustum_center = float3(0.0f);
+  for (float3 corner : frustum_corners) {
+    frustum_center += corner / f32(frustum_corners.size());
+  }
+
+  Vector<float4> faces_result;
+  Vector<float3> corners_result;
+
+  /* "Unlit" frustum faces are left "as-is" */
+
+  bool face_lit[6];
+  for (i32 i : IndexRange(6)) {
+    /* Make the frustum normals face outwards */
+    frustum_planes[i] *= float4(-1, -1, -1, 1);
+
+    face_lit[i] = math::dot(float3(frustum_planes[i]), this.light_direction_) < 0;
+    if (!face_lit[i]) {
+      faces_result.append(frustum_planes[i]);
+    }
+  }
+
+  /* Edges between lit and unlit faces are extruded "infinitely" towards the light source */
+
+  for (i32 i : IndexRange(12)) {
+    int2 f = edge_faces[i];
+    bool a_lit = face_lit[f[0]];
+    bool b_lit = face_lit[f[1]];
+    if (a_lit != b_lit) {
+      /* Extrude Face */
+      float3 corner_a = frustum_corners[edge_corners[i][0]];
+      float3 corner_b = frustum_corners[edge_corners[i][1]];
+      float3 edge_direction = math::normalize(corner_b - corner_a);
+      float3 normal = math::normalize(math::cross(this.light_direction_, edge_direction));
+      /* Ensure the plane faces outwards */
+      if (dot(corner_a - frustum_center, normal) < 0.0f) {
+        normal *= -1.0f;
+      }
+
+      float4 extruded_face = float4(normal, math::dot(normal, corner_a));
+      faces_result.append(extruded_face);
+    }
+  }
+
+  for (i32 i_corner : IndexRange(8)) {
+    i32 lit_faces = 0;
+    for (i32 i_face : IndexRange(3)) {
+      lit_faces += face_lit[corner_faces[i_corner][i_face]] ? 1 : 0;
+    }
+    if (lit_faces < 3) {
+      /* Add original corner */
+      corners_result.append(frustum_corners[i_corner]);
+
+      if (lit_faces > 0) {
+        /* Add extruded corner */
+        corners_result.append(float3(frustum_corners[i_corner]) - (this.light_direction_ * 1e4f));
+      }
+    }
+  }
+
+  for (i32 i : corners_result.index_range()) {
+    this.extruded_frustum_.corners[i] = float4(corners_result[i], 1);
+  }
+  this.extruded_frustum_.corners_count = corners_result.size();
+
+  for (i32 i : faces_result.index_range()) {
+    this.extruded_frustum_.planes[i] = faces_result[i];
+  }
+  this.extruded_frustum_.planes_count = faces_result.size();
+
+  this.extruded_frustum_.push_update();
+}
+
+bool ShadowPass::ShadowView::debug_object_culling(Object *ob)
+{
+  printf("Test %s\n", ob->id.name);
+  const Bounds<float3> bounds = *BKE_object_boundbox_get(ob);
+  const std::Array<float3, 8> corners = bounds::corners(bounds);
+  for (i32 p : IndexRange(this.extruded_frustum_.planes_count)) {
+    float4 plane = this.extruded_frustum_.planes[p];
+    bool separating_axis = true;
+    for (float3 corner : corners) {
+      corner = math::transform_point(ob->object_to_world(), corner);
+      f32 signed_distance = math::dot(corner, float3(plane)) - plane.w;
+      if (signed_distance <= 0) {
+        separating_axis = false;
+        break;
+      }
+    }
+    if (separating_axis) {
+      printf("Separating Axis >>> x: %f, y: %f, z: %f, w: %f \n", ((plane)[0]), ((plane)[1]), ((plane)[2]), ((plane)[3]));
+      return true;
+    }
+  }
+  return false;
+}
+
+void ShadowPass::ShadowView::set_mode(ShadowPass::PassType type)
+{
+  this.current_pass_type_ = type;
+  /* Ensure compute_visibility runs again after updating the mode. */
+  this.manager_fingerprint_ = 0;
+}
+
+void ShadowPass::ShadowView::compute_visibility(ObjectBoundsBuf &bounds,
+                                                ObjectInfosBuf & /*infos*/,
+                                                uint resource_len,
+                                                bool /*debug_freeze*/)
+{
+  /* TODO (Miguel Pozo): Add debug_freeze support */
+
+  GPU_debug_group_begin("ShadowView.compute_visibility");
+
+  uint word_per_draw = this.visibility_word_per_draw();
+  /* Switch between tightly packed and set of whole word per instance. */
+  uint words_len = (this.view_len_ == 1) ? divide_ceil_u(resource_len, 32) :
+                                      resource_len * word_per_draw;
+  words_len = ceil_to_multiple_u(max_ii(1, words_len), 4);
+  const u32 data = 0xFFFFFFFFu;
+
+  if (this.current_pass_type_ == ShadowPass::PASS) {
+    /* TODO(fclem): Resize to nearest pow2 to reduce fragmentation. */
+    this.pass_visibility_buf_.resize(words_len);
+    GPU_storagebuf_clear(this.pass_visibility_buf_, data);
+    this.fail_visibility_buf_.resize(words_len);
+    GPU_storagebuf_clear(this.fail_visibility_buf_, data);
+  }
+  else if (this.current_pass_type_ == ShadowPass::FAIL) {
+    /* Already computed in the ShadowPass::PASS */
+    GPU_debug_group_end();
+    return;
+  }
+  else {
+    this.visibility_buf_.resize(words_len);
+    GPU_storagebuf_clear(this.visibility_buf_, data);
+  }
+
+  if (this.do_visibility_) {
+    /* TODO(@pragma37): Use regular culling for the caps pass. */
+    gpu::Shader *shader = this.current_pass_type_ == ShadowPass::FORCED_FAIL ?
+                              ShaderCache::get().shadow_visibility_static.get() :
+                              ShaderCache::get().shadow_visibility_dynamic.get();
+    GPU_shader_bind(shader);
+    GPU_shader_uniform_1i(shader, "resource_len", resource_len);
+    GPU_shader_uniform_1i(shader, "view_len", this.view_len_);
+    GPU_shader_uniform_1i(shader, "visibility_word_per_draw", word_per_draw);
+    GPU_shader_uniform_1b(shader, "force_fail_method", this.force_fail_method_);
+    GPU_shader_uniform_3fv(shader, "shadow_direction", this.light_direction_);
+    GPU_uniformbuf_bind(this.extruded_frustum_, GPU_shader_get_ubo_binding(shader, "extruded_frustum"));
+    GPU_storagebuf_bind(bounds, GPU_shader_get_ssbo_binding(shader, "bounds_buf"));
+    if (this.current_pass_type_ == ShadowPass::FORCED_FAIL) {
+      GPU_storagebuf_bind(this.visibility_buf_, GPU_shader_get_ssbo_binding(shader, "visibility_buf"));
+    }
+    else {
+      GPU_storagebuf_bind(this.pass_visibility_buf_,
+                               GPU_shader_get_ssbo_binding(shader, "pass_visibility_buf"));
+      GPU_storagebuf_bind(this.fail_visibility_buf_,
+                               GPU_shader_get_ssbo_binding(shader, "fail_visibility_buf"));
+    }
+    GPU_uniformbuf_bind(this.data_, DRW_VIEW_UBO_SLOT);
+    GPU_compute_dispatch(shader, divide_ceil_u(resource_len, DRW_VISIBILITY_GROUP_SIZE), 1, 1);
+    GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE);
+  }
+
+  GPU_debug_group_end();
+}
+
+VisibilityBuf &ShadowPass::ShadowView::get_visibility_buffer()
+{
+  switch (this.current_pass_type_) {
+    case ShadowPass::PASS:
+      return this.pass_visibility_buf_;
+    case ShadowPass::FAIL:
+      return this.fail_visibility_buf_;
+    case ShadowPass::FORCED_FAIL:
+      return this.visibility_buf_;
+    default:
+      { _BLI_assert_unreachable_print("workbench_shadow.cc", 282, "get_visibility_buffer"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+  }
+  return this.visibility_buf_;
+}
+
+PassMain::Sub *&ShadowPass::get_pass_ptr(PassType type, bool manifold, bool cap /*=false*/)
+{
+  return this.passes_[type][manifold][cap];
+}
+
+void ShadowPass::init(const SceneState &scene_state, SceneResources &resources)
+{
+  this.enabled_ = scene_state.draw_shadows;
+  this.use_raytracing_ = scene_state.shadows_use_rt;
+  this.needs_rt_update_ = this.use_raytracing_ && (!this.shadow_as_ || scene_state.updated);
+  if (!this.use_raytracing_) {
+    this.shadow_as_ = nullptr;
+  }
+  else if (this.needs_rt_update_) {
+    this.shadow_as_ = gpu::TopLevelASPtr(GPU_ray_tracing_tlas_alloc("WorkbenchShadowTLAS"));
+  }
+
+  if (!this.enabled_) {
+    resources.world_buf.shadow_mul = 0.0f;
+    resources.world_buf.shadow_add = 1.0f;
+    return;
+  }
+  const Scene &scene = *scene_state.scene;
+
+  float3 direction_ws = scene.display.light_direction;
+  /* Turn the light in a way where it's more user friendly to control. */
+  std::swap(direction_ws.y, direction_ws.z);
+  direction_ws *= float3(-1, 1, -1);
+
+  std::Array<float4, 6> planes = View::default_get().frustum_planes_get();
+
+  this.pass_data_.light_direction_ws = direction_ws;
+  this.pass_data_.far_plane = planes[2] * float4(-1, -1, -1, 1);
+  this.pass_data_.push_update();
+
+  /* Shadow direction. */
+  float4x4 view_matrix = draw::View::default_get().viewmat();
+  resources.world_buf.shadow_direction_vs = float4(
+      math::transform_direction(view_matrix, direction_ws), 0.0f);
+
+  /* Clamp to avoid overshadowing and shading errors. */
+  f32 focus = clamp_f(scene.display.shadow_focus, 0.0001f, 0.99999f);
+  resources.world_buf.shadow_shift = scene.display.shadow_shift;
+  resources.world_buf.shadow_focus = 1.0f - focus * (1.0f - resources.world_buf.shadow_shift);
+  resources.world_buf.shadow_mul = scene_state.shading.shadow_intensity;
+  resources.world_buf.shadow_add = 1.0f - resources.world_buf.shadow_mul;
+}
+
+void ShadowPass::sync(SceneResources &resources)
+{
+  if (!this.enabled_) {
+    return;
+  }
+
+  DRWState state = DRW_STATE_DEPTH_LESS | DRW_STATE_STENCIL_ALWAYS;
+  DRWState depth_pass_state = state | DRW_STATE_WRITE_STENCIL_SHADOW_PASS;
+  DRWState depth_fail_state = state | DRW_STATE_WRITE_STENCIL_SHADOW_FAIL;
+
+  if (this.use_raytracing_) {
+    this.raytrace_ps_.init();
+    this.raytrace_ps_.state_set(DRW_STATE_DEPTH_ALWAYS | DRW_STATE_STENCIL_ALWAYS |
+                                DRW_STATE_WRITE_STENCIL);
+    this.raytrace_ps_.state_stencil(0xFF, 0xFF, 0xFF);
+    this.raytrace_ps_.shader_set(ShaderCache::get().shadow_raytrace.get());
+    this.raytrace_ps_.bind_texture("depth_tx", &resources.depth_tx);
+    this.raytrace_ps_.bind_texture("normal_tx", &this.gbuffer_normal_ref);
+    this.raytrace_ps_.bind_ubo("pass_data", this.pass_data_);
+    this.raytrace_ps_.bind_tlas("shadow_as", this.shadow_as_.get());
+    this.raytrace_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+
+    return;
+  }
+
+  this.pass_ps_.init();
+  this.pass_ps_.state_set(depth_pass_state);
+  this.pass_ps_.state_stencil(0xFF, 0xFF, 0xFF);
+
+  this.fail_ps_.init();
+  this.fail_ps_.state_set(depth_fail_state);
+  this.fail_ps_.state_stencil(0xFF, 0xFF, 0xFF);
+
+  this.forced_fail_ps_.init();
+  this.forced_fail_ps_.state_set(depth_fail_state);
+  this.forced_fail_ps_.state_stencil(0xFF, 0xFF, 0xFF);
+
+  /* Stencil Shadow passes. */
+  for (bool manifold : {false, true}) {
+    PassMain::Sub *&ps = this.get_pass_ptr(PASS, manifold);
+    ps = &this.pass_ps_.sub(manifold ? "manifold" : "non_manifold");
+    ps->shader_set(ShaderCache::get().shadow_get(true, manifold));
+    ps->bind_ubo("pass_data", this.pass_data_);
+
+    for (PassType fail_type : {FAIL, FORCED_FAIL}) {
+      PassMain &ps_main = fail_type == FAIL ? this.fail_ps_ : this.forced_fail_ps_;
+
+      PassMain::Sub *&ps = this.get_pass_ptr(fail_type, manifold, false);
+      ps = &ps_main.sub(manifold ? "NoCaps.manifold" : "NoCaps.non_manifold");
+      ps->shader_set(ShaderCache::get().shadow_get(false, manifold, false));
+      ps->bind_ubo("pass_data", this.pass_data_);
+
+      PassMain::Sub *&caps_ps = this.get_pass_ptr(fail_type, manifold, true);
+      caps_ps = &ps_main.sub(manifold ? "Caps.manifold" : "Caps.non_manifold");
+      caps_ps->shader_set(ShaderCache::get().shadow_get(false, manifold, true));
+      caps_ps->bind_ubo("pass_data", this.pass_data_);
+    }
+  }
+}
+
+void ShadowPass::object_sync(SceneState &scene_state,
+                             ObjectRef &ob_ref,
+                             ResourceHandleRange handle,
+                             const bool has_transp_mat)
+{
+  if (!this.enabled_) {
+    return;
+  }
+
+  Object *ob = ob_ref.object;
+  if (this.use_raytracing_) {
+    if (this.needs_rt_update_) {
+      if (blender::gpu::BottomLevelAS *blas = DRW_cache_object_surface_blas_get(ob)) {
+        for (i32 i : IndexRange(ob_ref.instances_count())) {
+          this.shadow_as_->add_instance(*blas, ob_ref.object_to_world(i));
+        }
+      }
+    }
+    return;
+  }
+
+  bool is_manifold;
+  draw::Batch *geom_shadow = DRW_cache_object_edge_detection_get(ob, &is_manifold);
+  if (geom_shadow == nullptr) {
+    return;
+  }
+
+[[maybe_unused]] const auto DEBUG_CULLING = 0;
+
+  /* Shadow pass technique needs object to be have all its surface opaque. */
+  /* We cannot use the PASS technique on non-manifold object (see #76168). */
+  bool force_fail_pass = has_transp_mat || (!is_manifold && (scene_state.cull_state != 0));
+
+  PassType fail_type = force_fail_pass ? FORCED_FAIL : FAIL;
+
+  /* Unless we force the FAIL Method we add draw commands to both methods,
+   * then the visibility compute shader selects the one needed */
+
+  GPUPrimType prim = GPU_PRIM_TRIS;
+  i32 tri_len = is_manifold ? 2 : 4;
+
+  if (!force_fail_pass) {
+    PassMain::Sub &ps = *this.get_pass_ptr(PASS, is_manifold);
+    ps.draw_expand(geom_shadow, prim, tri_len, 1, handle);
+  }
+
+  draw::Batch *geom_faces = DRW_cache_object_surface_get(ob);
+  /* Caps. */
+  this.get_pass_ptr(fail_type, is_manifold, true)->draw_expand(geom_faces, prim, 2, 1, handle);
+  /* Sides extrusion. */
+  this.get_pass_ptr(fail_type, is_manifold, false)->draw_expand(geom_shadow, prim, tri_len, 1, handle);
+}
+
+void ShadowPass::end_sync()
+{
+  if (this.use_raytracing_) {
+    this.shadow_as_->build();
+  }
+}
+
+void ShadowPass::draw(Manager &manager,
+                      View &view,
+                      SceneResources &resources,
+                      gpu::Texture &depth_stencil_tx,
+                      gpu::Texture &normal_tx,
+                      int2 resolution,
+                      bool force_fail_method)
+{
+  if (!this.enabled_) {
+    return;
+  }
+
+  if (this.use_raytracing_) {
+    this.gbuffer_normal_ref = &normal_tx;
+    this.pass_data_.pixel_size = view.screen_pixel_radius(resolution);
+    this.pass_data_.push_update();
+    this.fb_.ensure(GPUAttachment { &depth_stencil_tx, -1, 0, });
+    this.fb_.bind();
+    manager.submit(this.raytrace_ps_, view);
+    return;
+  }
+
+  this.fb_.ensure(GPUAttachment { &depth_stencil_tx, -1, 0, },
+             GPUAttachment { resources.color_tx, -1, 0, });
+  this.fb_.bind();
+
+  this.view_.setup(view, this.pass_data_.light_direction_ws, force_fail_method);
+
+  this.view_.set_mode(PASS);
+  manager.submit(this.pass_ps_, this.view_);
+  this.view_.set_mode(FAIL);
+  manager.submit(this.fail_ps_, this.view_);
+  this.view_.set_mode(FORCED_FAIL);
+  manager.submit(this.forced_fail_ps_, this.view_);
+}
+
+bool ShadowPass::is_debug() { return DEBUG_SHADOW_VOLUME; }
+}  // namespace blender::workbench

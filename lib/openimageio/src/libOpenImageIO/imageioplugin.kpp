@@ -1,0 +1,778 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+namespace OpenImageIO { inline namespace v3_1 {
+typedef std::Map<std::String, ImageInput::Creator> InputPluginMap;
+typedef std::Map<std::String, ImageOutput::Creator> OutputPluginMap;
+typedef const char* (*PluginLibVersionFunc)();
+
+// Map format name (and extension) to ImageInput creation
+private InputPluginMap input_formats;
+// Map format name (and extensions) to ImageOutput creation
+private OutputPluginMap output_formats;
+// Map format name to plugin handle
+private std::Map<std::String, Plugin::Handle> plugin_handles;
+// Map format name to full path
+private std::Map<std::String, std::String> plugin_filepaths;
+// Map format name to underlying implementation library
+private std::Map<std::String, std::String> format_library_versions;
+// Map extension name to format name
+private std::Map<std::String, std::String> extension_to_format_map;
+
+// Vector of all format names, in "priority" order (most common formats first).
+// This should be guarded by imageio_mutex.
+private std::Vector<ustring> format_list_vector;
+
+// Which format names and extensions are procedural (not reading from files)
+private std::Set<std::String> procedural_plugins;
+
+private std::String pattern = Strutil::fmt::format(".imageio.{}",
+                                                   Plugin::plugin_extension());
+
+private inline void
+add_if_missing(std::Vector<std::String>& vec, const std::String& val)
+{
+    if (std::find(vec.begin(), vec.end(), val) == vec.end())
+        vec.push_back(val);
+}
+
+  // namespace
+
+// Same as declare_imageio_format except that ownership of imageio_mutex is implied
+void
+declare_imageio_format_locked(const std::String& format_name,
+                              ImageInput::Creator input_creator,
+                              const char** input_extensions,
+                              ImageOutput::Creator output_creator,
+                              const char** output_extensions,
+                              const char* lib_version)
+{
+    std::Vector<std::String> all_extensions;
+    // Look for input creator and list of supported extensions
+    if (input_creator) {
+        for (const char** e = input_extensions; e && *e; ++e) {
+            std::String ext = Strutil::lower(*e);
+            if (input_formats.find(ext) == input_formats.end()) {
+                input_formats[ext] = input_creator;
+                add_if_missing(all_extensions, ext);
+            }
+        }
+        if (input_formats.find(format_name) == input_formats.end())
+            input_formats[format_name] = input_creator;
+    }
+
+    // Look for output creator and list of supported extensions
+    if (output_creator) {
+        for (const char** e = output_extensions; e && *e; ++e) {
+            std::String ext = Strutil::lower(*e);
+            if (output_formats.find(ext) == output_formats.end()) {
+                output_formats[ext] = output_creator;
+                add_if_missing(all_extensions, ext);
+            }
+        }
+        if (output_formats.find(format_name) == output_formats.end())
+            output_formats[format_name] = output_creator;
+    }
+
+    // Populate the extension -> format name map
+    for (const char** e = input_extensions; e && *e; ++e) {
+        std::String ext = Strutil::lower(*e);
+        if (extension_to_format_map.find(ext) == extension_to_format_map.end())
+            extension_to_format_map[ext] = format_name;
+    }
+    for (const char** e = output_extensions; e && *e; ++e) {
+        std::String ext = Strutil::lower(*e);
+        if (extension_to_format_map.find(ext) == extension_to_format_map.end())
+            extension_to_format_map[ext] = format_name;
+    }
+
+    // Add the name to the master list of format_names, and extensions to
+    // their master list.
+    format_list_vector.emplace_back(Strutil::lower(format_name));
+    if (OpenImageIO::v3_1::pvt::format_list.length())
+        OpenImageIO::v3_1::pvt::format_list << std::String(",");
+    OpenImageIO::v3_1::pvt::format_list << format_name;
+    if (input_creator) {
+        if (OpenImageIO::v3_1::pvt::input_format_list.length())
+            OpenImageIO::v3_1::pvt::input_format_list << std::String(",");
+        OpenImageIO::v3_1::pvt::input_format_list << format_name;
+    }
+    if (output_creator) {
+        if (OpenImageIO::v3_1::pvt::output_format_list.length())
+            OpenImageIO::v3_1::pvt::output_format_list << std::String(",");
+        OpenImageIO::v3_1::pvt::output_format_list << format_name;
+    }
+    if (OpenImageIO::v3_1::pvt::extension_list.length())
+        OpenImageIO::v3_1::pvt::extension_list << std::String(";");
+    OpenImageIO::v3_1::pvt::extension_list << format_name + std::String(":");
+    OpenImageIO::v3_1::pvt::extension_list << Strutil::join(all_extensions, ",");
+    if (lib_version) {
+        format_library_versions[format_name] = lib_version;
+        if (OpenImageIO::v3_1::pvt::library_list.length())
+            OpenImageIO::v3_1::pvt::library_list << std::String(";");
+        OpenImageIO::v3_1::pvt::library_list << Strutil::fmt::format("{}:{}", format_name, lib_version);
+        // std::cout << format_name << ": " << lib_version << "\n";
+    }
+}
+} }
+
+namespace OpenImageIO { inline namespace v3_1 {
+/// Register the input and output 'create' routine and list of file
+/// extensions for a particular format.
+void
+declare_imageio_format(const std::String& format_name,
+                       ImageInput::Creator input_creator,
+                       const char** input_extensions,
+                       ImageOutput::Creator output_creator,
+                       const char** output_extensions, const char* lib_version)
+{
+    std::LockGuard<std::RecursiveMutex> lock(OIIO::pvt::imageio_mutex);
+    declare_imageio_format_locked(format_name, input_creator, input_extensions,
+                                  output_creator, output_extensions,
+                                  lib_version);
+}
+
+bool
+is_imageio_format_name(string_view name)
+{
+    ustring namelower(Strutil::lower(name));
+
+    std::UniqueLock<std::RecursiveMutex> lock(OpenImageIO::v3_1::pvt::imageio_mutex);
+    // If we were called before any plugins were loaded at all, catalog now
+    if (!format_list_vector.size()) {
+        lock.unlock();
+        // catalog_all_plugins() will lock imageio_mutex.
+        OIIO::pvt::catalog_all_plugins(OIIO::pvt::plugin_searchpath.string());
+        lock.lock();
+    }
+    for (const auto& n : format_list_vector)
+        if (namelower == n)
+            return true;
+    return false;
+}
+} }
+
+namespace OpenImageIO { inline namespace v3_1 {
+private void
+catalog_plugin(const std::String& format_name,
+               const std::String& plugin_fullpath)
+{
+    // Remember the plugin
+    std::Map<std::String, std::String>::const_iterator found_path;
+    found_path = plugin_filepaths.find(format_name);
+    if (found_path != plugin_filepaths.end()) {
+        // Hey, we already have an entry for this format
+        if (found_path->second == plugin_fullpath) {
+            // It's ok if they're both the same file; just skip it.
+            return;
+        }
+        OIIO::debugfmt("OpenImageIO WARNING: {} had multiple plugins:\n"
+                       "\t\"{}\"\n    as well as\n\t\"{}\"\n"
+                       "    Ignoring all but the first one.\n",
+                       format_name, found_path->second, plugin_fullpath);
+        return;
+    }
+
+    Plugin::Handle handle = Plugin::open(plugin_fullpath);
+    if (!handle) {
+        return;
+    }
+
+    std::String version_function = format_name + "_imageio_version";
+    i32* plugin_version          = (i32*)Plugin::getsym(handle,
+                                                        version_function.c_str());
+    if (!plugin_version || *plugin_version != OIIO_PLUGIN_VERSION) {
+        Plugin::close(handle);
+        return;
+    }
+
+    std::String lib_version_function = format_name + "_imageio_library_version";
+    PluginLibVersionFunc plugin_lib_version
+        = (PluginLibVersionFunc)Plugin::getsym(handle,
+                                               lib_version_function.c_str());
+
+    // Add the filepath and handle to the master lists
+    plugin_filepaths[format_name] = plugin_fullpath;
+    plugin_handles[format_name]   = handle;
+
+    ImageInput::Creator input_creator = (ImageInput::Creator)
+        Plugin::getsym(handle, format_name + "_input_imageio_create");
+    const char** input_extensions
+        = (const char**)Plugin::getsym(handle,
+                                       format_name + "_input_extensions");
+    ImageOutput::Creator output_creator = (ImageOutput::Creator)
+        Plugin::getsym(handle, format_name + "_output_imageio_create");
+    const char** output_extensions
+        = (const char**)Plugin::getsym(handle,
+                                       format_name + "_output_extensions");
+
+    if (input_creator || output_creator)
+        declare_imageio_format_locked(format_name, input_creator,
+                                      input_extensions, output_creator,
+                                      output_extensions,
+                                      plugin_lib_version ? plugin_lib_version()
+                                                         : nullptr);
+    else
+        Plugin::close(handle);  // not useful
+}
+
+// Make extern declarations for the input and output create routines and
+// list of file extensions, for the standard plugins that come with OIIO.
+// These won't be used unless EMBED_PLUGINS is defined.  Use the PLUGENTRY
+// macro to make the declaration compact and easy to read.
+
+ImageInput* bmp_input_imageio_create();
+ImageOutput* bmp_output_imageio_create();
+extern const char* bmp_output_extensions[];
+extern const char* bmp_input_extensions[];
+extern const char* bmp_imageio_library_version();;
+ImageInput* cineon_input_imageio_create();
+ImageOutput* cineon_output_imageio_create();
+extern const char* cineon_output_extensions[];
+extern const char* cineon_input_extensions[];
+extern const char* cineon_imageio_library_version();;
+ImageInput* dds_input_imageio_create();
+ImageOutput* dds_output_imageio_create();
+extern const char* dds_output_extensions[];
+extern const char* dds_input_extensions[];
+extern const char* dds_imageio_library_version();;
+ImageInput* dicom_input_imageio_create();
+extern const char* dicom_input_extensions[];
+extern const char* dicom_imageio_library_version();;
+ImageInput* dpx_input_imageio_create();
+ImageOutput* dpx_output_imageio_create();
+extern const char* dpx_output_extensions[];
+extern const char* dpx_input_extensions[];
+extern const char* dpx_imageio_library_version();;
+ImageInput* ffmpeg_input_imageio_create();
+ImageOutput* ffmpeg_output_imageio_create();
+extern const char* ffmpeg_output_extensions[];
+extern const char* ffmpeg_input_extensions[];
+extern const char* ffmpeg_imageio_library_version();;
+ImageInput* fits_input_imageio_create();
+ImageOutput* fits_output_imageio_create();
+extern const char* fits_output_extensions[];
+extern const char* fits_input_extensions[];
+extern const char* fits_imageio_library_version();;
+ImageInput* gif_input_imageio_create();
+ImageOutput* gif_output_imageio_create();
+extern const char* gif_output_extensions[];
+extern const char* gif_input_extensions[];
+extern const char* gif_imageio_library_version();;
+ImageInput* heif_input_imageio_create();
+ImageOutput* heif_output_imageio_create();
+extern const char* heif_output_extensions[];
+extern const char* heif_input_extensions[];
+extern const char* heif_imageio_library_version();;
+ImageInput* hdr_input_imageio_create();
+ImageOutput* hdr_output_imageio_create();
+extern const char* hdr_output_extensions[];
+extern const char* hdr_input_extensions[];
+extern const char* hdr_imageio_library_version();;
+ImageInput* ico_input_imageio_create();
+ImageOutput* ico_output_imageio_create();
+extern const char* ico_output_extensions[];
+extern const char* ico_input_extensions[];
+extern const char* ico_imageio_library_version();;
+ImageInput* iff_input_imageio_create();
+ImageOutput* iff_output_imageio_create();
+extern const char* iff_output_extensions[];
+extern const char* iff_input_extensions[];
+extern const char* iff_imageio_library_version();;
+ImageInput* jpeg_input_imageio_create();
+ImageOutput* jpeg_output_imageio_create();
+extern const char* jpeg_output_extensions[];
+extern const char* jpeg_input_extensions[];
+extern const char* jpeg_imageio_library_version();;
+ImageInput* jpeg2000_input_imageio_create();
+ImageOutput* jpeg2000_output_imageio_create();
+extern const char* jpeg2000_output_extensions[];
+extern const char* jpeg2000_input_extensions[];
+extern const char* jpeg2000_imageio_library_version();;
+ImageInput* jpegxl_input_imageio_create();
+ImageOutput* jpegxl_output_imageio_create();
+extern const char* jpegxl_output_extensions[];
+extern const char* jpegxl_input_extensions[];
+extern const char* jpegxl_imageio_library_version();;
+ImageInput* null_input_imageio_create();
+ImageOutput* null_output_imageio_create();
+extern const char* null_output_extensions[];
+extern const char* null_input_extensions[];
+extern const char* null_imageio_library_version();;
+ImageInput* openexr_input_imageio_create();
+ImageOutput* openexr_output_imageio_create();
+extern const char* openexr_output_extensions[];
+extern const char* openexr_input_extensions[];
+extern const char* openexr_imageio_library_version();;
+ImageInput* openvdb_input_imageio_create();
+ImageOutput* openvdb_output_imageio_create();
+extern const char* openvdb_output_extensions[];
+extern const char* openvdb_input_extensions[];
+extern const char* openvdb_imageio_library_version();;
+ImageInput* png_input_imageio_create();
+ImageOutput* png_output_imageio_create();
+extern const char* png_output_extensions[];
+extern const char* png_input_extensions[];
+extern const char* png_imageio_library_version();;
+ImageInput* pnm_input_imageio_create();
+ImageOutput* pnm_output_imageio_create();
+extern const char* pnm_output_extensions[];
+extern const char* pnm_input_extensions[];
+extern const char* pnm_imageio_library_version();;
+ImageInput* psd_input_imageio_create();
+extern const char* psd_input_extensions[];
+extern const char* psd_imageio_library_version();;
+ImageInput* ptex_input_imageio_create();
+extern const char* ptex_input_extensions[];
+extern const char* ptex_imageio_library_version();;
+ImageInput* r3d_input_imageio_create();
+extern const char* r3d_input_extensions[];
+extern const char* r3d_imageio_library_version();;
+ImageInput* raw_input_imageio_create();
+extern const char* raw_input_extensions[];
+extern const char* raw_imageio_library_version();;
+ImageInput* rla_input_imageio_create();
+ImageOutput* rla_output_imageio_create();
+extern const char* rla_output_extensions[];
+extern const char* rla_input_extensions[];
+extern const char* rla_imageio_library_version();;
+ImageInput* sgi_input_imageio_create();
+ImageOutput* sgi_output_imageio_create();
+extern const char* sgi_output_extensions[];
+extern const char* sgi_input_extensions[];
+extern const char* sgi_imageio_library_version();;
+ImageInput* softimage_input_imageio_create();
+extern const char* softimage_input_extensions[];
+extern const char* softimage_imageio_library_version();;
+ImageOutput* term_output_imageio_create();
+extern const char* term_output_extensions[];
+extern const char* term_imageio_library_version();;
+ImageInput* tiff_input_imageio_create();
+ImageOutput* tiff_output_imageio_create();
+extern const char* tiff_output_extensions[];
+extern const char* tiff_input_extensions[];
+extern const char* tiff_imageio_library_version();;
+ImageInput* targa_input_imageio_create();
+ImageOutput* targa_output_imageio_create();
+extern const char* targa_output_extensions[];
+extern const char* targa_input_extensions[];
+extern const char* targa_imageio_library_version();;
+ImageInput* webp_input_imageio_create();
+ImageOutput* webp_output_imageio_create();
+extern const char* webp_output_extensions[];
+extern const char* webp_input_extensions[];
+extern const char* webp_imageio_library_version();;
+ImageInput* zfile_input_imageio_create();
+ImageOutput* zfile_output_imageio_create();
+extern const char* zfile_output_extensions[];
+extern const char* zfile_input_extensions[];
+extern const char* zfile_imageio_library_version();;
+
+// clang-format off
+
+// Add all the built-in plugins, those compiled right into libOpenImageIO, to
+// the catalogs.  This does nothing if EMBED_PLUGINS is not defined, in which
+// case they'll be registered only when read from external DSO/DLL's.
+private void
+catalog_builtin_plugins()
+{
+    // Use DECLAREPLUG macro to make this more compact and easy to read.
+
+// Declare the most commonly used formats we encounter first, so that they are
+// tried right away any time we have to try each format in turn.
+    declare_imageio_format( "openexr", (ImageInput::Creator)openexr_input_imageio_create, openexr_input_extensions, (ImageOutput::Creator)openexr_output_imageio_create, openexr_output_extensions, openexr_imageio_library_version());
+    declare_imageio_format( "tiff", (ImageInput::Creator)tiff_input_imageio_create, tiff_input_extensions, (ImageOutput::Creator)tiff_output_imageio_create, tiff_output_extensions, tiff_imageio_library_version());
+    declare_imageio_format( "jpeg", (ImageInput::Creator)jpeg_input_imageio_create, jpeg_input_extensions, (ImageOutput::Creator)jpeg_output_imageio_create, jpeg_output_extensions, jpeg_imageio_library_version());
+
+// Now all the less common formats, in alphabetical order.
+    declare_imageio_format( "bmp", (ImageInput::Creator)bmp_input_imageio_create, bmp_input_extensions, (ImageOutput::Creator)bmp_output_imageio_create, bmp_output_extensions, bmp_imageio_library_version());
+    declare_imageio_format( "cineon", (ImageInput::Creator)cineon_input_imageio_create, cineon_input_extensions, nullptr, nullptr, cineon_imageio_library_version());
+    declare_imageio_format( "dds", (ImageInput::Creator)dds_input_imageio_create, dds_input_extensions, nullptr, nullptr, dds_imageio_library_version());
+    declare_imageio_format( "dpx", (ImageInput::Creator)dpx_input_imageio_create, dpx_input_extensions, (ImageOutput::Creator)dpx_output_imageio_create, dpx_output_extensions, dpx_imageio_library_version());
+    declare_imageio_format( "fits", (ImageInput::Creator)fits_input_imageio_create, fits_input_extensions, (ImageOutput::Creator)fits_output_imageio_create, fits_output_extensions, fits_imageio_library_version());
+    declare_imageio_format( "heif", (ImageInput::Creator)heif_input_imageio_create, heif_input_extensions, (ImageOutput::Creator)heif_output_imageio_create, heif_output_extensions, heif_imageio_library_version());
+    declare_imageio_format( "hdr", (ImageInput::Creator)hdr_input_imageio_create, hdr_input_extensions, (ImageOutput::Creator)hdr_output_imageio_create, hdr_output_extensions, hdr_imageio_library_version());
+    declare_imageio_format( "ico", (ImageInput::Creator)ico_input_imageio_create, ico_input_extensions, (ImageOutput::Creator)ico_output_imageio_create, ico_output_extensions, ico_imageio_library_version());
+    declare_imageio_format( "iff", (ImageInput::Creator)iff_input_imageio_create, iff_input_extensions, (ImageOutput::Creator)iff_output_imageio_create, iff_output_extensions, iff_imageio_library_version());
+    declare_imageio_format( "jpeg2000", (ImageInput::Creator)jpeg2000_input_imageio_create, jpeg2000_input_extensions, (ImageOutput::Creator)jpeg2000_output_imageio_create, jpeg2000_output_extensions, jpeg2000_imageio_library_version());
+    declare_imageio_format( "null", (ImageInput::Creator)null_input_imageio_create, null_input_extensions, (ImageOutput::Creator)null_output_imageio_create, null_output_extensions, null_imageio_library_version());
+    declare_imageio_format( "png", (ImageInput::Creator)png_input_imageio_create, png_input_extensions, (ImageOutput::Creator)png_output_imageio_create, png_output_extensions, png_imageio_library_version());
+    declare_imageio_format( "pnm", (ImageInput::Creator)pnm_input_imageio_create, pnm_input_extensions, (ImageOutput::Creator)pnm_output_imageio_create, pnm_output_extensions, pnm_imageio_library_version());
+    declare_imageio_format( "psd", (ImageInput::Creator)psd_input_imageio_create, psd_input_extensions, nullptr, nullptr, psd_imageio_library_version());
+    declare_imageio_format( "rla", (ImageInput::Creator)rla_input_imageio_create, rla_input_extensions, (ImageOutput::Creator)rla_output_imageio_create, rla_output_extensions, rla_imageio_library_version());
+    declare_imageio_format( "sgi", (ImageInput::Creator)sgi_input_imageio_create, sgi_input_extensions, (ImageOutput::Creator)sgi_output_imageio_create, sgi_output_extensions, sgi_imageio_library_version());
+    declare_imageio_format( "softimage", (ImageInput::Creator)softimage_input_imageio_create, softimage_input_extensions, nullptr, nullptr, softimage_imageio_library_version());
+    declare_imageio_format( "targa", (ImageInput::Creator)targa_input_imageio_create, targa_input_extensions, (ImageOutput::Creator)targa_output_imageio_create, targa_output_extensions, targa_imageio_library_version());
+    declare_imageio_format( "term", nullptr, nullptr, (ImageOutput::Creator)term_output_imageio_create, term_output_extensions, term_imageio_library_version());
+    declare_imageio_format( "webp", (ImageInput::Creator)webp_input_imageio_create, webp_input_extensions, (ImageOutput::Creator)webp_output_imageio_create, webp_output_extensions, webp_imageio_library_version());
+    declare_imageio_format( "zfile", (ImageInput::Creator)zfile_input_imageio_create, zfile_input_extensions, (ImageOutput::Creator)zfile_output_imageio_create, zfile_output_extensions, zfile_imageio_library_version());
+}
+
+// clang-format on
+
+  // namespace
+
+private void
+append_if_env_exists(std::String& searchpath, const char* env,
+                     bool prepend = false)
+{
+    const char* path = getenv(env);
+    if (path && *path) {
+        std::String newpath = path;
+        if (searchpath.length()) {
+            if (prepend)
+                newpath = newpath + ':' + searchpath;
+            else
+                newpath = searchpath + ':' + newpath;
+        }
+        searchpath = newpath;
+    }
+}
+
+/// Look at ALL imageio plugins in the searchpath and add them to the
+/// catalog.
+void
+pvt::catalog_all_plugins(std::String searchpath)
+{
+    static std::OnceFlag builtin_flag;
+    std::callOnce(builtin_flag, catalog_builtin_plugins);
+
+    std::UniqueLock<std::RecursiveMutex> lock(imageio_mutex);
+    append_if_env_exists(searchpath, "OPENIMAGEIO_PLUGIN_PATH", true);
+    // obsolete name:
+    append_if_env_exists(searchpath, "OIIO_LIBRARY_PATH", true);
+
+    usize patlen = pattern.length();
+    std::Vector<std::String> dirs;
+    Filesystem::searchpath_split(searchpath, dirs, true);
+    for (const auto& dir : dirs) {
+        std::Vector<std::String> dir_entries;
+        Filesystem::get_directory_entries(dir, dir_entries);
+        for (const auto& full_filename : dir_entries) {
+            std::String leaf = Filesystem::filename(full_filename);
+            usize found     = leaf.find(pattern);
+            if (found != std::String::npos
+                && (found == leaf.length() - patlen)) {
+                std::String pluginname(leaf.begin(),
+                                       leaf.begin() + leaf.length() - patlen);
+                catalog_plugin(pluginname, full_filename);
+            }
+        }
+    }
+
+    // Inventory the procedural plugins
+    auto current_input_formats = input_formats;  // do a copy
+    for (auto&& f : current_input_formats) {
+        lock.unlock();
+        // ImageInput::create will take a lock of imageio_mutex
+        auto inp = ImageInput::create(f.first);
+        lock.lock();
+        if (inp->supports("procedural"))
+            procedural_plugins.insert(f.first);
+    }
+}
+
+bool
+pvt::is_procedural_plugin(const std::String& name)
+{
+    std::UniqueLock<std::RecursiveMutex> lock(imageio_mutex);
+
+    if (!format_list_vector.size()) {
+        lock.unlock();
+        // catalog_all_plugins() will lock imageio_mutex.
+        pvt::catalog_all_plugins(pvt::plugin_searchpath.string());
+        lock.lock();
+    }
+    return procedural_plugins.find(name) != procedural_plugins.end();
+}
+} }
+
+namespace OpenImageIO { inline namespace v3_1 {
+std::UniquePtr<ImageOutput>
+ImageOutput::create(string_view filename, Filesystem::IOProxy* ioproxy,
+                    string_view plugin_searchpath)
+{
+    std::UniquePtr<ImageOutput> out;
+    if (filename.empty()) {  // Can't even guess if no filename given
+        OIIO::errorfmt("ImageOutput::create() called with no filename");
+        return out;
+    }
+
+    // Extract the file extension from the filename (without the leading dot)
+    std::String format = Filesystem::extension(filename, false);
+    if (format.empty()) {
+        // If the file had no extension, maybe it was itself the format name
+        format = filename;
+    }
+
+    ImageOutput::Creator create_function = nullptr;
+    {  // scope the lock:
+        std::UniqueLock<std::RecursiveMutex> lock(OpenImageIO::v3_1::pvt::imageio_mutex);
+
+        // See if it's already in the table.  If not, scan all plugins we can
+        // find to populate the table.
+        Strutil::to_lower(format);
+        OutputPluginMap::const_iterator found = output_formats.find(format);
+        if (found == output_formats.end()) {
+            lock.unlock();
+            // catalog_all_plugins() will lock imageio_mutex
+            OpenImageIO::v3_1::pvt::catalog_all_plugins(
+                plugin_searchpath.size()
+                    ? plugin_searchpath
+                    : string_view(OIIO::pvt::plugin_searchpath));
+            lock.lock();
+            found = output_formats.find(format);
+        }
+        if (found != output_formats.end()) {
+            create_function = found->second;
+        } else {
+            if (output_formats.empty()) {
+                // This error is so fundamental, we echo it to stderr in
+                // case the app is too dumb to do so.
+                const char* msg
+                    = "ImageOutput::create() could not find any ImageOutput plugins!  Perhaps you need to set OIIO_LIBRARY_PATH.\n";
+                Strutil::print(stderr, "{}", msg);
+                OIIO::errorfmt("{}", msg);
+            } else
+                OIIO::errorfmt(
+                    "OpenImageIO could not find a format writer for \"{}\". "
+                    "Is it a file format that OpenImageIO doesn't know about?\n",
+                    filename);
+            return out;
+        }
+    }
+
+    ((__builtin_expect(bool(create_function != nullptr), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "imageioplugin.cpp", 588, "create", "create_function != nullptr"), (void)0));
+    try {
+        out = std::UniquePtr<ImageOutput>(create_function());
+    } catch (...) {
+        // Safety in case the ctr throws an exception
+        out.reset();
+    }
+    if (out && ioproxy) {
+        if (!out->supports("ioproxy")) {
+            OIIO::errorfmt(
+                "ImageOutput::create called with IOProxy, but format {} does not support IOProxy",
+                out->format_name());
+            out.reset();
+        } else {
+            out->set_ioproxy(ioproxy);
+        }
+    }
+    return out;
+}
+
+std::UniquePtr<ImageInput>
+ImageInput::create(string_view filename, bool do_open, const ImageSpec* config,
+                   Filesystem::IOProxy* ioproxy, string_view plugin_searchpath)
+{
+    // In case the 'filename' was really a REST-ful URI with query/config
+    // details tacked on to the end, strip them off so we can correctly
+    // extract the file extension.
+    std::UniquePtr<ImageInput> in;
+    std::Map<std::String, std::String> args;
+    std::String filename_stripped;
+
+    // Only check REST arguments if the file does not exist
+    if (!Filesystem::exists(filename)) {
+        if (!Strutil::get_rest_arguments(filename, filename_stripped, args)) {
+            OIIO::errorfmt(
+                "ImageInput::create() called with malformed filename");
+            return in;
+        }
+    }
+
+    if (filename_stripped.empty())
+        filename_stripped = filename;
+
+    if (filename_stripped.empty()) {  // Can't even guess if no filename given
+        OIIO::errorfmt("ImageInput::create() called with no filename");
+        return in;
+    }
+
+    // Extract the file extension from the filename (without the leading dot)
+    std::String format = Filesystem::extension(filename_stripped, false);
+    if (format.empty()) {
+        // If the file had no extension, maybe it was itself the format name
+        format = filename;
+    }
+
+    // Mostly for backward compatibility, if we were not given an ioproxy,
+    // check if one was passed via the configuration hints.
+    if (!ioproxy && config) {
+        if (auto p = config->find_attribute("oiio:ioproxy", TypeDesc::PTR))
+            ioproxy = p->get<Filesystem::IOProxy*>();
+    }
+
+    ImageInput::Creator create_function = nullptr;
+    {  // scope the lock:
+        std::UniqueLock<std::RecursiveMutex> lock(OpenImageIO::v3_1::pvt::imageio_mutex);
+
+        // See if it's already in the table.  If not, scan all plugins we can
+        // find to populate the table.
+        Strutil::to_lower(format);
+        InputPluginMap::const_iterator found = input_formats.find(format);
+        if (found == input_formats.end()) {
+            if (plugin_searchpath.empty())
+                plugin_searchpath = OIIO::pvt::plugin_searchpath;
+            lock.unlock();
+            // catalog_all_plugins() will lock imageio_mutex.
+            OpenImageIO::v3_1::pvt::catalog_all_plugins(plugin_searchpath);
+            lock.lock();
+            found = input_formats.find(format);
+        }
+        if (found != input_formats.end())
+            create_function = found->second;
+    }
+
+    // Remember which prototypes we've already tried, so we don't double dip.
+    std::Vector<ImageInput::Creator> formats_tried;
+
+    std::String specific_error;
+    if (create_function && filename != format) {
+        // If given a full filename, double-check that our guess
+        // based on the extension actually works.  You never know
+        // when somebody will have an incorrectly-named file, let's
+        // deal with it robustly.
+        formats_tried.push_back(create_function);
+        in = std::UniquePtr<ImageInput>(create_function());
+        if (!do_open && in) {
+            // We created the ImageInput but we don't need a full open yet
+            if ((ioproxy && in->supports("ioproxy") && in->valid_file(ioproxy))
+                || (!ioproxy && !filename.empty() && in->valid_file(filename))) {
+                // Special case: we don't need to return the file
+                // already opened, and this ImageInput says that the
+                // file is the right type with a fast valid_file test.
+                return in;
+            }
+        }
+        ImageSpec tmpspec;
+        bool ok = false;
+        if (in) {
+            in->set_ioproxy(ioproxy);
+            if (config)
+                ok = in->open(filename, tmpspec, *config);
+            else
+                ok = in->open(filename, tmpspec);
+        }
+        if (ok) {
+            // It worked
+            if (!do_open)
+                in->close();
+            return in;
+        } else {
+            // Oops, it failed.  Apparently, this file can't be
+            // opened with this II.  Clear create_function to force
+            // the code below to check every plugin we know.
+            create_function = nullptr;
+            if (in) {
+                specific_error = in->geterror();
+                if (OIIO::pvt::oiio_print_debug > 1)
+                    OIIO::debugfmt(
+                        "ImageInput::create: \"{}\" did not open using format \"{}\".\n",
+                        filename, in->format_name());
+            }
+            in.reset();
+        }
+    }
+
+    if (!create_function && OIIO::pvt::oiio_try_all_readers) {
+        // If a plugin can't be found that was explicitly designated for
+        // this extension, then just try every one we find and see if
+        // any will open the file.  Add a configuration request that
+        // includes a "nowait" option so that it returns immediately if
+        // it's a plugin that might wait for an event, like a socket that
+        // doesn't yet exist).
+        ImageSpec myconfig;
+        if (config)
+            myconfig = *config;
+        myconfig.attribute("nowait", (i32)1);
+        std::LockGuard<std::RecursiveMutex> lock(OpenImageIO::v3_1::pvt::imageio_mutex);
+        for (auto f : format_list_vector) {
+            auto plugin = input_formats.find(f.string());
+            if (plugin == input_formats.end() || !plugin->second)
+                continue;  // format that's output only
+            // If we already tried this create function, don't do it again
+            if (std::find(formats_tried.begin(), formats_tried.end(),
+                          plugin->second)
+                != formats_tried.end())
+                continue;
+            formats_tried.push_back(plugin->second);  // remember
+
+            ImageSpec tmpspec;
+            try {
+                ImageInput::Creator create_function = plugin->second;
+                in = std::UniquePtr<ImageInput>(create_function());
+            } catch (...) {
+                // Safety in case the ctr throws an exception
+            }
+            if (!in)
+                continue;
+            if (!do_open) {
+                if ((ioproxy && in->supports("ioproxy")
+                     && !in->valid_file(ioproxy))
+                    || (!ioproxy && !filename.empty()
+                        && !in->valid_file(filename))) {
+                    // Since we didn't need to open it, we just checked whether
+                    // it was a valid file, and it's not.  Try the next one.
+                    if (OIIO::pvt::oiio_print_debug > 1)
+                        OIIO::debugfmt(
+                            "ImageInput::create: \"{}\" did not open using format \"{}\" {} [valid_file was false].\n",
+                            filename, plugin->first, in->format_name());
+                    in.reset();
+                    continue;
+                }
+            }
+
+            // We either need to open it, or we already know it appears
+            // to be a file of the right type.
+            in->set_ioproxy(ioproxy);
+            bool ok = in->open(filename, tmpspec, myconfig);
+            if (ok) {
+                if (!do_open)
+                    in->close();
+                if (OIIO::pvt::oiio_print_debug > 1)
+                    OIIO::debugfmt(
+                        "ImageInput::create: \"{}\" succeeded using format \"{}\".\n",
+                        filename, plugin->first);
+                return in;
+            }
+            if (OIIO::pvt::oiio_print_debug > 1)
+                OIIO::debugfmt(
+                    "ImageInput::create: \"{}\" did not open using format \"{}\" {}.\n",
+                    filename, plugin->first, in->format_name());
+            in.reset();
+        }
+    }
+
+    if (!create_function) {
+        std::LockGuard<std::RecursiveMutex> lock(OpenImageIO::v3_1::pvt::imageio_mutex);
+        if (input_formats.empty()) {
+            // This error is so fundamental, we echo it to stderr in
+            // case the app is too dumb to do so.
+            const char* msg
+                = "ImageInput::create() could not find any ImageInput plugins!\n"
+                  "    Perhaps you need to set OIIO_LIBRARY_PATH.\n";
+            Strutil::print(stderr, "{}", msg);
+            OIIO::errorfmt("{}", msg);
+        } else if (!specific_error.empty()) {
+            // Pass along any specific error message we got from our
+            // best guess of the format.
+            OIIO::errorfmt("{}", specific_error);
+        } else if (Filesystem::exists(filename))
+            OIIO::errorfmt(
+                "OpenImageIO could not find a format reader for \"{}\". "
+                "Is it a file format that OpenImageIO doesn't know about?\n",
+                filename);
+        else
+            OIIO::errorfmt(
+                "Image \"{}\" does not exist. Also, it is not the name of an image format that OpenImageIO recognizes.\n",
+                filename);
+        ((void)sizeof(!in));
+        return in;
+    }
+
+    return std::UniquePtr<ImageInput>(create_function());
+}
+} }

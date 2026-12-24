@@ -1,0 +1,1035 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+namespace OpenImageIO { inline namespace v3_1 {
+class IffInput final : public ImageInput {
+public:
+    IffInput() { this.init(); }
+    ~IffInput() override { this.close(); }
+    const char* format_name(void) const override { return "iff"; }
+    i32 supports(string_view feature) const override { return feature == "ioproxy"; }
+
+    bool open(const std::String& name, ImageSpec& spec) override
+    {
+        // Autodesk Maya documentation:
+        // "Maya Image File Format - IFF
+        //
+        // Maya supports images in the Interchange File Format (IFF).
+        // IFF is a generic structured file access mechanism, and is not only
+        // limited to images.
+        //
+        // The openimageio IFF implementation deals specifically with Maya IFF
+        // images with its data blocks structured as follows:
+        //
+        // Header:
+        // FOR4 <size> CIMG
+        //  TBHD <size> flags, width, height, compression ...
+        //    AUTH <size> attribute ...
+        //    DATE <size> attribute ...
+        //    FOR4 <size> TBMP ...
+        // Tiles:
+        //       RGBA <size> tile pixels
+        //       RGBA <size> tile pixels
+        //       RGBA <size> tile pixels
+        //       ...
+
+        // saving 'name' for later use
+        this.m_filename = name;
+
+        if (!this.ioproxy_use_or_open(name))
+            return false;
+        this.ioseek(0);
+
+        // we read header of the file that we think is IFF file
+        if (!this.read_header()) {
+            this.errorfmt("IFF error could not read header");
+            this.close();
+            return false;
+        }
+
+        // set types and channels
+        TypeDesc type    = (this.m_header.rgba_bits == 8) ? TypeDesc::UINT8
+                                                     : TypeDesc::UINT16;
+        i32 num_channels = this.m_header.rgba_count + (this.m_header.zbuffer ? 1 : 0);
+
+        this.m_spec = ImageSpec(this.m_header.width, this.m_header.height, num_channels, type);
+
+        if (this.m_header.zbuffer) {
+            this.m_spec.channelformats.assign(num_channels, type);
+            this.m_spec.channelformats.back() = TypeDesc::FLOAT;
+            this.m_spec.channelnames          = { "R", "G", "B" };
+            if (this.m_header.rgba_count == 4) {
+                this.m_spec.alpha_channel = this.m_spec.channelnames.size();
+                this.m_spec.channelnames.push_back("A");
+            }
+            this.m_spec.z_channel = this.m_spec.channelnames.size();
+            this.m_spec.channelnames.push_back("Z");
+        }
+
+        // set x, y
+        this.m_spec.x = this.m_header.x;
+        this.m_spec.y = this.m_header.y;
+
+        // set full width, height
+        this.m_spec.full_width  = this.m_header.width;
+        this.m_spec.full_height = this.m_header.height;
+
+        // tiles
+        if (this.m_header.tile_width > 0 && this.m_header.tile_height > 0) {
+            this.m_spec.tile_width  = this.m_header.tile_width;
+            this.m_spec.tile_height = this.m_header.tile_height;
+            // only 1 subimage for IFF
+            this.m_spec.tile_depth = 1;
+        } else {
+            this.errorfmt("\"{}\": wrong tile size", this.m_filename);
+            this.close();
+            return false;
+        }
+
+        // attributes
+
+        // compression
+        if (this.m_header.compression == iff_pvt::RLE) {
+            this.m_spec.attribute("compression", "rle");
+        }
+
+        // author
+        if (this.m_header.author.size()) {
+            this.m_spec.attribute("Artist", this.m_header.author);
+        }
+
+        // date
+        if (this.m_header.date.size()) {
+            this.m_spec.attribute("DateTime", this.m_header.date);
+        }
+
+        // file pointer is set to the beginning of tbmp data
+        // we save this position - it will be helpful in read_native_tile
+        this.m_tbmp_start = this.m_header.tbmp_start;
+
+        // Validity check resolutions. Width and height are a uint16, but this is
+        // an old format, we are guessing that there are no Maya IFF files that
+        // are > 64k pixels per side.
+        if (!this.check_open(this.m_spec, OpenImageIO::v3_1::ROI{ 0, 1 << 16, 0, 1 << 16, 0, 1, 0, 5 }))
+            return false;
+
+        spec = this.m_spec;
+        return true;
+    }
+
+    bool open(const std::String& name, ImageSpec& newspec,
+              const ImageSpec& config) override
+    {
+        // Check 'config' for any special requests
+        this.ioproxy_retrieve_from_config(config);
+        return this.open(name, newspec);
+    }
+
+    bool close(void) override
+    {
+        this.init();
+        return true;
+    }
+
+    bool read_native_scanline(i32, i32, i32, i32,
+                              void*) override
+    {
+        // scanline not used for Maya IFF, uses tiles instead.
+        return false;
+    }
+
+    bool read_native_tile(i32 subimage, i32 miplevel, i32 x, i32 y, i32,
+                          void* data) override
+    {
+        if (!this.seek_subimage(subimage, miplevel))
+            return false;
+
+        {
+            lock_guard lock(this);
+
+            if (this.m_buf.empty()) {
+                if (!this.readimg()) {
+                    // readimg() may have partially resized m_buf before failing.
+                    // Clear it so a subsequent tile request does not skip the
+                    // (failed) decode and copy from a half-initialized buffer.
+                    this.m_buf.clear();
+                    return false;
+                }
+            }
+        }
+
+        // Offset vs the image data origin
+        x -= this.m_spec.x;
+        y -= this.m_spec.y;
+
+        if (x < 0 || x >= this.m_spec.width || y < 0 || y >= this.m_spec.height) {
+            this.errorfmt("Tile coordinate is not within the valid pixel data window");
+            return false;
+        }
+
+        // tile size that we're reading -- consider if the tile overlaps the image
+        // boundary.
+        i32 w  = this.m_header.width;
+        i32 tw = std::min(x + static_cast<i32>(this.m_header.tile_width),
+                          static_cast<i32>(this.m_header.width))
+                 - x;
+        i32 th = std::min(y + static_cast<i32>(this.m_header.tile_height),
+                          static_cast<i32>(this.m_header.height))
+                 - y;
+
+        // tile data
+        span<u8> dataspan(static_cast<u8*>(data),
+                          this.m_header.tile_width * this.m_header.tile_height
+                              * this.m_header.pixel_bytes());
+        cspan<u8> bufspan(this.m_buf);
+        for (i32 oy = 0, iy = y; oy < th; ++oy, ++iy) {
+            spancpy(dataspan, (oy * this.m_header.tile_width) * this.m_header.pixel_bytes(),
+                    bufspan, (iy * w + x) * this.m_header.pixel_bytes(),
+                    tw * this.m_header.pixel_bytes());
+        }
+        return true;
+    }
+
+private:
+    std::String m_filename;
+    iff_pvt::IffFileHeader m_header;
+    default_init_vector<u8> m_buf;
+
+    u32 m_tbmp_start;
+
+    // init to initialize state
+    void init(void)
+    {
+        this.ioproxy_clear();
+        this.m_filename.clear();
+        this.m_buf.clear();
+    }
+
+    // Reads information about IFF file. If errors are encountereed,
+    // read_header wil. issue error messages and return false.
+    bool read_header()
+    {
+        u8 chunktype[4];
+        u32 size;
+        u32 chunksize;
+        u32 flags;
+        u16 bytes;
+        u16 prnum;
+        u16 prden;
+
+        // read FOR4 <size> CIMG.
+        for (;;) {
+            if (!this.read_chunk(chunktype, size))
+                return false;
+
+            chunksize = OpenImageIO::v3_1::iff_pvt::align_chunk(size, 4);
+
+            // chunk type: FOR4
+            if (std::memcmp(chunktype, iff_for4_tag, 4) == 0) {
+                if (!this.ioread(&chunktype, 1, sizeof(chunktype))) {
+                    this.errorfmt("IFF error io read failed for type");
+                    return false;
+                }
+
+                // chunk type: CIMG
+                if (std::memcmp(chunktype, iff_cimg_tag, 4) == 0) {
+                    for (;;) {
+                        if (!this.read_chunk(chunktype, size))
+                            return false;
+                        chunksize = OpenImageIO::v3_1::iff_pvt::align_chunk(size, 4);
+
+                        // chunk type: TBHD
+                        if (std::memcmp(chunktype, iff_tbhd_tag, 4) == 0) {
+                            // test if table header size is correct
+                            if (size != 24 && size != 32) {
+                                this.errorfmt("IFF error Bad table header size {}",
+                                              size);
+                                return false;  // bad table header
+                            }
+
+                            // get width and height
+                            if (!this.read(&this.m_header.width) || !this.read(&this.m_header.height)
+                                || !this.read(&prnum) || !this.read(&prden) || !this.read(&flags)
+                                || !this.read(&bytes) || !this.read(&this.m_header.tiles)
+                                || !this.read(&this.m_header.compression)) {
+                                return false;
+                            }
+
+                            // get xy
+                            if (size == 32) {
+                                if (!this.read(&this.m_header.x) || !this.read(&this.m_header.y)) {
+                                    return false;
+                                }
+                            } else {
+                                this.m_header.x = 0;
+                                this.m_header.y = 0;
+                            }
+
+                            // tiles
+                            if (this.m_header.tiles == 0) {
+                                this.errorfmt("IFF error non-tiles are not supported");
+                                return false;
+                            }
+
+                            // 0 no compression
+                            // 1 RLE compression
+                            // 2 QRL (not supported)
+                            // 3 QR4 (not supported)
+                            if (this.m_header.compression > 1) {
+                                this.errorfmt(
+                                    "IFF error only RLE compression is supported");
+                                return false;
+                            }
+
+                            // RGB(A) format
+                            if (flags & OpenImageIO::v3_1::iff_pvt::RGBA) {
+                                // test if black is set
+                                if (flags & OpenImageIO::v3_1::iff_pvt::BLACK) {
+                                    this.errorfmt("Invalid header flag combination {:x}",
+                                                  flags);
+                                    return false;
+                                }
+
+                                if (flags & OpenImageIO::v3_1::iff_pvt::RGB)
+                                    this.m_header.rgba_count = 3;
+
+                                if (flags & OpenImageIO::v3_1::iff_pvt::ALPHA)
+                                    this.m_header.rgba_count++;
+
+                                this.m_header.rgba_bits = bytes ? 16 : 8;
+
+                                if (flags & OpenImageIO::v3_1::iff_pvt::ZBUFFER)
+                                    this.m_header.zbuffer = 1;
+
+                                this.m_header.zbuffer_bits = 32;
+                            }
+                            // Z format.
+                            else if (flags & OpenImageIO::v3_1::iff_pvt::ZBUFFER) {
+                                // A ZBUFFER-only (no RGBA) image would be 32-bit
+                                // depth data. The tile decoder only handles 8- and
+                                // 16-bit RGBA pixels, so such a file can never be
+                                // decoded. Exposing it as a 16-bit ImageSpec while
+                                // the internal pixel size stayed 32-bit previously
+                                // caused read_native_tile to write past the
+                                // caller's tile buffer. Reject it outright.
+                                this.errorfmt(
+                                    "IFF error ZBUFFER-only (Z-depth) images are not supported");
+                                return false;
+                            }
+
+                            // Validate the color channel configuration. A
+                            // legitimate Maya IFF stores RGB (3) or RGBA (4)
+                            // color channels (optionally plus Z). Corrupt flag
+                            // combinations -- such as ALPHA without RGB, or no
+                            // color flags at all -- yield channel counts the
+                            // format never produces and that the tile decoder
+                            // cannot represent, which previously led to
+                            // out-of-bounds writes while decompressing.
+                            if (this.m_header.rgba_count != 3
+                                     && this.m_header.rgba_count != 4) {
+                                this.errorfmt(
+                                    "IFF error unsupported channel configuration (flags {:#x})",
+                                    flags);
+                                return false;
+                            }
+
+                            // read chunks
+                            for (;;) {
+                                // get type
+                                if (!this.read_chunk(chunktype, size))
+                                    return false;
+                                chunksize = OpenImageIO::v3_1::iff_pvt::align_chunk(size, 4);
+
+                                // chunk type: AUTH
+                                if (std::memcmp(chunktype, iff_auth_tag, 4) == 0) {
+                                    std::Vector<char> str(chunksize);
+                                    if (!this.ioread(str.data(), 1, chunksize))
+                                        return false;
+                                    this.m_header.author = std::String(str.data(), size);
+
+                                    // chunk type: DATE
+                                } else if (std::memcmp(chunktype, iff_date_tag, 4)
+                                           == 0) {
+                                    std::Vector<char> str(chunksize);
+                                    if (!this.ioread(str.data(), 1, chunksize))
+                                        return false;
+                                    this.m_header.date = std::String(str.data(),
+                                                                     chunksize);
+
+                                    // chunk type: FOR4
+                                } else if (std::memcmp(chunktype, iff_for4_tag, 4)
+                                           == 0) {
+                                    if (!this.ioread(&chunktype, 1, sizeof(chunktype)))
+                                        return false;
+
+                                    // chunk type: TBMP
+                                    if (std::memcmp(chunktype, iff_tbmp_tag, 4)
+                                        == 0) {
+                                        // tbmp position for later user in in
+                                        // read_native_tile
+                                        this.m_header.tbmp_start = this.iotell();
+
+                                        // read first RGBA block to detect tile size.
+                                        for (u32 t = 0; t < this.m_header.tiles;
+                                             t++) {
+                                            if (!this.read_chunk(chunktype, size))
+                                                return false;
+                                            chunksize = OpenImageIO::v3_1::iff_pvt::align_chunk(size, 4);
+
+                                            // chunk type: RGBA
+                                            if (std::memcmp(chunktype, iff_rgba_tag,
+                                                            4)
+                                                == 0) {
+                                                // get tile coordinates.
+                                                u16 xmin, xmax, ymin, ymax;
+                                                if (!this.read(&xmin) || !this.read(&ymin)
+                                                    || !this.read(&xmax) || !this.read(&ymax))
+                                                    return false;
+
+                                                // check tile
+                                                if (xmin > xmax || ymin > ymax
+                                                    || xmax >= this.m_header.width
+                                                    || ymax >= this.m_header.height)
+                                                    return false;
+
+                                                // set tile width and height
+                                                this.m_header.tile_width = xmax - xmin
+                                                                      + 1;
+                                                this.m_header.tile_height = ymax - ymin
+                                                                       + 1;
+
+                                                // done, return
+                                                return true;
+                                            } else {
+                                                // skip to the next block.
+                                                if (!this.ioseek(chunksize, SEEK_CUR)) {
+                                                    return false;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        // skip to the next block.
+                                        if (!this.ioseek(chunksize, SEEK_CUR)) {
+                                            return false;
+                                        }
+                                    }
+                                } else {
+                                    // skip to the next block.
+                                    if (!this.ioseek(chunksize, SEEK_CUR)) {
+                                        return false;
+                                    }
+                                }
+                            }
+                            // TBHD done, break
+                            break;
+                        } else {
+                            // skip to the next block.
+                            if (!this.ioseek(chunksize, SEEK_CUR)) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // skip to the next block.
+                if (!this.ioseek(chunksize, SEEK_CUR)) {
+                    return false;
+                }
+            }
+        }
+        this.errorfmt("unknown error reading header");
+        return false;
+    }
+
+    // helper to read an image
+    bool readimg(void)
+    {
+        u8 chunktype[4];
+        u32 chunksize;
+        u32 size;
+        u16 rgbatiles = 0;
+        u16 ztiles    = 0;
+
+        // seek pos
+        // set position tile may be called randomly
+        this.ioseek(this.m_tbmp_start);
+
+        // Check that the image size claimed is plausible for the size of the
+        // remainder of the file. RLE can expand at most 128x (a 2-byte run
+        // encodes up to 128 output bytes).
+        u64 filesize = u64(this.ioproxy()->size());
+        u64 avail    = filesize > this.m_tbmp_start ? filesize - this.m_tbmp_start : 0;
+        u64 max_plausible_bytes = (this.m_header.compression == iff_pvt::RLE)
+                                           ? avail * 128
+                                           : avail;
+        if (this.m_header.image_bytes() > max_plausible_bytes) {
+            this.errorfmt(
+                "IFF error: header claims image size {} bytes, implausible for {} bytes of remaining tile data",
+                this.m_header.image_bytes(), avail);
+            return false;
+        }
+
+        // resize buffer
+        this.m_buf.resize(this.m_header.image_bytes());
+
+        while ((rgbatiles < this.m_header.tiles && this.m_header.rgba_count > 0)
+               || (ztiles < this.m_header.tiles && this.m_header.zbuffer > 0)) {
+            // get type and length
+            if (!this.read_chunk(chunktype, size))
+                return false;
+            chunksize = OpenImageIO::v3_1::iff_pvt::align_chunk(size, 4);
+
+            // chunk type: RGBA
+            if (std::memcmp(chunktype, iff_rgba_tag, 4) == 0) {
+                // get tile coordinates.
+                u16 xmin, xmax, ymin, ymax;
+                if (!this.read(&xmin) || !this.read(&ymin) || !this.read(&xmax) || !this.read(&ymax)) {
+                    this.errorfmt("IFF error io read xmin, ymin, xmax and ymax failed");
+                    return false;
+                }
+
+                // get tile width/height
+                u32 tw = xmax - xmin + 1;
+                u32 th = ymax - ymin + 1;
+
+                // get image size
+                // skip coordinates, uint16_t (2) * 4 = 8
+                if (chunksize <= 8) {
+                    this.errorfmt("nonsensical RGBA chunk size {} (must be > 8)\n",
+                                  size);
+                    return false;
+                }
+                u32 image_size = chunksize - 8;
+
+                // check tile
+                if (xmin > xmax || ymin > ymax || xmax >= this.m_spec.width
+                    || ymax >= this.m_spec.height || !tw || !th) {
+                    this.errorfmt(
+                        "IFF error io xmin, ymin, xmax or ymax does not match");
+                    return false;
+                }
+
+                // tile compress
+                bool tile_compressed = false;
+
+                // if tile compression fails to be less than image data stored
+                // uncompressed the tile is written uncompressed
+
+                // set tile size
+                u32 tile_size = tw * th * this.m_header.rgba_channels_bytes() + 8;
+
+                // test if compressed
+                // we use the non aligned size
+                if (tile_size > size) {
+                    tile_compressed = true;
+                }
+
+                // handle 8-bit data.
+                if (this.m_header.rgba_bits == 8) {
+                    std::Vector<u8> scratch;
+                    scratch.resize(image_size);
+
+                    if (!this.ioread(scratch.data(), 1, scratch.size())) {
+                        return false;
+                    }
+
+                    span<u8> scratch_span(scratch);
+
+                    if (tile_compressed) {
+                        for (i32 c = this.m_header.rgba_count - 1; c >= 0; --c) {
+                            std::Vector<u8> in(tw * th);
+                            span<u8> in_span(in);
+
+                            usize used = this.uncompress_rle_channel(scratch_span,
+                                                                     in_span, tw * th);
+                            if (used > scratch_span.size()) {
+                                this.errorfmt(
+                                    "RLE uncompress exceeds buffer size for channel: {}",
+                                    c);
+                                return false;
+                            }
+
+                            scratch_span = scratch_span.subspan(used);
+
+                            usize offset = 0;
+                            for (u16 py = ymin; py <= ymax; ++py) {
+                                u8* out_dy = this.m_buf.data()
+                                                  + (py * this.m_header.width)
+                                                        * this.m_header.pixel_bytes();
+
+                                for (u16 px = xmin; px <= xmax; ++px) {
+                                    if (offset >= in_span.size()) {
+                                        this.errorfmt(
+                                            "in_span underflow at pixel ({}, {})",
+                                            px, py);
+                                        return false;
+                                    }
+
+                                    u8* out_p
+                                        = out_dy + px * this.m_header.pixel_bytes() + c;
+                                    *out_p = in_span[offset++];
+                                }
+                            }
+                        }
+                    } else {
+                        u8* p = scratch.data();
+                        span<u8> input(p,
+                                       (ymax - ymin + 1) * tw
+                                                * this.m_header.rgba_channels_bytes());
+
+                        i32 sy = 0;
+                        for (u16 py = ymin; py <= ymax; ++py, ++sy) {
+                            u8* out_dy = this.m_buf.data()
+                                              + (py * this.m_header.width)
+                                                    * this.m_header.pixel_bytes();
+
+                            i32 sx = 0;
+                            for (u16 px = xmin; px <= xmax; ++px, ++sx) {
+                                usize offset = (sy * tw + sx)
+                                                * this.m_header.rgba_channels_bytes();
+
+                                if (offset + this.m_header.rgba_channels_bytes()
+                                    > input.size()) {
+                                    this.errorfmt("input span overflow at ({}, {})", px,
+                                                  py);
+                                    return false;
+                                }
+
+                                span<u8> pixel_in
+                                    = input.subspan(offset,
+                                                    this.m_header.rgba_channels_bytes());
+                                u8* out_p = out_dy
+                                                 + px * this.m_header.pixel_bytes();
+
+                                // map BGR(A) to RGB(A)
+                                for (i32 c = this.m_header.rgba_count - 1; c >= 0; --c) {
+                                    *out_p++ = pixel_in[c];
+                                }
+                            }
+                        }
+                    }
+                }
+                // handle 16-bit data.
+                else if (this.m_header.rgba_bits == 16) {
+                    std::Vector<u8> scratch;
+                    scratch.resize(image_size);
+
+                    if (!this.ioread(scratch.data(), 1, scratch.size())) {
+                        return false;
+                    }
+
+                    span<u8> scratch_span(scratch);
+
+                    if (tile_compressed) {
+                        std::Vector<u8> map;
+                        if (littleendian()) {
+                            u8 rgb16[]  = { 0, 2, 4, 1, 3, 5 };
+                            u8 rgba16[] = { 0, 2, 4, 6, 1, 3, 5, 7 };
+                            map              = (this.m_header.rgba_count == 3)
+                                                   ? std::Vector<u8>(rgb16, rgb16 + 6)
+                                                   : std::Vector<u8>(rgba16, rgba16 + 8);
+                        } else {
+                            u8 rgb16[]  = { 1, 3, 5, 0, 2, 4 };
+                            u8 rgba16[] = { 1, 3, 5, 7, 0, 2, 4, 6 };
+                            map              = (this.m_header.rgba_count == 3)
+                                                   ? std::Vector<u8>(rgb16, rgb16 + 6)
+                                                   : std::Vector<u8>(rgba16, rgba16 + 8);
+                        }
+
+                        for (i32 c = this.m_header.rgba_count * this.m_header.channel_bytes()
+                                          - 1;
+                             c >= 0; --c) {
+                            i32 mc = map[c];
+
+                            std::Vector<u8> in(tw * th);
+                            span<u8> in_span(in);
+
+                            usize used = this.uncompress_rle_channel(scratch_span,
+                                                                     in_span, tw * th);
+                            if (used > scratch_span.size()) {
+                                this.errorfmt(
+                                    "RLE uncompress exceeds span size (channel byte {})",
+                                    c);
+                                return false;
+                            }
+
+                            scratch_span = scratch_span.subspan(used);
+
+                            usize offset = 0;
+                            for (u16 py = ymin; py <= ymax; ++py) {
+                                u8* out_dy = this.m_buf.data()
+                                                  + (py * this.m_header.width)
+                                                        * this.m_header.pixel_bytes();
+
+                                for (u16 px = xmin; px <= xmax; ++px) {
+                                    if (offset >= in_span.size()) {
+                                        this.errorfmt("in_span underflow at ({}, {})",
+                                                      px, py);
+                                        return false;
+                                    }
+
+                                    u8* out_p
+                                        = out_dy + px * this.m_header.pixel_bytes() + mc;
+                                    *out_p = in_span[offset++];
+                                }
+                            }
+                        }
+                    } else {
+                        u8* p = scratch.data();
+                        span<u8> input(p,
+                                       (ymax - ymin + 1) * tw
+                                                * this.m_header.rgba_channels_bytes());
+
+                        i32 sy = 0;
+                        for (u16 py = ymin; py <= ymax; ++py, ++sy) {
+                            u8* out_dy = this.m_buf.data()
+                                              + (py * this.m_header.width + xmin)
+                                                    * this.m_header.pixel_bytes();
+
+                            i32 sx = 0;
+                            for (u16 px = xmin; px <= xmax; ++px, ++sx) {
+                                usize offset = (sy * tw + sx)
+                                                * this.m_header.rgba_channels_bytes();
+
+                                if (offset + this.m_header.rgba_channels_bytes()
+                                    > input.size()) {
+                                    this.errorfmt("input span overflow at ({}, {})", px,
+                                                  py);
+                                    return false;
+                                }
+
+                                span<u8> pixel_in
+                                    = input.subspan(offset,
+                                                    this.m_header.rgba_channels_bytes());
+
+                                u8* out_p = out_dy
+                                                 + sx * this.m_header.pixel_bytes();
+
+                                for (i32 c = this.m_header.rgba_count - 1; c >= 0; --c) {
+                                    u16 pixel;
+                                    memcpy(&pixel, pixel_in.data() + c * 2, 2);
+
+                                    if (littleendian()) {
+                                        swap_endian(&pixel);
+                                    }
+
+                                    memcpy(out_p, &pixel, sizeof(pixel));
+                                    out_p += sizeof(pixel);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    this.errorfmt("\"{}\": unsupported number of bits per pixel for tile",
+                             this.m_filename);
+                    return false;
+                }
+
+                rgbatiles++;
+
+                // chunk type: ZBUF
+            } else if (std::memcmp(chunktype, iff_zbuf_tag, 4) == 0) {
+                // get tile coordinates.
+                u16 xmin, xmax, ymin, ymax;
+                if (!this.read(&xmin) || !this.read(&ymin) || !this.read(&xmax) || !this.read(&ymax)) {
+                    this.errorfmt("IFF error io read xmin, ymin, xmax and ymax failed");
+                    return false;
+                }
+
+                // get tile width/height
+                u32 tw = xmax - xmin + 1;
+                u32 th = ymax - ymin + 1;
+
+                // get image size
+                // skip coordinates, uint16_t (2) * 4 = 8
+                u32 image_size = chunksize - 8;
+
+                // check tile
+                if (xmin > xmax || ymin > ymax || xmax >= this.m_spec.width
+                    || ymax >= this.m_spec.height || !tw || !th) {
+                    this.errorfmt(
+                        "IFF error io xmin, ymin, xmax or ymax does not match");
+                    return false;
+                }
+
+                // tile compress
+                bool tile_compressed = false;
+
+                // if tile compression fails to be less than image data stored
+                // uncompressed the tile is written uncompressed
+
+                // set tile size
+                u32 tile_size = tw * th * this.m_header.zbuffer_bytes() + 8;
+
+                // test if compressed
+                // we use the non aligned size
+                if (tile_size > size) {
+                    tile_compressed = true;
+                }
+
+                // set tile size
+                std::Vector<u8> scratch;
+
+                // set bytes
+                scratch.resize(image_size);
+
+                // zbuffer is always compressed in IFF
+
+                if (!this.ioread(scratch.data(), 1, scratch.size())) {
+                    return false;
+                }
+
+                // read tile
+                if (tile_compressed) {
+                    span<u8> scratch_span(scratch);
+
+                    for (i32 c = this.m_header.zbuffer_bytes() - 1; c >= 0; --c) {
+                        std::Vector<u8> in(tw * th);
+                        span<u8> in_span(in);
+
+                        // uncompress and advance span
+                        usize used = this.uncompress_rle_channel(scratch_span, in_span,
+                                                                 tw * th);
+                        if (used > scratch_span.size()) {
+                            this.errorfmt("rle read exceeds scratch buffer");
+                            return false;
+                        }
+                        scratch_span = scratch_span.subspan(used);
+
+                        // write to output buffer
+                        for (u32 py = ymin; py <= ymax; py++) {
+                            u8* out_dy = static_cast<u8*>(this.m_buf.data())
+                                              + (py * this.m_header.width)
+                                                    * this.m_header.pixel_bytes();
+
+                            for (u16 px = xmin; px <= xmax; px++) {
+                                u8* out_p = out_dy
+                                                 + px * this.m_header.pixel_bytes()
+                                                 + this.m_header.rgba_channels_bytes()
+                                                 + c;
+
+                                if (in_span.empty()) {
+                                    this.errorfmt("in span underflow");
+                                    return false;
+                                }
+                                *out_p++ = in_span.front();
+                                in_span  = in_span.subspan(1);
+                            }
+                        }
+                    }
+                } else {
+                    span<u8> scratch_span(scratch);
+                    usize total_pixels   = tw * th;
+                    usize expected_bytes = total_pixels * this.m_header.zbuffer_bytes();
+
+                    if (scratch_span.size() < expected_bytes) {
+                        this.errorfmt(
+                            "scratch buffer too small for uncompressed zbuffer");
+                        return false;
+                    }
+
+                    i32 sy = 0;
+                    for (u16 py = ymin; py <= ymax; py++, sy++) {
+                        u8* out_dy = this.m_buf.data()
+                                          + (py * this.m_header.width)
+                                                * this.m_header.pixel_bytes();
+
+                        i32 sx = 0;
+                        for (u16 px = xmin; px <= xmax; px++, sx++) {
+                            usize pixel_index  = sy * tw + sx;
+                            usize pixel_offset = pixel_index
+                                                  * this.m_header.zbuffer_bytes();
+
+                            if (pixel_offset + this.m_header.zbuffer_bytes()
+                                > scratch_span.size()) {
+                                this.errorfmt("in span overflow at pixel ({}, {})", px,
+                                              py);
+                                return false;
+                            }
+
+                            span<u8> in_span
+                                = scratch_span.subspan(pixel_offset,
+                                                       this.m_header.zbuffer_bytes());
+                            u8* out_p = out_dy + px * this.m_header.pixel_bytes()
+                                             + this.m_header.rgba_channels_bytes();
+
+                            for (i32 c = this.m_header.zbuffer_bytes() - 1; c >= 0;
+                                 --c) {
+                                *out_p++ = in_span[c];
+                            }
+                        }
+                    }
+                }
+                ztiles++;
+            } else {
+                // skip to the next block
+                if (!this.ioseek(chunksize, SEEK_CUR)) {
+                    return false;
+                }
+            }
+        }
+
+        // flip buffer to make read_native_tile easier,
+        // from tga.imageio:
+
+        i32 bytespp = this.m_header.pixel_bytes();
+
+        std::Vector<u8> flip(this.m_spec.width * bytespp);
+        u8 *src, *dst, *tmp = flip.data();
+        for (i32 y = 0; y < this.m_spec.height / 2; y++) {
+            src = &this.m_buf[(this.m_spec.height - y - 1) * this.m_spec.width * bytespp];
+            dst = &this.m_buf[y * this.m_spec.width * bytespp];
+
+            memcpy(tmp, src, this.m_spec.width * bytespp);
+            memcpy(src, dst, this.m_spec.width * bytespp);
+            memcpy(dst, tmp, this.m_spec.width * bytespp);
+        }
+        return true;
+    }
+
+    // helper to uncompress a rle channel
+    usize uncompress_rle_channel(span<u8> in, span<u8> out,
+                                  usize max)
+    {
+        const u8* in_ptr = in.data();
+        const u8* in_end = in.data() + in.size();
+
+        u8* out_ptr       = out.data();
+        const u8* out_end = out.data() + std::min(max, out.size());
+
+        while (out_ptr < out_end && in_ptr < in_end) {
+            if (in_ptr >= in_end)
+                break;
+
+            u8 header = *in_ptr++;
+            u8 count  = (header & 0x7f) + 1;
+            bool run       = (header & 0x80);
+
+            if (!run) {
+                if (in_ptr + count > in_end)
+                    break;
+                if (out_ptr + count > out_end)
+                    break;
+
+                std::copy(in_ptr, in_ptr + count, out_ptr);
+                in_ptr += count;
+                out_ptr += count;
+            } else {
+                if (in_ptr >= in_end)
+                    break;
+                if (out_ptr + count > out_end)
+                    break;
+
+                u8 value = *in_ptr++;
+                std::fill(out_ptr, out_ptr + count, value);
+                out_ptr += count;
+            }
+        }
+        return static_cast<usize>(in_ptr - in.data());
+    }
+
+    /// Helper: read buf[0..nitems-1], swap endianness if necessary
+    template<typename T> bool read(T* buf, usize nitems = 1)
+    {
+        if (!this.ioread(buf, sizeof(T), nitems))
+            return false;
+        if (littleendian()
+            && (std::isSame<T, u16>
+                || std::isSame<T, i16>
+                || std::isSame<T, u32>
+                || std::isSame<T, i32>)) {
+            swap_endian(buf, nitems);
+        }
+        return true;
+    }
+
+    bool read_str(std::String& val, u32 len, u32 round = 4)
+    {
+        const u32 big = 1024;
+        char strbuf[big];
+        len     = std::min(len, big);
+        bool ok = this.ioread(strbuf, len);
+        val.assign(strbuf, len);
+        ok &= this.ioseek(len % round, SEEK_CUR);
+        return ok;
+    }
+
+    bool read_type_len(std::String& type, u32& len) { return this.read_str(type, 4) && this.read(&len); }
+
+    bool read_meta_string(std::String& name, std::String& val)
+    {
+        u32 len = 0;
+        return this.read_type_len(name, len) && this.read_str(val, len);
+    }
+
+    // Read a 4-byte type code (no endian swap), and if that succeeds (beware
+    // of EOF or other errors), then also read a 32 bit size (subject to
+    // endian swap).
+    bool read_type(u8 type[4]) { return this.ioread(type, 1, 4); }
+
+    bool read_chunk(u8 type[4], u32& size)
+    {
+        bool ok = this.read_type(type) && this.read(&size);
+        if (!ok) {
+            this.errorfmt("IFF error io could not read chunk");
+            return false;
+        }
+        // Check that the chunk size as it represents itself actually fits
+        // within the remainder of the file. If it does not, clearly something
+        // is corrupted.
+        if (usize(this.iotell()) + size > this.ioproxy()->size()) {
+            this.errorfmt("nonsensical chunk size {} at position {} file size {}\n",
+                          size, this.iotell(), this.ioproxy()->size());
+            return false;
+        }
+        return true;
+    }
+};
+
+// Obligatory material to make this a recognizable imageio plugin
+
+__attribute__((visibility("default"))) i32 iff_imageio_version = OIIO_PLUGIN_VERSION;
+
+__attribute__((visibility("default"))) const char*
+iff_imageio_library_version() { return nullptr; }
+
+__attribute__((visibility("default"))) ImageInput*
+iff_input_imageio_create() { return new IffInput; }
+
+__attribute__((visibility("default"))) const char* iff_input_extensions[] = { "iff", "z", nullptr };
+
+constexpr u8 iff_auth_tag[4] = { 'A', 'U', 'T', 'H' };
+constexpr u8 iff_date_tag[4] = { 'D', 'A', 'T', 'E' };
+constexpr u8 iff_for4_tag[4] = { 'F', 'O', 'R', '4' };
+constexpr u8 iff_cimg_tag[4] = { 'C', 'I', 'M', 'G' };
+constexpr u8 iff_rgba_tag[4] = { 'R', 'G', 'B', 'A' };
+constexpr u8 iff_tbhd_tag[4] = { 'T', 'B', 'H', 'D' };
+constexpr u8 iff_tbmp_tag[4] = { 'T', 'B', 'M', 'P' };
+constexpr u8 iff_zbuf_tag[4] = { 'Z', 'B', 'U', 'F' };
+
+void
+print_header(const OpenImageIO::v3_1::iff_pvt::IffFileHeader& header)
+{
+    print("x: {}\n", header.x);
+    print("y: {}\n", header.y);
+    print("width: {}\n", header.width);
+    print("height: {}\n", header.height);
+    print("compression: {}\n", header.compression);
+    print("rgba_bits: {}\n", header.rgba_bits);
+    print("rgba_count: {}\n", header.rgba_count);
+    print("tiles: {}\n", header.tiles);
+    print("tile_width: {}\n", header.tile_width);
+    print("tile_height: {}\n", header.tile_height);
+    print("zbuffer: {}\n", header.zbuffer);
+    print("zbuffer_bits: {}\n", header.zbuffer_bits);
+    print("author: {}\n", header.author);
+    print("date: {}\n", header.date);
+    print("tbmp_start: {}\n", header.tbmp_start);
+    print("for4_start: {}\n", header.for4_start);
+    print("channel_bytes(): {}\n", header.channel_bytes());
+    print("zbuffer_bytes(): {}\n", header.zbuffer_bytes());
+    print("pixel_bytes(): {}\n", header.pixel_bytes());
+    print("image_bytes(): {}\n", header.image_bytes());
+}
+} }

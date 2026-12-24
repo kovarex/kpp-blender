@@ -1,0 +1,1097 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+class HIPDevice : public GPUDevice {
+  friend class HIPContextScope;
+
+ public:
+  hipDevice_t hipDevice;
+  hipCtx_t hipContext;
+  hipModule_t hipModule;
+  i32 pitch_alignment;
+  i32 hipDevId;
+  i32 hipDevArchitecture;
+  i32 hipRuntimeVersion;
+  bool first_error;
+
+  HIPDeviceKernels kernels;
+
+  static bool have_precompiled_kernels();
+
+  BVHLayoutMask get_bvh_layout_mask(u64 kernel_features) const override;
+
+  void set_error(const std::String &error) override;
+
+  HIPDevice() = delete;
+  HIPDevice(const DeviceInfo &info, Stats &stats, Profiler &profiler, bool headless);
+
+  ~HIPDevice() override;
+
+  bool support_device(const u64 /*kernel_features*/);
+
+  bool check_peer_access(Device *peer_device) override;
+
+  bool use_adaptive_compilation();
+
+  std::String compile_kernel_get_common_cflags(u64 kernel_features);
+
+  std::String compile_kernel(u64 kernel_features, const char *name, const char *base = "hip");
+
+  bool load_kernels(u64 kernel_features) override;
+  void reserve_local_memory(u64 kernel_features);
+
+  /* All memory types. */
+  void mem_alloc(device_memory &mem) override;
+  void mem_copy_to(device_memory &mem) override;
+  void mem_move_to_host(device_memory &mem) override;
+  void mem_copy_from(
+      device_memory &mem, const usize y, usize w, const usize h, usize elem) override;
+  void mem_zero(device_memory &mem) override;
+  void mem_free(device_memory &mem) override;
+
+  device_ptr mem_alloc_sub_ptr(device_memory &mem, const usize offset, usize /*size*/) override;
+
+  /* Global memory. */
+  void global_alloc(device_memory &mem);
+  void global_copy_to(device_memory &mem);
+  void global_free(device_memory &mem);
+
+  /* Image memory. */
+  void image_alloc(device_image &mem);
+  void image_copy_to(device_image &mem);
+  void image_free(device_image &mem);
+
+  /* Device side memory. */
+  void get_device_memory_info(usize &total, usize &free) override;
+  bool alloc_device(void *&device_pointer, const usize size) override;
+  void free_device(void *device_pointer) override;
+
+  /* Shared memory. */
+  bool shared_alloc(void *&shared_pointer, const usize size) override;
+  void shared_free(void *shared_pointer, const usize size) override;
+  void *shared_to_device_pointer(const void *shared_pointer) override;
+
+  /* Memory copy. */
+  void copy_host_to_device(void *device_pointer, void *host_pointer, const usize size) override;
+  void const_copy_to(const char *name, void *host, const usize size) override;
+
+  /* Graphics resources interoperability. */
+  bool should_use_graphics_interop(const GraphicsInteropDevice &interop_device,
+                                   const bool log) override;
+
+  std::UniquePtr<DeviceQueue> gpu_queue_create() override;
+
+  i32 get_num_multiprocessors();
+  i32 get_max_num_threads_per_multiprocessor();
+
+ protected:
+  bool get_device_attribute(hipDeviceAttribute_t attribute, i32 *value);
+  i32 get_device_default_attribute(hipDeviceAttribute_t attribute, const i32 default_value);
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+bool HIPDevice::have_precompiled_kernels()
+{
+  std::String fatbins_path = path_get("lib");
+  return path_exists(fatbins_path);
+}
+
+BVHLayoutMask HIPDevice::get_bvh_layout_mask(const u64 /*kernel_features*/) const
+{
+  return BVH_LAYOUT_BVH2;
+}
+
+void HIPDevice::set_error(const std::String &error)
+{
+  Device::set_error(error);
+
+  if (this.first_error) {
+    if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "device_impl.cpp" ":" "" "" "51", "set_error").stream() << "Refer to the Cycles GPU rendering documentation for possible solutions:\n"
+                 "https://docs.blender.org/manual/en/latest/render/cycles/gpu_rendering.html\n";
+    this.first_error = false;
+  }
+}
+
+HIPDevice::HIPDevice(const DeviceInfo &info, Stats &stats, Profiler &profiler, bool headless)
+    : GPUDevice(info, stats, profiler, headless)
+{
+  /* Verify that base class types can be used with specific backend types */
+  static_assert(sizeof(texMemObject) == sizeof(hipTextureObject_t));
+  static_assert(sizeof(arrayMemObject) == sizeof(hArray));
+
+  this.first_error = true;
+
+  this.hipDevId = info.num;
+  this.hipDevice = 0;
+  this.hipContext = nullptr;
+
+  this.hipModule = nullptr;
+
+  this.need_image_info = false;
+
+  this.pitch_alignment = 0;
+
+  /* Initialize HIP. */
+  hipError_t result = hipInit(0);
+  if (result != hipSuccess) {
+    this.set_error(string_printf("Failed to initialize HIP runtime (%s)", hipewErrorString(result)));
+    return;
+  }
+
+  /* Setup device and context. */
+  result = hipDeviceGet(&this.hipDevice, this.hipDevId);
+  if (result != hipSuccess) {
+    this.set_error(string_printf("Failed to get HIP device handle from ordinal (%s)",
+                                 hipewErrorString(result)));
+    return;
+  }
+
+  /* hipDeviceMapHost for mapping host memory when out of device memory.
+   * hipDeviceLmemResizeToMax for reserving local memory ahead of render,
+   * so we can predict which memory to map to host. */
+  i32 value;
+  { hipError_t result = hipDeviceGetAttribute(&value, hipDeviceAttributeCanMapHostMemory, this.hipDevice); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipDeviceGetAttribute(&value, hipDeviceAttributeCanMapHostMemory, hipDevice)", "device_impl.cpp", 95)); } } (void)0;
+  this.can_map_host = value != 0;
+
+  { hipError_t result = hipDeviceGetAttribute(&this.pitch_alignment, hipDeviceAttributeTexturePitchAlignment, this.hipDevice); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipDeviceGetAttribute(&pitch_alignment, hipDeviceAttributeTexturePitchAlignment, hipDevice)", "device_impl.cpp", 98)); } } (void)0;
+
+  u32 ctx_flags = hipDeviceLmemResizeToMax;
+  if (this.can_map_host) {
+    ctx_flags |= hipDeviceMapHost;
+    this.init_host_memory();
+  }
+
+  /* Create context. */
+  result = hipCtxCreate(&this.hipContext, ctx_flags, this.hipDevice);
+
+  if (result != hipSuccess) {
+    this.set_error(string_printf("Failed to create HIP context (%s)", hipewErrorString(result)));
+    return;
+  }
+
+  i32 major, minor;
+  hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, this.hipDevId);
+  hipDeviceGetAttribute(&minor, hipDeviceAttributeComputeCapabilityMinor, this.hipDevId);
+  this.hipDevArchitecture = major * 100 + minor * 10;
+
+  /* Get hip runtime Version needed for memory types. */
+  { hipError_t result = hipRuntimeGetVersion(&this.hipRuntimeVersion); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipRuntimeGetVersion(&hipRuntimeVersion)", "device_impl.cpp", 121)); } } (void)0;
+
+  /* Pop context set by hipCtxCreate. */
+  hipCtxPopCurrent(nullptr);
+}
+
+HIPDevice::~HIPDevice()
+{
+  this.image_info.free();
+  if (this.hipModule) {
+    { hipError_t result = hipModuleUnload(this.hipModule); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipModuleUnload(hipModule)", "device_impl.cpp", 131)); } } (void)0;
+  }
+  { hipError_t result = hipCtxDestroy(this.hipContext); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipCtxDestroy(hipContext)", "device_impl.cpp", 133)); } } (void)0;
+}
+
+bool HIPDevice::support_device(const u64 /*kernel_features*/)
+{
+  if (hipSupportsDevice(this.hipDevId)) {
+    return true;
+  }
+  /* We only support Navi and above. */
+  hipDeviceProp_t props;
+  hipGetDevicePropertiesR0600(&props, this.hipDevId);
+
+  this.set_error(string_printf("HIP backend requires AMD RDNA graphics card or up, but found %s.",
+                               props.name));
+  return false;
+}
+
+bool HIPDevice::check_peer_access(Device *peer_device)
+{
+  if (peer_device == &this) {
+    return false;
+  }
+  if (peer_device->info.type != DEVICE_HIP && peer_device->info.type != DEVICE_OPTIX) {
+    return false;
+  }
+
+  HIPDevice *const peer_device_hip = static_cast<HIPDevice *>(peer_device);
+
+  i32 can_access = 0;
+  { hipError_t result = hipDeviceCanAccessPeer(&can_access, this.hipDevice, peer_device_hip->hipDevice); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipDeviceCanAccessPeer(&can_access, hipDevice, peer_device_hip->hipDevice)", "device_impl.cpp", 162)); } } (void)0;
+  if (can_access == 0) {
+    return false;
+  }
+
+  // Ensure array access over the link is possible as well (for 3D images)
+  { hipError_t result = hipDeviceGetP2PAttribute(
+      &can_access, hipDevP2PAttrHipArrayAccessSupported, this.hipDevice, peer_device_hip->hipDevice); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipDeviceGetP2PAttribute( &can_access, hipDevP2PAttrHipArrayAccessSupported, hipDevice, peer_device_hip->hipDevice)", "device_impl.cpp", 168)); } } (void)0;
+  if (can_access == 0) {
+    return false;
+  }
+
+  // Enable peer access in both directions
+  {
+    const HIPContextScope scope(&this);
+    hipError_t result = hipCtxEnablePeerAccess(peer_device_hip->hipContext, 0);
+    if (result != hipSuccess) {
+      this.set_error(string_printf("Failed to enable peer access on HIP context (%s)",
+                                   hipewErrorString(result)));
+      return false;
+    }
+  }
+  {
+    const HIPContextScope scope(peer_device_hip);
+    hipError_t result = hipCtxEnablePeerAccess(this.hipContext, 0);
+    if (result != hipSuccess) {
+      this.set_error(string_printf("Failed to enable peer access on HIP context (%s)",
+                                   hipewErrorString(result)));
+      return false;
+    }
+  }
+
+  return true;
+}
+
+bool HIPDevice::use_adaptive_compilation() { return DebugFlags::get().hip.adaptive_compile; }
+
+/* Common HIPCC flags which stays the same regardless of shading model,
+ * kernel sources md5 and only depends on compiler or compilation settings.
+ */
+std::String HIPDevice::compile_kernel_get_common_cflags(const u64 kernel_features)
+{
+  const i32 machine = system_cpu_bits();
+  const std::String source_path = path_get("source");
+  const std::String include_path = source_path;
+  std::String cflags = string_printf(
+      "-std=c++17 "
+      "-m%d "
+      "-DHIPCC "
+      "-I\"%s\"",
+      machine,
+      include_path.c_str());
+  if (this.use_adaptive_compilation()) {
+    cflags << " -D__KERNEL_FEATURES__=" + to_string(kernel_features);
+  }
+
+  const char *extra_cflags = getenv("CYCLES_HIP_EXTRA_CFLAGS");
+  if (extra_cflags) {
+    cflags << std::String(" ") + std::String(extra_cflags);
+  }
+
+  return cflags;
+}
+
+std::String HIPDevice::compile_kernel(const u64 kernel_features,
+                                      const char *name,
+                                      const char *base)
+{
+  /* Compute kernel name. */
+  i32 major, minor;
+  hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, this.hipDevId);
+  hipDeviceGetAttribute(&minor, hipDeviceAttributeComputeCapabilityMinor, this.hipDevId);
+  const std::String arch = hipDeviceArch(this.hipDevId);
+
+  /* Attempt to use kernel provided with Blender. */
+  if (!this.use_adaptive_compilation()) {
+    const std::String fatbin = path_get(string_printf("lib/%s_%s.fatbin.zst", name, arch.c_str()));
+    if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "250", "compile_kernel").stream() << "Testing for pre-compiled kernel " << fatbin << ".";
+    if (path_exists(fatbin)) {
+      if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "252", "compile_kernel").stream() << "Using precompiled kernel.";
+      return fatbin;
+    }
+  }
+
+  /* Try to use locally compiled kernel. */
+  std::String source_path = path_get("source");
+  const std::String source_md5 = path_files_md5_hash(source_path);
+
+  /* We include cflags into md5 so changing hip toolkit or changing other
+   * compiler command line arguments makes sure fatbin gets re-built.
+   */
+  std::String common_cflags = this.compile_kernel_get_common_cflags(kernel_features);
+  const std::String kernel_md5 = util_md5_string(source_md5 + common_cflags);
+
+  const char *const kernel_ext = "genco";
+  std::String options = "-Wno-parentheses-equality -Wno-unused-value -ffast-math -std=c++17";
+
+  if constexpr (config::debug)
+    options.append(" -save-temps");
+  if (major == 9 && minor == 0) {
+    /* Reduce optimization level on VEGA GPUs to avoid some rendering artifacts */
+    options.append(" -O1");
+  }
+  options.append(" --offload-arch=").append(arch);
+
+  const std::String include_path = source_path;
+  const std::String fatbin_file = string_printf(
+      "cycles_%s_%s_%s", name, arch.c_str(), kernel_md5.c_str());
+  const std::String fatbin = path_cache_get(path_join("kernels", fatbin_file));
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "283", "compile_kernel").stream() << "Testing for locally compiled kernel " << fatbin << ".";
+  if (path_exists(fatbin)) {
+    if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "285", "compile_kernel").stream() << "Using locally compiled kernel.";
+    return fatbin;
+  }
+
+  /* Compile. */
+  const char *const hipcc = hipewCompilerPath();
+  if (hipcc == nullptr) {
+    this.set_error(
+        "HIP hipcc compiler not found. "
+        "Install HIP toolkit in default location.");
+    return std::String();
+  }
+
+  const i32 hipcc_hip_version = hipewCompilerVersion();
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "319", "compile_kernel").stream() << "Found hipcc " << hipcc << ", HIP version " << hipcc_hip_version << ".";
+
+  f64 starttime = time_dt();
+
+  path_create_directories(fatbin);
+
+  source_path = path_join(path_join(source_path, "kernel"),
+                          path_join("device", path_join(base, string_printf("%s.cpp", name))));
+
+  std::String command = string_printf("%s %s -I \"%s\" --%s \"%s\" -o \"%s\" %s",
+                                      hipcc,
+                                      options.c_str(),
+                                      include_path.c_str(),
+                                      kernel_ext,
+                                      source_path.c_str(),
+                                      fatbin.c_str(),
+                                      common_cflags.c_str());
+
+  if (__builtin_expect(!!(LOG_LEVEL_INFO_IMPORTANT <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO_IMPORTANT, "device_impl.cpp" ":" "" "" "337", "compile_kernel").stream() << "Compiling " << ((this.use_adaptive_compilation()) ? "adaptive " : "")
+                     << "HIP kernel ... " << command;
+
+  if (system(command.c_str()) != 0) {
+    this.set_error(
+        "Failed to execute compilation command, "
+        "see console for details.");
+    return std::String();
+  }
+
+  /* Verify if compilation succeeded */
+  if (!path_exists(fatbin)) {
+    this.set_error(
+        "HIP kernel compilation failed, "
+        "see console for details.");
+    return std::String();
+  }
+
+  if (__builtin_expect(!!(LOG_LEVEL_INFO_IMPORTANT <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO_IMPORTANT, "device_impl.cpp" ":" "" "" "358", "compile_kernel").stream() << "Kernel compilation finished in " << std::fixed << std::setprecision(2)
+                     << time_dt() - starttime << "s";
+
+  return fatbin;
+}
+
+bool HIPDevice::load_kernels(const u64 kernel_features)
+{
+  /* TODO(sergey): Support kernels re-load for HIP devices adaptive compile.
+   *
+   * Currently re-loading kernels will invalidate memory pointers.
+   */
+  if (this.hipModule) {
+    if (this.use_adaptive_compilation()) {
+      if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "372", "load_kernels").stream() << "Skipping HIP kernel reload for adaptive compilation, not currently supported.";
+    }
+    return true;
+  }
+
+  /* check if hip init succeeded */
+  if (this.hipContext == nullptr) {
+    return false;
+  }
+
+  /* check if GPU is supported */
+  if (!this.support_device(kernel_features)) {
+    return false;
+  }
+
+  /* get kernel */
+  const char *kernel_name = "kernel";
+  std::String fatbin = this.compile_kernel(kernel_features, kernel_name);
+  if (fatbin.empty()) {
+    return false;
+  }
+
+  /* open module */
+  HIPContextScope scope(&this);
+
+  std::String fatbin_data;
+  hipError_t result;
+
+  if (path_read_compressed_text(fatbin, fatbin_data)) {
+    result = hipModuleLoadData(&this.hipModule, fatbin_data.c_str());
+  }
+  else {
+    result = hipErrorFileNotFound;
+  }
+
+  if (result != hipSuccess) {
+    this.set_error(string_printf(
+        "Failed to load HIP kernel from '%s' (%s)", fatbin.c_str(), hipewErrorString(result)));
+  }
+
+  if (result == hipSuccess) {
+    this.kernels.load_all(&this, this.hipModule);
+    this.reserve_local_memory(kernel_features);
+  }
+
+  return (result == hipSuccess);
+}
+
+void HIPDevice::reserve_local_memory(const u64 kernel_features)
+{
+  /* Together with hipDeviceLmemResizeToMax, this reserves local memory
+   * needed for kernel launches, so that we can reliably figure out when
+   * to allocate scene data in mapped host memory. */
+  usize total = 0, free_before = 0, free_after = 0;
+
+  {
+    HIPContextScope scope(&this);
+    hipMemGetInfo(&free_before, &total);
+  }
+
+  {
+    /* Use the biggest kernel for estimation. */
+    const DeviceKernel test_kernel = (kernel_features & KERNEL_FEATURE_NODE_RAYTRACE) ?
+                                         DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE :
+                                         DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE;
+
+    /* Launch kernel, using just 1 block appears sufficient to reserve memory for all
+     * multiprocessors. It would be good to do this in parallel for the multi GPU case
+     * still to make it faster. */
+    std::UniquePtr<DeviceQueue> queue = this.gpu_queue_create();
+
+    device_ptr d_path_index = 0;
+    device_ptr d_render_buffer = 0;
+    i32 d_work_size = 0;
+    DeviceKernelArguments args(&d_path_index, &d_render_buffer, &d_work_size);
+
+    queue->init_execution();
+    queue->enqueue(test_kernel, 1, args);
+    queue->synchronize();
+  }
+
+  {
+    HIPContextScope scope(&this);
+    hipMemGetInfo(&free_after, &total);
+  }
+
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "458", "reserve_local_memory").stream() << "Local memory reserved " << string_human_readable_number(free_before - free_after)
+           << " bytes. (" << string_human_readable_size(free_before - free_after) << ")";
+}
+
+void HIPDevice::get_device_memory_info(usize &total, usize &free)
+{
+  HIPContextScope scope(&this);
+
+  hipMemGetInfo(&free, &total);
+}
+
+bool HIPDevice::alloc_device(void *&device_pointer, const usize size)
+{
+  HIPContextScope scope(&this);
+
+  hipError_t mem_alloc_result = hipMalloc((hipDeviceptr_t *)&device_pointer, size);
+  return mem_alloc_result == hipSuccess;
+}
+
+void HIPDevice::free_device(void *device_pointer)
+{
+  HIPContextScope scope(&this);
+
+  { hipError_t result = hipFree((hipDeviceptr_t)device_pointer); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipFree((hipDeviceptr_t)device_pointer)", "device_impl.cpp", 492)); } } (void)0;
+}
+
+bool HIPDevice::shared_alloc(void *&shared_pointer, const usize size)
+{
+  HIPContextScope scope(&this);
+
+  hipError_t mem_alloc_result = hipHostMalloc(
+      &shared_pointer, size, hipHostMallocMapped | hipHostMallocWriteCombined);
+
+  return mem_alloc_result == hipSuccess;
+}
+
+void HIPDevice::shared_free(void *shared_pointer, const usize /*size*/)
+{
+  HIPContextScope scope(&this);
+
+  hipHostFree(shared_pointer);
+}
+
+void *HIPDevice::shared_to_device_pointer(const void *shared_pointer)
+{
+  HIPContextScope scope(&this);
+  void *device_pointer = nullptr;
+  { hipError_t result = hipHostGetDevicePointer((hipDeviceptr_t *)&device_pointer, (void *)shared_pointer, 0); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipHostGetDevicePointer((hipDeviceptr_t *)&device_pointer, (void *)shared_pointer, 0)", "device_impl.cpp", 516)); } } (void)0;
+  return device_pointer;
+}
+
+void HIPDevice::copy_host_to_device(void *device_pointer, void *host_pointer, const usize size)
+{
+  const HIPContextScope scope(&this);
+
+  { hipError_t result = hipMemcpyHtoD((hipDeviceptr_t)device_pointer, host_pointer, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD((hipDeviceptr_t)device_pointer, host_pointer, size)", "device_impl.cpp", 525)); } } (void)0;
+}
+
+void HIPDevice::mem_alloc(device_memory &mem)
+{
+  if (mem.type == MEM_IMAGE_TEXTURE) {
+    assert(!"mem_alloc not supported for images.");
+  }
+  else if (mem.type == MEM_GLOBAL) {
+    assert(!"mem_alloc not supported for global memory.");
+  }
+  else {
+    this.generic_alloc(mem);
+  }
+}
+
+void HIPDevice::mem_copy_to(device_memory &mem)
+{
+  if (mem.type == MEM_GLOBAL) {
+    this.global_copy_to(mem);
+  }
+  else if (mem.type == MEM_IMAGE_TEXTURE) {
+    this.image_copy_to((device_image &)mem);
+  }
+  else {
+    if (!mem.device_pointer) {
+      this.generic_alloc(mem);
+      this.generic_copy_to(mem);
+    }
+    else if (mem.is_resident(&this)) {
+      this.generic_copy_to(mem);
+    }
+  }
+}
+
+void HIPDevice::mem_move_to_host(device_memory &mem)
+{
+  if (mem.type == MEM_GLOBAL) {
+    this.global_free(mem);
+    this.global_alloc(mem);
+  }
+  else if (mem.type == MEM_IMAGE_TEXTURE) {
+    this.image_free((device_image &)mem);
+    this.image_alloc((device_image &)mem);
+  }
+  else {
+    assert(!"mem_move_to_host only supported for image and global memory");
+  }
+}
+
+void HIPDevice::mem_copy_from(
+    device_memory &mem, const usize y, usize w, const usize h, usize elem)
+{
+  if (mem.type == MEM_IMAGE_TEXTURE) {
+    assert(!"mem_copy_from not supported for images.");
+  }
+  else if (mem.host_pointer) {
+    const usize size = elem * w * h;
+    const usize offset = elem * y * w;
+
+    if (mem.device_pointer) {
+      const HIPContextScope scope(&this);
+      { hipError_t result = hipMemcpyDtoH(
+          (char *)mem.host_pointer + offset, (hipDeviceptr_t)mem.device_pointer + offset, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyDtoH( (char *)mem.host_pointer + offset, (hipDeviceptr_t)mem.device_pointer + offset, size)", "device_impl.cpp", 587)); } } (void)0;
+    }
+    else {
+      memset((char *)mem.host_pointer + offset, 0, size);
+    }
+  }
+}
+
+void HIPDevice::mem_zero(device_memory &mem)
+{
+  if (!mem.device_pointer) {
+    this.mem_alloc(mem);
+  }
+  if (!mem.device_pointer) {
+    return;
+  }
+
+  if (!(mem.is_shared(&this) && mem.host_pointer == mem.shared_pointer)) {
+    const HIPContextScope scope(&this);
+    { hipError_t result = hipMemsetD8((hipDeviceptr_t)mem.device_pointer, 0, mem.memory_size()); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemsetD8((hipDeviceptr_t)mem.device_pointer, 0, mem.memory_size())", "device_impl.cpp", 607)); } } (void)0;
+  }
+  else if (mem.host_pointer) {
+    memset(mem.host_pointer, 0, mem.memory_size());
+  }
+}
+
+void HIPDevice::mem_free(device_memory &mem)
+{
+  if (mem.type == MEM_GLOBAL) {
+    this.global_free(mem);
+  }
+  else if (mem.type == MEM_IMAGE_TEXTURE) {
+    this.image_free((device_image &)mem);
+  }
+  else {
+    this.generic_free(mem);
+  }
+}
+
+device_ptr HIPDevice::mem_alloc_sub_ptr(device_memory &mem, const usize offset, usize /*size*/)
+{
+  return (device_ptr)(((char *)mem.device_pointer) + mem.memory_elements_size(offset));
+}
+
+void HIPDevice::const_copy_to(const char *name, void *host, const usize size)
+{
+  HIPContextScope scope(&this);
+  hipDeviceptr_t mem;
+  usize bytes;
+
+  { hipError_t result = hipModuleGetGlobal(&mem, &bytes, this.hipModule, "kernel_params"); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipModuleGetGlobal(&mem, &bytes, hipModule, \"kernel_params\")", "device_impl.cpp", 638)); } } (void)0;
+  assert(bytes == sizeof(KernelParamsHIP));
+
+  /* Update data storage pointers in launch parameters. */
+  if (strcmp(name, "data") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, data), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, data), host, size)", "device_impl.cpp", 647)); } } (void)0; return; }
+  if (strcmp(name, "integrator_state") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, integrator_state), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, integrator_state), host, size)", "device_impl.cpp", 648)); } } (void)0; return; }
+// data_arrays.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/* BVH2, not used for OptiX or Embree. */
+if (strcmp(name, "bvh_nodes") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, bvh_nodes), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, bvh_nodes), host, size)", "data_arrays.h", 15)); } } (void)0; return; }
+if (strcmp(name, "bvh_leaf_nodes") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, bvh_leaf_nodes), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, bvh_leaf_nodes), host, size)", "data_arrays.h", 16)); } } (void)0; return; }
+if (strcmp(name, "prim_type") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, prim_type), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, prim_type), host, size)", "data_arrays.h", 17)); } } (void)0; return; }
+if (strcmp(name, "prim_visibility") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, prim_visibility), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, prim_visibility), host, size)", "data_arrays.h", 18)); } } (void)0; return; }
+if (strcmp(name, "prim_index") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, prim_index), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, prim_index), host, size)", "data_arrays.h", 19)); } } (void)0; return; }
+if (strcmp(name, "prim_object") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, prim_object), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, prim_object), host, size)", "data_arrays.h", 20)); } } (void)0; return; }
+if (strcmp(name, "object_node") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, object_node), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, object_node), host, size)", "data_arrays.h", 21)); } } (void)0; return; }
+if (strcmp(name, "prim_time") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, prim_time), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, prim_time), host, size)", "data_arrays.h", 22)); } } (void)0; return; }
+
+/* objects */
+if (strcmp(name, "objects") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, objects), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, objects), host, size)", "data_arrays.h", 25)); } } (void)0; return; }
+if (strcmp(name, "object_motion_pass") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, object_motion_pass), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, object_motion_pass), host, size)", "data_arrays.h", 26)); } } (void)0; return; }
+if (strcmp(name, "object_motion") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, object_motion), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, object_motion), host, size)", "data_arrays.h", 27)); } } (void)0; return; }
+if (strcmp(name, "object_flag") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, object_flag), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, object_flag), host, size)", "data_arrays.h", 28)); } } (void)0; return; }
+if (strcmp(name, "object_prim_offset") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, object_prim_offset), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, object_prim_offset), host, size)", "data_arrays.h", 29)); } } (void)0; return; }
+
+/* cameras */
+if (strcmp(name, "camera_motion") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, camera_motion), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, camera_motion), host, size)", "data_arrays.h", 32)); } } (void)0; return; }
+
+/* triangles */
+if (strcmp(name, "tri_shader") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, tri_shader), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, tri_shader), host, size)", "data_arrays.h", 35)); } } (void)0; return; }
+if (strcmp(name, "tri_vindex") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, tri_vindex), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, tri_vindex), host, size)", "data_arrays.h", 36)); } } (void)0; return; }
+if (strcmp(name, "tri_verts") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, tri_verts), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, tri_verts), host, size)", "data_arrays.h", 37)); } } (void)0; return; }
+
+/* curves */
+if (strcmp(name, "curves") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, curves), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, curves), host, size)", "data_arrays.h", 40)); } } (void)0; return; }
+if (strcmp(name, "curve_keys") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, curve_keys), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, curve_keys), host, size)", "data_arrays.h", 41)); } } (void)0; return; }
+if (strcmp(name, "curve_segments") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, curve_segments), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, curve_segments), host, size)", "data_arrays.h", 42)); } } (void)0; return; }
+
+/* pointclouds */
+if (strcmp(name, "points") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, points), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, points), host, size)", "data_arrays.h", 45)); } } (void)0; return; }
+if (strcmp(name, "points_shader") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, points_shader), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, points_shader), host, size)", "data_arrays.h", 46)); } } (void)0; return; }
+
+/* attributes */
+if (strcmp(name, "attributes_map") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_map), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_map), host, size)", "data_arrays.h", 49)); } } (void)0; return; }
+if (strcmp(name, "attributes_float") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_float), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_float), host, size)", "data_arrays.h", 50)); } } (void)0; return; }
+if (strcmp(name, "attributes_float2") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_float2), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_float2), host, size)", "data_arrays.h", 51)); } } (void)0; return; }
+if (strcmp(name, "attributes_float3") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_float3), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_float3), host, size)", "data_arrays.h", 52)); } } (void)0; return; }
+if (strcmp(name, "attributes_float4") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_float4), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_float4), host, size)", "data_arrays.h", 53)); } } (void)0; return; }
+if (strcmp(name, "attributes_uchar4") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_uchar4), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_uchar4), host, size)", "data_arrays.h", 54)); } } (void)0; return; }
+if (strcmp(name, "attributes_normal") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_normal), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_normal), host, size)", "data_arrays.h", 55)); } } (void)0; return; }
+if (strcmp(name, "attributes_quaternion") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_quaternion), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_quaternion), host, size)", "data_arrays.h", 56)); } } (void)0; return; }
+if (strcmp(name, "attributes_spherical_harmonics_rest") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_spherical_harmonics_rest), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, attributes_spherical_harmonics_rest), host, size)", "data_arrays.h", 57)); } } (void)0; return; }
+
+/* lights */
+if (strcmp(name, "light_distribution") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, light_distribution), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, light_distribution), host, size)", "data_arrays.h", 60)); } } (void)0; return; }
+if (strcmp(name, "lights") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, lights), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, lights), host, size)", "data_arrays.h", 61)); } } (void)0; return; }
+if (strcmp(name, "light_background_marginal_cdf") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, light_background_marginal_cdf), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, light_background_marginal_cdf), host, size)", "data_arrays.h", 62)); } } (void)0; return; }
+if (strcmp(name, "light_background_conditional_cdf") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, light_background_conditional_cdf), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, light_background_conditional_cdf), host, size)", "data_arrays.h", 63)); } } (void)0; return; }
+
+/* light tree */
+if (strcmp(name, "light_tree_nodes") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, light_tree_nodes), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, light_tree_nodes), host, size)", "data_arrays.h", 66)); } } (void)0; return; }
+if (strcmp(name, "light_tree_emitters") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, light_tree_emitters), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, light_tree_emitters), host, size)", "data_arrays.h", 67)); } } (void)0; return; }
+if (strcmp(name, "light_to_tree") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, light_to_tree), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, light_to_tree), host, size)", "data_arrays.h", 68)); } } (void)0; return; }
+if (strcmp(name, "object_lookup_offset") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, object_lookup_offset), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, object_lookup_offset), host, size)", "data_arrays.h", 69)); } } (void)0; return; }
+if (strcmp(name, "triangle_to_tree") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, triangle_to_tree), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, triangle_to_tree), host, size)", "data_arrays.h", 70)); } } (void)0; return; }
+
+/* particles */
+if (strcmp(name, "particles") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, particles), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, particles), host, size)", "data_arrays.h", 73)); } } (void)0; return; }
+
+/* shaders */
+if (strcmp(name, "svm_nodes") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, svm_nodes), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, svm_nodes), host, size)", "data_arrays.h", 76)); } } (void)0; return; }
+if (strcmp(name, "shaders") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, shaders), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, shaders), host, size)", "data_arrays.h", 77)); } } (void)0; return; }
+
+/* lookup tables */
+if (strcmp(name, "lookup_table") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, lookup_table), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, lookup_table), host, size)", "data_arrays.h", 80)); } } (void)0; return; }
+
+/* tabulated Sobol sample pattern */
+if (strcmp(name, "sample_pattern_lut") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, sample_pattern_lut), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, sample_pattern_lut), host, size)", "data_arrays.h", 83)); } } (void)0; return; }
+
+/* ies lights */
+if (strcmp(name, "ies") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, ies), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, ies), host, size)", "data_arrays.h", 86)); } } (void)0; return; }
+
+/* Volume. */
+if (strcmp(name, "volume_tree_nodes") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, volume_tree_nodes), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, volume_tree_nodes), host, size)", "data_arrays.h", 89)); } } (void)0; return; }
+if (strcmp(name, "volume_tree_roots") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, volume_tree_roots), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, volume_tree_roots), host, size)", "data_arrays.h", 90)); } } (void)0; return; }
+if (strcmp(name, "volume_tree_root_ids") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, volume_tree_root_ids), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, volume_tree_root_ids), host, size)", "data_arrays.h", 91)); } } (void)0; return; }
+if (strcmp(name, "volume_step_size") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, volume_step_size), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, volume_step_size), host, size)", "data_arrays.h", 92)); } } (void)0; return; }
+
+/* image textures */
+if (strcmp(name, "image_textures") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, image_textures), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, image_textures), host, size)", "data_arrays.h", 95)); } } (void)0; return; }
+if (strcmp(name, "image_texture_tile_descriptors") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, image_texture_tile_descriptors), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, image_texture_tile_descriptors), host, size)", "data_arrays.h", 96)); } } (void)0; return; }
+if (strcmp(name, "image_texture_tile_access_state") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, image_texture_tile_access_state), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, image_texture_tile_access_state), host, size)", "data_arrays.h", 97)); } } (void)0; return; }
+if (strcmp(name, "image_texture_udims") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, image_texture_udims), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, image_texture_udims), host, size)", "data_arrays.h", 98)); } } (void)0; return; }
+if (strcmp(name, "image_info") == 0) { { hipError_t result = hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, image_info), host, size); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem + offsetof(KernelParamsHIP, image_info), host, size)", "data_arrays.h", 99)); } } (void)0; return; }
+
+// (the end of data_arrays.h)
+}
+
+void HIPDevice::global_alloc(device_memory &mem)
+{
+  if (mem.is_resident(&this)) {
+    this.generic_alloc(mem);
+    this.generic_copy_to(mem);
+  }
+
+  this.const_copy_to(mem.global_name(), &mem.device_pointer, sizeof(mem.device_pointer));
+}
+
+void HIPDevice::global_copy_to(device_memory &mem)
+{
+  if (!mem.device_pointer) {
+    this.generic_alloc(mem);
+    this.generic_copy_to(mem);
+  }
+  else if (mem.is_resident(&this)) {
+    this.generic_copy_to(mem);
+  }
+
+  this.const_copy_to(mem.global_name(), &mem.device_pointer, sizeof(mem.device_pointer));
+}
+
+void HIPDevice::global_free(device_memory &mem)
+{
+  if (mem.is_resident(&this) && mem.device_pointer) {
+    this.generic_free(mem);
+  }
+}
+
+private usize tex_src_pitch(const device_image &mem) { return mem.data_width * datatype_size(mem.data_type) * mem.data_elements; }
+
+private hip_Memcpy2D tex_2d_copy_param(const device_image &mem, const i32 pitch_alignment)
+{
+  /* 2D image using pitch aligned linear memory. */
+  const usize src_pitch = tex_src_pitch(mem);
+  const usize dst_pitch = align_up(src_pitch, pitch_alignment);
+
+  hip_Memcpy2D param;
+  memset(&param, 0, sizeof(param));
+  param.dstMemoryType = hipMemoryTypeDevice;
+  param.dstDevice = mem.device_pointer;
+  param.dstPitch = dst_pitch;
+  param.srcMemoryType = hipMemoryTypeHost;
+  param.srcHost = mem.host_pointer;
+  param.srcPitch = src_pitch;
+  param.WidthInBytes = param.srcPitch;
+  param.Height = mem.data_height;
+
+  return param;
+}
+
+void HIPDevice::image_alloc(device_image &mem)
+{
+  HIPContextScope scope(&this);
+
+  hipTextureAddressMode address_mode = hipAddressModeWrap;
+  switch (mem.info.extension) {
+    case EXTENSION_REPEAT:
+      address_mode = hipAddressModeWrap;
+    case EXTENSION_EXTEND:
+      address_mode = hipAddressModeClamp;
+    case EXTENSION_CLIP:
+      address_mode = hipAddressModeBorder;
+    case EXTENSION_MIRROR:
+      address_mode = hipAddressModeMirror;
+    default:
+      assert(0);
+  }
+
+  hipTextureFilterMode filter_mode;
+  if (mem.info.interpolation == INTERPOLATION_CLOSEST) {
+    filter_mode = hipFilterModePoint;
+  }
+  else {
+    filter_mode = hipFilterModeLinear;
+  }
+
+  /* Image Storage. */
+  hipArray_Format format;
+  switch (mem.data_type) {
+    case TYPE_UCHAR:
+      format = HIP_AD_FORMAT_UNSIGNED_INT8;
+    case TYPE_UINT16:
+      format = HIP_AD_FORMAT_UNSIGNED_INT16;
+    case TYPE_UINT:
+      format = HIP_AD_FORMAT_UNSIGNED_INT32;
+    case TYPE_INT:
+      format = HIP_AD_FORMAT_SIGNED_INT32;
+    case TYPE_FLOAT:
+      format = HIP_AD_FORMAT_FLOAT;
+    case TYPE_HALF:
+      format = HIP_AD_FORMAT_HALF;
+    default:
+      assert(0);
+      return;
+  }
+
+  Mem *cmem = nullptr;
+
+  if (!mem.is_resident(&this)) {
+    thread_scoped_lock lock(this.device_mem_map_mutex);
+    cmem = &this.device_mem_map[&mem];
+    cmem->texobject = 0;
+  }
+  else if (mem.data_height > 0) {
+    /* 2D image, using pitch aligned linear memory. */
+    const usize dst_pitch = align_up(tex_src_pitch(mem), this.pitch_alignment);
+    const usize dst_size = dst_pitch * mem.data_height;
+
+    cmem = this.generic_alloc(mem, dst_size - mem.memory_size());
+    if (!cmem) {
+      return;
+    }
+
+    const hip_Memcpy2D param = tex_2d_copy_param(mem, this.pitch_alignment);
+    { hipError_t result = hipDrvMemcpy2DUnaligned(&param); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipDrvMemcpy2DUnaligned(&param)", "device_impl.cpp", 783)); } } (void)0;
+  }
+  else {
+    /* 1D image, using linear memory. */
+    cmem = this.generic_alloc(mem);
+    if (!cmem) {
+      return;
+    }
+
+    { hipError_t result = hipMemcpyHtoD(mem.device_pointer, mem.host_pointer, mem.memory_size()); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipMemcpyHtoD(mem.device_pointer, mem.host_pointer, mem.memory_size())", "device_impl.cpp", 792)); } } (void)0;
+  }
+
+  /* Set Mapping and tag that we need to (re-)upload to device */
+  KernelImageInfo tex_info = mem.info;
+
+  if (!is_nanovdb_type(mem.info.data_type)) {
+    /* Bindless textures. */
+    hipResourceDesc resDesc;
+    memset(&resDesc, 0, sizeof(resDesc));
+
+    if (mem.data_height > 0) {
+      const usize dst_pitch = align_up(tex_src_pitch(mem), this.pitch_alignment);
+
+      resDesc.resType = hipResourceTypePitch2D;
+      resDesc.res.pitch2D.devPtr = mem.device_pointer;
+      resDesc.res.pitch2D.format = format;
+      resDesc.res.pitch2D.numChannels = mem.data_elements;
+      resDesc.res.pitch2D.height = mem.data_height;
+      resDesc.res.pitch2D.width = mem.data_width;
+      resDesc.res.pitch2D.pitchInBytes = dst_pitch;
+    }
+    else {
+      resDesc.resType = hipResourceTypeLinear;
+      resDesc.res.linear.devPtr = mem.device_pointer;
+      resDesc.res.linear.format = format;
+      resDesc.res.linear.numChannels = mem.data_elements;
+      resDesc.res.linear.sizeInBytes = mem.device_size;
+    }
+
+    hipTextureDesc texDesc;
+    memset(&texDesc, 0, sizeof(texDesc));
+    texDesc.addressMode[0] = address_mode;
+    texDesc.addressMode[1] = address_mode;
+    texDesc.addressMode[2] = address_mode;
+    texDesc.filterMode = filter_mode;
+    texDesc.flags = HIP_TRSF_NORMALIZED_COORDINATES;
+
+    thread_scoped_lock lock(this.device_mem_map_mutex);
+    cmem = &this.device_mem_map[&mem];
+
+    if (hipTexObjectCreate(&cmem->texobject, &resDesc, &texDesc, nullptr) != hipSuccess) {
+      this.set_error(
+          "Failed to create image. Maximum GPU image size or available GPU memory was likely "
+          "exceeded.");
+    }
+
+    tex_info.data = (u64)cmem->texobject;
+  }
+  else {
+    tex_info.data = (u64)mem.device_pointer;
+  }
+
+  /* Update image info. */
+  this.image_info_update(mem.image_info_id, tex_info);
+}
+
+void HIPDevice::image_copy_to(device_image &mem)
+{
+  if (!mem.device_pointer) {
+    /* Not yet allocated on device. */
+    this.image_alloc(mem);
+  }
+  else if (!mem.is_resident(&this)) {
+    /* Peering with another device, may still need to create image info and object. */
+    bool image_allocated = false;
+    {
+      thread_scoped_lock lock(this.image_info_mutex);
+      image_allocated = mem.image_info_id < this.image_info.size() &&
+                        this.image_info[mem.image_info_id].data != 0;
+    }
+    if (!image_allocated) {
+      this.image_alloc(mem);
+    }
+  }
+  else {
+    /* Resident and fully allocated, only copy. */
+    if (mem.data_height > 0) {
+      HIPContextScope scope(&this);
+      const hip_Memcpy2D param = tex_2d_copy_param(mem, this.pitch_alignment);
+      { hipError_t result = hipDrvMemcpy2DUnaligned(&param); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipDrvMemcpy2DUnaligned(&param)", "device_impl.cpp", 872)); } } (void)0;
+    }
+    else {
+      this.generic_copy_to(mem);
+    }
+  }
+}
+
+void HIPDevice::image_free(device_image &mem)
+{
+  HIPContextScope scope(&this);
+  thread_scoped_lock lock(this.device_mem_map_mutex);
+
+  /* Check if the memory was allocated for this device. */
+  auto it = this.device_mem_map.find(&mem);
+  if (it == this.device_mem_map.end()) {
+    return;
+  }
+
+  const Mem &cmem = it->second;
+
+  /* Always clear image info and texture object, regardless of residency. */
+  {
+    thread_scoped_lock lock(this.image_info_mutex);
+    this.image_info[mem.image_info_id] = KernelImageInfo();
+  }
+
+  if (cmem.texobject) {
+    /* Free bindless texture. */
+    hipTexObjectDestroy(cmem.texobject);
+  }
+
+  if (!mem.is_resident(&this)) {
+    /* Do not free memory here, since it was allocated on a different device. */
+    this.device_mem_map.erase(this.device_mem_map.find(&mem));
+  }
+  else if (cmem.array) {
+    /* Free array. */
+    hipArrayDestroy(reinterpret_cast<hArray>(cmem.array));
+    this.stats.mem_free(mem.device_size);
+    mem.device_pointer = 0;
+    mem.device_size = 0;
+
+    this.device_mem_map.erase(this.device_mem_map.find(&mem));
+  }
+  else {
+    lock.unlock();
+    this.generic_free(mem);
+  }
+}
+
+std::UniquePtr<DeviceQueue> HIPDevice::gpu_queue_create() { return std::makeUnique<HIPDeviceQueue>(&this); }
+
+bool HIPDevice::should_use_graphics_interop(const GraphicsInteropDevice &interop_device,
+                                            const bool log)
+{
+  if (this.headless) {
+    /* Avoid any call which might involve interaction with a graphics backend when we know that
+     * we don't have active graphics context. This avoids potential crash in the driver. */
+    return false;
+  }
+
+  HIPContextScope scope(&this);
+
+  switch (interop_device.type) {
+    case GraphicsInteropDevice::OPENGL: {
+      /* Disable graphics interop for now, because of driver bug in 21.40. See #92972.
+       * Also missing Vulkan support which is needed now. */
+      return false;
+
+      /* Check whether this device is part of OpenGL context.
+       *
+       * Using HIP device for graphics interoperability which is not part of the OpenGL context is
+       * possible, but from the empiric measurements with CUDA it can be considerably slower than
+       * using naive pixels copy. */
+      i32 num_all_devices = 0;
+      { hipError_t result = hipGetDeviceCount(&num_all_devices); if (result != hipSuccess) { const char *name = hipewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "hipGetDeviceCount(&num_all_devices)", "device_impl.cpp", 951)); } } (void)0;
+
+      if (num_all_devices == 0) {
+        return false;
+      }
+
+      vector<hipDevice_t> gl_devices(num_all_devices);
+      uint num_gl_devices = 0;
+      hipGLGetDevices(&num_gl_devices, gl_devices.data(), num_all_devices, hipGLDeviceListAll);
+
+      bool found = false;
+      for (hipDevice_t gl_device : gl_devices) {
+        if (gl_device == this.hipDevice) {
+          found = true;
+          break;
+        }
+      }
+
+      if (log) {
+        if (found) {
+          if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "971", "should_use_graphics_interop").stream() << "Graphics interop: found matching OpenGL device for HIP";
+        }
+        else {
+          if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "974", "should_use_graphics_interop").stream() << "Graphics interop: no matching OpenGL device for HIP";
+        }
+      }
+
+      return found;
+    }
+    case GraphicsInteropDevice::VULKAN, GraphicsInteropDevice::METAL, GraphicsInteropDevice::NONE:
+      /* TODO: Implement Vulkan support. */
+      return false;
+  }
+
+  return false;
+}
+
+i32 HIPDevice::get_num_multiprocessors() { return this.get_device_default_attribute(hipDeviceAttributeMultiprocessorCount, 0); }
+
+i32 HIPDevice::get_max_num_threads_per_multiprocessor()
+{
+  return this.get_device_default_attribute(hipDeviceAttributeMaxThreadsPerMultiProcessor, 0);
+}
+
+bool HIPDevice::get_device_attribute(hipDeviceAttribute_t attribute, i32 *value)
+{
+  HIPContextScope scope(&this);
+
+  return hipDeviceGetAttribute(value, attribute, this.hipDevice) == hipSuccess;
+}
+
+i32 HIPDevice::get_device_default_attribute(hipDeviceAttribute_t attribute,
+                                            const i32 default_value)
+{
+  i32 value = 0;
+  if (!this.get_device_attribute(attribute, &value)) {
+    return default_value;
+  }
+  return value;
+}
+}

@@ -1,0 +1,191 @@
+/* SPDX-FileCopyrightText: 2025 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Cache limiter
+ *
+ * System to ensure a number of cached resources do not exceed a specified maximum number of
+ * items. Cached handles hold a reference to the resources, and the limiter will delete
+ * resources if the maximum is exceeded and there no current users of the resource. */
+
+/* Cache Handle
+ *
+ * Holds a reference to cached resource, which may get deleted if the maximum number
+ * of items is exceeded. */
+template<typename T> class CacheHandle {
+ public:
+  CacheHandleGuard<T> acquire(CacheLimiter<T> &limiter,
+                              const std::Function<std::UniquePtr<T>()> &creator)
+  {
+    {
+      std::ScopedLock lock(this.internal_mutex_);
+      if (!this.internal_) {
+        this.internal_ = std::makeUnique<Internal>(limiter);
+      }
+    }
+    return this.internal_->acquire(creator);
+  }
+
+ private:
+  friend class CacheLimiter<T>;
+  friend class CacheHandleGuard<T>;
+
+  class Internal {
+   public:
+    Internal(CacheLimiter<T> &limiter) : limiter_(limiter) {}
+
+    ~Internal()
+    {
+      this.limiter_.unregister(&this);
+      this.delete_resource();
+    }
+
+    CacheHandleGuard<T> acquire(std::Function<std::UniquePtr<T>()> creator)
+    {
+      this.limiter_.register_and_add_guard(this);
+
+      std::LockGuard<std::Mutex> lock(this.resource_mutex_);
+      if (!this.resource_) {
+        this.resource_ = creator();
+      }
+      return CacheHandleGuard<T>(this);
+    }
+
+    void delete_resource()
+    {
+      std::LockGuard<std::Mutex> lock(this.resource_mutex_);
+      this.resource_.reset();
+    }
+
+    std::UniquePtr<T> take_resource()
+    {
+      std::LockGuard<std::Mutex> lock(this.resource_mutex_);
+      return std::move(this.resource_);
+    }
+
+    CacheLimiter<T> &limiter_;
+    std::UniquePtr<T> resource_;
+    std::Mutex resource_mutex_;
+
+    i32 guard_count_ = 0;
+    bool in_lru_list_ = false;
+    std::List<typename CacheHandle<T>::Internal *>::iterator lru_iterator_;
+  };
+
+  std::Mutex internal_mutex_;
+  std::UniquePtr<Internal> internal_;
+};
+
+/* Cache Handle Guard
+ *
+ * Ensures a cache resource is not deleted as long as it exists. This is meant to
+ * be used as a temporary object on the stack to keep the resource alive while using
+ * it. A CacheHandleGuard should not outlive the CacheHandle it was created from. */
+template<typename T> class CacheHandleGuard {
+ public:
+  CacheHandleGuard() = default;
+  ~CacheHandleGuard() { this.handle_.limiter_.remove_guard(this.handle_); }
+
+  CacheHandleGuard(const CacheHandleGuard &) = delete;
+  CacheHandleGuard &operator=(const CacheHandleGuard &) = delete;
+
+  CacheHandleGuard(CacheHandleGuard &&other) = delete;
+  CacheHandleGuard &operator=(CacheHandleGuard &&other) = delete;
+
+  const std::UniquePtr<T> &get() const { return this.handle_.resource_; }
+
+ private:
+  friend class CacheHandle<T>;
+  implicit CacheHandleGuard(typename CacheHandle<T>::Internal &source) : handle_(source) {}
+
+  typename CacheHandle<T>::Internal &handle_;
+};
+
+/* Cache limiter
+ *
+ * Cache handles are registered with this global limiter. */
+template<typename T> class CacheLimiter {
+ public:
+  CacheLimiter() = delete;
+  CacheLimiter(usize max_items) : max_items_(max_items) {}
+
+  CacheLimiter(const CacheLimiter &) = delete;
+  CacheLimiter &operator=(const CacheLimiter &) = delete;
+
+ private:
+  friend class CacheHandle<T>;
+  friend class CacheHandleGuard<T>;
+
+  /* When handle is deleted. */
+  void unregister(typename CacheHandle<T>::Internal *handle)
+  {
+    std::LockGuard<std::Mutex> lock(this.mutex_);
+    if (handle->in_lru_list_) {
+      this.lru_list_.erase(handle->lru_iterator_);
+      handle->in_lru_list_ = false;
+    }
+  }
+
+  /* When handle guard is acquired. */
+  void register_and_add_guard(typename CacheHandle<T>::Internal &handle)
+  {
+    std::UniqueLock<std::Mutex> lock(this.mutex_);
+
+    /* (Re)insert handle at the front of the LRU list. */
+    handle.guard_count_++;
+    if (handle.in_lru_list_) {
+      this.lru_list_.erase(handle.lru_iterator_);
+    }
+    this.lru_list_.push_front(&handle);
+    handle.lru_iterator_ = this.lru_list_.begin();
+    handle.in_lru_list_ = true;
+
+    /* Evict other handles if needed. */
+    while (this.lru_list_.size() > this.max_items_) {
+      typename CacheHandle<T>::Internal *handle_to_evict = nullptr;
+
+      /* From the back of the LRU list, find an item with no users. */
+      auto it = this.lru_list_.rbegin();
+      while (it != this.lru_list_.rend()) {
+        typename CacheHandle<T>::Internal *candidate = *it;
+        if (candidate->guard_count_ <= 0) {
+          handle_to_evict = candidate;
+          break;
+        }
+        ++it;
+      }
+
+      if (!handle_to_evict) {
+        break;
+      }
+
+      this.lru_list_.erase(handle_to_evict->lru_iterator_);
+      handle_to_evict->in_lru_list_ = false;
+
+      /* Take over the resource while locked, so that another thread acquiring this
+       * handle will re-create it rather than use the one we are deleting. */
+      std::UniquePtr<T> resource = handle_to_evict->take_resource();
+
+      lock.unlock();
+
+      /* Delete resource while unlocked, to avoid holding lock
+       * too long if deletion is expensive. */
+      resource.reset();
+
+      lock.lock();
+    }
+  }
+
+  /* When handle guard is deleted. */
+  void remove_guard(typename CacheHandle<T>::Internal &handle)
+  {
+    std::LockGuard<std::Mutex> lock(this.mutex_);
+    handle.guard_count_--;
+  }
+
+  usize max_items_;
+  std::Mutex mutex_;
+  std::List<typename CacheHandle<T>::Internal *> lru_list_;
+};
+}

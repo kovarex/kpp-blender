@@ -1,0 +1,1176 @@
+/* SPDX-FileCopyrightText: 2017 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup draw
+ *
+ * \brief Curves API for render engines
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::draw {
+private const auto EDIT_CURVES_NURBS_CONTROL_POINT = (1u);
+private const auto EDIT_CURVES_BEZIER_HANDLE = (1u << 1);
+private const auto EDIT_CURVES_ACTIVE_HANDLE = (1u << 2);
+/* Bezier curve control point lying on the curve.
+ * The one between left and right handles. */
+private const auto EDIT_CURVES_BEZIER_KNOT = (1u << 3);
+private const auto EDIT_CURVES_HANDLE_TYPES_SHIFT = (4u);
+
+/* ---------------------------------------------------------------------- */
+
+struct CurvesBatchCache {
+  CurvesEvalCache eval_cache;
+
+  Batch *edit_points;
+  Batch *edit_handles;
+
+  Batch *sculpt_cage;
+  gpu::IndexBuf *sculpt_cage_ibo;
+
+  /* Crazy-space point positions for original points. */
+  gpu::VertBuf *edit_points_pos;
+  gpu::VertBuf *edit_points_rad;
+
+  /* Additional data needed for shader to choose color for each point in edit_points_pos.
+   * If first bit is set, then point is NURBS control point. EDIT_CURVES_NURBS_CONTROL_POINT is
+   * used to set and test. If second, then point is Bezier handle point. Set and tested with
+   * EDIT_CURVES_BEZIER_HANDLE.
+   * In Bezier case two handle types of HandleType are also encoded.
+   * Byte structure for Bezier knot point (handle middle point):
+   * | left handle type | right handle type |      | BEZIER|  NURBS|
+   * | 7              6 | 5               4 | 3  2 |     1 |     0 |
+   *
+   * If it is left or right handle point, then same handle type is repeated in both slots.
+   */
+  gpu::VertBuf *edit_points_data;
+
+  /* Selection of original points. */
+  gpu::VertBuf *edit_points_selection;
+
+  gpu::IndexBuf *edit_handles_ibo;
+
+  Batch *edit_curves_lines;
+  gpu::VertBuf *edit_curves_lines_pos;
+  gpu::IndexBuf *edit_curves_lines_ibo;
+
+  /* Whether the cache is invalid. */
+  bool is_dirty;
+};
+
+private bool batch_cache_is_dirty(const Curves &curves)
+{
+  const CurvesBatchCache *cache = curves.batch_cache;
+  return (cache && cache->is_dirty == false);
+}
+
+private void init_batch_cache(Curves &curves)
+{
+  CurvesBatchCache *cache = curves.batch_cache;
+
+  if (!cache) {
+    cache = MEM_new<CurvesBatchCache>("init_batch_cache");
+    curves.batch_cache = cache;
+  }
+  else {
+    cache->eval_cache = {};
+  }
+
+  cache->is_dirty = false;
+}
+
+private void clear_edit_data(CurvesBatchCache *cache)
+{
+  /* TODO: more granular update tagging. */
+  if (cache->edit_points_pos != nullptr) { GPU_vertbuf_discard(cache->edit_points_pos); cache->edit_points_pos = nullptr; }
+  if (cache->edit_points_rad != nullptr) { GPU_vertbuf_discard(cache->edit_points_rad); cache->edit_points_rad = nullptr; }
+  if (cache->edit_points_data != nullptr) { GPU_vertbuf_discard(cache->edit_points_data); cache->edit_points_data = nullptr; }
+  if (cache->edit_points_selection != nullptr) { GPU_vertbuf_discard(cache->edit_points_selection); cache->edit_points_selection = nullptr; }
+  if (cache->edit_handles_ibo != nullptr) { GPU_indexbuf_discard(cache->edit_handles_ibo); cache->edit_handles_ibo = nullptr; }
+
+  if (cache->edit_points) { MEM_delete(cache->edit_points); (cache->edit_points) = nullptr; }
+  if (cache->edit_handles) { MEM_delete(cache->edit_handles); (cache->edit_handles) = nullptr; }
+
+  if (cache->sculpt_cage_ibo != nullptr) { GPU_indexbuf_discard(cache->sculpt_cage_ibo); cache->sculpt_cage_ibo = nullptr; }
+  if (cache->sculpt_cage) { MEM_delete(cache->sculpt_cage); (cache->sculpt_cage) = nullptr; }
+
+  if (cache->edit_curves_lines_pos != nullptr) { GPU_vertbuf_discard(cache->edit_curves_lines_pos); cache->edit_curves_lines_pos = nullptr; }
+  if (cache->edit_curves_lines_ibo != nullptr) { GPU_indexbuf_discard(cache->edit_curves_lines_ibo); cache->edit_curves_lines_ibo = nullptr; }
+  if (cache->edit_curves_lines) { MEM_delete(cache->edit_curves_lines); (cache->edit_curves_lines) = nullptr; }
+}
+
+void CurvesEvalCache::discard_attributes()
+{
+  for (const i32 i : IndexRange(GPU_MAX_ATTR)) {
+    this.evaluated_attributes_buf[i].reset();
+  }
+  for (const i32 i : IndexRange(GPU_MAX_ATTR)) {
+    this.curve_attributes_buf[i].reset();
+  }
+  this.attr_used.clear();
+}
+
+void CurvesEvalCache::clear()
+{
+  /* TODO: more granular update tagging. */
+  this.evaluated_pos_rad_buf.reset();
+  this.evaluated_time_buf.reset();
+  this.curves_length_buf.reset();
+
+  this.points_by_curve_buf.reset();
+  this.evaluated_points_by_curve_buf.reset();
+  this.curves_type_buf.reset();
+  this.curves_resolution_buf.reset();
+  this.curves_cyclic_buf.reset();
+
+  this.handles_positions_left_buf.reset();
+  this.handles_positions_right_buf.reset();
+  this.bezier_offsets_buf.reset();
+
+  this.curves_order_buf.reset();
+  this.control_weights_buf.reset();
+  this.basis_cache_buf.reset();
+  this.basis_cache_offset_buf.reset();
+
+  this.indirection_cylinder_buf.reset();
+  this.indirection_ribbon_buf.reset();
+
+  for (BatchPtr &mesh : this.batch) {
+    mesh.reset();
+  }
+
+  this.discard_attributes();
+}
+
+private void clear_batch_cache(Curves &curves)
+{
+  CurvesBatchCache *cache = curves.batch_cache;
+  if (!cache) {
+    return;
+  }
+
+  cache->eval_cache.clear();
+  clear_edit_data(cache);
+}
+
+private CurvesBatchCache &get_batch_cache(Curves &curves)
+{
+  DRW_curves_batch_cache_validate(&curves);
+  return *curves.batch_cache;
+}
+
+private u32 bezier_data_value(i8 handle_type, bool is_active)
+{
+  return (handle_type << EDIT_CURVES_HANDLE_TYPES_SHIFT) | EDIT_CURVES_BEZIER_HANDLE |
+         (is_active ? EDIT_CURVES_ACTIVE_HANDLE : 0);
+}
+
+private i32 handles_and_points_num(const i32 points_num, const OffsetIndices<i32> bezier_offsets)
+{
+  return points_num + bezier_offsets.total_size() * 2;
+}
+
+private IndexRange handle_range_left(const i32 points_num, const OffsetIndices<i32> bezier_offsets)
+{
+  return IndexRange(points_num, bezier_offsets.total_size());
+}
+
+private IndexRange handle_range_right(const i32 points_num, const OffsetIndices<i32> bezier_offsets)
+{
+  return IndexRange(points_num + bezier_offsets.total_size(), bezier_offsets.total_size());
+}
+
+private void extract_edit_data(const OffsetIndices<i32> points_by_curve,
+                               const IndexMask &curve_selection,
+                               const VArray<bool> &selection_attr,
+                               const bool mark_active,
+                               const u32 fill_value,
+                               MutableSpan<u32> data)
+{
+  curve_selection.foreach_index(
+      [&](const i32 curve) {
+        const IndexRange points = points_by_curve[curve];
+        bool is_active = false;
+        if (mark_active) {
+          is_active = array_utils::count_booleans(selection_attr, points) > 0;
+        }
+        u32 data_value = fill_value | (is_active ? EDIT_CURVES_ACTIVE_HANDLE : 0u);
+        data.slice(points).fill(data_value);
+      },
+      exec_mode::grain_size(256));
+}
+
+private void create_edit_points_data(const OffsetIndices<i32> points_by_curve,
+                                     const IndexMask &catmull_rom_curves,
+                                     const IndexMask &poly_curves,
+                                     const IndexMask &bezier_curves,
+                                     const IndexMask &nurbs_curves,
+                                     const OffsetIndices<i32> bezier_offsets,
+                                     const bke::CurvesGeometry &curves,
+                                     gpu::VertBuf &vbo)
+{
+  const i32 points_num = points_by_curve.total_size();
+  const bke::AttributeAccessor attributes = curves.attributes();
+  const VArray selection = *attributes.lookup_or_default<bool>(
+      ".selection", bke::AttrDomain::Point, true);
+
+  static const GPUVertFormat format = GPU_vertformat_from_attribute("data",
+                                                                    gpu::VertAttrType::UINT_32);
+  GPU_vertbuf_init_with_format_ex(vbo, format, GPU_USAGE_STATIC);
+  GPU_vertbuf_data_alloc(vbo, handles_and_points_num(points_num, bezier_offsets));
+  MutableSpan<u32> data = vbo.data<u32>();
+
+  extract_edit_data(points_by_curve, catmull_rom_curves, selection, false, 0, data);
+
+  extract_edit_data(points_by_curve, poly_curves, selection, false, 0, data);
+
+  if (!bezier_curves.is_empty()) {
+    const VArray<i8> type_right = curves.handle_types_left();
+    const VArray<i8> types_left = curves.handle_types_right();
+    const VArray selection_left = *attributes.lookup_or_default<bool>(
+        ".selection_handle_left", bke::AttrDomain::Point, true);
+    const VArray selection_right = *attributes.lookup_or_default<bool>(
+        ".selection_handle_right", bke::AttrDomain::Point, true);
+
+    MutableSpan data_left = data.slice(handle_range_left(points_num, bezier_offsets));
+    MutableSpan data_right = data.slice(handle_range_right(points_num, bezier_offsets));
+
+    bezier_curves.foreach_index(
+        [&](const i32 curve, const i64 pos) {
+          const IndexRange points = points_by_curve[curve];
+          const IndexRange bezier_range = bezier_offsets[pos];
+          for (const i32 i : points.index_range()) {
+            const i32 point = points[i];
+            data[point] = EDIT_CURVES_BEZIER_KNOT;
+
+            const bool selected = selection[point] || selection_left[point] ||
+                                  selection_right[point];
+            const i32 bezier_point = bezier_range[i];
+            data_left[bezier_point] = bezier_data_value(type_right[point], selected);
+            data_right[bezier_point] = bezier_data_value(types_left[point], selected);
+          }
+        },
+        exec_mode::grain_size(256));
+  }
+
+  extract_edit_data(
+      points_by_curve, nurbs_curves, selection, true, EDIT_CURVES_NURBS_CONTROL_POINT, data);
+}
+
+private void create_edit_points_position(const bke::CurvesGeometry &curves,
+                                         const OffsetIndices<i32> points_by_curve,
+                                         const IndexMask &bezier_curves,
+                                         const OffsetIndices<i32> bezier_offsets,
+                                         const bke::crazyspace::GeometryDeformation deformation,
+                                         gpu::VertBuf &vbo)
+{
+  const Span<float3> positions = deformation.positions;
+  const i32 points_num = positions.size();
+
+  static const GPUVertFormat format = GPU_vertformat_from_attribute(
+      "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+  GPU_vertbuf_init_with_format_ex(vbo, format, GPU_USAGE_STATIC);
+  GPU_vertbuf_data_alloc(vbo, handles_and_points_num(points_num, bezier_offsets));
+
+  MutableSpan<float3> data = vbo.data<float3>();
+  data.take_front(positions.size()).copy_from(positions);
+
+  if (!bezier_curves.is_empty()) {
+    /* TODO: Use deformed left_handle_positions and left_handle_positions. */
+    const std::Optional<Span<float3>> handles_left = curves.handle_positions_left();
+    const std::Optional<Span<float3>> handles_right = curves.handle_positions_right();
+    if (handles_left && handles_right) {
+      array_utils::gather_group_to_group(
+          points_by_curve,
+          bezier_offsets,
+          bezier_curves,
+          *handles_left,
+          data.slice(handle_range_left(points_num, bezier_offsets)));
+      array_utils::gather_group_to_group(
+          points_by_curve,
+          bezier_offsets,
+          bezier_curves,
+          *handles_right,
+          data.slice(handle_range_right(points_num, bezier_offsets)));
+    }
+  }
+}
+
+private void create_edit_points_radius(const bke::CurvesGeometry &curves,
+                                       const OffsetIndices<i32> points_by_curve,
+                                       const IndexMask &bezier_curves,
+                                       const OffsetIndices<i32> bezier_offsets,
+                                       gpu::VertBuf &vbo)
+{
+  const VArraySpan<f32> radii = curves.radius();
+  const i32 points_num = radii.size();
+
+  static const GPUVertFormat format = GPU_vertformat_from_attribute("rad",
+                                                                    gpu::VertAttrType::SFLOAT_32);
+  GPU_vertbuf_init_with_format_ex(vbo, format, GPU_USAGE_STATIC);
+  GPU_vertbuf_data_alloc(vbo, handles_and_points_num(points_num, bezier_offsets));
+
+  MutableSpan<f32> data = vbo.data<f32>();
+  data.take_front(radii.size()).copy_from(radii);
+
+  if (bezier_curves.is_empty()) {
+    return;
+  }
+
+  MutableSpan data_left = data.slice(handle_range_left(points_num, bezier_offsets));
+  MutableSpan data_right = data.slice(handle_range_right(points_num, bezier_offsets));
+
+  bezier_curves.foreach_index(
+      [&](const i32 curve, const i64 pos) {
+        const IndexRange points = points_by_curve[curve];
+        const IndexRange bezier_range = bezier_offsets[pos];
+        for (const i32 i : points.index_range()) {
+          const i32 point = points[i];
+          const i32 bezier_point = bezier_range[i];
+          data_left[bezier_point] = radii[point];
+          data_right[bezier_point] = radii[point];
+        }
+      },
+      exec_mode::grain_size(256));
+}
+
+private void create_edit_points_selection(const OffsetIndices<i32> points_by_curve,
+                                          const IndexMask &bezier_curves,
+                                          const OffsetIndices<i32> bezier_offsets,
+                                          const bke::AttributeAccessor attributes,
+                                          gpu::VertBuf &vbo)
+{
+  static const GPUVertFormat format_data = GPU_vertformat_from_attribute(
+      "selection", gpu::VertAttrType::SFLOAT_32);
+
+  const i32 points_num = points_by_curve.total_size();
+  GPU_vertbuf_init_with_format_ex(vbo, format_data, GPU_USAGE_STATIC);
+  GPU_vertbuf_data_alloc(vbo, handles_and_points_num(points_num, bezier_offsets));
+  MutableSpan<f32> data = vbo.data<f32>();
+
+  const VArray attribute = *attributes.lookup_or_default<f32>(
+      ".selection", bke::AttrDomain::Point, 1.0f);
+  attribute.materialize(data.take_front(points_num));
+
+  if (!bezier_curves.is_empty()) {
+    const VArray selection_left = *attributes.lookup_or_default<f32>(
+        ".selection_handle_left", bke::AttrDomain::Point, 1.0f);
+    const VArray selection_right = *attributes.lookup_or_default<f32>(
+        ".selection_handle_right", bke::AttrDomain::Point, 1.0f);
+
+    array_utils::gather_group_to_group(points_by_curve,
+                                       bezier_offsets,
+                                       bezier_curves,
+                                       selection_left,
+                                       data.slice(handle_range_left(points_num, bezier_offsets)));
+    array_utils::gather_group_to_group(points_by_curve,
+                                       bezier_offsets,
+                                       bezier_curves,
+                                       selection_right,
+                                       data.slice(handle_range_right(points_num, bezier_offsets)));
+  }
+}
+
+private void create_lines_ibo_no_cyclic(const OffsetIndices<i32> points_by_curve,
+                                        gpu::IndexBuf &ibo)
+{
+  const i32 points_num = points_by_curve.total_size();
+  const i32 curves_num = points_by_curve.size();
+  const i32 indices_num = points_num + curves_num;
+  GPUIndexBufBuilder builder;
+  GPU_indexbuf_init(&builder, GPU_PRIM_LINE_STRIP, indices_num, points_num);
+  MutableSpan<uint> ibo_data = GPU_indexbuf_get_data(&builder);
+  threading::parallel_for(IndexRange(curves_num), 1024, [&](const IndexRange range) {
+    for (const i32 curve : range) {
+      const IndexRange points = points_by_curve[curve];
+      const IndexRange ibo_range = IndexRange(points.start() + curve, points.size() + 1);
+      for (const i32 i : points.index_range()) {
+        ibo_data[ibo_range[i]] = points[i];
+      }
+      ibo_data[ibo_range.last()] = gpu::RESTART_INDEX;
+    }
+  });
+  GPU_indexbuf_build_in_place_ex(&builder, 0, points_num, true, &ibo);
+}
+
+private void create_lines_ibo_with_cyclic(const OffsetIndices<i32> points_by_curve,
+                                          const Span<bool> cyclic,
+                                          gpu::IndexBuf &ibo)
+{
+  const i32 points_num = points_by_curve.total_size();
+  const i32 curves_num = points_by_curve.size();
+  const i32 indices_num = points_num + curves_num * 2;
+  GPUIndexBufBuilder builder;
+  GPU_indexbuf_init(&builder, GPU_PRIM_LINE_STRIP, indices_num, points_num);
+  MutableSpan<uint> ibo_data = GPU_indexbuf_get_data(&builder);
+  threading::parallel_for(IndexRange(curves_num), 1024, [&](const IndexRange range) {
+    for (const i32 curve : range) {
+      const IndexRange points = points_by_curve[curve];
+      const IndexRange ibo_range = IndexRange(points.start() + curve * 2, points.size() + 2);
+      for (const i32 i : points.index_range()) {
+        ibo_data[ibo_range[i]] = points[i];
+      }
+      ibo_data[ibo_range.last(1)] = cyclic[curve] ? points.first() : gpu::RESTART_INDEX;
+      ibo_data[ibo_range.last()] = gpu::RESTART_INDEX;
+    }
+  });
+  GPU_indexbuf_build_in_place_ex(&builder, 0, points_num, true, &ibo);
+}
+
+private void create_lines_ibo_with_cyclic(const OffsetIndices<i32> points_by_curve,
+                                          const VArray<bool> &cyclic,
+                                          gpu::IndexBuf &ibo)
+{
+  const array_utils::BooleanMix cyclic_mix = array_utils::booleans_mix_calc(cyclic);
+  if (cyclic_mix == array_utils::BooleanMix::AllFalse) {
+    create_lines_ibo_no_cyclic(points_by_curve, ibo);
+  }
+  else {
+    const VArraySpan<bool> cyclic_span(cyclic);
+    create_lines_ibo_with_cyclic(points_by_curve, cyclic_span, ibo);
+  }
+}
+
+private void create_segments_with_cyclic(const OffsetIndices<i32> points_by_curve,
+                                         const VArray<bool> &cyclic,
+                                         const IndexMask &selection,
+                                         MutableSpan<uint2> lines)
+{
+  selection.foreach_index(
+      [&](const i32 curve) {
+        const IndexRange points = points_by_curve[curve];
+        MutableSpan<uint2> curve_lines = lines.slice(points);
+        for (const i32 i : points.index_range().drop_back(1)) {
+          curve_lines[i] = uint2(points[i]) + uint2(0, 1);
+        }
+        if (cyclic[curve]) {
+          curve_lines.last() = uint2(points.first(), points.last());
+        }
+        else {
+          curve_lines.last() = uint2(points.last(), points.last());
+        }
+      },
+      exec_mode::grain_size(512));
+}
+
+private void calc_edit_handles_ibo(const OffsetIndices<i32> points_by_curve,
+                                   const IndexMask &catmull_rom_curves,
+                                   const IndexMask &poly_curves,
+                                   const IndexMask &bezier_curves,
+                                   const IndexMask &nurbs_curves,
+                                   const OffsetIndices<i32> bezier_offsets,
+                                   const VArray<bool> &cyclic,
+                                   gpu::IndexBuf &ibo)
+{
+  /* All curve types have poly-line segments draw of original (non-evaluate) topology to connect
+   * control points. Bezier have exception -- instead there is left and right handle segments. Left
+   * bezier handle segments point to original and handle points and lie at index of curve segment.
+   * Right bezier handle segments point to original and handle points and lie in a sequence after
+   * all other segments. */
+  const i32 points_num = points_by_curve.total_size();
+  const i32 extra_bezier_segments = bezier_offsets.total_size();
+
+  /* TODO: Use linestrip if there is no bezier curves. */
+  GPUIndexBufBuilder builder;
+  GPU_indexbuf_init(&builder,
+                    GPU_PRIM_LINES,
+                    points_num + extra_bezier_segments,
+                    handles_and_points_num(points_num, bezier_offsets));
+  MutableSpan<uint2> lines = GPU_indexbuf_get_data(&builder).cast<uint2>();
+  assert(lines.size() == points_num + extra_bezier_segments);
+  MutableSpan<uint2> curve_or_handle_segments = lines.take_front(points_num);
+
+  if constexpr (config::debug)
+    lines.fill(uint2(std::Limits<u32>::max()));
+
+  create_segments_with_cyclic(
+      points_by_curve, cyclic, catmull_rom_curves, curve_or_handle_segments);
+  create_segments_with_cyclic(points_by_curve, cyclic, poly_curves, curve_or_handle_segments);
+  create_segments_with_cyclic(points_by_curve, cyclic, nurbs_curves, curve_or_handle_segments);
+
+  const IndexRange handles_left = handle_range_left(points_num, bezier_offsets);
+  const IndexRange handles_right = handle_range_right(points_num, bezier_offsets);
+
+  bezier_curves.foreach_index(
+      [&](const i32 curve, const i32 pos) {
+        const IndexRange points = points_by_curve[curve];
+        const IndexRange bezier_point_range = bezier_offsets[pos];
+        for (const i32 i : points.index_range()) {
+          const i32 point = points[i];
+          const i32 bezier_point = bezier_point_range[i];
+          curve_or_handle_segments[point] = uint2(handles_left[bezier_point], point);
+        }
+      },
+      exec_mode::grain_size(512));
+
+  MutableSpan<uint2> right_handle_segments = lines.drop_front(points_num);
+  bezier_curves.foreach_index(
+      [&](const i32 curve, const i32 pos) {
+        const IndexRange points = points_by_curve[curve];
+        const IndexRange bezier_point_range = bezier_offsets[pos];
+        for (const i32 i : points.index_range()) {
+          const i32 point = points[i];
+          const i32 bezier_point = bezier_point_range[i];
+          right_handle_segments[bezier_point] = uint2(handles_right[bezier_point], point);
+        }
+      },
+      exec_mode::grain_size(512));
+
+  assert(!lines.contains(uint2(std::Limits<u32>::max())));
+
+  GPU_indexbuf_build_in_place_ex(
+      &builder, 0, handles_and_points_num(points_num, bezier_offsets), false, &ibo);
+}
+
+private gpu::VertBufPtr alloc_evaluated_point_attribute_vbo(const GPUVertFormat &format,
+                                                            const StringRef /*name*/,
+                                                            i64 size)
+{
+  gpu::VertBufPtr buf = gpu::VertBufPtr(GPU_vertbuf_create_with_format_ex(
+      format, GPU_USAGE_DEVICE_ONLY | GPU_USAGE_FLAG_BUFFER_TEXTURE_ONLY));
+  /* Create a destination buffer for the evaluation. Sized appropriately */
+  GPU_vertbuf_data_alloc(*buf, size);
+  return buf;
+}
+
+private gpu::VertBufPtr ensure_control_point_attribute(const bke::CurvesGeometry &curves,
+                                                       const StringRef name,
+                                                       const GPUVertFormat &format,
+                                                       bool &r_is_point_domain)
+{
+  gpu::VertBufPtr vbo = gpu::VertBufPtr(GPU_vertbuf_create_with_format_ex(
+      format, GPU_USAGE_STATIC | GPU_USAGE_FLAG_BUFFER_TEXTURE_ONLY));
+
+  const bke::AttributeAccessor attributes = curves.wrap().attributes();
+
+  /* TODO(@kevindietrich): float4 is used for scalar attributes as the implicit conversion done
+   * by OpenGL to float4 for a scalar `s` will produce a `float4(s, 0, 0, 1)`. However, following
+   * the Blender convention, it should be `float4(s, s, s, 1)`. This could be resolved using a
+   * similar texture state swizzle to map the attribute correctly as for volume attributes, so we
+   * can control the conversion ourselves. */
+  const bke::AttributeReader<ColorGeometry4f> attribute = attributes.lookup<ColorGeometry4f>(name);
+
+  if (!attribute) {
+    /* Attribute doesn't exist or is of an incompatible type.
+     * Replace it with a black curve domain attribute. */
+    /* TODO(@fclem): Eventually, this should become unnecessary if we merge
+     * all attributes into one buffer and use an indirection table. */
+    GPU_vertbuf_data_alloc(*vbo, curves.curves_num());
+    vbo->data<ColorGeometry4f>().fill(blender::ColorSceneLinear4f<blender::eAlpha::Premultiplied>{0.0f, 0.0f, 0.0f, 1.0f});
+    r_is_point_domain = false;
+    return vbo;
+  }
+
+  r_is_point_domain = attribute.domain == bke::AttrDomain::Point;
+  GPU_vertbuf_data_alloc(*vbo, r_is_point_domain ? curves.points_num() : curves.curves_num());
+  attribute.varray.materialize(vbo->data<ColorGeometry4f>());
+  return vbo;
+}
+
+private std::Optional<StringRef> get_first_uv_name(const bke::AttributeAccessor &attributes)
+{
+  std::Optional<StringRef> name;
+  attributes.foreach_attribute([&](const bke::AttributeIter &iter) {
+    if (iter.data_type == bke::AttrType::Float2) {
+      name = iter.name;
+      iter.stop();
+    }
+  });
+  return name;
+}
+
+private void request_attribute(Curves &curves, const StringRef name)
+{
+  CurvesEvalCache &cache = get_batch_cache(curves).eval_cache;
+
+  VectorSet<std::String> attributes{};
+
+  bke::CurvesGeometry &curves_geometry = curves.geometry.wrap();
+  if (!curves_geometry.attributes().contains(name)) {
+    return;
+  }
+  drw_attributes_add_request(&attributes, name);
+
+  drw_attributes_merge(&cache.attr_used, &attributes);
+}
+
+void drw_curves_get_attribute_sampler_name(const StringRef layer_name, char r_sampler_name[32])
+{
+  char attr_safe_name[GPU_MAX_SAFE_ATTR_NAME];
+  GPU_vertformat_safe_attr_name(layer_name, attr_safe_name);
+  /* Attributes use auto-name. */
+  BLI_snprintf_utf8(r_sampler_name, 32, "a%s", attr_safe_name);
+}
+
+void CurvesEvalCache::ensure_attribute(CurvesModule &module,
+                                       const bke::CurvesGeometry &curves,
+                                       const StringRef name,
+                                       const i32 index)
+{
+  char sampler_name[32];
+  drw_curves_get_attribute_sampler_name(name, sampler_name);
+
+  GPUVertFormat format = {0};
+  /* All attributes use float4, see comment below. */
+  /* TODO(fclem): Other types. */
+  GPU_vertformat_attr_add(&format, sampler_name, gpu::VertAttrType::SFLOAT_32_32_32_32);
+
+  gpu::VertBufPtr attr_buf = ensure_control_point_attribute(
+      curves, name, format, this.attributes_point_domain[index]);
+
+  /* Existing final data may have been for a different attribute (with a different name or domain),
+   * free the data. */
+  this.evaluated_attributes_buf[index].reset();
+
+  /* Ensure final data for points. */
+  if (this.attributes_point_domain[index]) {
+    this.ensure_common(curves);
+    if (curves.has_curve_with_type(CURVE_TYPE_BEZIER)) {
+      this.ensure_bezier(curves);
+    }
+    if (curves.has_curve_with_type(CURVE_TYPE_NURBS)) {
+      this.ensure_nurbs(curves);
+    }
+
+    this.evaluated_attributes_buf[index] = alloc_evaluated_point_attribute_vbo(
+        format, name, this.evaluated_point_count_with_cyclic(curves));
+
+    module.evaluate_curve_attribute(curves.has_curve_with_type(CURVE_TYPE_CATMULL_ROM),
+                                    curves.has_curve_with_type(CURVE_TYPE_BEZIER),
+                                    curves.has_curve_with_type(CURVE_TYPE_POLY),
+                                    curves.has_curve_with_type(CURVE_TYPE_NURBS),
+                                    curves.has_cyclic_curve(),
+                                    curves.curves_num(),
+                                    this,
+                                    CURVES_EVAL_FLOAT4,
+                                    std::move(attr_buf),
+                                    this.evaluated_attributes_buf[index]);
+  }
+  else {
+    this.curve_attributes_buf[index] = std::move(attr_buf);
+  }
+}
+
+void CurvesEvalCache::ensure_attributes(CurvesModule &module,
+                                        const bke::CurvesGeometry &curves,
+                                        const GPUMaterial *gpu_material)
+{
+  const bke::AttributeAccessor attributes = curves.attributes();
+
+  if (gpu_material) {
+    VectorSet<std::String> attrs_needed;
+    ListBaseT<GPUMaterialAttribute> gpu_attrs = GPU_material_attributes(gpu_material);
+    for (GPUMaterialAttribute &gpu_attr : gpu_attrs) {
+      StringRef name = gpu_attr.name;
+      if (name.is_empty()) {
+        if (std::Optional<StringRef> uv_name = get_first_uv_name(attributes)) {
+          drw_attributes_add_request(&attrs_needed, *uv_name);
+        }
+      }
+      if (!attributes.contains(name)) {
+        continue;
+      }
+      drw_attributes_add_request(&attrs_needed, name);
+    }
+
+    if (!drw_attributes_overlap(&this.attr_used, &attrs_needed)) {
+      /* Some new attributes have been added, free all and start over. */
+      for (const i32 i : IndexRange(GPU_MAX_ATTR)) {
+        this.curve_attributes_buf[i].reset();
+        this.evaluated_attributes_buf[i].reset();
+      }
+      drw_attributes_merge(&this.attr_used, &attrs_needed);
+    }
+    drw_attributes_merge(&this.attr_used_over_time, &attrs_needed);
+  }
+
+  for (const i32 i : this.attr_used.index_range()) {
+    if (this.curve_attributes_buf[i] || this.evaluated_attributes_buf[i]) {
+      continue;
+    }
+    this.ensure_attribute(module, curves, this.attr_used[i], i);
+  }
+}
+
+void CurvesEvalCache::ensure_common(const bke::CurvesGeometry &curves)
+{
+  if (this.points_by_curve_buf) {
+    return;
+  }
+  this.points_by_curve_buf = gpu::VertBuf::from_span(curves.points_by_curve().data());
+  this.evaluated_points_by_curve_buf = gpu::VertBuf::from_span(
+      curves.evaluated_points_by_curve().data());
+
+  /* TODO(fclem): Optimize shaders to avoid needing to upload this data if data is uniform.
+   * This concerns all varray. */
+  this.curves_type_buf = gpu::VertBuf::from_varray(curves.curve_types());
+  this.curves_resolution_buf = gpu::VertBuf::from_varray(curves.resolution());
+  this.curves_cyclic_buf = gpu::VertBuf::from_varray(curves.cyclic());
+}
+
+void CurvesEvalCache::ensure_bezier(const bke::CurvesGeometry &curves)
+{
+  if (this.handles_positions_left_buf) {
+    return;
+  }
+  const Span<float3> left = curves.handle_positions_left().value_or(curves.positions());
+  const Span<float3> right = curves.handle_positions_right().value_or(curves.positions());
+  this.handles_positions_left_buf = gpu::VertBuf::from_span(left);
+  this.handles_positions_right_buf = gpu::VertBuf::from_span(right);
+  this.bezier_offsets_buf = gpu::VertBuf::from_span(
+      curves.runtime->evaluated_offsets_cache.data().all_bezier_offsets.as_span());
+}
+
+void CurvesEvalCache::ensure_nurbs(const bke::CurvesGeometry &curves)
+{
+  if (this.curves_order_buf) {
+    return;
+  }
+  using BasisCache = bke::curves::nurbs::BasisCache;
+
+  /* TODO(fclem): Optimize shaders to avoid needing to upload this data if data is uniform.
+   * This concerns all varray. */
+  this.curves_order_buf = gpu::VertBuf::from_varray(curves.nurbs_orders());
+  if (curves.nurbs_weights().has_value()) {
+    this.control_weights_buf = gpu::VertBuf::from_span(curves.nurbs_weights().value());
+  }
+
+  curves.ensure_can_interpolate_to_evaluated();
+
+  const Span<BasisCache> nurbs_basis_cache = curves.runtime->nurbs_basis_cache.data();
+
+  Vector<i32> basis_cache_offset;
+  Vector<u32> basis_cache_packed;
+  for (const BasisCache &cache : nurbs_basis_cache) {
+    basis_cache_offset.append(cache.invalid ? -1 : basis_cache_packed.size());
+    if (!cache.invalid) {
+      basis_cache_packed.extend(cache.start_indices.as_span().cast<u32>());
+      basis_cache_packed.extend(cache.weights.as_span().cast<u32>());
+    }
+  }
+  /* Ensure buffer is not empty. */
+  if (basis_cache_packed.is_empty()) {
+    basis_cache_packed.append(0);
+  }
+
+  this.basis_cache_offset_buf = gpu::VertBuf::from_span(basis_cache_offset.as_span());
+  this.basis_cache_buf = gpu::VertBuf::from_span(basis_cache_packed.as_span());
+}
+
+i32 CurvesEvalCache::evaluated_point_count_with_cyclic(const bke::CurvesGeometry &curves)
+{
+  if (curves.has_cyclic_curve()) {
+    return curves.evaluated_points_num() + curves.curves_num();
+  }
+  return curves.evaluated_points_num();
+}
+
+void CurvesEvalCache::ensure_positions(CurvesModule &module, const bke::CurvesGeometry &curves)
+{
+  if (this.evaluated_pos_rad_buf) {
+    return;
+  }
+
+  if (curves.is_empty()) {
+    /* Can happen when called from `curves_pos_buffer_get()`. Caller has to deal with nullptr. */
+    return;
+  }
+
+  this.ensure_common(curves);
+  if (curves.has_curve_with_type(CURVE_TYPE_BEZIER)) {
+    this.ensure_bezier(curves);
+  }
+  if (curves.has_curve_with_type(CURVE_TYPE_NURBS)) {
+    this.ensure_nurbs(curves);
+  }
+
+  /* TODO(fclem): Optimize shaders to avoid needing to upload this data if data is uniform.
+   * This concerns all varray. */
+  gpu::VertBufPtr points_pos_buf = gpu::VertBuf::from_span(curves.positions());
+  gpu::VertBufPtr points_rad_buf = gpu::VertBuf::from_varray(curves.radius());
+
+  this.evaluated_pos_rad_buf = gpu::VertBuf::device_only<float4>(
+      this.evaluated_point_count_with_cyclic(curves));
+
+  module.evaluate_positions(curves.has_curve_with_type(CURVE_TYPE_CATMULL_ROM),
+                            curves.has_curve_with_type(CURVE_TYPE_BEZIER),
+                            curves.has_curve_with_type(CURVE_TYPE_POLY),
+                            curves.has_curve_with_type(CURVE_TYPE_NURBS),
+                            curves.has_cyclic_curve(),
+                            curves.curves_num(),
+                            this,
+                            std::move(points_pos_buf),
+                            std::move(points_rad_buf),
+                            this.evaluated_pos_rad_buf);
+
+  /* TODO(fclem): Make time and length optional. */
+  this.evaluated_time_buf = gpu::VertBuf::device_only<f32>(
+      this.evaluated_point_count_with_cyclic(curves));
+  this.curves_length_buf = gpu::VertBuf::device_only<f32>(curves.curves_num());
+
+  module.evaluate_curve_length_intercept(curves.has_cyclic_curve(), curves.curves_num(), this);
+}
+
+gpu::VertBufPtr &CurvesEvalCache::indirection_buf_get(CurvesModule &module,
+                                                      const bke::CurvesGeometry &curves,
+                                                      const i32 face_per_segment)
+{
+  const bool is_ribbon = face_per_segment < 2;
+
+  gpu::VertBufPtr &indirection_buf = is_ribbon ? this.indirection_ribbon_buf :
+                                                 this.indirection_cylinder_buf;
+  if (indirection_buf) {
+    return indirection_buf;
+  }
+
+  this.ensure_common(curves);
+
+  indirection_buf = module.evaluate_topology_indirection(curves.curves_num(),
+                                                         curves.evaluated_points_num(),
+                                                         this,
+                                                         is_ribbon,
+                                                         curves.has_cyclic_curve());
+
+  return indirection_buf;
+}
+
+Batch *CurvesEvalCache::batch_get(const i32 evaluated_point_count,
+                                  const i32 curve_count,
+                                  const i32 face_per_segment,
+                                  const bool use_cyclic,
+                                  bool &r_over_limit)
+{
+  BatchPtr &mesh = this.batch[face_per_segment];
+  if (mesh) {
+    return mesh.get();
+  }
+
+  i64 segment_count = 0;
+  i64 vert_per_segment = 0;
+  GPUPrimType prim_type = GPU_PRIM_NONE;
+
+  if (face_per_segment == 0) {
+    /* Add one point per curve to restart the primitive. */
+    segment_count = i64(evaluated_point_count) + curve_count;
+    if (use_cyclic) {
+      segment_count += curve_count;
+    }
+    /* The last segment is always a restart vertex. However, it is not accounted for inside the
+     * data buffers and can lead to out of bound reads (see #148914). */
+    segment_count -= (segment_count > 0) ? 1 : 0;
+    vert_per_segment = 1;
+    prim_type = GPU_PRIM_LINE_STRIP;
+  }
+  else if (face_per_segment == 1) {
+    /* Add one point per curve to restart the primitive. */
+    segment_count = i64(evaluated_point_count) + curve_count;
+    if (use_cyclic) {
+      segment_count += curve_count;
+    }
+    /* The last segment is always a restart vertex. However, it is not accounted for inside the
+     * data buffers and can lead to out of bound reads (see #148914). */
+    segment_count -= (segment_count > 0) ? 1 : 0;
+    vert_per_segment = 2;
+    prim_type = GPU_PRIM_TRI_STRIP;
+  }
+  else if (face_per_segment >= 2) {
+    segment_count = i64(evaluated_point_count) - curve_count;
+    if (use_cyclic) {
+      segment_count += curve_count;
+    }
+    /* Add one vertex per segment to restart the primitive. */
+    vert_per_segment = (face_per_segment + 1) * 2 + 1;
+    prim_type = GPU_PRIM_TRI_STRIP;
+  }
+
+  /* Since we rely on buffer textures for reading the indirection buffer we have to abide by their
+   * size limit. This size is low enough on NVidia to discard strands after 130,000,000 points.
+   * We detect this case and display an error message in the viewport. */
+  u32 texel_buffer_limit = GPU_max_buffer_texture_size();
+  /* We are also limited by the number of vertices in a batch, which is INT_MAX. */
+  i64 segment_limit = std::min(i64(texel_buffer_limit), i64(INT_MAX));
+  if (segment_count > segment_limit) {
+    segment_count = segment_limit;
+    r_over_limit = true;
+  }
+  r_over_limit = false;
+
+  u32 vertex_count = segment_count * vert_per_segment;
+  mesh = make_batch(GPU_batch_create_procedural(prim_type, vertex_count));
+  return mesh.get();
+}
+
+CurvesEvalCache &curves_get_eval_cache(Curves &curves_id) { return get_batch_cache(curves_id).eval_cache; }
+
+void DRW_curves_batch_cache_dirty_tag(Curves *curves, i32 mode)
+{
+  CurvesBatchCache *cache = curves->batch_cache;
+  if (cache == nullptr) {
+    return;
+  }
+  switch (mode) {
+    case BKE_CURVES_BATCH_DIRTY_ALL:
+      cache->is_dirty = true;
+    default:
+      { _BLI_assert_unreachable_print("draw_cache_impl_curves.cc", 961, "DRW_curves_batch_cache_dirty_tag"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+  }
+}
+
+void DRW_curves_batch_cache_validate(Curves *curves)
+{
+  if (!batch_cache_is_dirty(*curves)) {
+    clear_batch_cache(*curves);
+    init_batch_cache(*curves);
+  }
+}
+
+void DRW_curves_batch_cache_free(Curves *curves)
+{
+  clear_batch_cache(*curves);
+  CurvesBatchCache *batch_cache = curves->batch_cache;
+  MEM_delete(batch_cache);
+  curves->batch_cache = nullptr;
+}
+
+void DRW_curves_batch_cache_free_old(Curves *curves, i32 ctime)
+{
+  CurvesBatchCache *cache = curves->batch_cache;
+  if (cache == nullptr) {
+    return;
+  }
+
+  bool do_discard = false;
+
+  CurvesEvalCache &eval_cache = cache->eval_cache;
+
+  if (drw_attributes_overlap(&eval_cache.attr_used_over_time, &eval_cache.attr_used)) {
+    eval_cache.last_attr_matching_time = ctime;
+  }
+
+  if (ctime - eval_cache.last_attr_matching_time > U.vbotimeout) {
+    do_discard = true;
+  }
+
+  eval_cache.attr_used_over_time.clear();
+
+  if (do_discard) {
+    cache->eval_cache.discard_attributes();
+  }
+}
+
+Batch *DRW_curves_batch_cache_get_edit_points(Curves *curves)
+{
+  CurvesBatchCache &cache = get_batch_cache(*curves);
+  return DRW_batch_request(&cache.edit_points);
+}
+
+Batch *DRW_curves_batch_cache_get_sculpt_curves_cage(Curves *curves)
+{
+  CurvesBatchCache &cache = get_batch_cache(*curves);
+  return DRW_batch_request(&cache.sculpt_cage);
+}
+
+Batch *DRW_curves_batch_cache_get_edit_curves_handles(Curves *curves)
+{
+  CurvesBatchCache &cache = get_batch_cache(*curves);
+  return DRW_batch_request(&cache.edit_handles);
+}
+
+Batch *DRW_curves_batch_cache_get_edit_curves_lines(Curves *curves)
+{
+  CurvesBatchCache &cache = get_batch_cache(*curves);
+  return DRW_batch_request(&cache.edit_curves_lines);
+}
+
+gpu::VertBufPtr &DRW_curves_texture_for_evaluated_attribute(Curves *curves,
+                                                            const StringRef name,
+                                                            bool &r_is_point_domain,
+                                                            bool &r_valid_attribute)
+{
+  CurvesEvalCache &cache = get_batch_cache(*curves).eval_cache;
+
+  if (curves->geometry.wrap().is_empty()) {
+    r_valid_attribute = false;
+    r_is_point_domain = false;
+    return cache.evaluated_attributes_buf[0];
+  }
+
+  request_attribute(*curves, name);
+
+  /* TODO(fclem): Remove Global access. */
+  CurvesModule &module = *drw_get().data->curves_module;
+  cache.ensure_attributes(module, curves->geometry.wrap(), nullptr);
+
+  for (const i32 i : cache.attr_used.index_range()) {
+    if (cache.attr_used[i] == name) {
+      r_valid_attribute = true;
+      if (cache.attributes_point_domain[i]) {
+        r_is_point_domain = true;
+        return cache.evaluated_attributes_buf[i];
+      }
+      r_is_point_domain = false;
+      return cache.curve_attributes_buf[i];
+    }
+  }
+  r_valid_attribute = false;
+  r_is_point_domain = false;
+  return cache.evaluated_attributes_buf[0];
+}
+
+private void create_edit_points_position_vbo(
+    const bke::CurvesGeometry &curves,
+    const bke::crazyspace::GeometryDeformation & /*deformation*/,
+    CurvesBatchCache &cache)
+{
+  static const GPUVertFormat format = GPU_vertformat_from_attribute(
+      "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+
+  /* TODO: Deform curves using deformations. */
+  const Span<float3> positions = curves.evaluated_positions();
+  GPU_vertbuf_init_with_format_ex(*cache.edit_curves_lines_pos, format, GPU_USAGE_STATIC);
+  GPU_vertbuf_data_alloc(*cache.edit_curves_lines_pos, positions.size());
+  cache.edit_curves_lines_pos->data<float3>().copy_from(positions);
+}
+
+void DRW_curves_batch_cache_create_requested(Object *ob)
+{
+  Curves &curves_id = DRW_object_get_data_for_drawing<Curves>(*ob);
+  Object *ob_orig = DEG_get_original(ob);
+  if (ob_orig == nullptr) {
+    return;
+  }
+  const Curves &curves_orig_id = DRW_object_get_data_for_drawing<Curves>(*ob_orig);
+
+  draw::CurvesBatchCache &cache = draw::get_batch_cache(curves_id);
+  const bke::CurvesGeometry &curves_orig = curves_orig_id.geometry.wrap();
+
+  bool is_edit_data_needed = false;
+
+  if (cache.edit_points && DRW_batch_requested(cache.edit_points->gpu_batch(), GPU_PRIM_POINTS)) {
+    DRW_vbo_request(cache.edit_points->gpu_batch(), &cache.edit_points_pos);
+    DRW_vbo_request(cache.edit_points->gpu_batch(), &cache.edit_points_rad);
+    DRW_vbo_request(cache.edit_points->gpu_batch(), &cache.edit_points_data);
+    DRW_vbo_request(cache.edit_points->gpu_batch(), &cache.edit_points_selection);
+    is_edit_data_needed = true;
+  }
+  if (cache.sculpt_cage &&
+      DRW_batch_requested(cache.sculpt_cage->gpu_batch(), GPU_PRIM_LINE_STRIP))
+  {
+    DRW_ibo_request(cache.sculpt_cage->gpu_batch(), &cache.sculpt_cage_ibo);
+    DRW_vbo_request(cache.sculpt_cage->gpu_batch(), &cache.edit_points_pos);
+    DRW_vbo_request(cache.sculpt_cage->gpu_batch(), &cache.edit_points_data);
+    DRW_vbo_request(cache.sculpt_cage->gpu_batch(), &cache.edit_points_selection);
+    is_edit_data_needed = true;
+  }
+  if (cache.edit_handles && DRW_batch_requested(cache.edit_handles->gpu_batch(), GPU_PRIM_LINES)) {
+    DRW_ibo_request(cache.edit_handles->gpu_batch(), &cache.edit_handles_ibo);
+    DRW_vbo_request(cache.edit_handles->gpu_batch(), &cache.edit_points_pos);
+    DRW_vbo_request(cache.edit_handles->gpu_batch(), &cache.edit_points_rad);
+    DRW_vbo_request(cache.edit_handles->gpu_batch(), &cache.edit_points_data);
+    DRW_vbo_request(cache.edit_handles->gpu_batch(), &cache.edit_points_selection);
+    is_edit_data_needed = true;
+  }
+  if (cache.edit_curves_lines &&
+      DRW_batch_requested(cache.edit_curves_lines->gpu_batch(), GPU_PRIM_LINE_STRIP))
+  {
+    DRW_vbo_request(cache.edit_curves_lines->gpu_batch(), &cache.edit_curves_lines_pos);
+    DRW_ibo_request(cache.edit_curves_lines->gpu_batch(), &cache.edit_curves_lines_ibo);
+  }
+
+  const OffsetIndices<i32> points_by_curve = curves_orig.points_by_curve();
+  const VArray<bool> cyclic = curves_orig.cyclic();
+
+  const bke::crazyspace::GeometryDeformation deformation =
+      is_edit_data_needed || DRW_vbo_requested(cache.edit_curves_lines_pos) ?
+          bke::crazyspace::get_evaluated_curves_deformation(ob, *ob_orig) :
+          bke::crazyspace::GeometryDeformation();
+
+  if (DRW_ibo_requested(cache.sculpt_cage_ibo)) {
+    create_lines_ibo_no_cyclic(points_by_curve, *cache.sculpt_cage_ibo);
+  }
+
+  if (DRW_vbo_requested(cache.edit_curves_lines_pos)) {
+    create_edit_points_position_vbo(curves_orig, deformation, cache);
+  }
+
+  if (DRW_ibo_requested(cache.edit_curves_lines_ibo)) {
+    create_lines_ibo_with_cyclic(
+        curves_orig.evaluated_points_by_curve(), cyclic, *cache.edit_curves_lines_ibo);
+  }
+
+  if (!is_edit_data_needed) {
+    return;
+  }
+
+  const IndexRange curves_range = curves_orig.curves_range();
+  const VArray<i8> curve_types = curves_orig.curve_types();
+  const std::Array<i32, CURVE_TYPES_NUM> type_counts = curves_orig.curve_type_counts();
+  const bke::AttributeAccessor attributes = curves_orig.attributes();
+
+  IndexMaskMemory memory;
+  const IndexMask catmull_rom_curves = bke::curves::indices_for_type(
+      curve_types, type_counts, CURVE_TYPE_CATMULL_ROM, curves_range, memory);
+  const IndexMask poly_curves = bke::curves::indices_for_type(
+      curve_types, type_counts, CURVE_TYPE_POLY, curves_range, memory);
+  const IndexMask bezier_curves = bke::curves::indices_for_type(
+      curve_types, type_counts, CURVE_TYPE_BEZIER, curves_range, memory);
+  const IndexMask nurbs_curves = bke::curves::indices_for_type(
+      curve_types, type_counts, CURVE_TYPE_NURBS, curves_range, memory);
+
+  Array<i32> bezier_point_offset_data(bezier_curves.size() + 1);
+  const OffsetIndices<i32> bezier_offsets = offset_indices::gather_selected_offsets(
+      points_by_curve, bezier_curves, bezier_point_offset_data);
+
+  if (DRW_vbo_requested(cache.edit_points_pos)) {
+    create_edit_points_position(curves_orig,
+                                points_by_curve,
+                                bezier_curves,
+                                bezier_offsets,
+                                deformation,
+                                *cache.edit_points_pos);
+  }
+  if (DRW_vbo_requested(cache.edit_points_rad)) {
+    create_edit_points_radius(
+        curves_orig, points_by_curve, bezier_curves, bezier_offsets, *cache.edit_points_rad);
+  }
+  if (DRW_vbo_requested(cache.edit_points_data)) {
+    create_edit_points_data(points_by_curve,
+                            catmull_rom_curves,
+                            poly_curves,
+                            bezier_curves,
+                            nurbs_curves,
+                            bezier_offsets,
+                            curves_orig,
+                            *cache.edit_points_data);
+  }
+  if (DRW_vbo_requested(cache.edit_points_selection)) {
+    create_edit_points_selection(
+        points_by_curve, bezier_curves, bezier_offsets, attributes, *cache.edit_points_selection);
+  }
+  if (DRW_ibo_requested(cache.edit_handles_ibo)) {
+    calc_edit_handles_ibo(points_by_curve,
+                          catmull_rom_curves,
+                          poly_curves,
+                          bezier_curves,
+                          nurbs_curves,
+                          bezier_offsets,
+                          cyclic,
+                          *cache.edit_handles_ibo);
+  }
+}
+}  // namespace blender::draw

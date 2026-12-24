@@ -1,0 +1,1074 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup modifiers
+ */
+
+namespace blender {
+/* -------------------------------------------------------------------- */
+/** \name High Quality Normal Calculation Function
+ *
+ * High quality mesh normal calculation function
+ * (could be exposed for other functions to use).
+ * \{ */
+
+/* skip shell thickness for non-manifold edges, see #35710. */
+// macro written out at its uses: USE_NONMANIFOLD_WORKAROUND
+
+struct EdgeFaceRef {
+  i32 p1; /* init as -1 */
+  i32 p2;
+};
+
+private inline __attribute__((always_inline)) __attribute__((__unused__)) bool edgeref_is_init(const EdgeFaceRef *edge_ref)
+{
+  return !((edge_ref->p1 == 0) && (edge_ref->p2 == 0));
+}
+
+/**
+ * \param mesh: Mesh to calculate normals for.
+ * \param face_normals: Precalculated face normals.
+ * \param r_vert_nors: Return vert normals.
+ */
+private void mesh_calc_hq_normal(Mesh *mesh,
+                                 const Span<float3> face_normals,
+                                 f32 (*r_vert_nors)[3],
+                                 BLI_bitmap *edge_tmp_tag
+)
+{
+  const i32 verts_num = mesh->verts_num;
+  const Span<int2> edges = mesh->edges();
+  const OffsetIndices faces = mesh->faces();
+  const Span<i32> corner_edges = mesh->corner_edges();
+
+  {
+    EdgeFaceRef *edge_ref_array = MEM_new_array_zeroed<EdgeFaceRef>(edges.size(), "mesh_calc_hq_normal");
+    EdgeFaceRef *edge_ref;
+    f32 edge_normal[3];
+
+    /* Add an edge reference if it's not there, pointing back to the face index. */
+    for (const i32 i : faces.index_range()) {
+      for (const i32 edge_i : corner_edges.slice(faces[i])) {
+        /* --- add edge ref to face --- */
+        edge_ref = &edge_ref_array[edge_i];
+        if (!edgeref_is_init(edge_ref)) {
+          edge_ref->p1 = i;
+          edge_ref->p2 = -1;
+        }
+        else if ((edge_ref->p1 != -1) && (edge_ref->p2 == -1)) {
+          edge_ref->p2 = i;
+        }
+        else {
+          /* 3+ faces using an edge, we can't handle this usefully */
+          edge_ref->p1 = edge_ref->p2 = -1;
+          ((void)0, ((edge_tmp_tag)[(edge_i) >> _BITMAP_POWER] |= (1u << ((edge_i) & _BITMAP_MASK))));
+        }
+        /* --- done --- */
+      }
+    }
+
+    i32 i;
+    const int2 *edge;
+    for (i = 0, edge = edges.data(), edge_ref = edge_ref_array; i < edges.size();
+         i++, edge++, edge_ref++)
+    {
+      /* Get the edge vert indices, and edge value (the face indices that use it) */
+
+      if (edgeref_is_init(edge_ref) && (edge_ref->p1 != -1)) {
+        if (edge_ref->p2 != -1) {
+          /* We have 2 faces using this edge, calculate the edges normal
+           * using the angle between the 2 faces as a weighting */
+          mid_v3_v3v3_angle_weighted(
+              edge_normal, face_normals[edge_ref->p1], face_normals[edge_ref->p2]);
+        }
+        else {
+          /* only one face attached to that edge */
+          /* an edge without another attached- the weight on this is undefined */
+          copy_v3_v3(edge_normal, face_normals[edge_ref->p1]);
+        }
+        add_v3_v3(r_vert_nors[(*edge)[0]], edge_normal);
+        add_v3_v3(r_vert_nors[(*edge)[1]], edge_normal);
+      }
+    }
+    MEM_delete(edge_ref_array);
+  }
+
+  /* normalize vertex normals and assign */
+  const Span<float3> vert_normals = mesh->vert_normals_true();
+  for (i32 i = 0; i < verts_num; i++) {
+    if (normalize_v3(r_vert_nors[i]) == 0.0f) {
+      copy_v3_v3(r_vert_nors[i], vert_normals[i]);
+    }
+  }
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Main Solidify Function
+ * \{ */
+
+/* NOLINTNEXTLINE: readability-function-size */
+Mesh *MOD_solidify_extrude_modifyMesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh *mesh)
+{
+  Mesh *result;
+  const SolidifyModifierData *smd = reinterpret_cast<SolidifyModifierData *>(md);
+
+  const uint verts_num = uint(mesh->verts_num);
+  const uint edges_num = uint(mesh->edges_num);
+  const uint faces_num = uint(mesh->faces_num);
+  const uint loops_num = uint(mesh->corners_num);
+  uint newLoops = 0, newPolys = 0, newEdges = 0, newVerts = 0, rimVerts = 0;
+
+  /* Only use material offsets if we have 2 or more materials. */
+  const i16 mat_nr_max = ctx->object->totcol > 1 ? ctx->object->totcol - 1 : 0;
+  const i16 mat_ofs = mat_nr_max ? smd->mat_ofs : 0;
+  const i16 mat_ofs_rim = mat_nr_max ? smd->mat_ofs_rim : 0;
+
+  /* use for edges */
+  /* Over-allocate new_vert_arr, old_vert_arr. */
+  uint *new_vert_arr = nullptr;
+  u32 _new_vert_arr_index, _new_vert_arr_num_alloc;
+
+  uint *new_edge_arr = nullptr;
+  u32 _new_edge_arr_index, _new_edge_arr_num_alloc;
+
+  uint *old_vert_arr = MEM_new_array_zeroed<uint>(verts_num, "old_vert_arr in solidify");
+
+  uint *edge_users = nullptr;
+  i32 *edge_order = nullptr;
+
+  f32 (*vert_nors)[3] = nullptr;
+  Span<float3> face_normals;
+
+  const bool need_face_normals = (smd->flag & MOD_SOLIDIFY_NORMAL_CALC) ||
+                                 (smd->flag & MOD_SOLIDIFY_EVEN) ||
+                                 (smd->flag & MOD_SOLIDIFY_OFFSET_ANGLE_CLAMP) ||
+                                 (smd->bevel_convex != 0);
+
+  const f32 ofs_orig = -(((-smd->offset_fac + 1.0f) * 0.5f) * smd->offset);
+  const f32 ofs_new = smd->offset + ofs_orig;
+  const f32 offset_fac_vg = smd->offset_fac_vg;
+  const f32 offset_fac_vg_inv = 1.0f - smd->offset_fac_vg;
+  const f32 bevel_convex = smd->bevel_convex;
+  const bool do_flip = (smd->flag & MOD_SOLIDIFY_FLIP) != 0;
+  const bool do_clamp = (smd->offset_clamp != 0.0f);
+  const bool do_angle_clamp = do_clamp && (smd->flag & MOD_SOLIDIFY_OFFSET_ANGLE_CLAMP) != 0;
+  const bool do_bevel_convex = bevel_convex != 0.0f;
+  const bool do_rim = (smd->flag & MOD_SOLIDIFY_RIM) != 0;
+  const bool do_shell = !(do_rim && (smd->flag & MOD_SOLIDIFY_NOSHELL) != 0);
+
+  /* weights */
+  const MDeformVert *dvert;
+  const bool defgrp_invert = (smd->flag & MOD_SOLIDIFY_VGROUP_INV) != 0;
+  i32 defgrp_index;
+  const i32 shell_defgrp_index = BKE_id_defgroup_name_index(&mesh->id, smd->shell_defgrp_name);
+  const i32 rim_defgrp_index = BKE_id_defgroup_name_index(&mesh->id, smd->rim_defgrp_name);
+
+  /* array size is doubled in case of using a shell */
+  const uint stride = do_shell ? 2 : 1;
+
+  const Span<float3> vert_normals = mesh->vert_normals_true();
+
+  MOD_get_vgroup(ctx->object, mesh, smd->defgrp_name, &dvert, &defgrp_index);
+
+  const Span<float3> orig_vert_positions = mesh->vert_positions();
+  const Span<int2> orig_edges = mesh->edges();
+  const OffsetIndices orig_faces = mesh->faces();
+  const Span<i32> orig_corner_verts = mesh->corner_verts();
+  const Span<i32> orig_corner_edges = mesh->corner_edges();
+  const bke::AttributeAccessor orig_attributes = mesh->attributes();
+
+  if (need_face_normals) {
+    /* calculate only face normals */
+    face_normals = mesh->face_normals_true();
+  }
+
+  ((void)new_vert_arr, (void)((_new_vert_arr_index) = 0), (void)((_new_vert_arr_num_alloc) = (u32)(verts_num * 2)));
+  ((void)new_edge_arr, (void)((_new_edge_arr_index) = 0), (void)((_new_edge_arr_num_alloc) = (u32)(edges_num * 2)));
+
+  if (do_rim) {
+    BLI_bitmap *orig_mvert_tag = ((BLI_bitmap *)MEM_new_zeroed(((usize)((((verts_num) + _BITMAP_MASK) >> _BITMAP_POWER)) * sizeof(BLI_bitmap)), "MOD_solidify_extrude_modifyMesh"));
+    uint eidx;
+    uint i;
+
+// macro written out at its uses: INVALID_UNUSED
+// macro written out at its uses: INVALID_PAIR
+
+    new_vert_arr = MEM_new_array_uninitialized<uint>(2 * verts_num, "MOD_solidify_extrude_modifyMesh");
+    new_edge_arr = MEM_new_array_uninitialized<uint>(((edges_num * 2) + verts_num), "MOD_solidify_extrude_modifyMesh");
+
+    edge_users = MEM_new_array_uninitialized<uint>(edges_num, "MOD_solidify_extrude_modifyMesh");
+    edge_order = MEM_new_array_uninitialized<i32>(edges_num, "MOD_solidify_extrude_modifyMesh");
+
+    /* save doing 2 loops here... */
+
+    for (eidx = 0; eidx < edges_num; eidx++) {
+      edge_users[eidx] = uint(-1);
+    }
+
+    for (const i64 i : orig_faces.index_range()) {
+      const IndexRange face = orig_faces[i];
+      i32 j;
+
+      i32 corner_i_prev = face.last();
+
+      for (j = 0; j < face.size(); j++) {
+        const i32 corner_i = face[j];
+        const i32 vert_i = orig_corner_verts[corner_i];
+        const i32 prev_vert_i = orig_corner_verts[corner_i_prev];
+        /* add edge user */
+        eidx = i32(orig_corner_edges[corner_i_prev]);
+        if (edge_users[eidx] == uint(-1)) {
+          const int2 &edge = orig_edges[eidx];
+          assert((((prev_vert_i) == (edge[0])) || ((prev_vert_i) == (edge[1]))) && (((vert_i) == (edge[0])) || ((vert_i) == (edge[1]))));
+          edge_users[eidx] = (prev_vert_i > vert_i) == (edge[0] < edge[1]) ? uint(i) :
+                                                                             (uint(i) + faces_num);
+          edge_order[eidx] = j;
+        }
+        else {
+          edge_users[eidx] = uint(-2);
+        }
+        corner_i_prev = corner_i;
+      }
+    }
+
+    for (eidx = 0; eidx < edges_num; eidx++) {
+      if (!(((edge_users[eidx]) == (uint(-1))) || ((edge_users[eidx]) == (uint(-2))))) {
+        ((void)0, ((orig_mvert_tag)[(orig_edges[eidx][0]) >> _BITMAP_POWER] |= (1u << ((orig_edges[eidx][0]) & _BITMAP_MASK))));
+        ((void)0, ((orig_mvert_tag)[(orig_edges[eidx][1]) >> _BITMAP_POWER] |= (1u << ((orig_edges[eidx][1]) & _BITMAP_MASK))));
+        ((void)new_edge_arr, (([&] { assert((_new_edge_arr_index) + (1) <= _new_edge_arr_num_alloc); }())), ((new_edge_arr)[(_new_edge_arr_index)++] = (eidx)));
+        newPolys++;
+        newLoops += 4;
+      }
+    }
+
+    for (i = 0; i < verts_num; i++) {
+      if (((void)0, ((orig_mvert_tag)[(i) >> _BITMAP_POWER] & (1u << ((i) & _BITMAP_MASK))))) {
+        old_vert_arr[i] = ((void)new_vert_arr, (_new_vert_arr_index));
+        ((void)new_vert_arr, (([&] { assert((_new_vert_arr_index) + (1) <= _new_vert_arr_num_alloc); }())), ((new_vert_arr)[(_new_vert_arr_index)++] = (i)));
+        rimVerts++;
+      }
+      else {
+        old_vert_arr[i] = uint(-1);
+      }
+    }
+
+    MEM_delete(orig_mvert_tag);
+  }
+
+  if (do_shell == false) {
+    /* only add rim vertices */
+    newVerts = rimVerts;
+    /* each extruded face needs an opposite edge */
+    newEdges = newPolys;
+  }
+  else {
+    /* (stride == 2) in this case, so no need to add newVerts/newEdges */
+    assert(newVerts == 0);
+    assert(newEdges == 0);
+  }
+
+  BLI_bitmap *edge_tmp_tag = ((BLI_bitmap *)MEM_new_zeroed(((usize)((((mesh->edges_num) + _BITMAP_MASK) >> _BITMAP_POWER)) * sizeof(BLI_bitmap)), "MOD_solidify_extrude_modifyMesh"));
+
+  if (smd->flag & MOD_SOLIDIFY_NORMAL_CALC) {
+    vert_nors = MEM_new_array_zeroed<f32[3]>(verts_num, "MOD_solidify_extrude_modifyMesh");
+    mesh_calc_hq_normal(mesh,
+                        face_normals,
+                        vert_nors
+                        ,
+                        edge_tmp_tag
+    );
+  }
+
+  result = BKE_mesh_new_nomain_from_template(mesh,
+                                             i32((verts_num * stride) + newVerts),
+                                             i32((edges_num * stride) + newEdges + rimVerts),
+                                             i32((faces_num * stride) + newPolys),
+                                             i32((loops_num * stride) + newLoops));
+
+  MutableSpan<float3> vert_positions = result->vert_positions_for_write();
+  MutableSpan<int2> edges = result->edges_for_write();
+  MutableSpan<i32> face_offsets = result->face_offsets_for_write();
+  MutableSpan<i32> corner_verts = result->corner_verts_for_write();
+  MutableSpan<i32> corner_edges = result->corner_edges_for_write();
+  bke::MutableAttributeAccessor result_attributes = result->attributes_for_write();
+
+  bke::LegacyMeshInterpolator vert_interp(*mesh, *result, bke::AttrDomain::Point);
+  bke::LegacyMeshInterpolator edge_interp(*mesh, *result, bke::AttrDomain::Edge);
+  bke::LegacyMeshInterpolator face_interp(*mesh, *result, bke::AttrDomain::Face);
+  bke::LegacyMeshInterpolator corner_interp(*mesh, *result, bke::AttrDomain::Corner);
+
+  if (do_shell) {
+    vert_interp.copy(0, 0, i32(verts_num));
+    vert_interp.copy(0, i32(verts_num), i32(verts_num));
+
+    edge_interp.copy(0, 0, i32(edges_num));
+    edge_interp.copy(0, i32(edges_num), i32(edges_num));
+
+    corner_interp.copy(0, 0, i32(loops_num));
+    /* DO NOT copy here the 'copied' part of loop data, we want to reverse loops
+     * (so that winding of copied face get reversed, so that normals get reversed
+     * and point in expected direction...).
+     * If we also copy data here, then this data get overwritten
+     * (and allocated memory becomes a memory leak). */
+
+    face_interp.copy(0, 0, i32(faces_num));
+    face_interp.copy(0, i32(faces_num), i32(faces_num));
+    face_offsets.take_front(faces_num).copy_from(mesh->face_offsets().drop_back(1));
+    for (const i32 i : orig_faces.index_range()) {
+      face_offsets[faces_num + i] = orig_faces[i].start() + mesh->corners_num;
+    }
+  }
+  else {
+    i32 i, j;
+    vert_interp.copy(0, 0, i32(verts_num));
+    for (i = 0, j = i32(verts_num); i < verts_num; i++) {
+      if (old_vert_arr[i] != uint(-1)) {
+        vert_interp.copy(i, j, 1);
+        j++;
+      }
+    }
+
+    edge_interp.copy(0, 0, i32(edges_num));
+
+    for (i = 0, j = i32(edges_num); i < edges_num; i++) {
+      if (!(((edge_users[i]) == (uint(-1))) || ((edge_users[i]) == (uint(-2))))) {
+        int2 *ed_src, *ed_dst;
+        edge_interp.copy(i, j, 1);
+
+        ed_src = &edges[i];
+        ed_dst = &edges[j];
+        (*ed_dst)[0] = old_vert_arr[(*ed_src)[0]] + verts_num;
+        (*ed_dst)[1] = old_vert_arr[(*ed_src)[1]] + verts_num;
+        j++;
+      }
+    }
+
+    /* will be created later */
+    corner_interp.copy(0, 0, i32(loops_num));
+    face_interp.copy(0, 0, i32(faces_num));
+    face_offsets.take_front(faces_num).copy_from(mesh->face_offsets().drop_back(1));
+  }
+
+  const VArraySpan orig_vert_bweight = *orig_attributes.lookup<f32>("bevel_weight_vert",
+                                                                    bke::AttrDomain::Point);
+  bke::SpanAttributeWriter<f32> result_edge_bweight;
+  if (orig_attributes.contains("bevel_weight_edge") ||
+      (do_bevel_convex || !orig_vert_bweight.is_empty()))
+  {
+    result_edge_bweight = result_attributes.ensure_for_write_span<f32>("bevel_weight_edge",
+                                                                       bke::AttrDomain::Edge);
+  }
+
+  /* Initializes: (`i_end`, `do_shell_align`, `vert_index`). */
+
+  bke::SpanAttributeWriter dst_material_index = result_attributes.ensure_for_write_span<i32>(
+      "material_index", bke::AttrDomain::Face);
+
+  /* flip normals */
+
+  if (do_shell) {
+    for (const i64 i : IndexRange(mesh->faces_num)) {
+      const IndexRange face = orig_faces[i];
+      const i32 loop_end = face.size() - 1;
+      i32 e;
+      i32 j;
+
+      /* reverses the loop direction (corner verts as well as custom-data)
+       * Corner edges also need to be corrected too, done in a separate loop below. */
+      const i32 corner_2 = face.start() + mesh->corners_num;
+      /* slightly more involved, keep the first vertex the same for the copy,
+       * ensures the diagonals in the new face match the original. */
+      j = 0;
+      for (i32 j_prev = loop_end; j < face.size(); j_prev = j++) {
+        corner_interp.copy(
+            face.start() + j, face.start() + (loop_end - j_prev) + mesh->corners_num, 1);
+      }
+
+      if (mat_ofs) {
+        dst_material_index.span[faces_num + i] += mat_ofs;
+        { if ((dst_material_index.span[faces_num + i]) < (0)) { (dst_material_index.span[faces_num + i]) = (0); } else if ((dst_material_index.span[faces_num + i]) > (mat_nr_max)) { (dst_material_index.span[faces_num + i]) = (mat_nr_max); } } (void)0;
+      }
+
+      e = corner_edges[corner_2 + 0];
+      for (j = 0; j < loop_end; j++) {
+        corner_edges[corner_2 + j] = corner_edges[corner_2 + j + 1];
+      }
+      corner_edges[corner_2 + loop_end] = e;
+
+      for (j = 0; j < face.size(); j++) {
+        corner_verts[corner_2 + j] += verts_num;
+        corner_edges[corner_2 + j] += edges_num;
+      }
+    }
+
+    for (int2 &edge : edges.slice(edges_num, edges_num)) {
+      edge += verts_num;
+    }
+  }
+
+  /* NOTE: copied vertex layers don't have flipped normals yet. do this after applying offset. */
+  if ((smd->flag & MOD_SOLIDIFY_EVEN) == 0) {
+    /* no even thickness, very simple */
+    f32 ofs_new_vgroup;
+
+    /* for clamping */
+    f32 *vert_lens = nullptr;
+    f32 *vert_angs = nullptr;
+    const f32 offset = fabsf(smd->offset) * smd->offset_clamp;
+    const f32 offset_sq = offset * offset;
+
+    /* for bevel weight */
+    f32 *edge_angs = nullptr;
+
+    if (do_clamp) {
+      vert_lens = MEM_new_array_uninitialized<f32>(verts_num, "vert_lens");
+      std::fillN(vert_lens, i32(verts_num), FLT_MAX);
+      for (uint i = 0; i < edges_num; i++) {
+        const f32 ed_len_sq = len_squared_v3v3(vert_positions[edges[i][0]],
+                                               vert_positions[edges[i][1]]);
+        vert_lens[edges[i][0]] = min_ff(vert_lens[edges[i][0]], ed_len_sq);
+        vert_lens[edges[i][1]] = min_ff(vert_lens[edges[i][1]], ed_len_sq);
+      }
+    }
+
+    if (do_angle_clamp || do_bevel_convex) {
+      uint eidx;
+      if (do_angle_clamp) {
+        vert_angs = MEM_new_array_uninitialized<f32>(verts_num, "vert_angs");
+        std::fillN(vert_angs, i32(verts_num), 0.5f * 3.14159265358979323846);
+      }
+      if (do_bevel_convex) {
+        edge_angs = MEM_new_array_uninitialized<f32>(edges_num, "edge_angs");
+        if (!do_rim) {
+          edge_users = MEM_new_array_uninitialized<uint>(edges_num, "solid_mod edges");
+        }
+      }
+      ::uint(*edge_user_pairs)[2] = MEM_new_array_uninitialized<uint[2]>(edges_num,
+                                                                         "edge_user_pairs");
+      for (eidx = 0; eidx < edges_num; eidx++) {
+        edge_user_pairs[eidx][0] = uint(-1);
+        edge_user_pairs[eidx][1] = uint(-1);
+      }
+      for (const i64 i : orig_faces.index_range()) {
+        const IndexRange face = orig_faces[i];
+        i32 prev_corner_i = face.last();
+        for (const i32 corner_i : face) {
+          const i32 vert_i = orig_corner_verts[corner_i];
+          const i32 prev_vert_i = orig_corner_verts[prev_corner_i];
+          /* add edge user */
+          eidx = orig_corner_edges[prev_corner_i];
+          const int2 &ed = orig_edges[eidx];
+          assert((((prev_vert_i) == (ed[0])) || ((prev_vert_i) == (ed[1]))) && (((vert_i) == (ed[0])) || ((vert_i) == (ed[1]))));
+          char flip = char((prev_vert_i > vert_i) == (ed[0] < ed[1]));
+          if (edge_user_pairs[eidx][flip] == uint(-1)) {
+            edge_user_pairs[eidx][flip] = uint(i);
+          }
+          else {
+            edge_user_pairs[eidx][0] = uint(-2);
+            edge_user_pairs[eidx][1] = uint(-2);
+          }
+          prev_corner_i = corner_i;
+        }
+      }
+      f32 e[3];
+      for (uint i = 0; i < edges_num; i++) {
+        const int2 &edge = orig_edges[i];
+        if (!(((edge_user_pairs[i][0]) == (uint(-1))) || ((edge_user_pairs[i][0]) == (uint(-2)))) &&
+            !(((edge_user_pairs[i][1]) == (uint(-1))) || ((edge_user_pairs[i][1]) == (uint(-2)))))
+        {
+          const f32 *n0 = face_normals[edge_user_pairs[i][0]];
+          const f32 *n1 = face_normals[edge_user_pairs[i][1]];
+          sub_v3_v3v3(e, orig_vert_positions[edge[0]], orig_vert_positions[edge[1]]);
+          normalize_v3(e);
+          const f32 angle = angle_signed_on_axis_v3v3_v3(n0, n1, e);
+          if (do_angle_clamp) {
+            vert_angs[edge[0]] = max_ff(vert_angs[edge[0]], angle);
+            vert_angs[edge[1]] = max_ff(vert_angs[edge[1]], angle);
+          }
+          if (do_bevel_convex) {
+            edge_angs[i] = angle;
+            if (!do_rim) {
+              edge_users[i] = uint(-2);
+            }
+          }
+        }
+      }
+      MEM_delete(edge_user_pairs);
+    }
+
+    if (ofs_new != 0.0f) {
+      uint i_orig, i_end;
+      bool do_shell_align;
+
+      ofs_new_vgroup = ofs_new;
+
+      uint vert_index;
+      if (((ofs_new >= ofs_orig) == do_flip) == false) { i_end = verts_num; do_shell_align = true; vert_index = 0; } else { if (do_shell) { i_end = verts_num; do_shell_align = true; } else { i_end = newVerts; do_shell_align = false; } vert_index = verts_num; } (void)0;
+
+      for (i_orig = 0; i_orig < i_end; i_orig++, vert_index++) {
+        const uint i = do_shell_align ? i_orig : new_vert_arr[i_orig];
+        if (dvert) {
+          const MDeformVert *dv = &dvert[i];
+          if (defgrp_invert) {
+            ofs_new_vgroup = 1.0f - BKE_defvert_find_weight(dv, defgrp_index);
+          }
+          else {
+            ofs_new_vgroup = BKE_defvert_find_weight(dv, defgrp_index);
+          }
+          ofs_new_vgroup = (offset_fac_vg + (ofs_new_vgroup * offset_fac_vg_inv)) * ofs_new;
+        }
+        if (do_clamp && offset > FLT_EPSILON) {
+          /* always reset because we may have set before */
+          if (dvert == nullptr) {
+            ofs_new_vgroup = ofs_new;
+          }
+          if (do_angle_clamp) {
+            f32 cos_ang = cosf(((2 * 3.14159265358979323846) - vert_angs[i]) * 0.5f);
+            if (cos_ang > 0) {
+              f32 max_off = sqrtf(vert_lens[i]) * 0.5f / cos_ang;
+              if (max_off < offset * 0.5f) {
+                ofs_new_vgroup *= max_off / offset * 2;
+              }
+            }
+          }
+          else {
+            if (vert_lens[i] < offset_sq) {
+              f32 scalar = sqrtf(vert_lens[i]) / offset;
+              ofs_new_vgroup *= scalar;
+            }
+          }
+        }
+        if (vert_nors) {
+          madd_v3_v3fl(vert_positions[vert_index], vert_nors[i], ofs_new_vgroup);
+        }
+        else {
+          madd_v3_v3fl(vert_positions[vert_index], vert_normals[i], ofs_new_vgroup);
+        }
+      }
+    }
+
+    if (ofs_orig != 0.0f) {
+      uint i_orig, i_end;
+      bool do_shell_align;
+
+      ofs_new_vgroup = ofs_orig;
+
+      /* as above but swapped */
+      uint vert_index;
+      if (((ofs_new >= ofs_orig) == do_flip) == true) { i_end = verts_num; do_shell_align = true; vert_index = 0; } else { if (do_shell) { i_end = verts_num; do_shell_align = true; } else { i_end = newVerts; do_shell_align = false; } vert_index = verts_num; } (void)0;
+
+      for (i_orig = 0; i_orig < i_end; i_orig++, vert_index++) {
+        const uint i = do_shell_align ? i_orig : new_vert_arr[i_orig];
+        if (dvert) {
+          const MDeformVert *dv = &dvert[i];
+          if (defgrp_invert) {
+            ofs_new_vgroup = 1.0f - BKE_defvert_find_weight(dv, defgrp_index);
+          }
+          else {
+            ofs_new_vgroup = BKE_defvert_find_weight(dv, defgrp_index);
+          }
+          ofs_new_vgroup = (offset_fac_vg + (ofs_new_vgroup * offset_fac_vg_inv)) * ofs_orig;
+        }
+        if (do_clamp && offset > FLT_EPSILON) {
+          /* always reset because we may have set before */
+          if (dvert == nullptr) {
+            ofs_new_vgroup = ofs_orig;
+          }
+          if (do_angle_clamp) {
+            f32 cos_ang = cosf(vert_angs[i_orig] * 0.5f);
+            if (cos_ang > 0) {
+              f32 max_off = sqrtf(vert_lens[i]) * 0.5f / cos_ang;
+              if (max_off < offset * 0.5f) {
+                ofs_new_vgroup *= max_off / offset * 2;
+              }
+            }
+          }
+          else {
+            if (vert_lens[i] < offset_sq) {
+              f32 scalar = sqrtf(vert_lens[i]) / offset;
+              ofs_new_vgroup *= scalar;
+            }
+          }
+        }
+        if (vert_nors) {
+          madd_v3_v3fl(vert_positions[vert_index], vert_nors[i], ofs_new_vgroup);
+        }
+        else {
+          madd_v3_v3fl(vert_positions[vert_index], vert_normals[i], ofs_new_vgroup);
+        }
+      }
+    }
+
+    if (do_bevel_convex) {
+      for (uint i = 0; i < edges_num; i++) {
+        if (edge_users[i] == uint(-2)) {
+          f32 angle = edge_angs[i];
+          result_edge_bweight.span[i] = clamp_f(
+              result_edge_bweight.span[i] + (angle < 3.14159265358979323846 ? clamp_f(bevel_convex, 0.0f, 1.0f) :
+                                                                              clamp_f(bevel_convex, -1.0f, 0.0f)),
+              0.0f,
+              1.0f);
+          if (do_shell) {
+            result_edge_bweight.span[i + edges_num] = clamp_f(
+                result_edge_bweight.span[i + edges_num] + (angle > 3.14159265358979323846 ?
+                                                               clamp_f(bevel_convex, 0.0f, 1.0f) :
+                                                               clamp_f(bevel_convex, -1.0f, 0.0f)),
+                0,
+                1.0f);
+          }
+        }
+      }
+      if (!do_rim) {
+        MEM_delete(edge_users);
+      }
+      MEM_delete(edge_angs);
+    }
+
+    if (do_clamp) {
+      MEM_delete(vert_lens);
+      if (do_angle_clamp) {
+        MEM_delete(vert_angs);
+      }
+    }
+  }
+  else {
+    const bool check_non_manifold = (smd->flag & MOD_SOLIDIFY_NORMAL_CALC) != 0;
+    f32 *vert_angles = MEM_new_array_zeroed<f32>(2 * verts_num, "mod_solid_pair"); /* 2 in 1 */
+    f32 *vert_accum = vert_angles + verts_num;
+    uint vidx;
+    uint i;
+
+    if (vert_nors == nullptr) {
+      vert_nors = MEM_new_array_uninitialized<f32[3]>(verts_num, "mod_solid_vno");
+      for (i = 0; i < verts_num; i++) {
+        copy_v3_v3(vert_nors[i], vert_normals[i]);
+      }
+    }
+
+    for (const i64 i : IndexRange(faces_num)) {
+      const IndexRange face = orig_faces[i];
+      /* #bke::mesh::face_angles_calc logic is inlined here */
+      f32 nor_prev[3];
+      f32 nor_next[3];
+
+      i32 i_curr = face.size() - 1;
+      i32 i_next = 0;
+
+      const i32 *face_verts = &corner_verts[face.start()];
+      const i32 *face_edges = &corner_edges[face.start()];
+
+      sub_v3_v3v3(
+          nor_prev, vert_positions[face_verts[i_curr - 1]], vert_positions[face_verts[i_curr]]);
+      normalize_v3(nor_prev);
+
+      while (i_next < face.size()) {
+        f32 angle;
+        sub_v3_v3v3(
+            nor_next, vert_positions[face_verts[i_curr]], vert_positions[face_verts[i_next]]);
+        normalize_v3(nor_next);
+        angle = angle_normalized_v3v3(nor_prev, nor_next);
+
+        /* --- not related to angle calc --- */
+        angle = std::max(angle, FLT_EPSILON);
+
+        vidx = face_verts[i_curr];
+        vert_accum[vidx] += angle;
+
+        /* skip 3+ face user edges */
+        if ((check_non_manifold == false) ||
+            __builtin_expect(!!(!((void)0, ((edge_tmp_tag)[(face_edges[i_curr]) >> _BITMAP_POWER] & (1u << ((face_edges[i_curr]) & _BITMAP_MASK)))) &&
+                   !((void)0, ((edge_tmp_tag)[(face_edges[i_next]) >> _BITMAP_POWER] & (1u << ((face_edges[i_next]) & _BITMAP_MASK))))), 1))
+        {
+          vert_angles[vidx] += shell_v3v3_normalized_to_dist(vert_nors[vidx], face_normals[i]) *
+                               angle;
+        }
+        else {
+          vert_angles[vidx] += angle;
+        }
+        /* --- end non-angle-calc section --- */
+
+        /* step */
+        copy_v3_v3(nor_prev, nor_next);
+        i_curr = i_next;
+        i_next++;
+      }
+    }
+
+    /* vertex group support */
+    if (dvert) {
+      const MDeformVert *dv = dvert;
+      f32 scalar;
+
+      if (defgrp_invert) {
+        for (i = 0; i < verts_num; i++, dv++) {
+          scalar = 1.0f - BKE_defvert_find_weight(dv, defgrp_index);
+          scalar = offset_fac_vg + (scalar * offset_fac_vg_inv);
+          vert_angles[i] *= scalar;
+        }
+      }
+      else {
+        for (i = 0; i < verts_num; i++, dv++) {
+          scalar = BKE_defvert_find_weight(dv, defgrp_index);
+          scalar = offset_fac_vg + (scalar * offset_fac_vg_inv);
+          vert_angles[i] *= scalar;
+        }
+      }
+    }
+
+    /* for angle clamp */
+    f32 *vert_angs = nullptr;
+    /* for bevel convex */
+    f32 *edge_angs = nullptr;
+
+    if (do_angle_clamp || do_bevel_convex) {
+      uint eidx;
+      if (do_angle_clamp) {
+        vert_angs = MEM_new_array_uninitialized<f32>(verts_num, "vert_angs even");
+        std::fillN(vert_angs, i32(verts_num), 0.5f * 3.14159265358979323846);
+      }
+      if (do_bevel_convex) {
+        edge_angs = MEM_new_array_uninitialized<f32>(edges_num, "edge_angs even");
+        if (!do_rim) {
+          edge_users = MEM_new_array_uninitialized<uint>(edges_num, "solid_mod edges");
+        }
+      }
+      ::uint(*edge_user_pairs)[2] = MEM_new_array_uninitialized<uint[2]>(edges_num,
+                                                                         "edge_user_pairs");
+      for (eidx = 0; eidx < edges_num; eidx++) {
+        edge_user_pairs[eidx][0] = uint(-1);
+        edge_user_pairs[eidx][1] = uint(-1);
+      }
+      for (const i32 i : orig_faces.index_range()) {
+        const IndexRange face = orig_faces[i];
+        i32 prev_corner_i = face.start() + face.size() - 1;
+        for (i32 j = 0; j < face.size(); j++) {
+          const i32 corner_i = face.start() + j;
+          const i32 vert_i = orig_corner_verts[corner_i];
+          const i32 prev_vert_i = orig_corner_verts[prev_corner_i];
+
+          /* add edge user */
+          eidx = orig_corner_edges[prev_corner_i];
+          const int2 &edge = orig_edges[eidx];
+          assert((((prev_vert_i) == (edge[0])) || ((prev_vert_i) == (edge[1]))) && (((vert_i) == (edge[0])) || ((vert_i) == (edge[1]))));
+          char flip = char((prev_vert_i > vert_i) == (edge[0] < edge[1]));
+          if (edge_user_pairs[eidx][flip] == uint(-1)) {
+            edge_user_pairs[eidx][flip] = uint(i);
+          }
+          else {
+            edge_user_pairs[eidx][0] = uint(-2);
+            edge_user_pairs[eidx][1] = uint(-2);
+          }
+          prev_corner_i = corner_i;
+        }
+      }
+      f32 e[3];
+      for (i = 0; i < edges_num; i++) {
+        const int2 &edge = orig_edges[i];
+        if (!(((edge_user_pairs[i][0]) == (uint(-1))) || ((edge_user_pairs[i][0]) == (uint(-2)))) &&
+            !(((edge_user_pairs[i][1]) == (uint(-1))) || ((edge_user_pairs[i][1]) == (uint(-2)))))
+        {
+          const f32 *n0 = face_normals[edge_user_pairs[i][0]];
+          const f32 *n1 = face_normals[edge_user_pairs[i][1]];
+          if (do_angle_clamp) {
+            const f32 angle = 3.14159265358979323846 - angle_normalized_v3v3(n0, n1);
+            vert_angs[edge[0]] = max_ff(vert_angs[edge[0]], angle);
+            vert_angs[edge[1]] = max_ff(vert_angs[edge[1]], angle);
+          }
+          if (do_bevel_convex) {
+            sub_v3_v3v3(e, orig_vert_positions[edge[0]], orig_vert_positions[edge[1]]);
+            normalize_v3(e);
+            edge_angs[i] = angle_signed_on_axis_v3v3_v3(n0, n1, e);
+            if (!do_rim) {
+              edge_users[i] = uint(-2);
+            }
+          }
+        }
+      }
+      MEM_delete(edge_user_pairs);
+    }
+
+    if (do_clamp) {
+      const f32 clamp_fac = 1 + (do_angle_clamp ? fabsf(smd->offset_fac) : 0);
+      const f32 offset = fabsf(smd->offset) * smd->offset_clamp * clamp_fac;
+      if (offset > FLT_EPSILON) {
+        f32 *vert_lens_sq = MEM_new_array_uninitialized<f32>(verts_num, "vert_lens_sq");
+        const f32 offset_sq = offset * offset;
+        std::fillN(vert_lens_sq, i32(verts_num), FLT_MAX);
+        for (i = 0; i < edges_num; i++) {
+          const f32 ed_len = len_squared_v3v3(vert_positions[edges[i][0]],
+                                              vert_positions[edges[i][1]]);
+          vert_lens_sq[edges[i][0]] = min_ff(vert_lens_sq[edges[i][0]], ed_len);
+          vert_lens_sq[edges[i][1]] = min_ff(vert_lens_sq[edges[i][1]], ed_len);
+        }
+        if (do_angle_clamp) {
+          for (i = 0; i < verts_num; i++) {
+            f32 cos_ang = cosf(vert_angs[i] * 0.5f);
+            if (cos_ang > 0) {
+              f32 max_off = sqrtf(vert_lens_sq[i]) * 0.5f / cos_ang;
+              if (max_off < offset * 0.5f) {
+                vert_angles[i] *= max_off / offset * 2;
+              }
+            }
+          }
+          MEM_delete(vert_angs);
+        }
+        else {
+          for (i = 0; i < verts_num; i++) {
+            if (vert_lens_sq[i] < offset_sq) {
+              f32 scalar = sqrtf(vert_lens_sq[i]) / offset;
+              vert_angles[i] *= scalar;
+            }
+          }
+        }
+        MEM_delete(vert_lens_sq);
+      }
+    }
+
+    if (do_bevel_convex) {
+      for (i = 0; i < edges_num; i++) {
+        if (edge_users[i] == uint(-2)) {
+          f32 angle = edge_angs[i];
+          result_edge_bweight.span[i] = clamp_f(
+              result_edge_bweight.span[i] + (angle < 3.14159265358979323846 ? clamp_f(bevel_convex, 0.0f, 1.0f) :
+                                                                              clamp_f(bevel_convex, -1.0f, 0.0f)),
+              0.0f,
+              1.0f);
+          if (do_shell) {
+            result_edge_bweight.span[i + edges_num] = clamp_f(
+                result_edge_bweight.span[i + edges_num] +
+                    (angle > 3.14159265358979323846 ? clamp_f(bevel_convex, 0, 1) : clamp_f(bevel_convex, -1, 0)),
+                0.0f,
+                1.0f);
+          }
+        }
+      }
+      if (!do_rim) {
+        MEM_delete(edge_users);
+      }
+      MEM_delete(edge_angs);
+    }
+
+    if (ofs_new != 0.0f) {
+      uint i_orig, i_end;
+      bool do_shell_align;
+
+      uint vert_index;
+      if (((ofs_new >= ofs_orig) == do_flip) == false) { i_end = verts_num; do_shell_align = true; vert_index = 0; } else { if (do_shell) { i_end = verts_num; do_shell_align = true; } else { i_end = newVerts; do_shell_align = false; } vert_index = verts_num; } (void)0;
+
+      for (i_orig = 0; i_orig < i_end; i_orig++, vert_index++) {
+        const uint i_other = do_shell_align ? i_orig : new_vert_arr[i_orig];
+        if (vert_accum[i_other]) { /* zero if unselected */
+          madd_v3_v3fl(vert_positions[vert_index],
+                       vert_nors[i_other],
+                       ofs_new * (vert_angles[i_other] / vert_accum[i_other]));
+        }
+      }
+    }
+
+    if (ofs_orig != 0.0f) {
+      uint i_orig, i_end;
+      bool do_shell_align;
+
+      /* same as above but swapped, intentional use of 'ofs_new' */
+      uint vert_index;
+      if (((ofs_new >= ofs_orig) == do_flip) == true) { i_end = verts_num; do_shell_align = true; vert_index = 0; } else { if (do_shell) { i_end = verts_num; do_shell_align = true; } else { i_end = newVerts; do_shell_align = false; } vert_index = verts_num; } (void)0;
+
+      for (i_orig = 0; i_orig < i_end; i_orig++, vert_index++) {
+        const uint i_other = do_shell_align ? i_orig : new_vert_arr[i_orig];
+        if (vert_accum[i_other]) { /* zero if unselected */
+          madd_v3_v3fl(vert_positions[vert_index],
+                       vert_nors[i_other],
+                       ofs_orig * (vert_angles[i_other] / vert_accum[i_other]));
+        }
+      }
+    }
+
+    MEM_delete(vert_angles);
+  }
+
+  if (edge_tmp_tag) { MEM_delete(edge_tmp_tag); (edge_tmp_tag) = nullptr; }
+
+  if (vert_nors) {
+    MEM_delete(vert_nors);
+  }
+
+  /* Add vertex weights for rim and shell vgroups. */
+  if (shell_defgrp_index != -1 || rim_defgrp_index != -1) {
+    MDeformVert *dst_dvert = result->deform_verts_for_write().data();
+
+    /* Ultimate security check. */
+    if (dst_dvert != nullptr) {
+      if (rim_defgrp_index != -1) {
+        for (uint i = 0; i < rimVerts; i++) {
+          BKE_defvert_ensure_index(&dst_dvert[new_vert_arr[i]], rim_defgrp_index)->weight = 1.0f;
+          BKE_defvert_ensure_index(&dst_dvert[(do_shell ? new_vert_arr[i] : i) + verts_num],
+                                   rim_defgrp_index)
+              ->weight = 1.0f;
+        }
+      }
+
+      if (shell_defgrp_index != -1) {
+        for (uint i = verts_num; i < result->verts_num; i++) {
+          BKE_defvert_ensure_index(&dst_dvert[i], shell_defgrp_index)->weight = 1.0f;
+        }
+      }
+    }
+  }
+  if (do_rim) {
+    uint i;
+
+    const f32 crease_rim = smd->crease_rim;
+    const f32 crease_outer = smd->crease_outer;
+    const f32 crease_inner = smd->crease_inner;
+
+    i32 *origindex_edge;
+    i32 *orig_ed;
+    uint j;
+
+    bke::SpanAttributeWriter<f32> result_edge_crease;
+    if (crease_rim || crease_outer || crease_inner) {
+      result_edge_crease = result_attributes.ensure_for_write_span<f32>("crease_edge",
+                                                                        bke::AttrDomain::Edge);
+    }
+
+    /* add faces & edges */
+    origindex_edge = static_cast<i32 *>(
+        CustomData_get_layer_for_write(&result->edge_data, CD_ORIGINDEX, result->edges_num));
+    orig_ed = (origindex_edge) ? &origindex_edge[(edges_num * stride) + newEdges] : nullptr;
+    /* Start after copied edges. */
+    i32 new_edge_index = i32(edges_num * stride + newEdges);
+    for (i = 0; i < rimVerts; i++) {
+      edges[new_edge_index][0] = new_vert_arr[i];
+      edges[new_edge_index][1] = (do_shell ? new_vert_arr[i] : i) + verts_num;
+
+      if (result_edge_bweight && !orig_vert_bweight.is_empty()) {
+        result_edge_bweight.span[new_edge_index] = orig_vert_bweight[new_vert_arr[i]];
+      }
+
+      if (orig_ed) {
+        *orig_ed = ORIGINDEX_NONE;
+        orig_ed++;
+      }
+
+      if (result_edge_crease && crease_rim) {
+        result_edge_crease.span[new_edge_index] = crease_rim;
+      }
+      new_edge_index++;
+    }
+
+    /* faces */
+    i32 new_face_index = i32(faces_num * stride);
+    MutableSpan<i32> new_corner_verts = corner_verts.drop_front(loops_num * stride);
+    MutableSpan<i32> new_corner_edges = corner_edges.drop_front(loops_num * stride);
+    j = 0;
+    for (i = 0; i < newPolys; i++) {
+      uint eidx = new_edge_arr[i];
+      uint pidx = edge_users[eidx];
+      i32 k1, k2;
+      bool flip;
+
+      if (pidx >= faces_num) {
+        pidx -= faces_num;
+        flip = true;
+      }
+      else {
+        flip = false;
+      }
+
+      const int2 &edge = edges[eidx];
+
+      /* copy most of the face settings */
+      face_interp.copy(i32(pidx), i32((faces_num * stride) + i), 1);
+
+      const i32 old_face_size = orig_faces[pidx].size();
+      face_offsets[new_face_index] = i32(j + (loops_num * stride));
+
+      /* prev loop */
+      k1 = face_offsets[pidx] + (((edge_order[eidx] - 1) + old_face_size) % old_face_size);
+
+      k2 = face_offsets[pidx] + (edge_order[eidx]);
+
+      corner_interp.copy(k2, i32((loops_num * stride) + j + 0), 1);
+      corner_interp.copy(k1, i32((loops_num * stride) + j + 1), 1);
+      corner_interp.copy(k1, i32((loops_num * stride) + j + 2), 1);
+      corner_interp.copy(k2, i32((loops_num * stride) + j + 3), 1);
+
+      if (flip == false) {
+        new_corner_verts[j] = edge[0];
+        new_corner_edges[j++] = eidx;
+
+        new_corner_verts[j] = edge[1];
+        new_corner_edges[j++] = (edges_num * stride) + old_vert_arr[edge[1]] + newEdges;
+
+        new_corner_verts[j] = (do_shell ? edge[1] : old_vert_arr[edge[1]]) + verts_num;
+        new_corner_edges[j++] = (do_shell ? eidx : i) + edges_num;
+
+        new_corner_verts[j] = (do_shell ? edge[0] : old_vert_arr[edge[0]]) + verts_num;
+        new_corner_edges[j++] = (edges_num * stride) + old_vert_arr[edge[0]] + newEdges;
+      }
+      else {
+        new_corner_verts[j] = edge[1];
+        new_corner_edges[j++] = eidx;
+
+        new_corner_verts[j] = edge[0];
+        new_corner_edges[j++] = (edges_num * stride) + old_vert_arr[edge[0]] + newEdges;
+
+        new_corner_verts[j] = (do_shell ? edge[0] : old_vert_arr[edge[0]]) + verts_num;
+        new_corner_edges[j++] = (do_shell ? eidx : i) + edges_num;
+
+        new_corner_verts[j] = (do_shell ? edge[1] : old_vert_arr[edge[1]]) + verts_num;
+        new_corner_edges[j++] = (edges_num * stride) + old_vert_arr[edge[1]] + newEdges;
+      }
+
+      if (origindex_edge) {
+        origindex_edge[new_corner_edges[j - 3]] = ORIGINDEX_NONE;
+        origindex_edge[new_corner_edges[j - 1]] = ORIGINDEX_NONE;
+      }
+
+      /* use the next material index if option enabled */
+      if (mat_ofs_rim) {
+        dst_material_index.span[new_face_index] += mat_ofs_rim;
+        { if ((dst_material_index.span[new_face_index]) < (0)) { (dst_material_index.span[new_face_index]) = (0); } else if ((dst_material_index.span[new_face_index]) > (mat_nr_max)) { (dst_material_index.span[new_face_index]) = (mat_nr_max); } } (void)0;
+      }
+      if (result_edge_crease && crease_outer) {
+        /* crease += crease_outer; without wrapping */
+        f32 *cr = &(result_edge_crease.span[eidx]);
+        f32 tcr = *cr + crease_outer;
+        *cr = tcr > 1.0f ? 1.0f : tcr;
+      }
+
+      if (result_edge_crease && crease_inner) {
+        /* crease += crease_inner; without wrapping */
+        f32 *cr = &(result_edge_crease.span[edges_num + (do_shell ? eidx : i)]);
+        f32 tcr = *cr + crease_inner;
+        *cr = tcr > 1.0f ? 1.0f : tcr;
+      }
+
+      new_face_index++;
+    }
+
+    MEM_delete(new_vert_arr);
+    MEM_delete(new_edge_arr);
+
+    MEM_delete(edge_users);
+    MEM_delete(edge_order);
+
+    result_edge_crease.finish();
+  }
+
+  if (old_vert_arr) {
+    MEM_delete(old_vert_arr);
+  }
+
+  result_edge_bweight.finish();
+  dst_material_index.finish();
+
+  return result;
+}
+
+/** \} */
+}  // namespace blender

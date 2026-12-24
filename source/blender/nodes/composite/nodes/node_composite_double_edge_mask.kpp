@@ -1,0 +1,299 @@
+/* SPDX-FileCopyrightText: 2011 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+namespace blender::nodes::node_composite_double_edge_mask_cc {
+private void node_declare(NodeDeclarationBuilder &b)
+{
+  b.add_input<decl::Float>("Outer Mask"_ustr)
+      .default_value(0.8f)
+      .min(0.0f)
+      .max(1.0f)
+      .structure_type(StructureType::Dynamic);
+  b.add_input<decl::Float>("Inner Mask"_ustr)
+      .default_value(0.8f)
+      .min(0.0f)
+      .max(1.0f)
+      .structure_type(StructureType::Dynamic);
+  b.add_input<decl::Bool>("Image Edges"_ustr)
+      .default_value(false)
+      .description(
+          "The edges of the image that intersects the outer mask will be considered edges of the "
+          "outer mask. Otherwise, the outer mask will be considered open-ended");
+  b.add_input<decl::Bool>("Only Inside Outer"_ustr)
+      .default_value(false)
+      .description(
+          "Only edges of the inner mask that lie inside the outer mask will be considered. "
+          "Otherwise, all edges of the inner mask will be considered");
+
+  b.add_output<decl::Float>("Mask"_ustr).structure_type(StructureType::Dynamic);
+}
+
+class DoubleEdgeMaskOperation : public blender::compositor::NodeOperation {
+ public:
+  using blender::compositor::NodeOperation::NodeOperation;
+
+  void execute() override
+  {
+    blender::compositor::Result &inner_mask = this.get_input("Inner Mask");
+    blender::compositor::Result &outer_mask = this.get_input("Outer Mask");
+    if (inner_mask.is_single_value() || outer_mask.is_single_value()) {
+      this.allocate_default_remaining_outputs();
+      return;
+    }
+
+    /* Compute an image that marks the boundary pixels of the masks as seed pixels in the format
+     * expected by the jump flooding algorithm. */
+    blender::compositor::Result inner_boundary = this.context().create_result(blender::compositor::ResultType::Int2, blender::compositor::ResultPrecision::Half);
+    blender::compositor::Result outer_boundary = this.context().create_result(blender::compositor::ResultType::Int2, blender::compositor::ResultPrecision::Half);
+    this.compute_boundary(inner_boundary, outer_boundary);
+
+    /* Compute a jump flooding table for each mask boundary to get a distance transform to each of
+     * the boundaries. */
+    blender::compositor::Result flooded_inner_boundary = this.context().create_result(blender::compositor::ResultType::Int2,
+                                                            blender::compositor::ResultPrecision::Half);
+    blender::compositor::Result flooded_outer_boundary = this.context().create_result(blender::compositor::ResultType::Int2,
+                                                            blender::compositor::ResultPrecision::Half);
+    blender::compositor::jump_flooding(this.context(), inner_boundary, flooded_inner_boundary);
+    blender::compositor::jump_flooding(this.context(), outer_boundary, flooded_outer_boundary);
+    inner_boundary.release();
+    outer_boundary.release();
+
+    /* Compute the gradient based on the jump flooding table. */
+    this.compute_gradient(flooded_inner_boundary, flooded_outer_boundary);
+    flooded_inner_boundary.release();
+    flooded_outer_boundary.release();
+  }
+
+  void compute_boundary(blender::compositor::Result &inner_boundary, blender::compositor::Result &outer_boundary)
+  {
+    if (this.context().use_gpu()) {
+      this.compute_boundary_gpu(inner_boundary, outer_boundary);
+    }
+    else {
+      this.compute_boundary_cpu(inner_boundary, outer_boundary);
+    }
+  }
+
+  void compute_boundary_gpu(blender::compositor::Result &inner_boundary, blender::compositor::Result &outer_boundary)
+  {
+    gpu::Shader *shader = this.context().get_shader("compositor_double_edge_mask_compute_boundary",
+                                               blender::compositor::ResultPrecision::Half);
+    GPU_shader_bind(shader);
+
+    GPU_shader_uniform_1b(shader, "include_all_inner_edges", this.include_all_inner_edges());
+    GPU_shader_uniform_1b(shader, "include_edges_of_image", this.include_edges_of_image());
+
+    const blender::compositor::Result &inner_mask = this.get_input("Inner Mask");
+    inner_mask.bind_as_texture(shader, "inner_mask_tx");
+
+    const blender::compositor::Result &outer_mask = this.get_input("Outer Mask");
+    outer_mask.bind_as_texture(shader, "outer_mask_tx");
+
+    const blender::compositor::Domain domain = this.compute_domain();
+
+    inner_boundary.allocate_texture(domain);
+    inner_boundary.bind_as_image(shader, "inner_boundary_img");
+
+    outer_boundary.allocate_texture(domain);
+    outer_boundary.bind_as_image(shader, "outer_boundary_img");
+
+    blender::compositor::compute_dispatch_threads_at_least(shader, domain.data_size);
+
+    inner_mask.unbind_as_texture();
+    outer_mask.unbind_as_texture();
+    inner_boundary.unbind_as_image();
+    outer_boundary.unbind_as_image();
+    GPU_shader_unbind();
+  }
+
+  void compute_boundary_cpu(blender::compositor::Result &inner_boundary, blender::compositor::Result &outer_boundary)
+  {
+    const bool include_all_inner_edges = this.include_all_inner_edges();
+    const bool include_edges_of_image = this.include_edges_of_image();
+
+    const blender::compositor::Result &inner_mask = this.get_input("Inner Mask");
+    const blender::compositor::Result &outer_mask = this.get_input("Outer Mask");
+
+    const blender::compositor::Domain domain = this.compute_domain();
+    inner_boundary.allocate_texture(domain);
+    outer_boundary.allocate_texture(domain);
+
+    /* The Double Edge Mask operation uses a jump flood algorithm to compute a distance transform
+     * to the boundary of the inner and outer masks. The algorithm expects an input image whose
+     * values are those returned by the initialize_jump_flooding_value function, given the texel
+     * location and a boolean specifying if the pixel is a boundary one.
+     *
+     * Technically, we needn't restrict the output to just the boundary pixels, since the algorithm
+     * can still operate if the interior of the masks was also included. However, the algorithm
+     * operates more accurately when the number of pixels to be flooded is minimum. */
+    blender::compositor::parallel_for(domain.data_size, [&](const int2 texel) {
+      /* Identify if any of the 8 neighbors around the center pixel are not masked. */
+      bool has_inner_non_masked_neighbors = false;
+      bool has_outer_non_masked_neighbors = false;
+      for (i32 j = -1; j <= 1; j++) {
+        for (i32 i = -1; i <= 1; i++) {
+          int2 offset = int2(i, j);
+
+          /* Exempt the center pixel. */
+          if (offset == int2(0)) {
+            continue;
+          }
+
+          if (inner_mask.load_pixel_extended<f32>(texel + offset) == 0.0f) {
+            has_inner_non_masked_neighbors = true;
+          }
+
+          /* If the user specified include_edges_of_image to be true, then we assume the outer mask
+           * is bounded by the image boundary, otherwise, we assume the outer mask is open-ended.
+           * This is practically implemented by falling back to 0.0f or 1.0f for out of bound
+           * pixels. */
+          f32 boundary_fallback = include_edges_of_image ? 0.0f : 1.0f;
+          if (outer_mask.load_pixel_fallback(texel + offset, boundary_fallback) == 0.0f) {
+            has_outer_non_masked_neighbors = true;
+          }
+
+          /* Both are true, no need to continue. */
+          if (has_inner_non_masked_neighbors && has_outer_non_masked_neighbors) {
+            break;
+          }
+        }
+      }
+
+      bool is_inner_masked = inner_mask.load_pixel<f32>(texel) > 0.0f;
+      bool is_outer_masked = outer_mask.load_pixel<f32>(texel) > 0.0f;
+
+      /* The pixels at the boundary are those that are masked and have non masked neighbors. The
+       * inner boundary has a specialization, if include_all_inner_edges is false, only inner
+       * boundaries that lie inside the outer mask will be considered a boundary. The outer
+       * boundary is only considered if it is not inside the inner mask. */
+      bool is_inner_boundary = is_inner_masked && has_inner_non_masked_neighbors &&
+                               (is_outer_masked || include_all_inner_edges);
+      bool is_outer_boundary = is_outer_masked && !is_inner_masked &&
+                               has_outer_non_masked_neighbors;
+
+      /* Encode the boundary information in the format expected by the jump flooding algorithm. */
+      int2 inner_jump_flooding_value = blender::compositor::initialize_jump_flooding_value(texel, is_inner_boundary);
+      int2 outer_jump_flooding_value = blender::compositor::initialize_jump_flooding_value(texel, is_outer_boundary);
+
+      inner_boundary.store_pixel(texel, inner_jump_flooding_value);
+      outer_boundary.store_pixel(texel, outer_jump_flooding_value);
+    });
+  }
+
+  void compute_gradient(const blender::compositor::Result &flooded_inner_boundary, const blender::compositor::Result &flooded_outer_boundary)
+  {
+    if (this.context().use_gpu()) {
+      this.compute_gradient_gpu(flooded_inner_boundary, flooded_outer_boundary);
+    }
+    else {
+      this.compute_gradient_cpu(flooded_inner_boundary, flooded_outer_boundary);
+    }
+  }
+
+  void compute_gradient_gpu(const blender::compositor::Result &flooded_inner_boundary,
+                            const blender::compositor::Result &flooded_outer_boundary)
+  {
+    gpu::Shader *shader = this.context().get_shader("compositor_double_edge_mask_compute_gradient");
+    GPU_shader_bind(shader);
+
+    const blender::compositor::Result &inner_mask = this.get_input("Inner Mask");
+    inner_mask.bind_as_texture(shader, "inner_mask_tx");
+
+    const blender::compositor::Result &outer_mask = this.get_input("Outer Mask");
+    outer_mask.bind_as_texture(shader, "outer_mask_tx");
+
+    flooded_inner_boundary.bind_as_texture(shader, "flooded_inner_boundary_tx");
+    flooded_outer_boundary.bind_as_texture(shader, "flooded_outer_boundary_tx");
+
+    const blender::compositor::Domain domain = this.compute_domain();
+    blender::compositor::Result &output = this.get_result("Mask");
+    output.allocate_texture(domain);
+    output.bind_as_image(shader, "output_img");
+
+    blender::compositor::compute_dispatch_threads_at_least(shader, domain.data_size);
+
+    inner_mask.unbind_as_texture();
+    outer_mask.unbind_as_texture();
+    output.unbind_as_image();
+    GPU_shader_unbind();
+  }
+
+  void compute_gradient_cpu(const blender::compositor::Result &flooded_inner_boundary,
+                            const blender::compositor::Result &flooded_outer_boundary)
+  {
+    const blender::compositor::Result &inner_mask_input = this.get_input("Inner Mask");
+    const blender::compositor::Result &outer_mask_input = this.get_input("Outer Mask");
+
+    const blender::compositor::Domain domain = this.compute_domain();
+    blender::compositor::Result &output = this.get_result("Mask");
+    output.allocate_texture(domain);
+
+    /* Computes a linear gradient from the outer mask boundary to the inner mask boundary, starting
+     * from 0 and ending at 1. This is computed using the equation:
+     *
+     *   Gradient = O / (O + I)
+     *
+     * Where O is the distance to the outer boundary and I is the distance to the inner boundary.
+     * This can be viewed as computing the ratio between the distance to the outer boundary to the
+     * distance between the outer and inner boundaries as can be seen in the following illustration
+     * where the $ sign designates a pixel between both boundaries.
+     *
+     *                   |    O         I    |
+     *   Outer Boundary  |---------$---------|  Inner Boundary
+     *                   |                   |
+     */
+    blender::compositor::parallel_for(domain.data_size, [&](const int2 texel) {
+      /* Pixels inside the inner mask are always 1.0. */
+      f32 inner_mask = inner_mask_input.load_pixel<f32>(texel);
+      if (inner_mask != 0.0f) {
+        output.store_pixel(texel, 1.0f);
+        return;
+      }
+
+      /* Pixels outside the outer mask are always 0.0. */
+      f32 outer_mask = outer_mask_input.load_pixel<f32>(texel);
+      if (outer_mask == 0.0f) {
+        output.store_pixel(texel, 0.0f);
+        return;
+      }
+
+      /* Compute the distances to the inner and outer boundaries from the jump flooding tables. */
+      int2 inner_boundary_texel = flooded_inner_boundary.load_pixel<int2>(texel);
+      int2 outer_boundary_texel = flooded_outer_boundary.load_pixel<int2>(texel);
+      f32 distance_to_inner = math::distance(float2(texel), float2(inner_boundary_texel));
+      f32 distance_to_outer = math::distance(float2(texel), float2(outer_boundary_texel));
+
+      f32 gradient = distance_to_outer / (distance_to_outer + distance_to_inner);
+
+      output.store_pixel(texel, gradient);
+    });
+  }
+
+  bool include_all_inner_edges() { return !this.get_input("Only Inside Outer").get_single_value_default<bool>(); }
+  bool include_edges_of_image() { return this.get_input("Image Edges").get_single_value_default<bool>(); }
+};
+
+private blender::compositor::NodeOperation *get_compositor_operation(blender::compositor::Context &context, const bNode &node)
+{
+  return new DoubleEdgeMaskOperation(context, node);
+}
+
+private void node_register()
+{
+  static bke::bNodeType ntype;
+
+  cmp_node_type_base(&ntype, "CompositorNodeDoubleEdgeMask"_ustr, CMP_NODE_DOUBLEEDGEMASK);
+  ntype.ui_name = "Double Edge Mask";
+  ntype.ui_description = "Create a gradient between two masks";
+  ntype.enum_name_legacy = "DOUBLEEDGEMASK";
+  ntype.nclass = NODE_CLASS_MATTE;
+  ntype.declare = node_declare;
+  ntype.get_compositor_operation = get_compositor_operation;
+  ntype.default_width = bke::NodeWidth::_160;
+
+  bke::node_register_type(ntype);
+}
+
+void node_register_discover(); void node_register_discover() { node_register(); }
+}  // namespace blender::nodes::node_composite_double_edge_mask_cc

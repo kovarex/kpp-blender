@@ -1,0 +1,399 @@
+/* SPDX-FileCopyrightText: 2007 Janne Karhu. All rights reserved.
+ * SPDX-FileCopyrightText: 2011-2012 AutoCRC (adaptive time step, Classical SPH).
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bke
+ */
+
+const auto PARTICLE_COLLISION_MAX_COLLISIONS = 10;
+const auto PARTICLE_DRAW_DATA_UPDATED = 1;
+const auto PSYS_FRAND_COUNT = 1024;
+const auto PSYS_RESET_ALL = 1;
+const auto PSYS_RESET_DEPSGRAPH = 2;
+const auto PSYS_RESET_CACHE_MISS = 4;
+const auto DMCACHE_NOTFOUND = -1;
+const auto DMCACHE_ISCHILD = -2;
+
+namespace blender {
+// macro written out at its uses: PARTICLE_P
+
+// macro written out at its uses: LOOP_PARTICLES
+// macro written out at its uses: LOOP_EXISTING_PARTICLES
+
+// macro written out at its uses: LOOP_SHOWN_PARTICLES
+
+// macro written out at its uses: LOOP_DYNAMIC_PARTICLES
+
+/* Fast but sure way to get the modifier. */
+// macro written out at its uses: PARTICLE_PSMD
+
+/* common stuff that many particle functions need */
+struct ParticleSimulationData {
+  struct Depsgraph *depsgraph;
+  struct Scene *scene;
+  struct Object *ob;
+  struct ParticleSystem *psys;
+  struct ParticleSystemModifierData *psmd;
+  ListBaseT<ColliderCache> *colliders;
+  /* Courant number. This is used to implement an adaptive time step. Only the
+   * maximum value per time step is important. Only sph_integrate makes use of
+   * this at the moment. Other solvers could, too. */
+  f32 courant_num;
+  /* Only valid during dynamics_step(). */
+  struct RNG *rng;
+};
+
+struct SPHData {
+  ParticleSystem *psys[10];
+  ParticleData *pa;
+  f32 mass;
+  const Map<OrderedEdge, i32> *eh;
+
+  /** The gravity as a `float[3]`, may also be null when the simulation doesn't use gravity. */
+  const f32 *gravity;
+
+  f32 hfac;
+  /* Average distance to neighbors (other particles in the support domain),
+   * for calculating the Courant number (adaptive time step). */
+  i32 pass;
+  f32 element_size;
+  f32 flow[3];
+
+  /* Temporary thread-local buffer for springs created during this step. */
+  Vector<ParticleSpring> new_springs;
+
+  /* Integrator callbacks. This allows different SPH implementations. */
+  void (*force_cb)(void *sphdata_v, ParticleKey *state, f32 *force, f32 *impulse);
+  void (*density_cb)(void *rangedata_v, i32 index, const f32 co[3], f32 squared_dist);
+};
+
+struct ParticleTexture {
+  f32 ivel;                                         /* used in reset */
+  f32 time, life, exist, size;                      /* used in init */
+  f32 damp, gravity, field;                         /* used in physics */
+  f32 length, clump, kink_freq, kink_amp, effector; /* used in path caching */
+  f32 rough1, rough2, roughe;                       /* used in path caching */
+  f32 twist;                                        /* used in path caching */
+};
+
+struct ParticleSeam {
+  f32 v0[3], v1[3];
+  f32 nor[3], dir[3], tan[3];
+  f32 length2;
+};
+
+struct ParticleCacheKey {
+  f32 co[3];
+  f32 vel[3];
+  f32 rot[4];
+  f32 col[3];
+  f32 time;
+  i32 segments;
+};
+
+namespace bke {
+struct ParticleKDTree {
+  /** Indexed by particle. Only the positions of the particles in the tree are set. */
+  Array<float3> positions;
+  KDTree<float3> tree;
+
+  ParticleKDTree() = delete;
+
+  ParticleKDTree(Array<float3> positions_, const Span<i32> indices)
+      : positions(std::move(positions_)), tree(this.positions, indices)
+  {
+  }
+};
+}  // namespace bke
+
+struct ParticleThreadContext {
+  /* shared */
+  struct ParticleSimulationData sim;
+  struct Mesh *mesh;
+  struct Material *ma;
+
+  /* distribution */
+  KDTree<float3> *tree;
+  /** The coordinates referenced by #tree. */
+  float3 *tree_positions;
+
+  struct ParticleSeam *seams;
+  i32 totseam;
+
+  f32 *jit, *jitoff, *weight;
+  f32 maxweight;
+  i32 *index, jitlevel;
+
+  i32 cfrom, distr;
+
+  struct ParticleData *tpars;
+
+  /* path caching */
+  bool editupdate;
+  i32 between, segments, extra_segments;
+  i32 totchild, totparent, parent_pass;
+
+  f32 cfra;
+
+  f32 *vg_length, *vg_clump, *vg_kink;
+  f32 *vg_rough1, *vg_rough2, *vg_roughe;
+  f32 *vg_effector;
+  f32 *vg_twist;
+
+  struct CurveMapping *clumpcurve;
+  struct CurveMapping *roughcurve;
+  struct CurveMapping *twistcurve;
+};
+
+struct ParticleTask {
+  ParticleThreadContext *ctx = nullptr;
+  struct RNG *rng = nullptr, *rng_path = nullptr;
+  i32 begin = 0, end = 0;
+};
+
+struct ParticleCollisionElement {
+  /* pointers to original data */
+  f32 *x[3], *v[3];
+
+  /* Values interpolated from original data. */
+  f32 x0[3], x1[3], x2[3], p[3];
+
+  /* results for found intersection point */
+  f32 nor[3], vel[3], uv[2];
+
+  /* count of original data (1-4) */
+  i32 tot;
+
+  /* index of the collision face */
+  i32 index;
+
+  /* flags for inversed normal / particle already inside element at start */
+  i16 inv_nor, inside;
+};
+
+/** Container for moving data between deflet_particle and particle_intersect_face. */
+struct ParticleCollision {
+  struct Object *current;
+  struct Object *hit;
+  struct Object *skip[PARTICLE_COLLISION_MAX_COLLISIONS + 1];
+  struct Object *emitter;
+
+  /** Collision modifier for current object. */
+  struct CollisionModifierData *md;
+
+  /** Time factor of previous collision, needed for subtracting face velocity. */
+  f32 f;
+  f32 fac1, fac2;
+
+  f32 cfra, old_cfra;
+
+  /** Original length of co2-co1, needed for collision time evaluation. */
+  f32 original_ray_length;
+
+  i32 skip_count;
+
+  ParticleCollisionElement pce;
+
+  /** The amount of time in this sub-frame. */
+  f32 total_time;
+  /** The inverse of `total_time`. */
+  f32 inv_total_time;
+  /** The inverse of the amount of time in this frame. */
+  f32 inv_timestep;
+
+  f32 radius;
+  f32 co1[3], co2[3];
+  f32 ve1[3], ve2[3];
+
+  f32 acc[3], boid_z;
+
+  i32 boid;
+};
+
+struct ParticleDrawData {
+  f32 *vdata, *vd;   /* vertex data */
+  f32 *ndata, *nd;   /* normal data */
+  f32 *cdata, *cd;   /* color data */
+  f32 *vedata, *ved; /* velocity data */
+  f32 *ma_col;
+  i32 totpart, partsize;
+  i32 flag;
+  i32 totpoint, totve;
+};
+
+extern u32 PSYS_FRAND_SEED_OFFSET[PSYS_FRAND_COUNT];
+extern u32 PSYS_FRAND_SEED_MULTIPLIER[PSYS_FRAND_COUNT];
+extern f32 PSYS_FRAND_BASE[PSYS_FRAND_COUNT];
+
+inline __attribute__((always_inline)) __attribute__((__unused__)) f32 psys_frand(ParticleSystem *psys, u32 seed)
+{
+  /* XXX far from ideal, this simply scrambles particle random numbers a bit
+   * to avoid obvious correlations.
+   * Can't use previous psys->frand arrays because these require initialization
+   * inside psys_check_enabled, which wreaks havoc in multi-threaded depsgraph updates.
+   */
+  u32 offset = PSYS_FRAND_SEED_OFFSET[psys->seed % PSYS_FRAND_COUNT];
+  u32 multiplier = PSYS_FRAND_SEED_MULTIPLIER[psys->seed % PSYS_FRAND_COUNT];
+  return PSYS_FRAND_BASE[(offset + seed * multiplier) % PSYS_FRAND_COUNT];
+}
+
+inline __attribute__((always_inline)) __attribute__((__unused__)) void psys_frand_vec(ParticleSystem *psys, u32 seed, f32 vec[3])
+{
+  u32 offset = PSYS_FRAND_SEED_OFFSET[psys->seed % PSYS_FRAND_COUNT];
+  u32 multiplier = PSYS_FRAND_SEED_MULTIPLIER[psys->seed % PSYS_FRAND_COUNT];
+  vec[0] = PSYS_FRAND_BASE[(offset + (seed + 0) * multiplier) % PSYS_FRAND_COUNT];
+  vec[1] = PSYS_FRAND_BASE[(offset + (seed + 1) * multiplier) % PSYS_FRAND_COUNT];
+  vec[2] = PSYS_FRAND_BASE[(offset + (seed + 2) * multiplier) % PSYS_FRAND_COUNT];
+}
+
+/* ----------- functions needed outside particlesystem ---------------- */
+/* particle.cc */
+
+/* Few helpers for count-all etc. */
+
+/**
+ * Get object's active particle system safely.
+ */
+
+/* For RNA API. */
+
+/* UNUSED */
+// struct Object *psys_find_object(struct Scene *scene, struct ParticleSystem *psys);
+
+/**
+ * Initialize/free data for particle simulation evaluation.
+ */
+
+/**
+ * For a given evaluated particle system get its original.
+ *
+ * If this input is an original particle system already, the return value is the same as the input.
+ */
+
+/**
+ * For a given original object and its particle system,
+ * get evaluated particle system within a given dependency graph.
+ */
+
+/**
+ * Free cache path.
+ */
+/**
+ * Free everything.
+ */
+/**
+ * Copy.
+ */
+
+bool psys_render_simplify_params(struct ParticleSystem *psys,
+                                 struct ChildParticle *cpa,
+                                 f32 *params);
+
+/**
+ * Calculates paths ready for drawing/rendering
+ * - Useful for making use of opengl vertex arrays for super fast strand drawing.
+ * - Makes child strands possible and creates them too into the cache.
+ * - Cached path data is also used to determine cut position for the edit-mode tool.
+ */
+/**
+ * Gets hair (or keyed) particles state at the "path time" specified in `state->time`.
+ */
+/**
+ * Gets particle's state at a time. Must call psys_sim_data_init before this.
+ * \return true if particle exists and can be seen and false if not.
+ */
+
+/* Child paths. */
+
+/**
+ * Sample the density field at a point in space.
+ */
+
+/* For anim.c */
+
+/**
+ * Threaded child particle distribution and path caching.
+ */
+
+/* `particle_system.cc` */
+
+/**
+ * Counts valid keyed targets.
+ */
+/**
+ * System type has changed so set sensible defaults and clear non applicable flags.
+ */
+
+/**
+ * Main particle update call, checks that things are ok on the large scale and
+ * then advances in to actual particle calculations depending on particle type.
+ */
+
+/**
+ * Callback format for performing operations on ID-pointers for particle systems.
+ */
+typedef void (*ParticleSystemIDFunc)(struct ParticleSystem *psys,
+                                     struct ID **idpoin,
+                                     void *userdata,
+                                     LibraryForeachIDCallbackFlag cb_flag);
+
+/**
+ * Reset all particle systems in the given object.
+ */
+
+/* ----------- functions needed only inside particlesystem ------------ */
+
+/* particle.cc */
+
+/**
+ * Interpolate a location on a face based on face coordinates.
+ */
+
+/**
+ * Callback for #BVHTree near test.
+ */
+/**
+ * Interprets particle data to get a point on a mesh in object space.
+ */
+
+/* `particle_system.cc` */
+
+/**
+ * Set particle parameters that don't change during particle's life.
+ */
+/**
+ * Find the final derived mesh tessface for a particle, from its original tessface index.
+ * This is slow and can be optimized but only for many lookups.
+ *
+ * \param mesh_final: Final mesh, it may not have the same topology as original mesh.
+ * \param mesh_original: Original mesh, use for accessing poly to #MFace mapping.
+ * \param findex_orig: The input tessface index.
+ * \param fw: Face weights (position of the particle inside the \a findex_orig tessface).
+ * \param poly_nodes: May be NULL, otherwise an array of linked list,
+ * one for each final \a mesh_final face, containing all its tessfaces indices.
+ * \return The \a mesh_final tessface index.
+ */
+
+/**
+ * Sets particle to the emitter surface with initial velocity & rotation.
+ */
+
+/* psys_reset */
+// #define PSYS_RESET_CHILDREN  3 /*UNUSED*/
+
+/* index_dmcache */
+
+/* **** Depsgraph evaluation **** */
+
+/* Draw Cache */
+enum {
+  BKE_PARTICLE_BATCH_DIRTY_ALL = 0,
+};
+
+extern void (*BKE_particle_batch_cache_dirty_tag_cb)(struct ParticleSystem *psys, i32 mode);
+extern void (*BKE_particle_batch_cache_free_cb)(struct ParticleSystem *psys);
+
+/* .blend file I/O */
+}  // namespace blender

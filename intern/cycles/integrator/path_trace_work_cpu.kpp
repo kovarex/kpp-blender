@@ -1,0 +1,338 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Implementation of PathTraceWork which schedules work on to queues pixel-by-pixel,
+ * for CPU devices.
+ *
+ * NOTE: For the CPU rendering there are assumptions about TBB arena size and number of concurrent
+ * queues on the render device which makes this work be only usable on CPU. */
+class PathTraceWorkCPU : public PathTraceWork {
+ public:
+  PathTraceWorkCPU(Device *device,
+                   Film *film,
+                   DeviceScene *device_scene,
+                   const bool *cancel_requested_flag)
+      : PathTraceWork(device, film, device_scene, cancel_requested_flag),
+        kernels_(Device::get_cpu_kernels())
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((device->info.type)==(DEVICE_CPU)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "path_trace_work_cpu.cpp" ":" "" "" "56", "PathTraceWorkCPU").stream() << "Failed " << "" "" "device->info.type" << " (" << device->info.type << ") " << "" "" "==" << " " << "" "" "DEVICE_CPU" << " (" << DEVICE_CPU << ") ";
+  }
+
+  void init_execution() override
+  {
+    /* Acquire thread globals, updating all data pointers. */
+    this.kernel_thread_globals_ = this.device_->acquire_cpu_kernel_thread_globals();
+  }
+
+  void deinit_execution() override
+  {
+    this.device_->release_cpu_kernel_thread_globals();
+    this.kernel_thread_globals_ = nullptr;
+  }
+
+  void render_samples(RenderStatistics &statistics,
+                      const i32 start_sample,
+                      const i32 samples_num,
+                      const i32 sample_offset) override
+  {
+    const i64 image_width = this.effective_buffer_params_.width;
+    const i64 image_height = this.effective_buffer_params_.height;
+    const i64 total_pixels_num = image_width * image_height;
+
+    if (this.device_->profiler.active()) {
+      for (ThreadKernelGlobalsCPU &kernel_globals : *this.kernel_thread_globals_) {
+        kernel_globals.start_profiling();
+      }
+    }
+
+    tbb::task_arena local_arena = local_tbb_arena_create(this.device_);
+    local_arena.execute([&]() {
+      parallel_for(i64(0), total_pixels_num, [&](i64 work_index) {
+        if (this.is_cancel_requested()) {
+          return;
+        }
+
+        const i32 y = work_index / image_width;
+        const i32 x = work_index - y * image_width;
+
+        KernelWorkTile work_tile;
+        work_tile.x = this.effective_buffer_params_.full_x + x;
+        work_tile.y = this.effective_buffer_params_.full_y + y;
+        work_tile.w = 1;
+        work_tile.h = 1;
+        work_tile.start_sample = start_sample;
+        work_tile.sample_offset = sample_offset;
+        work_tile.num_samples = 1;
+        work_tile.offset = this.effective_buffer_params_.offset;
+        work_tile.stride = this.effective_buffer_params_.stride;
+
+        ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_get(*this.kernel_thread_globals_);
+
+        this.render_samples_full_pipeline(kernel_globals, work_tile, samples_num);
+      });
+    });
+    if (this.device_->profiler.active()) {
+      for (ThreadKernelGlobalsCPU &kernel_globals : *this.kernel_thread_globals_) {
+        kernel_globals.stop_profiling();
+      }
+    }
+
+    statistics.occupancy = 1.0f;
+  }
+
+  void copy_to_display(PathTraceDisplay *display,
+                       PassMode pass_mode,
+                       const i32 num_samples) override
+  {
+    half4 *rgba_half = display->map_texture_buffer();
+    if (!rgba_half) {
+      /* TODO(sergey): Look into using copy_to_display() if mapping failed. Might be needed for
+       * some implementations of PathTraceDisplay which can not map memory? */
+      return;
+    }
+
+    const KernelFilm &kfilm = this.device_scene_->data.film;
+
+    const PassAccessor::PassAccessInfo pass_access_info = this.get_display_pass_access_info(pass_mode);
+    if (pass_access_info.type == PASS_NONE) {
+      return;
+    }
+
+    const BufferParams &effective_buffer_params = (pass_mode == PassMode::DENOISED) ?
+                                                      this.effective_denoised_buffer_params_ :
+                                                      this.effective_buffer_params_;
+
+    const PassAccessorCPU pass_accessor(pass_access_info, kfilm.exposure, num_samples);
+
+    PassAccessor::Destination destination = this.get_display_destination_template(display, pass_mode);
+    destination.pixels_half_rgba = rgba_half;
+
+    tbb::task_arena local_arena = local_tbb_arena_create(this.device_);
+    local_arena.execute([&]() {
+      pass_accessor.get_render_tile_pixels(this.buffers_.get(), effective_buffer_params, destination);
+    });
+
+    display->unmap_texture_buffer();
+  }
+
+  void destroy_gpu_resources(PathTraceDisplay *) override {}
+  bool copy_render_buffers_from_device() override { return this.buffers_->copy_from_device(); }
+
+  bool copy_render_buffers_to_device() override
+  {
+    this.buffers_->buffer.copy_to_device();
+    return true;
+  }
+
+  bool zero_render_buffers() override
+  {
+    this.buffers_->zero();
+    return true;
+  }
+
+  i32 adaptive_sampling_converge_filter_count_active(const f32 threshold, bool reset) override
+  {
+    const i32 full_x = this.effective_buffer_params_.full_x;
+    const i32 full_y = this.effective_buffer_params_.full_y;
+    const i32 width = this.effective_buffer_params_.width;
+    const i32 height = this.effective_buffer_params_.height;
+    const i32 offset = this.effective_buffer_params_.offset;
+    const i32 stride = this.effective_buffer_params_.stride;
+
+    f32 *render_buffer = this.buffers_->buffer.data();
+
+    std::Atomic<uint> num_active_pixels = 0;
+
+    tbb::task_arena local_arena = local_tbb_arena_create(this.device_);
+
+    /* Check convergency and do x-filter in a single `parallel_for`, to reduce threading overhead. */
+    local_arena.execute([&]() {
+      parallel_for(full_y, full_y + height, [&](i32 y) {
+        ThreadKernelGlobalsCPU *kernel_globals = this.kernel_thread_globals_->data();
+
+        bool row_converged = true;
+        uint num_row_pixels_active = 0;
+        for (i32 x = 0; x < width; ++x) {
+          if (!this.kernels_.adaptive_sampling_convergence_check(
+                  kernel_globals, render_buffer, full_x + x, y, threshold, reset, offset, stride))
+          {
+            ++num_row_pixels_active;
+            row_converged = false;
+          }
+        }
+
+        num_active_pixels.fetch_add(num_row_pixels_active);
+
+        if (!row_converged) {
+          this.kernels_.adaptive_sampling_filter_x(
+              kernel_globals, render_buffer, y, full_x, width, offset, stride);
+        }
+      });
+    });
+
+    if (num_active_pixels.load()) {
+      local_arena.execute([&]() {
+        parallel_for(full_x, full_x + width, [&](i32 x) {
+          ThreadKernelGlobalsCPU *kernel_globals = this.kernel_thread_globals_->data();
+          this.kernels_.adaptive_sampling_filter_y(
+              kernel_globals, render_buffer, x, full_y, height, offset, stride);
+        });
+      });
+    }
+
+    return num_active_pixels.load();
+  }
+
+  void cryptomatte_postproces() override
+  {
+    const i32 width = this.effective_buffer_params_.width;
+    const i32 height = this.effective_buffer_params_.height;
+
+    f32 *render_buffer = this.buffers_->buffer.data();
+
+    tbb::task_arena local_arena = local_tbb_arena_create(this.device_);
+
+    /* Check convergency and do x-filter in a single `parallel_for`, to reduce threading overhead. */
+    local_arena.execute([&]() {
+      parallel_for(0, height, [&](i32 y) {
+        ThreadKernelGlobalsCPU *kernel_globals = this.kernel_thread_globals_->data();
+        i32 pixel_index = y * width;
+
+        for (i32 x = 0; x < width; ++x, ++pixel_index) {
+          this.kernels_.cryptomatte_postprocess(kernel_globals, render_buffer, pixel_index);
+        }
+      });
+    });
+  }
+
+  void denoise_volume_guiding_buffers() override
+  {
+    const i32 min_x = this.effective_buffer_params_.full_x;
+    const i32 min_y = this.effective_buffer_params_.full_y;
+    const i32 max_x = this.effective_buffer_params_.width + min_x;
+    const i32 max_y = this.effective_buffer_params_.height + min_y;
+    const i32 offset = this.effective_buffer_params_.offset;
+    const i32 stride = this.effective_buffer_params_.stride;
+
+    f32 *render_buffer = this.buffers_->buffer.data();
+
+    tbb::task_arena local_arena = local_tbb_arena_create(this.device_);
+
+    const blocked_range2d<i32> range(min_x, max_x, min_y, max_y);
+
+    /* Filter in x direction. */
+    local_arena.execute([&]() {
+      parallel_for(range, [&](const blocked_range2d<i32> r) {
+        ThreadKernelGlobalsCPU *kernel_globals = this.kernel_thread_globals_->data();
+        for (i32 y = r.cols().begin(); y < r.cols().end(); ++y) {
+          for (i32 x = r.rows().begin(); x < r.rows().end(); ++x) {
+            this.kernels_.volume_guiding_filter_x(
+                kernel_globals, render_buffer, y, x, min_x, max_x, offset, stride);
+          }
+        }
+      });
+    });
+
+    /* Filter in y direction. Unlike `filter_x`, the inner loop of `filter_y` is serially run inside
+     * the kernel, to avoid the need of intermediate buffers. */
+    local_arena.execute([&]() {
+      parallel_for(min_x, max_x, [&](i32 x) {
+        ThreadKernelGlobalsCPU *kernel_globals = this.kernel_thread_globals_->data();
+        this.kernels_.volume_guiding_filter_y(
+            kernel_globals, render_buffer, x, min_y, max_y, offset, stride);
+      });
+    });
+  }
+
+ protected:
+  /* Core path tracing routine. Renders given work time on the given queue. */
+  void render_samples_full_pipeline(ThreadKernelGlobalsCPU *kernel_globals,
+                                    const KernelWorkTile &work_tile,
+                                    const i32 samples_num)
+  {
+    const bool has_bake = this.device_scene_->data.bake.use;
+
+    IntegratorStateCPU integrator_states[2];
+
+    IntegratorStateCPU *state = &integrator_states[0];
+    IntegratorStateCPU *shadow_catcher_state = nullptr;
+
+    if (this.device_scene_->data.integrator.has_shadow_catcher) {
+      shadow_catcher_state = &integrator_states[1];
+      path_state_init_queues(shadow_catcher_state);
+    }
+
+    KernelWorkTile sample_work_tile = work_tile;
+    f32 *render_buffer = this.buffers_->buffer.data();
+
+    fast_timer render_timer;
+
+    for (i32 sample = 0; sample < samples_num; ++sample) {
+      if (this.is_cancel_requested()) {
+        break;
+      }
+
+      if (has_bake) {
+        if (!this.kernels_.integrator_init_from_bake(
+                kernel_globals, state, &sample_work_tile, render_buffer)) { break; }
+      }
+      else {
+        if (!this.kernels_.integrator_init_from_camera(
+                kernel_globals, state, &sample_work_tile, render_buffer)) { break; }
+      }
+
+      {
+        this.kernels_.integrator_megakernel(kernel_globals, state, render_buffer);
+        if (shadow_catcher_state) {
+          this.kernels_.integrator_megakernel(kernel_globals, shadow_catcher_state, render_buffer);
+        }
+      }
+
+      if (kernel_globals->data.film.pass_render_time != PASS_UNUSED) {
+        u64 time;
+        if (render_timer.lap(time)) {
+           f32 *buffer = render_buffer + (u64)state->path.render_pixel_index *
+                                                         kernel_globals->data.film.pass_stride;
+          *(buffer + kernel_globals->data.film.pass_render_time) += f32(time);
+        }
+      }
+      ++sample_work_tile.start_sample;
+    }
+  }
+
+  /* CPU kernels. */
+  const CPUKernels &kernels_;
+
+  /* Pointer to device-owned kernel globals which is suitable for concurrent access from multiple
+   * threads. This allows dynamic updates to image_info when textures are loaded on demand. */
+  vector<ThreadKernelGlobalsCPU> *kernel_thread_globals_ = nullptr;
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Create TBB arena for execution of path tracing and rendering tasks. */
+private inline tbb::task_arena local_tbb_arena_create(const Device *device)
+{
+  /* TODO: limit this to number of threads of CPU device, it may be smaller than
+   * the system number of threads when we reduce the number of CPU threads in
+   * CPU + GPU rendering to dedicate some cores to handling the GPU device. */
+  return tbb::task_arena(device->info.cpu_threads);
+}
+
+/* Get ThreadKernelGlobalsCPU for the current thread. */
+private inline ThreadKernelGlobalsCPU *kernel_thread_globals_get(
+    vector<ThreadKernelGlobalsCPU> &kernel_thread_globals)
+{
+  const i32 thread_index = tbb::this_task_arena::current_thread_index();
+  if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((thread_index)>=(0)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "path_trace_work_cpu.cpp" ":" "" "" "43", "kernel_thread_globals_get").stream() << "Failed " << "" "" "thread_index" << " (" << thread_index << ") " << "" "" ">=" << " " << "" "" "0" << " (" << 0 << ") ";
+  if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((thread_index)<=(kernel_thread_globals.size())))), 0)) LogMessage(LOG_LEVEL_DFATAL, "path_trace_work_cpu.cpp" ":" "" "" "44", "kernel_thread_globals_get").stream() << "Failed " << "" "" "thread_index" << " (" << thread_index << ") " << "" "" "<=" << " " << "" "" "kernel_thread_globals.size()" << " (" << kernel_thread_globals.size() << ") ";
+
+  return &kernel_thread_globals[thread_index];
+}
+}

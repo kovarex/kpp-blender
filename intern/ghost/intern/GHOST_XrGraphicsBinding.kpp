@@ -1,0 +1,233 @@
+/* SPDX-FileCopyrightText: 2020-2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup GHOST
+ */
+
+private using namespace volk;
+
+private std::Optional<i64> choose_swapchain_format_from_candidates(
+    const std::Vector<i64> &gpu_binding_formats, const std::Vector<i64> &runtime_formats)
+{
+  if (gpu_binding_formats.empty()) {
+    return std::nullopt;
+  }
+
+  auto res = std::findFirstOf(gpu_binding_formats.begin(),
+                              gpu_binding_formats.end(),
+                              runtime_formats.begin(),
+                              runtime_formats.end());
+  if (res == gpu_binding_formats.end()) {
+    return std::nullopt;
+  }
+
+  return *res;
+}
+
+class GHOST_XrGraphicsBindingOpenGL : public GHOST_IXrGraphicsBinding {
+  PFN_xrGetOpenGLGraphicsRequirementsKHR xrGetOpenGLGraphicsRequirementsKHR_ = nullptr;
+
+ public:
+  ~GHOST_XrGraphicsBindingOpenGL()
+  {
+    if (this.fbo_ != 0) {
+      glDeleteFramebuffers(1, &this.fbo_);
+    }
+  }
+
+  bool loadExtensionFunctions(XrInstance instance) override
+  {
+    if (XR_FAILED(xrGetInstanceProcAddr(instance, "xrGetOpenGLGraphicsRequirementsKHR", (PFN_xrVoidFunction *)&this.xrGetOpenGLGraphicsRequirementsKHR_))) { return false; };
+
+    return true;
+  }
+
+  bool checkVersionRequirements(GHOST_Context &ghost_ctx,
+                                XrInstance instance,
+                                XrSystemId system_id,
+                                std::String *r_requirement_info) const override
+  {
+    i32 gl_major_version, gl_minor_version;
+    if (dynamic_cast<GHOST_ContextEGL *>(&ghost_ctx)) {
+      GHOST_ContextEGL &ctx_gl = static_cast<GHOST_ContextEGL &>(ghost_ctx);
+      gl_major_version = ctx_gl.context_major_version_;
+      gl_minor_version = ctx_gl.context_minor_version_;
+    }
+    else {
+      GHOST_ContextGLX &ctx_gl = static_cast<GHOST_ContextGLX &>(ghost_ctx);
+      gl_major_version = ctx_gl.context_major_version_;
+      gl_minor_version = ctx_gl.context_minor_version_;
+    }
+    // static XrInstance s_instance = XR_NULL_HANDLE;
+    XrGraphicsRequirementsOpenGLKHR gpu_requirements = {XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR};
+    const XrVersion gl_version = XR_MAKE_VERSION(gl_major_version, gl_minor_version, 0);
+
+    this.xrGetOpenGLGraphicsRequirementsKHR_(instance, system_id, &gpu_requirements);
+
+    if (r_requirement_info) {
+      std::OutStringStream strstream;
+      strstream << "Min OpenGL version "
+                << XR_VERSION_MAJOR(gpu_requirements.minApiVersionSupported) << "."
+                << XR_VERSION_MINOR(gpu_requirements.minApiVersionSupported) << std::endl;
+      strstream << "Max OpenGL version "
+                << XR_VERSION_MAJOR(gpu_requirements.maxApiVersionSupported) << "."
+                << XR_VERSION_MINOR(gpu_requirements.maxApiVersionSupported) << std::endl;
+
+      *r_requirement_info = strstream.str();
+    }
+
+    return (gl_version >= gpu_requirements.minApiVersionSupported) &&
+           (gl_version <= gpu_requirements.maxApiVersionSupported);
+  }
+
+  void initFromGhostContext(GHOST_Context &ghost_ctx,
+                            XrInstance /*instance*/,
+                            XrSystemId /*system_id*/) override
+  {
+    /* WAYLAND/X11 may be dynamically selected at load time but both may also be
+     * supported at compile time individually.
+     * Without `is_ctx_egl` & `is_wayland` preprocessor checks become an unmanageable soup. */
+    const bool is_ctx_egl = dynamic_cast<GHOST_ContextEGL *>(&ghost_ctx) != nullptr;
+    if (is_ctx_egl) {
+      GHOST_ContextEGL &ctx_egl = static_cast<GHOST_ContextEGL &>(ghost_ctx);
+      const bool is_wayland = (
+          dynamic_cast<const GHOST_SystemWayland *const>(ctx_egl.system_) != nullptr
+      );
+
+      if (is_wayland) {
+        /* #GHOST_SystemWayland */
+        this.oxr_binding.wl.type = XR_TYPE_GRAPHICS_BINDING_OPENGL_WAYLAND_KHR;
+        this.oxr_binding.wl.display = (wl_display *)ctx_egl.native_display_;
+      }
+      else { /* `!is_wayland` */
+        /* #GHOST_SystemX11. */
+        this.oxr_binding.egl.type = XR_TYPE_GRAPHICS_BINDING_EGL_MNDX;
+        this.oxr_binding.egl.getProcAddress = reinterpret_cast<PFN_xrEglGetProcAddressMNDX>(
+            eglGetProcAddress);
+        this.oxr_binding.egl.display = ctx_egl.getDisplay();
+        this.oxr_binding.egl.config = ctx_egl.getConfig();
+        this.oxr_binding.egl.context = ctx_egl.getContext();
+      }
+    }
+    else { /* `!is_ctx_egl` */
+      GHOST_ContextGLX &ctx_glx = static_cast<GHOST_ContextGLX &>(ghost_ctx);
+      XVisualInfo *visual_info = glXGetVisualFromFBConfig(ctx_glx.display_, ctx_glx.fbconfig_);
+
+      this.oxr_binding.glx.type = XR_TYPE_GRAPHICS_BINDING_OPENGL_XLIB_KHR;
+      this.oxr_binding.glx.xDisplay = ctx_glx.display_;
+      this.oxr_binding.glx.glxFBConfig = ctx_glx.fbconfig_;
+      this.oxr_binding.glx.glxDrawable = ctx_glx.window_;
+      this.oxr_binding.glx.glxContext = ctx_glx.context_;
+      this.oxr_binding.glx.visualid = visual_info->visualid;
+
+      XFree(visual_info);
+    }
+
+    /* Generate a frame-buffer to use for blitting into the texture. */
+    glGenFramebuffers(1, &this.fbo_);
+  }
+
+  std::Optional<i64> chooseSwapchainFormat(const std::Vector<i64> &runtime_formats,
+                                           GHOST_TXrSwapchainFormat &r_format,
+                                           bool &r_is_srgb_format) const override
+  {
+    std::Vector<i64> gpu_binding_formats = {
+        GL_RGBA16F,
+        GL_RGB10_A2,
+        GL_RGBA16,
+        GL_RGBA8,
+        GL_SRGB8_ALPHA8,
+    };
+
+    std::Optional result = choose_swapchain_format_from_candidates(gpu_binding_formats,
+                                                                   runtime_formats);
+    if (result) {
+      switch (*result) {
+        case GL_RGB10_A2:
+          r_format = GHOST_kXrSwapchainFormatRGB10_A2;
+        case GL_RGBA16:
+          r_format = GHOST_kXrSwapchainFormatRGBA16;
+        case GL_RGBA16F:
+          r_format = GHOST_kXrSwapchainFormatRGBA16F;
+        case GL_RGBA8, GL_SRGB8_ALPHA8:
+          r_format = GHOST_kXrSwapchainFormatRGBA8;
+      }
+      r_is_srgb_format = (*result == GL_SRGB8_ALPHA8);
+    }
+    else {
+      r_format = GHOST_kXrSwapchainFormatRGBA8;
+      r_is_srgb_format = false;
+    }
+
+    return result;
+  }
+
+  std::Vector<XrSwapchainImageBaseHeader *> createSwapchainImages(u32 image_count) override
+  {
+    std::Vector<XrSwapchainImageOpenGLKHR> ogl_images(image_count);
+    std::Vector<XrSwapchainImageBaseHeader *> base_images;
+
+    /* Need to return vector of base header pointers, so of a different type. Need to build a new
+     * list with this type, and keep the initial one alive. */
+    for (XrSwapchainImageOpenGLKHR &image : ogl_images) {
+      image.type = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR;
+      base_images.push_back(reinterpret_cast<XrSwapchainImageBaseHeader *>(&image));
+    }
+
+    /* Keep alive. */
+    this.image_cache_.push_back(std::move(ogl_images));
+
+    return base_images;
+  }
+
+  void submitToSwapchainBegin() override {}
+
+  void submitToSwapchainImage(XrSwapchainImageBaseHeader &swapchain_image,
+                              const GHOST_XrDrawViewInfo &draw_info) override
+  {
+    XrSwapchainImageOpenGLKHR &ogl_swapchain_image = reinterpret_cast<XrSwapchainImageOpenGLKHR &>(
+        swapchain_image);
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, this.fbo_);
+
+    glFramebufferTexture2D(
+        GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ogl_swapchain_image.image, 0);
+
+    glBlitFramebuffer(draw_info.ofsx,
+                      draw_info.ofsy,
+                      draw_info.ofsx + draw_info.width,
+                      draw_info.ofsy + draw_info.height,
+                      draw_info.ofsx,
+                      draw_info.ofsy,
+                      draw_info.ofsx + draw_info.width,
+                      draw_info.ofsy + draw_info.height,
+                      GL_COLOR_BUFFER_BIT,
+                      GL_LINEAR);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  }
+
+  void submitToSwapchainEnd() override {}
+  bool needsUpsideDownDrawing(GHOST_Context &ghost_ctx) const override { return ghost_ctx.isUpsideDown(); }
+
+ private:
+  std::List<std::Vector<XrSwapchainImageOpenGLKHR>> image_cache_;
+  GLuint fbo_ = 0;
+};
+
+std::UniquePtr<GHOST_IXrGraphicsBinding> GHOST_XrGraphicsBindingCreateFromType(
+    GHOST_TXrGraphicsBinding type, GHOST_Context &context)
+{
+  switch (type) {
+    case GHOST_kXrGraphicsOpenGL:
+      return std::makeUnique<GHOST_XrGraphicsBindingOpenGL>();
+    case GHOST_kXrGraphicsVulkan:
+      return std::makeUnique<GHOST_XrGraphicsBindingVulkan>(context);
+    default:
+      return nullptr;
+  }
+
+  (void)context; /* Might be unused. */
+}

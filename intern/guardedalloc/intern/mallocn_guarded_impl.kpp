@@ -1,0 +1,1068 @@
+/* SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup intern_mem
+ *
+ * Guarded memory allocation, and boundary-write detection.
+ */
+
+/* Quiet warnings when dealing with allocated data written into the blend file.
+ * This also rounds up and causes warnings which we don't consider bugs in practice. */
+
+/* to ensure strict conversions */
+
+/* Only for debugging:
+ * store original buffer's name when doing MEM_dupalloc
+ * helpful to profile issues with non-freed "dup_alloc" buffers,
+ * but this introduces some overhead to memory header and makes
+ * things slower a bit, so better to keep disabled by default
+ */
+// #define DEBUG_MEMDUPLINAME
+
+/* Only for debugging:
+ * lets you count the allocations so as to find the allocator of unfreed memory
+ * in situations where the leak is predictable */
+
+// #define DEBUG_MEMCOUNTER
+
+/* Only for debugging:
+ * Defining DEBUG_BACKTRACE will display a back-trace from where memory block was allocated and
+ * print this trace for all unfreed blocks. This will only work for ASAN enabled builds. This
+ * option will be on by default for MSVC as it currently does not have LSAN which would normally
+ * report these leaks, off by default on all other platforms because it would report the leaks
+ * twice, once here, and once by LSAN.
+ */
+/* Un-comment to report back-traces with leaks, uses ASAN when enabled.
+ * NOTE: The default linking options cause the stack traces only to include addresses.
+ * Use `addr2line` to expand into file, line & function identifiers,
+ * see: `tools/utils/addr2line_backtrace.py` convenience utility. */
+// #  define DEBUG_BACKTRACE
+
+/* --------------------------------------------------------------------- */
+/* Data definition                                                       */
+/* --------------------------------------------------------------------- */
+/* all memory chunks are put in linked lists */
+typedef struct localLink {
+  localLink *next, *prev;
+} localLink;
+
+typedef struct localListBase {
+  void *first, *last;
+} localListBase;
+
+/* NOTE(@hos): keep this struct aligned (e.g., IRIX/GCC). */
+private typedef struct MemHeadOfmallocn_guarded_impl {
+  i32 tag1;
+  usize len;
+  MemHeadOfmallocn_guarded_impl *next, *prev;
+  const char *name;
+  const char *nextname;
+  i32 tag2;
+  u16 flag;
+  /* if non-zero aligned allocation was used and alignment is stored here. */
+  i16 alignment;
+} MemHeadOfmallocn_guarded_impl;
+
+static_assert(MEM_MIN_CPP_ALIGNMENT <= alignof(MemHeadOfmallocn_guarded_impl), "Bad alignment of MemHead");
+static_assert(MEM_MIN_CPP_ALIGNMENT <= sizeof(MemHeadOfmallocn_guarded_impl), "Bad size of MemHead");
+
+private typedef MemHeadOfmallocn_guarded_impl MemHeadAlignedOfmallocn_guarded_impl;
+
+  // namespace
+
+/* #MemHead::flag. */
+private enum MemHeadFlag {
+  /**
+   * This block of memory has been allocated for a type with a non-trivial destructor.
+   * This checks that #MEM_delete is used to free the memory, and not #MEM_delete_void.
+   */
+  MEMHEAD_FLAG_NONTRIVIAL_DESTRUCTOR = 1 << 1,
+};
+
+typedef struct MemTail {
+  i32 tag3, pad;
+} MemTail;
+
+/* --------------------------------------------------------------------- */
+/* local functions                                                       */
+/* --------------------------------------------------------------------- */
+
+/* --------------------------------------------------------------------- */
+/* locally used defines                                                  */
+/* --------------------------------------------------------------------- */
+
+/* NOTE: this is endianness-sensitive. */
+
+// macro written out at its uses: MEMTAG1
+// macro written out at its uses: MEMTAG2
+// macro written out at its uses: MEMTAG3
+// macro written out at its uses: MEMFREE
+
+/* --------------------------------------------------------------------- */
+/* vars                                                                  */
+/* --------------------------------------------------------------------- */
+
+private uint totblock = 0;
+private usize mem_in_use = 0, peak_mem = 0;
+
+private volatile localListBase _membase;
+private volatile localListBase *membase = &_membase;
+private void (*error_callback)(const char *) = nullptr;
+
+private bool malloc_debug_memset = false;
+
+/* --------------------------------------------------------------------- */
+/* implementation                                                        */
+/* --------------------------------------------------------------------- */
+
+__attribute__((format(printf, 1, 0)))
+private void print_error(const char *message, va_list str_format_args)
+{
+  char buf[512];
+  vsnprintf(buf, sizeof(buf), message, str_format_args);
+  buf[sizeof(buf) - 1] = '\0';
+
+  if (error_callback) {
+    error_callback(buf);
+  }
+  else {
+    fputs(buf, stderr);
+  }
+}
+
+__attribute__((format(printf, 1, 2)))
+private void print_error(const char *message, ...)
+{
+  va_list str_format_args;
+  va_start(str_format_args, message);
+  print_error(message, str_format_args);
+  va_end(str_format_args);
+}
+
+__attribute__((format(printf, 2, 3)))
+private void report_error_on_address(const void *vmemh, const char *message, ...)
+{
+  va_list str_format_args;
+
+  va_start(str_format_args, message);
+  print_error(message, str_format_args);
+  va_end(str_format_args);
+
+  if (vmemh == nullptr) {
+    MEM_trigger_error_on_memory_block(nullptr, 0);
+    return;
+  }
+
+  const MemHeadOfmallocn_guarded_impl *memh = static_cast<const MemHeadOfmallocn_guarded_impl *>(vmemh);
+  memh--;
+  usize len = memh->len;
+
+  const void *address = memh;
+  usize size = len + sizeof(*memh) + sizeof(MemTail);
+  if (memh->alignment > 0) [[unlikely]] {
+    const MemHeadAlignedOfmallocn_guarded_impl *memh_aligned = memh;
+    address = ((char *)memh_aligned - (usize(memh_aligned->alignment) - (sizeof(MemHeadAlignedOfmallocn_guarded_impl) % usize(memh_aligned->alignment))));
+    size = len + sizeof(*memh_aligned) + (usize(memh_aligned->alignment) - (sizeof(MemHeadAlignedOfmallocn_guarded_impl) % usize(memh_aligned->alignment))) +
+           sizeof(MemTail);
+  }
+  MEM_trigger_error_on_memory_block(address, size);
+}
+
+private pthread_mutex_t thread_lock = PTHREAD_MUTEX_INITIALIZER;
+
+private void mem_lock_thread() { pthread_mutex_lock(&thread_lock); }
+private void mem_unlock_thread() { pthread_mutex_unlock(&thread_lock); }
+
+bool MEM_guarded_consistency_check()
+{
+  const char *err_val = nullptr;
+  const MemHeadOfmallocn_guarded_impl *listend;
+  /* check_memlist starts from the front, and runs until it finds
+   * the requested chunk. For this test, that's the last one. */
+  listend = static_cast<MemHeadOfmallocn_guarded_impl *>(membase->last);
+
+  err_val = check_memlist(listend);
+
+  return (err_val == nullptr);
+}
+
+void MEM_guarded_set_error_callback(void (*func)(const char *)) { error_callback = func; }
+void MEM_guarded_set_memory_debug() { malloc_debug_memset = true; }
+
+usize MEM_guarded_allocN_len(const void *vmemh)
+{
+  if (vmemh) {
+    const MemHeadOfmallocn_guarded_impl *memh = static_cast<const MemHeadOfmallocn_guarded_impl *>(vmemh);
+
+    memh--;
+    return memh->len;
+  }
+
+  return 0;
+}
+
+void *MEM_guarded_dupallocN(const void *vmemh)
+{
+  void *newp = nullptr;
+
+  if (vmemh) {
+    const MemHeadOfmallocn_guarded_impl *memh = static_cast<const MemHeadOfmallocn_guarded_impl *>(vmemh);
+    memh--;
+
+    if ((memh->flag & MEMHEAD_FLAG_NONTRIVIAL_DESTRUCTOR) != 0) {
+      report_error_on_address(vmemh,
+                              "Attempt to use MEM_dupalloc on a pointer created with "
+                              "CPP-style MEM_new or new\n");
+    }
+
+    if (memh->alignment == 0) [[likely]] {
+      newp = MEM_guarded_mallocN(memh->len, "dupli_alloc");
+    }
+    else {
+      newp = MEM_guarded_mallocN_aligned(
+          memh->len, usize(memh->alignment), "dupli_alloc", mem_guarded::internal::DestructorType::Trivial);
+    }
+
+    if (newp == nullptr) {
+      return nullptr;
+    }
+
+    memcpy(newp, vmemh, memh->len);
+  }
+
+  return newp;
+}
+
+private void make_memhead_header(MemHeadOfmallocn_guarded_impl *memh,
+                                 usize len,
+                                 const char *str,
+                                 const mem_guarded::internal::DestructorType destructor_type)
+{
+  MemTail *memt;
+
+  memh->tag1 = (i32('O') << 24 | i32('M') << 16 | ('E') << 8 | ('M'));
+  memh->name = str;
+  memh->nextname = nullptr;
+  memh->len = len;
+  memh->flag = (destructor_type == mem_guarded::internal::DestructorType::NonTrivial ?
+                    MEMHEAD_FLAG_NONTRIVIAL_DESTRUCTOR :
+                    0);
+  memh->alignment = 0;
+  memh->tag2 = (i32('L') << 24 | i32('B') << 16 | ('Y') << 8 | ('R'));
+
+  memt = (MemTail *)(((char *)memh) + sizeof(MemHeadOfmallocn_guarded_impl) + len);
+  memt->tag3 = (i32('!') << 24 | i32('K') << 16 | ('C') << 8 | ('O'));
+
+  std::AtomicRef<uint>(totblock).fetch_add(1);
+  std::AtomicRef<usize>(mem_in_use).fetch_add(len);
+
+  mem_lock_thread();
+  addtail(membase, &memh->next);
+  if (memh->next) {
+    memh->nextname = ((MemHeadOfmallocn_guarded_impl *)(((char *)memh->next) - offsetof(MemHeadOfmallocn_guarded_impl, next)))->name;
+  }
+  peak_mem = mem_in_use > peak_mem ? mem_in_use : peak_mem;
+  mem_unlock_thread();
+}
+
+void *MEM_guarded_mallocN(usize len, const char *str)
+{
+  MemHeadOfmallocn_guarded_impl *memh;
+
+  if (!MEM_size_fits_with_overhead(len, sizeof(MemHeadOfmallocn_guarded_impl) + sizeof(MemTail))) [[unlikely]] {
+    print_error("Malloc returns null due to integer overflow: len=" "%zu"
+                " in %s, total " "%zu" "\n",
+                (usize(len)),
+                str,
+                usize(mem_in_use));
+    return nullptr;
+  }
+
+  len = ((len + 3) & ~usize(3));
+
+  memh = (MemHeadOfmallocn_guarded_impl *)malloc(len + sizeof(MemHeadOfmallocn_guarded_impl) + sizeof(MemTail));
+
+  if (memh) [[likely]] {
+    make_memhead_header(memh, len, str, mem_guarded::internal::DestructorType::Trivial);
+
+    if (len) [[likely]] {
+      if (malloc_debug_memset) [[unlikely]] {
+        memset(memh + 1, 255, len);
+      }
+    }
+
+    return (++memh);
+  }
+  print_error("Malloc returns null: len=" "%zu" " in %s, total " "%zu" "\n",
+              (usize(len)),
+              str,
+              usize(mem_in_use));
+  return nullptr;
+}
+
+void *MEM_guarded_malloc_arrayN(usize len, usize size, const char *str)
+{
+  usize total_size;
+  if (!MEM_size_safe_multiply(len, size, &total_size)) [[unlikely]] {
+    print_error(
+        "Malloc array aborted due to integer overflow: "
+        "len=" "%zu" "x" "%zu" " in %s, total " "%zu" "\n",
+        (usize(len)),
+        (usize(size)),
+        str,
+        usize(mem_in_use));
+    abort();
+    return nullptr;
+  }
+
+  return MEM_guarded_mallocN(total_size, str);
+}
+
+void *MEM_guarded_mallocN_aligned(usize len,
+                                  usize alignment,
+                                  const char *str,
+                                  const mem_guarded::internal::DestructorType destructor_type)
+{
+  /* Huge alignment values doesn't make sense and they wouldn't fit into 'short' used in the
+   * MemHead. */
+  assert(alignment < 1024);
+
+  /* We only support alignments that are a power of two. */
+  assert((((alignment) & ((alignment) - 1)) == 0));
+
+  /* Some OS specific aligned allocators require a certain minimal alignment. */
+  /* And #MEM_guarded_freeN also checks that it is freeing a pointer aligned with `sizeof(void *)`.
+   */
+  if (alignment < ALIGNED_MALLOC_MINIMUM_ALIGNMENT) {
+    alignment = ALIGNED_MALLOC_MINIMUM_ALIGNMENT;
+  }
+
+  /* It's possible that MemHead's size is not properly aligned,
+   * do extra padding to deal with this.
+   *
+   * We only support small alignments which fits into short in
+   * order to save some bits in MemHead structure.
+   */
+  usize extra_padding = (usize(alignment) - (sizeof(MemHeadAlignedOfmallocn_guarded_impl) % usize(alignment)));
+
+  if (!MEM_size_fits_with_overhead(len, extra_padding + sizeof(MemHeadOfmallocn_guarded_impl) + sizeof(MemTail)))
+      [[unlikely]]
+  {
+    print_error("aligned_malloc returns null due to integer overflow: len=" "%zu"
+                " in %s, total " "%zu" "\n",
+                (usize(len)),
+                str,
+                usize(mem_in_use));
+    return nullptr;
+  }
+
+  len = ((len + 3) & ~usize(3));
+
+  MemHeadOfmallocn_guarded_impl *memh = (MemHeadOfmallocn_guarded_impl *)aligned_malloc(
+      len + extra_padding + sizeof(MemHeadOfmallocn_guarded_impl) + sizeof(MemTail), alignment);
+
+  if (memh) [[likely]] {
+    /* We keep padding in the beginning of MemHead,
+     * this way it's always possible to get MemHead
+     * from the data pointer.
+     */
+    memh = (MemHeadOfmallocn_guarded_impl *)((char *)memh + extra_padding);
+
+    make_memhead_header(memh, len, str, destructor_type);
+    memh->alignment = i16(alignment);
+    if (len) [[likely]] {
+      if (malloc_debug_memset) [[unlikely]] {
+        memset(memh + 1, 255, len);
+      }
+    }
+
+    return (++memh);
+  }
+  print_error("aligned_malloc returns null: len=" "%zu" " in %s, total " "%zu" "\n",
+              (usize(len)),
+              str,
+              usize(mem_in_use));
+  return nullptr;
+}
+
+void *MEM_guarded_callocN(usize len, const char *str)
+{
+  MemHeadOfmallocn_guarded_impl *memh;
+
+  if (!MEM_size_fits_with_overhead(len, sizeof(MemHeadOfmallocn_guarded_impl) + sizeof(MemTail))) [[unlikely]] {
+    print_error("Calloc returns null due to integer overflow: len=" "%zu"
+                " in %s, total " "%zu" "\n",
+                (usize(len)),
+                str,
+                usize(mem_in_use));
+    return nullptr;
+  }
+
+  len = ((len + 3) & ~usize(3));
+
+  memh = (MemHeadOfmallocn_guarded_impl *)calloc(len + sizeof(MemHeadOfmallocn_guarded_impl) + sizeof(MemTail), 1);
+
+  if (memh) {
+    make_memhead_header(memh, len, str, mem_guarded::internal::DestructorType::Trivial);
+    return (++memh);
+  }
+  print_error("Calloc returns null: len=" "%zu" " in %s, total " "%zu" "\n",
+              (usize(len)),
+              str,
+              usize(mem_in_use));
+  return nullptr;
+}
+
+void *MEM_guarded_calloc_arrayN(usize len, usize size, const char *str)
+{
+  usize total_size;
+  if (!MEM_size_safe_multiply(len, size, &total_size)) [[unlikely]] {
+    print_error(
+        "Calloc array aborted due to integer overflow: "
+        "len=" "%zu" "x" "%zu" " in %s, total " "%zu" "\n",
+        (usize(len)),
+        (usize(size)),
+        str,
+        usize(mem_in_use));
+    abort();
+    return nullptr;
+  }
+
+  return MEM_guarded_callocN(total_size, str);
+}
+
+private void *mem_guarded_malloc_arrayN_aligned(const usize len,
+                                                const usize size,
+                                                const usize alignment,
+                                                const char *str,
+                                                usize &r_bytes_num)
+{
+  if (!MEM_size_safe_multiply(len, size, &r_bytes_num)) [[unlikely]] {
+    print_error(
+        "Calloc array aborted due to integer overflow: "
+        "len=" "%zu" "x" "%zu" " in %s, total " "%zu" "\n",
+        (usize(len)),
+        (usize(size)),
+        str,
+        usize(mem_in_use));
+    abort();
+    return nullptr;
+  }
+  if (alignment <= MEM_MIN_CPP_ALIGNMENT) {
+    return mem_guarded::internal::mem_mallocN(r_bytes_num, str);
+  }
+  return MEM_new_uninitialized_aligned(r_bytes_num, alignment, str);
+}
+
+void *MEM_guarded_malloc_arrayN_aligned(const usize len,
+                                        const usize size,
+                                        const usize alignment,
+                                        const char *str)
+{
+  usize bytes_num;
+  return mem_guarded_malloc_arrayN_aligned(len, size, alignment, str, bytes_num);
+}
+
+void *MEM_guarded_calloc_arrayN_aligned(const usize len,
+                                        const usize size,
+                                        const usize alignment,
+                                        const char *str)
+{
+  usize bytes_num;
+  /* There is no lower level #calloc with an alignment parameter, so we have to fall back to using
+   * #memset unfortunately. */
+  void *ptr = mem_guarded_malloc_arrayN_aligned(len, size, alignment, str, bytes_num);
+  if (!ptr) {
+    return nullptr;
+  }
+  memset(ptr, 0, bytes_num);
+  return ptr;
+}
+
+/* Memory statistics print */
+typedef struct MemPrintBlock {
+  const char *name;
+  u64 len;
+  i32 items;
+} MemPrintBlock;
+
+private i32 compare_name(const void *p1, const void *p2)
+{
+  const MemPrintBlock *pb1 = (const MemPrintBlock *)p1;
+  const MemPrintBlock *pb2 = (const MemPrintBlock *)p2;
+
+  return strcmp(pb1->name, pb2->name);
+}
+
+private i32 compare_len(const void *p1, const void *p2)
+{
+  const MemPrintBlock *pb1 = (const MemPrintBlock *)p1;
+  const MemPrintBlock *pb2 = (const MemPrintBlock *)p2;
+
+  if (pb1->len < pb2->len) {
+    return 1;
+  }
+  if (pb1->len == pb2->len) {
+    return 0;
+  }
+
+  return -1;
+}
+
+void MEM_guarded_printmemlist_stats()
+{
+  MemHeadOfmallocn_guarded_impl *membl;
+  MemPrintBlock *pb, *printblock;
+  uint totpb, a, b;
+  usize mem_in_use_slop = 0;
+
+  mem_lock_thread();
+
+  if (totblock != 0) {
+    /* put memory blocks into array */
+    printblock = static_cast<MemPrintBlock *>(malloc(sizeof(MemPrintBlock) * totblock));
+
+    if (!printblock) [[unlikely]] {
+      mem_unlock_thread();
+      print_error("malloc returned null while generating stats");
+      return;
+    }
+  }
+  else {
+    printblock = nullptr;
+  }
+
+  pb = printblock;
+  totpb = 0;
+
+  membl = static_cast<MemHeadOfmallocn_guarded_impl *>(membase->first);
+  if (membl) {
+    membl = ((MemHeadOfmallocn_guarded_impl *)(((char *)membl) - offsetof(MemHeadOfmallocn_guarded_impl, next)));
+  }
+
+  while (membl && pb) {
+    pb->name = membl->name;
+    pb->len = membl->len;
+    pb->items = 1;
+
+    totpb++;
+    pb++;
+
+    if (membl->alignment == 0) {
+      mem_in_use_slop += (sizeof(MemHeadOfmallocn_guarded_impl) + sizeof(MemTail) + malloc_usable_size((void *)membl)) -
+                         membl->len;
+    }
+
+    if (membl->next) {
+      membl = ((MemHeadOfmallocn_guarded_impl *)(((char *)membl->next) - offsetof(MemHeadOfmallocn_guarded_impl, next)));
+    }
+    else {
+      break;
+    }
+  }
+
+  /* sort by name and add together blocks with the same name */
+  if (totpb > 1) {
+    qsort(printblock, totpb, sizeof(MemPrintBlock), compare_name);
+  }
+
+  for (a = 0, b = 0; a < totpb; a++) {
+    if (a == b) {
+      continue;
+    }
+    if (strcmp(printblock[a].name, printblock[b].name) == 0) {
+      printblock[b].len += printblock[a].len;
+      printblock[b].items++;
+    }
+    else {
+      b++;
+      memcpy(&printblock[b], &printblock[a], sizeof(MemPrintBlock));
+    }
+  }
+  totpb = b + 1;
+
+  /* sort by length and print */
+  if (totpb > 1) {
+    qsort(printblock, totpb, sizeof(MemPrintBlock), compare_len);
+  }
+
+  printf("\ntotal memory len: %.3f MB\n", f64(mem_in_use) / f64(1024 * 1024));
+  printf("peak memory len: %.3f MB\n", f64(peak_mem) / f64(1024 * 1024));
+  printf("slop memory len: %.3f MB\n", f64(mem_in_use_slop) / f64(1024 * 1024));
+  printf(" ITEMS TOTAL-MiB AVERAGE-KiB TYPE\n");
+  for (a = 0, pb = printblock; a < totpb; a++, pb++) {
+    printf("%6d (%8.3f  %8.3f) %s\n",
+           pb->items,
+           f64(pb->len) / f64(1024 * 1024),
+           f64(pb->len) / 1024.0 / f64(pb->items),
+           pb->name);
+  }
+
+  if (printblock != nullptr) {
+    free(printblock);
+  }
+
+  mem_unlock_thread();
+
+  printf("System Statistics:\n");
+  malloc_stats();
+}
+
+private const char mem_printmemlist_pydict_script[] =
+    "mb_userinfo = {}\n"
+    "totmem = 0\n"
+    "for mb_item in membase:\n"
+    "    mb_item_user_size = mb_userinfo.setdefault(mb_item['name'], [0,0])\n"
+    "    mb_item_user_size[0] += 1 # Add a user\n"
+    "    mb_item_user_size[1] += mb_item['len'] # Increment the size\n"
+    "    totmem += mb_item['len']\n"
+    "print('(membase) items:', len(membase), '| unique-names:',\n"
+    "      len(mb_userinfo), '| total-mem:', totmem)\n"
+    "mb_userinfo_sort = list(mb_userinfo.items())\n"
+    "for sort_name, sort_func in (('size', lambda a: -a[1][1]),\n"
+    "                             ('users', lambda a: -a[1][0]),\n"
+    "                             ('name', lambda a: a[0])):\n"
+    "    print('\\nSorting by:', sort_name)\n"
+    "    mb_userinfo_sort.sort(key = sort_func)\n"
+    "    for item in mb_userinfo_sort:\n"
+    "        print('name:%%s, users:%%i, len:%%i' %%\n"
+    "              (item[0], item[1][0], item[1][1]))\n";
+
+/* Prints in python syntax for easy */
+private void MEM_guarded_printmemlist_internal(i32 pydict)
+{
+  MemHeadOfmallocn_guarded_impl *membl;
+
+  mem_lock_thread();
+
+  membl = static_cast<MemHeadOfmallocn_guarded_impl *>(membase->first);
+  if (membl) {
+    membl = ((MemHeadOfmallocn_guarded_impl *)(((char *)membl) - offsetof(MemHeadOfmallocn_guarded_impl, next)));
+  }
+
+  if (pydict) {
+    print_error("# membase_debug.py\n");
+    print_error("membase = [\n");
+  }
+  while (membl) {
+    if (pydict) {
+      print_error("    {'len':" "%zu"
+                  ", "
+                  "'name':'''%s''', "
+                  "'pointer':'%p'},\n",
+                  (usize(membl->len)),
+                  membl->name,
+                  (void *)(membl + 1));
+    }
+    else {
+      print_error("%s len: " "%zu" " %p\n",
+                  membl->name,
+                  (usize(membl->len)),
+                  (void *)(membl + 1));
+    }
+    if (membl->next) {
+      membl = ((MemHeadOfmallocn_guarded_impl *)(((char *)membl->next) - offsetof(MemHeadOfmallocn_guarded_impl, next)));
+    }
+    else {
+      break;
+    }
+  }
+  if (pydict) {
+    print_error("]\n\n");
+    print_error(mem_printmemlist_pydict_script);
+  }
+
+  mem_unlock_thread();
+}
+
+void MEM_guarded_callbackmemlist(void (*func)(void *))
+{
+  MemHeadOfmallocn_guarded_impl *membl;
+
+  mem_lock_thread();
+
+  membl = static_cast<MemHeadOfmallocn_guarded_impl *>(membase->first);
+  if (membl) {
+    membl = ((MemHeadOfmallocn_guarded_impl *)(((char *)membl) - offsetof(MemHeadOfmallocn_guarded_impl, next)));
+  }
+
+  while (membl) {
+    func(membl + 1);
+    if (membl->next) {
+      membl = ((MemHeadOfmallocn_guarded_impl *)(((char *)membl->next) - offsetof(MemHeadOfmallocn_guarded_impl, next)));
+    }
+    else {
+      break;
+    }
+  }
+
+  mem_unlock_thread();
+}
+
+void MEM_guarded_printmemlist() { MEM_guarded_printmemlist_internal(0); }
+void MEM_guarded_printmemlist_pydict() { MEM_guarded_printmemlist_internal(1); }
+
+void mem_guarded_clearmemlist()
+{
+  membase->first = nullptr;
+  membase->last = nullptr;
+}
+
+void MEM_guarded_freeN(void *vmemh, const mem_guarded::internal::DestructorType destructor_type)
+{
+  MemTail *memt;
+  MemHeadOfmallocn_guarded_impl *memh = static_cast<MemHeadOfmallocn_guarded_impl *>(vmemh);
+  const char *name;
+
+  if (memh == nullptr) {
+    MemorY_ErroR("free", "attempt to free nullptr pointer");
+    // print_error(err_stream, "%d\n", (memh+4000)->tag1);
+    return;
+  }
+
+  if (sizeof(i64) == 8) {
+    if (i64(memh) & 0x7) {
+      MemorY_ErroR("free", "attempt to free illegal pointer");
+      return;
+    }
+  }
+  else {
+    if (i64(memh) & 0x3) {
+      MemorY_ErroR("free", "attempt to free illegal pointer");
+      return;
+    }
+  }
+
+  memh--;
+
+  if (destructor_type != mem_guarded::internal::DestructorType::NonTrivial &&
+      (memh->flag & MEMHEAD_FLAG_NONTRIVIAL_DESTRUCTOR))
+  {
+    report_error_on_address(vmemh,
+                            "Attempt to use C-style MEM_delete_void on a pointer created with "
+                            "CPP-style MEM_new or new\n");
+  }
+
+  if (memh->tag1 == (i32('E') << 24 | i32('E') << 16 | ('R') << 8 | ('F')) && memh->tag2 == (i32('E') << 24 | i32('E') << 16 | ('R') << 8 | ('F'))) {
+    MemorY_ErroR(memh->name, "double free");
+    return;
+  }
+
+  if ((memh->tag1 == (i32('O') << 24 | i32('M') << 16 | ('E') << 8 | ('M'))) && (memh->tag2 == (i32('L') << 24 | i32('B') << 16 | ('Y') << 8 | ('R'))) && ((memh->len & 0x3) == 0)) {
+    memt = (MemTail *)(((char *)memh) + sizeof(MemHeadOfmallocn_guarded_impl) + memh->len);
+    if (memt->tag3 == (i32('!') << 24 | i32('K') << 16 | ('C') << 8 | ('O'))) {
+      if (leak_detector_has_run) {
+        MemorY_ErroR(memh->name, free_after_leak_detection_message);
+      }
+
+      memh->tag1 = (i32('E') << 24 | i32('E') << 16 | ('R') << 8 | ('F'));
+      memh->tag2 = (i32('E') << 24 | i32('E') << 16 | ('R') << 8 | ('F'));
+      memt->tag3 = (i32('E') << 24 | i32('E') << 16 | ('R') << 8 | ('F'));
+      /* after tags !!! */
+      rem_memblock(memh);
+
+      return;
+    }
+    MemorY_ErroR(memh->name, "end corrupt");
+    name = check_memlist(memh);
+    if (name != nullptr) {
+      if (name != memh->name) {
+        MemorY_ErroR(name, "is also corrupt");
+      }
+    }
+  }
+  else {
+    mem_lock_thread();
+    name = check_memlist(memh);
+    mem_unlock_thread();
+    if (name == nullptr) {
+      MemorY_ErroR("free", "pointer not in memlist");
+    }
+    else {
+      MemorY_ErroR(name, "error in header");
+    }
+  }
+
+  totblock--;
+  /* here a DUMP should happen */
+}
+
+/* --------------------------------------------------------------------- */
+/* local functions                                                       */
+/* --------------------------------------------------------------------- */
+
+private void addtail(volatile localListBase *listbase, void *vlink)
+{
+  localLink *link = static_cast<localLink *>(vlink);
+
+  /* for a generic API error checks here is fine but
+   * the limited use here they will never be nullptr */
+
+  link->next = nullptr;
+  link->prev = static_cast<localLink *>(listbase->last);
+
+  if (listbase->last) {
+    ((localLink *)listbase->last)->next = link;
+  }
+  if (listbase->first == nullptr) {
+    listbase->first = link;
+  }
+  listbase->last = link;
+}
+
+private void remlink(volatile localListBase *listbase, void *vlink)
+{
+  localLink *link = static_cast<localLink *>(vlink);
+
+  /* for a generic API error checks here is fine but
+   * the limited use here they will never be nullptr */
+
+  if (link->next) {
+    link->next->prev = link->prev;
+  }
+  if (link->prev) {
+    link->prev->next = link->next;
+  }
+
+  if (listbase->last == link) {
+    listbase->last = link->prev;
+  }
+  if (listbase->first == link) {
+    listbase->first = link->next;
+  }
+}
+
+private void rem_memblock(MemHeadOfmallocn_guarded_impl *memh)
+{
+  mem_lock_thread();
+  remlink(membase, &memh->next);
+  if (memh->prev) {
+    if (memh->next) {
+      ((MemHeadOfmallocn_guarded_impl *)(((char *)memh->prev) - offsetof(MemHeadOfmallocn_guarded_impl, next)))->nextname = ((MemHeadOfmallocn_guarded_impl *)(((char *)memh->next) - offsetof(MemHeadOfmallocn_guarded_impl, next)))->name;
+    }
+    else {
+      ((MemHeadOfmallocn_guarded_impl *)(((char *)memh->prev) - offsetof(MemHeadOfmallocn_guarded_impl, next)))->nextname = nullptr;
+    }
+  }
+  mem_unlock_thread();
+
+  std::AtomicRef<uint>(totblock).fetch_sub(1);
+  std::AtomicRef<usize>(mem_in_use).fetch_sub(memh->len);
+
+  if (malloc_debug_memset && memh->len) [[unlikely]] {
+    memset(memh + 1, 255, memh->len);
+  }
+  if (memh->alignment == 0) [[likely]] {
+    free(memh);
+  }
+  else {
+    aligned_free(((char *)memh - (usize(memh->alignment) - (sizeof(MemHeadAlignedOfmallocn_guarded_impl) % usize(memh->alignment)))));
+  }
+}
+
+private void MemorY_ErroR(const char *block, const char *error)
+{
+  print_error("Memoryblock %s: %s\n", block, error);
+
+  abort();
+}
+
+private const char *check_memlist(const MemHeadOfmallocn_guarded_impl *memh)
+{
+  MemHeadOfmallocn_guarded_impl *forw, *back, *forwok, *backok;
+  const char *name;
+
+  forw = static_cast<MemHeadOfmallocn_guarded_impl *>(membase->first);
+  if (forw) {
+    forw = ((MemHeadOfmallocn_guarded_impl *)(((char *)forw) - offsetof(MemHeadOfmallocn_guarded_impl, next)));
+  }
+  forwok = nullptr;
+  while (forw) {
+    if (forw->tag1 != (i32('O') << 24 | i32('M') << 16 | ('E') << 8 | ('M')) || forw->tag2 != (i32('L') << 24 | i32('B') << 16 | ('Y') << 8 | ('R'))) {
+      break;
+    }
+    forwok = forw;
+    if (forw->next) {
+      forw = ((MemHeadOfmallocn_guarded_impl *)(((char *)forw->next) - offsetof(MemHeadOfmallocn_guarded_impl, next)));
+    }
+    else {
+      forw = nullptr;
+    }
+  }
+
+  back = (MemHeadOfmallocn_guarded_impl *)membase->last;
+  if (back) {
+    back = ((MemHeadOfmallocn_guarded_impl *)(((char *)back) - offsetof(MemHeadOfmallocn_guarded_impl, next)));
+  }
+  backok = nullptr;
+  while (back) {
+    if (back->tag1 != (i32('O') << 24 | i32('M') << 16 | ('E') << 8 | ('M')) || back->tag2 != (i32('L') << 24 | i32('B') << 16 | ('Y') << 8 | ('R'))) {
+      break;
+    }
+    backok = back;
+    if (back->prev) {
+      back = ((MemHeadOfmallocn_guarded_impl *)(((char *)back->prev) - offsetof(MemHeadOfmallocn_guarded_impl, next)));
+    }
+    else {
+      back = nullptr;
+    }
+  }
+
+  if (forw != back) {
+    return ("MORE THAN 1 MEMORYBLOCK CORRUPT");
+  }
+
+  if (forw == nullptr && back == nullptr) {
+    /* no wrong headers found then but in search of memblock */
+
+    forw = static_cast<MemHeadOfmallocn_guarded_impl *>(membase->first);
+    if (forw) {
+      forw = ((MemHeadOfmallocn_guarded_impl *)(((char *)forw) - offsetof(MemHeadOfmallocn_guarded_impl, next)));
+    }
+    forwok = nullptr;
+    while (forw) {
+      if (forw == memh) {
+        break;
+      }
+      if (forw->tag1 != (i32('O') << 24 | i32('M') << 16 | ('E') << 8 | ('M')) || forw->tag2 != (i32('L') << 24 | i32('B') << 16 | ('Y') << 8 | ('R'))) {
+        break;
+      }
+      forwok = forw;
+      if (forw->next) {
+        forw = ((MemHeadOfmallocn_guarded_impl *)(((char *)forw->next) - offsetof(MemHeadOfmallocn_guarded_impl, next)));
+      }
+      else {
+        forw = nullptr;
+      }
+    }
+    if (forw == nullptr) {
+      return nullptr;
+    }
+
+    back = (MemHeadOfmallocn_guarded_impl *)membase->last;
+    if (back) {
+      back = ((MemHeadOfmallocn_guarded_impl *)(((char *)back) - offsetof(MemHeadOfmallocn_guarded_impl, next)));
+    }
+    backok = nullptr;
+    while (back) {
+      if (back == memh) {
+        break;
+      }
+      if (back->tag1 != (i32('O') << 24 | i32('M') << 16 | ('E') << 8 | ('M')) || back->tag2 != (i32('L') << 24 | i32('B') << 16 | ('Y') << 8 | ('R'))) {
+        break;
+      }
+      backok = back;
+      if (back->prev) {
+        back = ((MemHeadOfmallocn_guarded_impl *)(((char *)back->prev) - offsetof(MemHeadOfmallocn_guarded_impl, next)));
+      }
+      else {
+        back = nullptr;
+      }
+    }
+  }
+
+  if (forwok) {
+    name = forwok->nextname;
+  }
+  else {
+    name = "No name found";
+  }
+
+  if (forw == memh) {
+    /* to be sure but this block is removed from the list */
+    if (forwok) {
+      if (backok) {
+        forwok->next = (MemHeadOfmallocn_guarded_impl *)&backok->next;
+        backok->prev = (MemHeadOfmallocn_guarded_impl *)&forwok->next;
+        forwok->nextname = backok->name;
+      }
+      else {
+        forwok->next = nullptr;
+        membase->last = (localLink *)&forwok->next;
+      }
+    }
+    else {
+      if (backok) {
+        backok->prev = nullptr;
+        membase->first = &backok->next;
+      }
+      else {
+        membase->first = nullptr;
+        membase->last = nullptr;
+      }
+    }
+  }
+  else {
+    MemorY_ErroR(name, "Additional error in header");
+    return ("Additional error in header");
+  }
+
+  return name;
+}
+
+usize MEM_guarded_get_peak_memory()
+{
+  usize _peak_mem;
+
+  mem_lock_thread();
+  _peak_mem = peak_mem;
+  mem_unlock_thread();
+
+  return _peak_mem;
+}
+
+void MEM_guarded_reset_peak_memory()
+{
+  mem_lock_thread();
+  peak_mem = mem_in_use;
+  mem_unlock_thread();
+}
+
+usize MEM_guarded_get_memory_in_use()
+{
+  usize _mem_in_use;
+
+  mem_lock_thread();
+  _mem_in_use = mem_in_use;
+  mem_unlock_thread();
+
+  return _mem_in_use;
+}
+
+uint MEM_guarded_get_memory_blocks_in_use()
+{
+  uint _totblock;
+
+  mem_lock_thread();
+  _totblock = totblock;
+  mem_unlock_thread();
+
+  return _totblock;
+}
+
+when (config::debug) const char *MEM_guarded_name_ptr(void *vmemh)
+{
+  if (vmemh) {
+    MemHeadOfmallocn_guarded_impl *memh = static_cast<MemHeadOfmallocn_guarded_impl *>(vmemh);
+    memh--;
+    return memh->name;
+  }
+
+  return "MEM_guarded_name_ptr(nullptr)";
+}
+
+when (config::debug) void MEM_guarded_name_ptr_set(void *vmemh, const char *str)
+{
+  if (!vmemh) {
+    return;
+  }
+
+  MemHeadOfmallocn_guarded_impl *memh = static_cast<MemHeadOfmallocn_guarded_impl *>(vmemh);
+  memh--;
+  memh->name = str;
+  if (memh->prev) {
+    ((MemHeadOfmallocn_guarded_impl *)(((char *)memh->prev) - offsetof(MemHeadOfmallocn_guarded_impl, next)))->nextname = str;
+  }
+}

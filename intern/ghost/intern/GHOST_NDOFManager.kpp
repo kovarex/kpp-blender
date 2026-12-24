@@ -1,0 +1,762 @@
+/* SPDX-FileCopyrightText: 2002-2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+enum NDOF_DeviceT {
+  NDOF_UnknownDevice = 0,
+
+  /* Current devices. */
+  NDOF_SpaceNavigator,
+  NDOF_SpaceExplorer,
+  NDOF_SpacePilotPro,
+  NDOF_SpaceMousePro,
+  NDOF_SpaceMouseWireless,
+  NDOF_SpaceMouseProWireless,
+  NDOF_SpaceMouseEnterprise,
+  NDOF_KeyboardPro,
+  NDOF_NumpadPro,
+
+  /* Older devices. */
+  NDOF_SpacePilot,
+  NDOF_Spaceball5000,
+  NDOF_SpaceTraveler
+};
+
+/**
+ * The dummy time delta to use for starting events.
+ * 1/80th of a second (12.5ms).
+ */
+const auto NDOF_TIME_DELTA_STARTING = 0.0125f;
+
+using NDOF_Button_Array = std::Array<GHOST_NDOF_ButtonT, 6>;
+
+enum NDOF_Button_Type { ShortButton, LongButton };
+
+class GHOST_NDOFManager {
+ public:
+  implicit GHOST_NDOFManager(GHOST_System & sys)
+      : system_(sys),
+        device_type_(NDOF_UnknownDevice), /* Each platform has its own device detection code. */
+        hid_map_button_num_(genericButtonCount),
+        hid_map_button_mask_(0),
+        hid_map_(ndof_HID_map_Generic),
+        button_depressed_(0),
+        pressed_buttons_cache_(),
+        pressed_long_buttons_cache_(),
+        motion_time_(0),
+        motion_time_prev_(0),
+        motion_state_(GHOST_kNotStarted),
+        motion_event_pending_(false),
+        motion_dead_zone_(0.0f)
+  {
+    /* To avoid the rare situation where one triple is updated and
+     * the other is not, initialize them both here: */
+    memset(this.translation_, 0, sizeof(this.translation_));
+    memset(this.rotation_, 0, sizeof(this.rotation_));
+  }
+
+  virtual ~GHOST_NDOFManager() = default;
+
+  /**
+   * Whether multi-axis functionality is available (via the OS or driver)
+   * does not imply that a device is plugged in or being used.
+   */
+  virtual bool available() = 0;
+
+  /**
+   * Each platform's device detection should call this
+   * use standard USB/HID identifiers.
+   */
+  bool setDevice(u16 vendor_id, u16 product_id);
+
+  /**
+   * Filter out small/accidental/un-calibrated motions by
+   * setting up a "dead zone" around home position
+   * set to 0 to disable
+   * 0.1 is a safe and reasonable value.
+   */
+  void setDeadZone(f32 dz)
+  {
+    /* Negative values don't make sense, so clamp at zero. */
+    dz = std::max(dz, 0.0f);
+    this.motion_dead_zone_ = dz;
+
+    /* Warn the rogue user/developer about high dead-zone, but allow it. */
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "GHOST_NDOFManager.cc" ":" "" "" "644", "setDeadZone", "Dead zone set to %.2f%s", dz, (dz > 0.5f) ? " (unexpectedly high)" : ""); } } ((void)0);
+  }
+
+  /**
+   * The latest raw axis data from the device.
+   *
+   * \note axis data should be in blender view coordinates
+   * - +X is to the right.
+   * - +Y is up.
+   * - +Z is out of the screen.
+   * - for rotations, look from origin to each +axis.
+   * - rotations are + when CCW, - when CW.
+   * Each platform is responsible for getting axis data into this form
+   * these values should not be scaled (just shuffled or flipped).
+   */
+  void updateTranslation(const i32 t[3], u64 time)
+  {
+    memcpy(this.translation_, t, sizeof(this.translation_));
+    this.motion_time_ = time;
+    this.motion_event_pending_ = true;
+  }
+
+  void updateRotation(const i32 r[3], u64 time)
+  {
+    memcpy(this.rotation_, r, sizeof(this.rotation_));
+    this.motion_time_ = time;
+    this.motion_event_pending_ = true;
+  }
+
+  /**
+   * The latest raw button data from the device
+   * use HID button encoding (not #NDOF_ButtonT).
+   */
+  void updateButtonRAW(i32 button_number, bool press, u64 time)
+  {
+    GHOST_NDOF_ButtonT button;
+
+    /* For bit-mask devices button mapping isn't unified, therefore check the button map. */
+    if (std::find(This::bitmask_devices_.begin(), This::bitmask_devices_.end(), this.device_type_) !=
+        This::bitmask_devices_.end())
+    {
+      if (button_number >= this.hid_map_button_num_) {
+        { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "GHOST_NDOFManager.cc" ":" "" "" "544", "updateButtonRAW", "Update button=%d, press=%d (out of range, ignoring!)", button_number, i32(press)); } } ((void)0);
+        return;
+      }
+      button = this.hid_map_[button_number];
+    }
+    else {
+      button = static_cast<GHOST_NDOF_ButtonT>(button_number);
+    }
+
+    GHOST_NDOFManager::updateButton(button, press, time);
+  }
+
+  /**
+   * Add the button event which has already been mapped to #GHOST_NDOF_ButtonT.
+   */
+  void updateButton(GHOST_NDOF_ButtonT button, bool press, u64 time)
+  {
+    if (button == GHOST_NDOF_BUTTON_INVALID) {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "GHOST_NDOFManager.cc" ":" "" "" "502", "updateButton", "Update button=%d, press=%d (mapped to none, ignoring!)", i32(button), i32(press)); } } ((void)0);
+      return;
+    }
+
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "GHOST_NDOFManager.cc" ":" "" "" "507", "updateButton", "Update button=%d, press=%d, name=%s", button, i32(press), ndof_button_names.at(button)); } } ((void)0);
+
+    if (((button >= GHOST_NDOF_BUTTON_KBP_F1) && (button <= GHOST_NDOF_BUTTON_KBP_F12)) ||
+        ((button >= GHOST_NDOF_BUTTON_NP_F1) && (button <= GHOST_NDOF_BUTTON_NP_F4))) { return; }
+
+    GHOST_IWindow *window = this.system_.getWindowManager()->getActiveWindow();
+
+    /* Delivery will fail, so don't bother sending. */
+    if (window != nullptr) {
+      const GHOST_TKey key = ghost_map_keyboard_from_ndof_button(button);
+      if (key != GHOST_kKeyUnknown) {
+        this.sendKeyEvent(key, press, time, window);
+      }
+      else {
+        this.sendButtonEvent(button, press, time, window);
+      }
+    }
+  }
+
+  void updateButtonsBitmask(i32 button_bits, u64 time)
+  {
+    /* Some devices send two data packets: bitmask and number array.
+     * In this case, packet has to be ignored if it came from such a device. */
+    if (std::find(This::bitmask_devices_.begin(), This::bitmask_devices_.end(), this.device_type_) ==
+        This::bitmask_devices_.end()) { return; }
+
+    button_bits &= this.hid_map_button_mask_; /* Discard any "garbage" bits. */
+
+    i32 diff = this.button_depressed_ ^ button_bits;
+
+    for (i32 button_number = 0; button_number < this.hid_map_button_num_; ++button_number) {
+      i32 mask = 1 << button_number;
+
+      if (diff & mask) {
+        bool press = button_bits & mask;
+
+        if (press) {
+          this.button_depressed_ |= mask; /* Set this button's bit. */
+        }
+        else {
+          this.button_depressed_ &= ~mask; /* Clear this button's bit. */
+        }
+
+        /* Bitmask devices don't have unified keymaps, so button numbers needs to be looked up in the
+         * map. */
+        const GHOST_NDOF_ButtonT button = this.hid_map_[button_number];
+        this.updateButton(button, press, time);
+      }
+    }
+  }
+
+  void updateButtonsArray(NDOF_Button_Array buttons, u64 time, NDOF_Button_Type type)
+  {
+    NDOF_Button_Array &cache = (type == NDOF_Button_Type::LongButton) ? this.pressed_long_buttons_cache_ :
+                                                                        this.pressed_buttons_cache_;
+
+    /* Find released buttons */
+    for (const auto &cached_button : cache) {
+      bool found = false;
+      for (const auto &button : buttons) {
+        if (button == cached_button) {
+          found = true;
+          break;
+        }
+      }
+
+      if (!found) {
+        this.updateButton(cached_button, false, time);
+      }
+    }
+
+    /* Find pressed buttons */
+    for (const auto &button : buttons) {
+      bool found = false;
+      for (const auto &cached_button : cache) {
+        if (button == cached_button) {
+          found = true;
+          break;
+        }
+      }
+
+      if (!found) {
+        this.updateButton(button, true, time);
+      }
+    }
+    cache = buttons;
+  }
+
+  /* #NDOFButton events are sent immediately */
+
+  /**
+   * Processes and sends most recent raw data as an #NDOFMotion event
+   * returns whether an event was sent.
+   */
+  bool sendMotionEvent()
+  {
+    if (!this.motion_event_pending_) {
+      if (this.motion_state_ != GHOST_kNotStarted) {
+        /* Detect window de-activation and change the `motion_state_` even when no motion is pending.
+         * Without this check it's possible the window is de-activated before the NDOF
+         * motion callbacks have run, while the `motion_state_` is active.
+         * In this case, activating the window again would create an event
+         * with a large time-delta, see: #134733. */
+        if (this.system_.getWindowManager()->getActiveWindow() == nullptr) {
+          /* Avoid large `dt` times when changing windows. */
+          this.motion_state_ = GHOST_kNotStarted;
+        }
+      }
+      return false;
+    }
+
+    this.motion_event_pending_ = false; /* Any pending motion is handled right now. */
+
+    GHOST_IWindow *window = this.system_.getWindowManager()->getActiveWindow();
+
+    /* Delivery will fail, so don't bother sending. */
+    if (window == nullptr) {
+      /* Avoid large `dt` times when changing windows. */
+      this.motion_state_ = GHOST_kNotStarted;
+      return false;
+    }
+
+    auto event = std::makeUnique<GHOST_EventNDOFMotion>(this.motion_time_, window);
+    GHOST_TEventNDOFMotionData *data = (GHOST_TEventNDOFMotionData *)event->getData();
+
+    /* Scale axis values here to normalize them to around +/- 1
+     * they are scaled again for overall sensitivity in the WM based on user preferences. */
+
+    const f32 scale = 1.0f / 350.0f; /* 3Dconnexion devices send +/- 350 usually */
+
+    data->tx = scale * this.translation_[0];
+    data->ty = scale * this.translation_[1];
+    data->tz = scale * this.translation_[2];
+
+    data->rx = scale * this.rotation_[0];
+    data->ry = scale * this.rotation_[1];
+    data->rz = scale * this.rotation_[2];
+    data->dt = 0.001f * (this.motion_time_ - this.motion_time_prev_); /* In seconds. */
+    this.motion_time_prev_ = this.motion_time_;
+
+    bool weHaveMotion = !nearHomePosition(data, this.motion_dead_zone_);
+
+    /* Determine what kind of motion event to send `(Starting, InProgress, Finishing)`
+     * and where that leaves this NDOF manager `(NotStarted, InProgress, Finished)`. */
+    switch (this.motion_state_) {
+      case GHOST_kNotStarted, GHOST_kFinished: {
+        if (weHaveMotion) {
+          data->progress = GHOST_kStarting;
+          this.motion_state_ = GHOST_kInProgress;
+          /* Previous motion time will be ancient, so just make up a reasonable time delta. */
+          data->dt = NDOF_TIME_DELTA_STARTING;
+        }
+        else {
+          /* Send no event and keep current state. */
+          { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "GHOST_NDOFManager.cc" ":" "" "" "725", "sendMotionEvent", "Motion ignored"); } } ((void)0);
+          return false;
+        }
+      }
+      case GHOST_kInProgress: {
+        if (weHaveMotion) {
+          data->progress = GHOST_kInProgress;
+          /* Remain 'InProgress'. */
+        }
+        else {
+          data->progress = GHOST_kFinishing;
+          this.motion_state_ = GHOST_kFinished;
+        }
+      }
+      default: {
+        /* Will always be one of the above. */
+      }
+    }
+
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "GHOST_NDOFManager.cc" ":" "" "" "748", "sendMotionEvent", "Motion sent, T=(%.2f,%.2f,%.2f), R=(%.2f,%.2f,%.2f) dt=%.3f, status=%s", data->tx, data->ty, data->tz, data->rx, data->ry, data->rz, data->dt, ndof_progress_string[data->progress]); } } ((void)0);
+    this.system_.pushEvent(std::move(event));
+
+    return true;
+  }
+
+ protected:
+  GHOST_System &system_;
+
+ private:
+  void sendButtonEvent(GHOST_NDOF_ButtonT button, bool press, u64 time, GHOST_IWindow * window)
+  {
+    assert(button > GHOST_NDOF_BUTTON_NONE && button < GHOST_NDOF_BUTTON_USER, "rogue button trying to escape GHOST_NDOF manager");
+
+    auto event = std::makeUnique<GHOST_EventNDOFButton>(time, window);
+    GHOST_TEventNDOFButtonData *data = (GHOST_TEventNDOFButtonData *)event->getData();
+
+    data->action = press ? GHOST_kPress : GHOST_kRelease;
+    data->button = button;
+
+    this.system_.pushEvent(std::move(event));
+  }
+
+  void sendKeyEvent(GHOST_TKey key, bool press, u64 time, GHOST_IWindow * window)
+  {
+    GHOST_TEventType type = press ? GHOST_kEventKeyDown : GHOST_kEventKeyUp;
+    auto event = std::makeUnique<GHOST_EventKey>(time, type, window, key, false);
+
+    this.system_.pushEvent(std::move(event));
+  }
+
+  NDOF_DeviceT device_type_;
+  i32 hid_map_button_num_;
+  i32 hid_map_button_mask_;
+  const GHOST_NDOF_ButtonT *hid_map_;
+
+  i32 translation_[3];
+  i32 rotation_[3];
+
+  i32 button_depressed_; /* Bit field. */
+  NDOF_Button_Array pressed_buttons_cache_;
+  NDOF_Button_Array pressed_long_buttons_cache_;
+
+  u64 motion_time_;      /* In milliseconds. */
+  u64 motion_time_prev_; /* Time of most recent motion event sent. */
+
+  GHOST_TProgress motion_state_;
+  bool motion_event_pending_;
+  f32 motion_dead_zone_; /* Discard motion with each component < this. */
+
+  inline static std::Array<NDOF_DeviceT, 9> bitmask_devices_ = {
+      NDOF_SpaceNavigator,
+      NDOF_SpaceExplorer,
+      NDOF_SpacePilotPro,
+      NDOF_SpaceMousePro,
+      NDOF_SpaceMouseWireless,
+      NDOF_SpaceMouseProWireless,
+      NDOF_SpacePilot,
+      NDOF_Spaceball5000,
+      NDOF_SpaceTraveler,
+  };
+};
+
+/* SPDX-FileCopyrightText: 2007-2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+private CLG_LogRef LOG = {"ghost.ndof"};
+
+/**
+ * 3Dconnexion keyboards and keypads use specific keys that have no standard equivalent.
+ * These could be supported as generic "custom" keys, see !124155 review for details.
+ */
+// #define USE_3DCONNEXION_NONSTANDARD_KEYS
+
+/* -------------------------------------------------------------------- */
+/** \name NDOF Enum Strings
+ * \{ */
+
+/* Printable values for #GHOST_TProgress enum (keep aligned). */
+private const char *ndof_progress_string[] = {
+    "not started",
+    "starting",
+    "in progress",
+    "finishing",
+    "finished",
+};
+
+/* Printable values for #NDOF_ButtonT enum (keep aligned) */
+private const std::Map<GHOST_NDOF_ButtonT, const char *> ndof_button_names = {
+    /* Disable wrapping, it makes it difficult to read. */
+    /* clang-format off */
+    {GHOST_NDOF_BUTTON_INVALID, "NDOF_BUTTON_INVALID"},
+    {GHOST_NDOF_BUTTON_MENU, "NDOF_BUTTON_MENU"},
+    {GHOST_NDOF_BUTTON_FIT, "NDOF_BUTTON_FIT"},
+    {GHOST_NDOF_BUTTON_TOP, "NDOF_BUTTON_TOP"},
+    {GHOST_NDOF_BUTTON_LEFT, "NDOF_BUTTON_LEFT"},
+    {GHOST_NDOF_BUTTON_RIGHT, "NDOF_BUTTON_RIGHT"},
+    {GHOST_NDOF_BUTTON_FRONT, "NDOF_BUTTON_FRONT"},
+    {GHOST_NDOF_BUTTON_BOTTOM, "NDOF_BUTTON_BOTTOM"},
+    {GHOST_NDOF_BUTTON_BACK, "NDOF_BUTTON_BACK"},
+    {GHOST_NDOF_BUTTON_ROLL_CW, "NDOF_BUTTON_ROLL_CW"},
+    {GHOST_NDOF_BUTTON_ROLL_CCW, "NDOF_BUTTON_ROLL_CCW"},
+    {GHOST_NDOF_BUTTON_SPIN_CW, "NDOF_BUTTON_SPIN_CW"},
+    {GHOST_NDOF_BUTTON_SPIN_CCW, "NDOF_BUTTON_SPIN_CCW"},
+    {GHOST_NDOF_BUTTON_TILT_CW, "NDOF_BUTTON_TILT_CW"},
+    {GHOST_NDOF_BUTTON_TILT_CCW, "NDOF_BUTTON_TILT_CCW"},
+    {GHOST_NDOF_BUTTON_ISO1, "NDOF_BUTTON_ISO1"},
+    {GHOST_NDOF_BUTTON_ISO2, "NDOF_BUTTON_ISO2"},
+    {GHOST_NDOF_BUTTON_1, "NDOF_BUTTON_1"},
+    {GHOST_NDOF_BUTTON_2, "NDOF_BUTTON_2"},
+    {GHOST_NDOF_BUTTON_3, "NDOF_BUTTON_3"},
+    {GHOST_NDOF_BUTTON_4, "NDOF_BUTTON_4"},
+    {GHOST_NDOF_BUTTON_5, "NDOF_BUTTON_5"},
+    {GHOST_NDOF_BUTTON_6, "NDOF_BUTTON_6"},
+    {GHOST_NDOF_BUTTON_7, "NDOF_BUTTON_7"},
+    {GHOST_NDOF_BUTTON_8, "NDOF_BUTTON_8"},
+    {GHOST_NDOF_BUTTON_9, "NDOF_BUTTON_9"},
+    {GHOST_NDOF_BUTTON_10, "NDOF_BUTTON_10"},
+    {GHOST_NDOF_BUTTON_11, "NDOF_BUTTON_11"},
+    {GHOST_NDOF_BUTTON_12, "NDOF_BUTTON_12"},
+    {GHOST_NDOF_BUTTON_ESC, "NDOF_BUTTON_ESC"},
+    {GHOST_NDOF_BUTTON_ALT, "NDOF_BUTTON_ALT"},
+    {GHOST_NDOF_BUTTON_SHIFT, "NDOF_BUTTON_SHIFT"},
+    {GHOST_NDOF_BUTTON_CTRL, "NDOF_BUTTON_CTRL"},
+    {GHOST_NDOF_BUTTON_ENTER, "NDOF_BUTTON_ENTER"},
+    {GHOST_NDOF_BUTTON_DELETE, "NDOF_BUTTON_DELETE"},
+    {GHOST_NDOF_BUTTON_TAB, "NDOF_BUTTON_TAB"},
+    {GHOST_NDOF_BUTTON_SPACE, "NDOF_BUTTON_SPACE"},
+    {GHOST_NDOF_BUTTON_ROTATE, "NDOF_BUTTON_ROTATE"},
+    {GHOST_NDOF_BUTTON_PANZOOM, "NDOF_BUTTON_PANZOOM"},
+    {GHOST_NDOF_BUTTON_DOMINANT, "NDOF_BUTTON_DOMINANT"},
+    {GHOST_NDOF_BUTTON_PLUS, "NDOF_BUTTON_PLUS"},
+    {GHOST_NDOF_BUTTON_MINUS, "NDOF_BUTTON_MINUS"},
+    {GHOST_NDOF_BUTTON_V1, "NDOF_BUTTON_V1"},
+    {GHOST_NDOF_BUTTON_V2, "NDOF_BUTTON_V2"},
+    {GHOST_NDOF_BUTTON_V3, "NDOF_BUTTON_V3"},
+    {GHOST_NDOF_BUTTON_SAVE_V1, "NDOF_BUTTON_SAVE_V1"},
+    {GHOST_NDOF_BUTTON_SAVE_V2, "NDOF_BUTTON_SAVE_V2"},
+    {GHOST_NDOF_BUTTON_SAVE_V3, "NDOF_BUTTON_SAVE_V3"},
+    {GHOST_NDOF_BUTTON_KBP_F1, "NDOF_BUTTON_KBP_F1"},
+    {GHOST_NDOF_BUTTON_KBP_F2, "NDOF_BUTTON_KBP_F2"},
+    {GHOST_NDOF_BUTTON_KBP_F3, "NDOF_BUTTON_KBP_F3"},
+    {GHOST_NDOF_BUTTON_KBP_F4, "NDOF_BUTTON_KBP_F4"},
+    {GHOST_NDOF_BUTTON_KBP_F5, "NDOF_BUTTON_KBP_F5"},
+    {GHOST_NDOF_BUTTON_KBP_F6, "NDOF_BUTTON_KBP_F6"},
+    {GHOST_NDOF_BUTTON_KBP_F7, "NDOF_BUTTON_KBP_F7"},
+    {GHOST_NDOF_BUTTON_KBP_F8, "NDOF_BUTTON_KBP_F8"},
+    {GHOST_NDOF_BUTTON_KBP_F9, "NDOF_BUTTON_KBP_F9"},
+    {GHOST_NDOF_BUTTON_KBP_F10, "NDOF_BUTTON_KBP_F10"},
+    {GHOST_NDOF_BUTTON_KBP_F11, "NDOF_BUTTON_KBP_F11"},
+    {GHOST_NDOF_BUTTON_KBP_F12, "NDOF_BUTTON_KBP_F12"},
+    {GHOST_NDOF_BUTTON_NP_F1, "NDOF_BUTTON_NP_F1"},
+    {GHOST_NDOF_BUTTON_NP_F2, "NDOF_BUTTON_NP_F2"},
+    {GHOST_NDOF_BUTTON_NP_F3, "NDOF_BUTTON_NP_F3"},
+    {GHOST_NDOF_BUTTON_NP_F4, "NDOF_BUTTON_NP_F4"},
+    /* clang-format on */
+};
+
+private const char *ndof_device_names[] = {
+    "UnknownDevice",
+    "SpaceNavigator",
+    "SpaceExplorer",
+    "SpacePilotPro",
+    "SpaceMousePro",
+    "SpaceMouseWireless",
+    "SpaceMouseProWireless",
+    "SpaceMouseEnterprise",
+    "SpacePilot",
+    "Spaceball5000",
+    "SpaceTraveler",
+    "Keyboard Pro",
+    "Numpad Pro",
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name NDOF Button Maps
+ * \{ */
+
+/**
+ * Shared by the some 3Dconnexion hardware
+ * SpacePilotPro uses all of these
+ * SpaceMouse Pro and SpaceNavigator use only some, based on button mask.
+ */
+private const GHOST_NDOF_ButtonT ndof_HID_map_Shared3Dx[] = {
+    GHOST_NDOF_BUTTON_MENU,     GHOST_NDOF_BUTTON_FIT,      GHOST_NDOF_BUTTON_TOP,
+    GHOST_NDOF_BUTTON_LEFT,     GHOST_NDOF_BUTTON_RIGHT,    GHOST_NDOF_BUTTON_FRONT,
+    GHOST_NDOF_BUTTON_BOTTOM,   GHOST_NDOF_BUTTON_BACK,     GHOST_NDOF_BUTTON_ROLL_CW,
+    GHOST_NDOF_BUTTON_ROLL_CCW, GHOST_NDOF_BUTTON_ISO1,     GHOST_NDOF_BUTTON_ISO2,
+    GHOST_NDOF_BUTTON_1,        GHOST_NDOF_BUTTON_2,        GHOST_NDOF_BUTTON_3,
+    GHOST_NDOF_BUTTON_4,        GHOST_NDOF_BUTTON_5,        GHOST_NDOF_BUTTON_6,
+    GHOST_NDOF_BUTTON_7,        GHOST_NDOF_BUTTON_8,        GHOST_NDOF_BUTTON_9,
+    GHOST_NDOF_BUTTON_10,       GHOST_NDOF_BUTTON_ESC,      GHOST_NDOF_BUTTON_ALT,
+    GHOST_NDOF_BUTTON_SHIFT,    GHOST_NDOF_BUTTON_CTRL,     GHOST_NDOF_BUTTON_ROTATE,
+    GHOST_NDOF_BUTTON_PANZOOM,  GHOST_NDOF_BUTTON_DOMINANT, GHOST_NDOF_BUTTON_PLUS,
+    GHOST_NDOF_BUTTON_MINUS,
+};
+
+private const GHOST_NDOF_ButtonT ndof_HID_map_SpaceExplorer[] = {
+    GHOST_NDOF_BUTTON_1,
+    GHOST_NDOF_BUTTON_2,
+    GHOST_NDOF_BUTTON_TOP,
+    GHOST_NDOF_BUTTON_LEFT,
+    GHOST_NDOF_BUTTON_RIGHT,
+    GHOST_NDOF_BUTTON_FRONT,
+    GHOST_NDOF_BUTTON_ESC,
+    GHOST_NDOF_BUTTON_ALT,
+    GHOST_NDOF_BUTTON_SHIFT,
+    GHOST_NDOF_BUTTON_CTRL,
+    GHOST_NDOF_BUTTON_FIT,
+    GHOST_NDOF_BUTTON_MENU,
+    GHOST_NDOF_BUTTON_PLUS,
+    GHOST_NDOF_BUTTON_MINUS,
+    GHOST_NDOF_BUTTON_ROTATE,
+};
+
+/* This is the older SpacePilot (sans Pro). */
+private const GHOST_NDOF_ButtonT ndof_HID_map_SpacePilot[] = {
+    GHOST_NDOF_BUTTON_1,        GHOST_NDOF_BUTTON_2,
+    GHOST_NDOF_BUTTON_3,        GHOST_NDOF_BUTTON_4,
+    GHOST_NDOF_BUTTON_5,        GHOST_NDOF_BUTTON_6,
+    GHOST_NDOF_BUTTON_TOP,      GHOST_NDOF_BUTTON_LEFT,
+    GHOST_NDOF_BUTTON_RIGHT,    GHOST_NDOF_BUTTON_FRONT,
+    GHOST_NDOF_BUTTON_ESC,      GHOST_NDOF_BUTTON_ALT,
+    GHOST_NDOF_BUTTON_SHIFT,    GHOST_NDOF_BUTTON_CTRL,
+    GHOST_NDOF_BUTTON_FIT,      GHOST_NDOF_BUTTON_MENU,
+    GHOST_NDOF_BUTTON_PLUS,     GHOST_NDOF_BUTTON_MINUS,
+    GHOST_NDOF_BUTTON_DOMINANT, GHOST_NDOF_BUTTON_ROTATE,
+    GHOST_NDOF_BUTTON_INVALID /* the CONFIG button -- what does it do? */
+};
+
+private const GHOST_NDOF_ButtonT ndof_HID_map_Generic[] = {
+    GHOST_NDOF_BUTTON_1,
+    GHOST_NDOF_BUTTON_2,
+    GHOST_NDOF_BUTTON_3,
+    GHOST_NDOF_BUTTON_4,
+    GHOST_NDOF_BUTTON_5,
+    GHOST_NDOF_BUTTON_6,
+    GHOST_NDOF_BUTTON_7,
+    GHOST_NDOF_BUTTON_8,
+    GHOST_NDOF_BUTTON_9,
+};
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name NDOF Manager Class
+ * \{ */
+
+private const i32 genericButtonCount = GHOST_ARRAY_SIZE(ndof_HID_map_Generic);
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name NDOF Device Setup
+ * \{ */
+
+bool GHOST_NDOFManager::setDevice(ushort vendor_id, ushort product_id)
+{
+  /* Call this function until it returns true
+   * it's a good idea to stop calling it after that, as it will "forget"
+   * whichever device it already found. */
+
+  /* Default to safe generic behavior for "unknown" devices
+   * unidentified devices will emit motion events like normal
+   * rogue buttons do nothing by default, but can be customized by the user. */
+
+  this.device_type_ = NDOF_UnknownDevice;
+  this.hid_map_ = ndof_HID_map_Generic;
+  this.hid_map_button_num_ = genericButtonCount;
+  this.hid_map_button_mask_ = 0;
+
+  /* "mystery device" owners can help build a HID_map for their hardware
+   * A few users have already contributed information about several older devices
+   * that I don't have access to. Thanks! */
+
+  switch (vendor_id) {
+    case 0x046D: /* Logitech (3Dconnexion was a subsidiary). */
+      switch (product_id) {
+        /* -- current devices -- */
+        /* Full-size SpaceNavigator. */
+        case 0xC626, 0xC628: /* The "for Notebooks" one. */
+        {
+          this.device_type_ = NDOF_SpaceNavigator;
+          this.hid_map_button_num_ = 2;
+          this.hid_map_ = ndof_HID_map_Shared3Dx;
+        }
+        case 0xC627: {
+          this.device_type_ = NDOF_SpaceExplorer;
+          this.hid_map_button_num_ = 15;
+          this.hid_map_ = ndof_HID_map_SpaceExplorer;
+        }
+        case 0xC629: {
+          this.device_type_ = NDOF_SpacePilotPro;
+          this.hid_map_button_num_ = 31;
+          this.hid_map_ = ndof_HID_map_Shared3Dx;
+        }
+        case 0xC62B: {
+          this.device_type_ = NDOF_SpaceMousePro;
+          this.hid_map_button_num_ = 27; /* 15 physical buttons, but HID codes range from 0 to 26. */
+          this.hid_map_button_mask_ = 0x07C0F137;
+          this.hid_map_ = ndof_HID_map_Shared3Dx;
+        }
+
+        /* -- older devices -- */
+        case 0xC625: {
+          this.device_type_ = NDOF_SpacePilot;
+          this.hid_map_button_num_ = 21;
+          this.hid_map_ = ndof_HID_map_SpacePilot;
+        }
+        case 0xC621: {
+          this.device_type_ = NDOF_Spaceball5000;
+          this.hid_map_button_num_ = 12;
+        }
+        case 0xC623: {
+          this.device_type_ = NDOF_SpaceTraveler;
+          this.hid_map_button_num_ = 8;
+        }
+        default: {
+          { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "GHOST_NDOFManager.cc" ":" "" "" "305", "setDevice", "Unknown Logitech product %04hx", product_id); } } ((void)0);
+        }
+      }
+    case 0x256F: /* 3Dconnexion. */
+      switch (product_id) {
+        /* SpaceMouse Wireless (cabled). */
+        /* SpaceMouse Wireless Receiver. */
+        case 0xC62E, 0xC62F, 0xC658: /* Wireless (3DConnexion Universal Wireless Receiver in WIN32), see #82412. */
+        {
+          this.device_type_ = NDOF_SpaceMouseWireless;
+          this.hid_map_button_num_ = 2;
+          this.hid_map_ = ndof_HID_map_Shared3Dx;
+        }
+        /* SpaceMouse Pro Wireless (cabled). */
+        /* SpaceMouse Pro Wireless Receiver. */
+        /* SpaceMouse Pro Wireless BT (cabled), see #116393.
+                      * 3Dconnexion docs describe this as "Wireless BT", but it is cabled. */
+        case 0xC631, 0xC632, 0xC638, 0xC652: /* Universal Receiver. */
+        {
+          this.device_type_ = NDOF_SpaceMouseProWireless;
+          this.hid_map_button_num_ = 27; /* 15 physical buttons, but HID codes range from 0 to 26. */
+          this.hid_map_button_mask_ = 0x07C0F137;
+          this.hid_map_ = ndof_HID_map_Shared3Dx;
+        }
+        case 0xC633: /* Newer devices don't need to use button mappings. */
+        {
+          this.device_type_ = NDOF_SpaceMouseEnterprise;
+        }
+        case 0xC664, 0xC668: {
+          this.device_type_ = NDOF_KeyboardPro;
+        }
+        case 0xC665: {
+          this.device_type_ = NDOF_NumpadPro;
+        }
+        default: {
+          { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "GHOST_NDOFManager.cc" ":" "" "" "347", "setDevice", "Unknown 3Dconnexion product %04hx", product_id); } } ((void)0);
+        }
+      }
+    default:
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "GHOST_NDOFManager.cc" ":" "" "" "352", "setDevice", "Unknown device %04hx:%04hx", vendor_id, product_id); } } ((void)0);
+  }
+
+  if (this.device_type_ != NDOF_UnknownDevice) {
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "GHOST_NDOFManager.cc" ":" "" "" "356", "setDevice", "Using %s", ndof_device_names[this.device_type_]); } } ((void)0);
+  }
+
+  if (this.hid_map_button_mask_ == 0) {
+    this.hid_map_button_mask_ = i32(~(UINT_MAX << this.hid_map_button_num_));
+  }
+
+  { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_DEBUG) { CLG_logf(_lg_ty, CLG_LEVEL_DEBUG, "GHOST_NDOFManager.cc" ":" "" "" "363", "setDevice", "Device %d buttons -> hex:%X", this.hid_map_button_num_, uint(this.hid_map_button_mask_)); } } ((void)0);
+
+  return this.device_type_ != NDOF_UnknownDevice;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name NDOF Update State
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name NDOF Buttons
+ * \{ */
+
+private GHOST_TKey ghost_map_keyboard_from_ndof_button(const GHOST_NDOF_ButtonT button)
+{
+  switch (button) {
+    case GHOST_NDOF_BUTTON_ESC: {
+      return GHOST_kKeyEsc;
+    }
+    case GHOST_NDOF_BUTTON_ENTER: {
+      return GHOST_kKeyEnter;
+    }
+    case GHOST_NDOF_BUTTON_DELETE: {
+      return GHOST_kKeyDelete;
+    }
+    case GHOST_NDOF_BUTTON_TAB: {
+      return GHOST_kKeyTab;
+    }
+    case GHOST_NDOF_BUTTON_SPACE: {
+      return GHOST_kKeySpace;
+    }
+    case GHOST_NDOF_BUTTON_ALT: {
+      return GHOST_kKeyLeftAlt;
+    }
+    case GHOST_NDOF_BUTTON_SHIFT: {
+      return GHOST_kKeyLeftShift;
+    }
+    case GHOST_NDOF_BUTTON_CTRL: {
+      return GHOST_kKeyLeftControl;
+    }
+
+    default: {
+      return GHOST_kKeyUnknown;
+    }
+  }
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name NDOF Motion
+ * \{ */
+
+private bool atHomePosition(const GHOST_TEventNDOFMotionData *ndof)
+{
+  return (ndof->tx == 0.0f) && (ndof->ty == 0.0f) && (ndof->tz == 0.0f) && (ndof->rx == 0.0f) && (ndof->ry == 0.0f) && (ndof->rz == 0.0f);
+}
+
+private bool nearHomePosition(const GHOST_TEventNDOFMotionData *ndof, f32 threshold)
+{
+  if (threshold == 0.0f) {
+    return atHomePosition(ndof);
+  }
+  return (fabsf(ndof->tx) < threshold) && (fabsf(ndof->ty) < threshold) && (fabsf(ndof->tz) < threshold) && (fabsf(ndof->rx) < threshold) && (fabsf(ndof->ry) < threshold) && (fabsf(ndof->rz) < threshold);
+}
+
+/** \} */

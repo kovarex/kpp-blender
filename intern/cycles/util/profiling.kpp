@@ -1,0 +1,302 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+enum ProfilingEvent : u32 {
+  PROFILING_UNKNOWN,
+  PROFILING_RAY_SETUP,
+
+  PROFILING_INTERSECT_CLOSEST,
+  PROFILING_INTERSECT_SUBSURFACE,
+  PROFILING_INTERSECT_SHADOW,
+  PROFILING_INTERSECT_VOLUME_STACK,
+  PROFILING_INTERSECT_DEDICATED_LIGHT,
+
+  PROFILING_SHADE_SURFACE_SETUP,
+  PROFILING_SHADE_SURFACE_EVAL,
+  PROFILING_SHADE_SURFACE_DIRECT_LIGHT,
+  PROFILING_SHADE_SURFACE_INDIRECT_LIGHT,
+  PROFILING_SHADE_SURFACE_AO,
+  PROFILING_SHADE_SURFACE_PASSES,
+  PROFILING_SHADE_DEDICATED_LIGHT,
+
+  PROFILING_SHADE_VOLUME_SETUP,
+  PROFILING_SHADE_VOLUME_INTEGRATE,
+  PROFILING_SHADE_VOLUME_DIRECT_LIGHT,
+  PROFILING_SHADE_VOLUME_INDIRECT_LIGHT,
+
+  PROFILING_SHADE_SHADOW_SETUP,
+  PROFILING_SHADE_SHADOW_SURFACE,
+  PROFILING_SHADE_SHADOW_VOLUME,
+
+  PROFILING_SHADE_LIGHT_SETUP,
+  PROFILING_SHADE_LIGHT_EVAL,
+
+  PROFILING_NUM_EVENTS,
+};
+
+/* Contains the current execution state of a worker thread.
+ * These values are constantly updated by the worker.
+ * Periodically the profiler thread will wake up, read them
+ * and update its internal counters based on it.
+ *
+ * Atomics aren't needed here since we're only doing direct
+ * writes and reads to (4-byte-aligned) uint32_t, which is
+ * guaranteed to be atomic on x86 since the 486.
+ * Memory ordering is not guaranteed but does not matter.
+ *
+ * And even on other architectures, the extremely rare corner
+ * case of reading an intermediate state could at worst result
+ * in a single incorrect sample. */
+struct ProfilingState {
+  volatile u32 event = PROFILING_UNKNOWN;
+  volatile i32 shader = -1;
+  volatile i32 object = -1;
+  volatile bool active = false;
+
+  vector<u64> shader_hits;
+  vector<u64> object_hits;
+};
+
+class Profiler {
+ public:
+  Profiler() : do_stop_worker(true) {}
+  ~Profiler() { assert(this.worker == nullptr); }
+
+  void reset(const i32 num_shaders, const i32 num_objects)
+  {
+    const bool running = (this.worker != nullptr);
+    if (running) {
+      this.stop();
+    }
+
+    /* Resize and clear the accumulation vectors. */
+    this.shader_hits.assign(num_shaders, 0);
+    this.object_hits.assign(num_objects, 0);
+
+    this.event_samples.assign(PROFILING_NUM_EVENTS, 0);
+    this.shader_samples.assign(num_shaders, 0);
+    this.object_samples.assign(num_objects, 0);
+
+    if (running) {
+      this.start();
+    }
+  }
+
+  void start()
+  {
+    assert(this.worker == nullptr);
+    this.do_stop_worker = false;
+    this.worker = std::makeUnique<thread>([&this] { this.run(); });
+  }
+
+  void stop()
+  {
+    if (this.worker != nullptr) {
+      this.do_stop_worker = true;
+
+      this.worker->join();
+      this.worker.reset();
+    }
+  }
+
+  void add_state(ProfilingState *state)
+  {
+    const thread_scoped_lock lock(this.mutex);
+
+    /* Add the ProfilingState from the list of sampled states. */
+    assert(std::find(this.states.begin(), this.states.end(), state) == this.states.end());
+    this.states.push_back(state);
+
+    /* Resize thread-local hit counters. */
+    state->shader_hits.assign(this.shader_hits.size(), 0);
+    state->object_hits.assign(this.object_hits.size(), 0);
+
+    /* Initialize the state. */
+    state->event = PROFILING_UNKNOWN;
+    state->shader = -1;
+    state->object = -1;
+    state->active = true;
+  }
+
+  void remove_state(ProfilingState *state)
+  {
+    const thread_scoped_lock lock(this.mutex);
+
+    /* Remove the ProfilingState from the list of sampled states. */
+    this.states.erase(std::remove(this.states.begin(), this.states.end(), state), this.states.end());
+    state->active = false;
+
+    /* Merge thread-local hit counters. */
+    assert(this.shader_hits.size() == state->shader_hits.size());
+    for (i32 i = 0; i < this.shader_hits.size(); i++) {
+      this.shader_hits[i] += state->shader_hits[i];
+    }
+
+    assert(this.object_hits.size() == state->object_hits.size());
+    for (i32 i = 0; i < this.object_hits.size(); i++) {
+      this.object_hits[i] += state->object_hits[i];
+    }
+  }
+
+  u64 get_event(ProfilingEvent event)
+  {
+    assert(this.worker == nullptr);
+    if (this.event_samples.empty()) {
+      return 0;
+    }
+    assert(this.event_samples.size() > event);
+    return this.event_samples[event];
+  }
+
+  bool get_shader(const i32 shader, u64 &samples, u64 &hits)
+  {
+    assert(this.worker == nullptr);
+    if (this.shader_samples.empty()) {
+      samples = 0;
+      hits = 0;
+      return false;
+    }
+    assert(this.shader_samples.size() > shader);
+    if (this.shader_samples[shader] == 0) {
+      return false;
+    }
+    samples = this.shader_samples[shader];
+    hits = this.shader_hits[shader];
+    return true;
+  }
+
+  bool get_object(const i32 object, u64 &samples, u64 &hits)
+  {
+    assert(this.worker == nullptr);
+    if (this.object_samples.empty()) {
+      samples = 0;
+      hits = 0;
+      return false;
+    }
+    assert(this.object_samples.size() > object);
+    if (this.object_samples[object] == 0) {
+      return false;
+    }
+    samples = this.object_samples[object];
+    hits = this.object_hits[object];
+    return true;
+  }
+
+  bool active() const { return (this.worker != nullptr); }
+
+ protected:
+  void run()
+  {
+    u64 updates = 0;
+    auto start_time = std::SystemClock::now();
+    while (!this.do_stop_worker) {
+      thread_scoped_lock lock(this.mutex);
+      for (ProfilingState *state : this.states) {
+        const u32 cur_event = state->event;
+        const i32 cur_shader = state->shader;
+        const i32 cur_object = state->object;
+
+        /* The state reads/writes should be atomic, but just to be sure
+         * check the values for validity anyway. */
+        if (cur_event < PROFILING_NUM_EVENTS) {
+          this.event_samples[cur_event]++;
+        }
+
+        if (cur_shader >= 0 && cur_shader < this.shader_samples.size()) {
+          this.shader_samples[cur_shader]++;
+        }
+
+        if (cur_object >= 0 && cur_object < this.object_samples.size()) {
+          this.object_samples[cur_object]++;
+        }
+      }
+      lock.unlock();
+
+      /* Relative waits always overshoot a bit, so just waiting 1ms every
+       * time would cause the sampling to drift over time.
+       * By keeping track of the absolute time, the wait times correct themselves -
+       * if one wait overshoots a lot, the next one will be shorter to compensate. */
+      updates++;
+      std::thisThread::sleep_until(start_time + updates * std::Milliseconds(1));
+    }
+  }
+
+  /* Tracks how often the worker was in each ProfilingEvent while sampling,
+   * so multiplying the values by the sample frequency (currently 1ms)
+   * gives the approximate time spent in each state. */
+  vector<u64> event_samples;
+  vector<u64> shader_samples;
+  vector<u64> object_samples;
+
+  /* Tracks the total amounts every object/shader was hit.
+   * Used to evaluate relative cost, written by the render thread.
+   * Indexed by the shader and object IDs that the kernel also uses
+   * to index __object_flag and __shaders. */
+  vector<u64> shader_hits;
+  vector<u64> object_hits;
+
+  volatile bool do_stop_worker;
+  std::UniquePtr<thread> worker;
+
+  thread_mutex mutex;
+  vector<ProfilingState *> states;
+};
+
+class ProfilingHelper {
+ public:
+  ProfilingHelper() = delete;
+
+  ProfilingHelper(ProfilingState *state, ProfilingEvent event) : state(state)
+  {
+    this.previous_event = state->event;
+    state->event = event;
+  }
+
+  ~ProfilingHelper() { this.state->event = this.previous_event; }
+  void set_event(ProfilingEvent event) { this.state->event = event; }
+
+ protected:
+  ProfilingState *state;
+  u32 previous_event;
+};
+
+class ProfilingWithShaderHelper : public ProfilingHelper {
+ public:
+  ProfilingWithShaderHelper() = delete;
+
+  ProfilingWithShaderHelper(ProfilingState *state, ProfilingEvent event)
+      : ProfilingHelper(state, event)
+  {
+  }
+
+  ~ProfilingWithShaderHelper()
+  {
+    this.state->object = -1;
+    this.state->shader = -1;
+  }
+
+  void set_shader(const i32 object, const i32 shader)
+  {
+    if (this.state->active) {
+      this.state->shader = shader;
+      this.state->object = object;
+
+      if (shader >= 0) {
+        assert(shader < i32(this.state->shader_hits.size()));
+        this.state->shader_hits[shader]++;
+      }
+
+      if (object >= 0) {
+        assert(object < i32(this.state->object_hits.size()));
+        this.state->object_hits[object]++;
+      }
+    }
+  }
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */

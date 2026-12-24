@@ -1,0 +1,319 @@
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup draw
+ */
+
+namespace blender::draw {
+private IndexMask calc_vert_visibility_mesh(const MeshRenderData &mr,
+                                            const IndexMask &mask,
+                                            IndexMaskMemory &memory)
+{
+  IndexMask visible = mask;
+  if (!mr.hide_vert.is_empty()) {
+    visible = IndexMask::from_bools_inverse(visible, mr.hide_vert, memory);
+  }
+  if (mr.orig_index_vert != nullptr) {
+    const i32 *orig_index = mr.orig_index_vert;
+    static_assert(ORIGINDEX_NONE == -1);
+    visible = array_utils::indices_non_negative(visible, Span(orig_index, mr.verts_num), memory);
+  }
+  return visible;
+}
+
+/**
+ * Fill the index buffer in a parallel non-deterministic fashion. This is okay because any of the
+ * possible face corner indices are correct, since they all correspond to the same #Mesh vertex.
+ * The separate arrays exist as a performance optimization to avoid writing to the VBO.
+ */
+private template<typename Fn>
+void process_ibo_verts_mesh(const MeshRenderData &mr, const Fn &process_vert_fn)
+{
+  const Span<i32> corner_verts = mr.corner_verts;
+  threading::parallel_for(corner_verts.index_range(), 2048, [&](const IndexRange range) {
+    for (const i32 corner : range) {
+      process_vert_fn(corner, corner_verts[corner]);
+    }
+  });
+
+  const i32 loose_edges_start = mr.corners_num;
+  const Span<int2> edges = mr.edges;
+  mr.loose_edges.foreach_index_optimized<i32>(
+      [&](const i32 i, const i32 pos) {
+        const int2 edge = edges[i];
+        process_vert_fn(loose_edges_start + pos * 2 + 0, edge[0]);
+        process_vert_fn(loose_edges_start + pos * 2 + 1, edge[1]);
+      },
+      exec_mode::grain_size(8196));
+
+  const i32 loose_verts_start = mr.corners_num + mr.loose_edges.size() * 2;
+  mr.loose_verts.foreach_index_optimized<i32>(
+      [&](const i32 i, const i32 pos) { process_vert_fn(loose_verts_start + pos, i); },
+      exec_mode::grain_size(8196));
+}
+
+private gpu::IndexBufPtr extract_points_mesh(const MeshRenderData &mr)
+{
+  IndexMaskMemory memory;
+  const IndexMask visible_verts = calc_vert_visibility_mesh(mr, IndexMask(mr.verts_num), memory);
+
+  const i32 max_index = mr.corners_num + mr.loose_edges.size() * 2 + mr.loose_verts.size();
+  GPUIndexBufBuilder builder;
+  GPU_indexbuf_init(&builder, GPU_PRIM_POINTS, visible_verts.size(), max_index);
+  MutableSpan<uint> data = GPU_indexbuf_get_data(&builder);
+
+  threading::memory_bandwidth_bound_task(mr.corner_verts.size_in_bytes(), [&]() {
+    if (visible_verts.size() == mr.verts_num) {
+      Array<bool> used(mr.verts_num, false);
+      process_ibo_verts_mesh(mr, [&](const i32 ibo_index, const i32 vert) {
+        if (!used[vert]) {
+          used[vert] = true;
+          data[vert] = ibo_index;
+        }
+      });
+    }
+    else {
+      /* Compress the vertex indices into the smaller range of visible vertices in the IBO. */
+      Array<i32> map(mr.verts_num, -1);
+      index_mask::build_reverse_map(visible_verts, map.as_mutable_span());
+      process_ibo_verts_mesh(mr, [&](const i32 ibo_index, const i32 vert) {
+        const i32 index = map[vert];
+        if (index != -1) {
+          map[vert] = -1;
+          data[index] = ibo_index;
+        }
+      });
+    }
+  });
+
+  return gpu::IndexBufPtr(GPU_indexbuf_build_ex(&builder, 0, max_index, false));
+}
+
+private template<typename Fn>
+void process_ibo_verts_bmesh(const MeshRenderData &mr, const Fn &process_vert_fn)
+{
+  BMesh &bm = *mr.bm;
+
+  threading::parallel_for(IndexRange(mr.verts_num), 4096, [&](const IndexRange range) {
+    for (const i32 i : range) {
+      BMVert &vert = *BM_vert_at_index(&bm, i);
+      if (const BMLoop *loop = BM_vert_find_first_loop(&vert)) {
+        process_vert_fn(_bm_elem_index_get(&(loop)->head), i);
+      }
+    }
+  });
+
+  const i32 loose_edges_start = mr.corners_num;
+  mr.loose_edges.foreach_index(
+      [&](const i32 i, const i32 pos) {
+        const BMEdge &edge = *BM_edge_at_index(&bm, i);
+        process_vert_fn(loose_edges_start + pos * 2 + 0, _bm_elem_index_get(&(edge.v1)->head));
+        process_vert_fn(loose_edges_start + pos * 2 + 1, _bm_elem_index_get(&(edge.v2)->head));
+      },
+      exec_mode::grain_size(4096));
+
+  const i32 loose_verts_start = mr.corners_num + mr.loose_edges.size() * 2;
+  mr.loose_verts.foreach_index_optimized<i32>(
+      [&](const i32 i, const i32 pos) { process_vert_fn(loose_verts_start + pos, i); },
+      exec_mode::grain_size(4096));
+}
+
+private gpu::IndexBufPtr extract_points_bmesh(const MeshRenderData &mr)
+{
+  BMesh &bm = *mr.bm;
+
+  IndexMaskMemory memory;
+  const IndexMask visible_verts = IndexMask::from_predicate(
+      IndexRange(bm.totvert), memory, [&](const i32 i) {
+        return !_bm_elem_flag_test_bool(&(BM_vert_at_index(&const_cast<BMesh &>(bm), i))->head, BM_ELEM_HIDDEN);
+      });
+
+  const i32 max_index = mr.corners_num + mr.loose_edges.size() * 2 + mr.loose_verts.size();
+  GPUIndexBufBuilder builder;
+  GPU_indexbuf_init(&builder, GPU_PRIM_POINTS, visible_verts.size(), max_index);
+  MutableSpan<uint> data = GPU_indexbuf_get_data(&builder);
+
+  if (mr.loose_verts.is_empty() && mr.loose_edges.is_empty()) {
+    /* Make use of BMesh's vertex to loop topology knowledge to iterate over verts instead of
+     * iterating over faces and defining points implicitly as done in the #Mesh extraction. */
+    visible_verts.foreach_index(
+        [&](const i32 i, const i32 pos) {
+          BMVert &vert = *BM_vert_at_index(&bm, i);
+          data[pos] = _bm_elem_index_get(&(BM_vert_find_first_loop(&vert))->head);
+        },
+        exec_mode::grain_size(4096));
+  }
+  else if (visible_verts.size() == bm.totvert) {
+    Array<bool> used(mr.verts_num, false);
+    process_ibo_verts_bmesh(mr, [&](const i32 ibo_index, const i32 vert) {
+      if (!used[vert]) {
+        used[vert] = true;
+        data[vert] = ibo_index;
+      }
+    });
+  }
+  else {
+    /* Compress the vertex indices into the smaller range of visible vertices in the IBO. */
+    Array<i32> map(mr.verts_num, -1);
+    index_mask::build_reverse_map(visible_verts, map.as_mutable_span());
+    process_ibo_verts_bmesh(mr, [&](const i32 ibo_index, const i32 vert) {
+      const i32 index = map[vert];
+      if (index != -1) {
+        map[vert] = -1;
+        data[index] = ibo_index;
+      }
+    });
+  }
+
+  return gpu::IndexBufPtr(GPU_indexbuf_build_ex(&builder, 0, max_index, false));
+}
+
+gpu::IndexBufPtr extract_points(const MeshRenderData &mr)
+{
+  if (mr.extract_type == MeshExtractType::Mesh) {
+    return extract_points_mesh(mr);
+  }
+  return extract_points_bmesh(mr);
+}
+
+private IndexMask calc_vert_visibility_mapped_mesh(const MeshRenderData &mr,
+                                                   const IndexMask &mask,
+                                                   const Span<i32> map,
+                                                   IndexMaskMemory &memory)
+{
+  IndexMask visible = mask;
+  if (!mr.hide_vert.is_empty()) {
+    const Span<bool> hide_vert = mr.hide_vert;
+    visible = IndexMask::from_predicate(
+        visible, memory, [&](const i32 i) { return !hide_vert[map[i]]; });
+  }
+  if (mr.orig_index_vert != nullptr) {
+    const i32 *orig_index = mr.orig_index_vert;
+    visible = IndexMask::from_predicate(
+        visible, memory, [&](const i32 i) { return orig_index[map[i]] != ORIGINDEX_NONE; });
+  }
+  return visible;
+}
+
+private gpu::IndexBufPtr extract_points_subdiv_mesh(const MeshRenderData &mr,
+                                                    const DRWSubdivCache &subdiv_cache)
+{
+  const Span<int2> coarse_edges = mr.edges;
+  const i32 verts_per_edge = subdiv_verts_per_coarse_edge(subdiv_cache);
+  const i32 loose_edge_verts_num = verts_per_edge * mr.loose_edges.size();
+
+  const Span<bool> hide_vert = mr.hide_vert;
+  const Span<i32> corner_orig_verts = subdiv_cache.verts_orig_index->data<i32>();
+
+  IndexMaskMemory memory;
+  IndexMask visible_corners = IndexMask::from_predicate(
+      corner_orig_verts.index_range(), memory, [&](const i32 i) {
+        return corner_orig_verts[i] != -1;
+      });
+  visible_corners = calc_vert_visibility_mapped_mesh(
+      mr, visible_corners, corner_orig_verts, memory);
+
+  Array<i32, 64> loose_verts(mr.loose_verts.size());
+  mr.loose_verts.to_indices(loose_verts.as_mutable_span());
+  const IndexMask visible_loose = calc_vert_visibility_mapped_mesh(
+      mr, IndexMask(loose_verts.size()), loose_verts, memory);
+
+  const i32 max_index = subdiv_cache.num_subdiv_loops + loose_edge_verts_num + loose_verts.size();
+  GPUIndexBufBuilder builder;
+  GPU_indexbuf_init(&builder,
+                    GPU_PRIM_POINTS,
+                    visible_corners.size() + mr.loose_edges.size() * 2 + visible_loose.size(),
+                    max_index);
+  MutableSpan<uint> data = GPU_indexbuf_get_data(&builder);
+
+  visible_corners.to_indices<i32>(data.take_front(visible_corners.size()).cast<i32>());
+
+  const auto show_vert = [&](const i32 vert) {
+    if (!hide_vert.is_empty() && hide_vert[vert]) {
+      return false;
+    }
+    if (mr.orig_index_vert && mr.orig_index_vert[vert] == ORIGINDEX_NONE) {
+      return false;
+    }
+    return true;
+  };
+
+  MutableSpan loose_edge_data = data.slice(visible_corners.size(), mr.loose_edges.size() * 2);
+  const i32 loose_geom_start = subdiv_cache.num_subdiv_loops;
+  mr.loose_edges.foreach_index([&](const i32 i, const i32 pos) {
+    const int2 edge = coarse_edges[i];
+    const IndexRange edge_range(loose_geom_start + pos * verts_per_edge, verts_per_edge);
+    loose_edge_data[pos * 2 + 0] = show_vert(edge[0]) ? edge_range.first() : gpu::RESTART_INDEX;
+    loose_edge_data[pos * 2 + 1] = show_vert(edge[1]) ? edge_range.last() : gpu::RESTART_INDEX;
+  });
+
+  MutableSpan loose_vert_data = data.take_back(visible_loose.size()).cast<i32>();
+  const i32 loose_verts_start = loose_geom_start + loose_edge_verts_num;
+  visible_loose.shift(loose_verts_start, memory).to_indices<i32>(loose_vert_data);
+
+  return gpu::IndexBufPtr(GPU_indexbuf_build_ex(&builder, 0, max_index, true));
+}
+
+private gpu::IndexBufPtr extract_points_subdiv_bmesh(const MeshRenderData &mr,
+                                                     const DRWSubdivCache &subdiv_cache)
+{
+  const Span<int2> coarse_edges = mr.edges;
+  const IndexMask &loose_verts = mr.loose_verts;
+  const IndexMask &loose_edges = mr.loose_edges;
+  const i32 verts_per_edge = subdiv_verts_per_coarse_edge(subdiv_cache);
+  const i32 loose_edge_verts_num = verts_per_edge * loose_edges.size();
+
+  const Span<i32> corner_orig_verts = subdiv_cache.verts_orig_index->data<i32>();
+
+  const auto show_vert_bmesh = [&](const i32 vert_index) {
+    const BMVert *vert = BM_vert_at_index(mr.bm, vert_index);
+    return !_bm_elem_flag_test_bool(&(vert)->head, BM_ELEM_HIDDEN);
+  };
+
+  IndexMaskMemory memory;
+  const IndexMask visible_corners = IndexMask::from_predicate(
+      corner_orig_verts.index_range(), memory, [&](const i32 i) {
+        return corner_orig_verts[i] != -1 && show_vert_bmesh(corner_orig_verts[i]);
+      });
+
+  const IndexMask visible_loose = IndexMask::from_predicate(
+      loose_verts.index_range(), memory, [&](const i32 vert) { return show_vert_bmesh(vert); });
+
+  const i32 max_index = subdiv_cache.num_subdiv_loops + loose_edge_verts_num + loose_verts.size();
+  GPUIndexBufBuilder builder;
+  GPU_indexbuf_init(&builder,
+                    GPU_PRIM_POINTS,
+                    visible_corners.size() + loose_edges.size() * 2 + visible_loose.size(),
+                    max_index);
+  MutableSpan<uint> data = GPU_indexbuf_get_data(&builder);
+
+  visible_corners.to_indices<i32>(data.take_front(visible_corners.size()).cast<i32>());
+
+  MutableSpan loose_edge_data = data.slice(visible_corners.size(), loose_edges.size() * 2);
+  const i32 loose_geom_start = subdiv_cache.num_subdiv_loops;
+  for (const i32 i : loose_edges.index_range()) {
+    const int2 edge = coarse_edges[loose_edges[i]];
+    const IndexRange edge_range(loose_geom_start + i * verts_per_edge, verts_per_edge);
+    loose_edge_data[i * 2 + 0] = show_vert_bmesh(edge[0]) ? edge_range.first() :
+                                                            gpu::RESTART_INDEX;
+    loose_edge_data[i * 2 + 1] = show_vert_bmesh(edge[1]) ? edge_range.last() : gpu::RESTART_INDEX;
+  }
+
+  MutableSpan loose_vert_data = data.take_back(visible_loose.size()).cast<i32>();
+  const i32 loose_verts_start = loose_geom_start + loose_edge_verts_num;
+  visible_loose.shift(loose_verts_start, memory).to_indices<i32>(loose_vert_data);
+
+  return gpu::IndexBufPtr(GPU_indexbuf_build_ex(&builder, 0, max_index, true));
+}
+
+gpu::IndexBufPtr extract_points_subdiv(const MeshRenderData &mr,
+                                       const DRWSubdivCache &subdiv_cache)
+{
+  if (mr.extract_type == MeshExtractType::Mesh) {
+    return extract_points_subdiv_mesh(mr, subdiv_cache);
+  }
+  return extract_points_subdiv_bmesh(mr, subdiv_cache);
+}
+}  // namespace blender::draw

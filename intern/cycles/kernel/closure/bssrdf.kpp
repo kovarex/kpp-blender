@@ -1,0 +1,324 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+const auto BURLEY_TRUNCATE = 16.0f;
+const auto BURLEY_TRUNCATE_CDF = 0.9963790093708328f; // cdf(BURLEY_TRUNCATE)
+
+namespace ccl {
+struct Bssrdf {
+  Spectrum weight;    ClosureType type;    f32 sample_weight;    float3 N;
+
+  Spectrum radius;
+  Spectrum albedo;
+  f32 anisotropy;
+
+  /* Parameters for refractive entry bounce. */
+  f32 ior;
+  f32 alpha;
+};
+
+static_assert(sizeof(ShaderClosure) >= sizeof(Bssrdf), "Bssrdf is too large!");
+
+/* Random Walk BSSRDF */
+
+inline f32 bssrdf_dipole_compute_Rd(const f32 alpha_prime, const f32 fourthirdA)
+{
+  const f32 s = sqrtf(3.0f * (1.0f - alpha_prime));
+  return 0.5f * alpha_prime * (1.0f + expf(-fourthirdA * s)) * expf(-s);
+}
+
+inline f32 bssrdf_dipole_compute_alpha_prime(const f32 rd, const f32 fourthirdA)
+{
+  /* Little Newton solver. */
+  if (rd < 1e-4f) {
+    return 0.0f;
+  }
+  if (rd >= 0.995f) {
+    return 0.999999f;
+  }
+
+  f32 x0 = 0.0f;
+  f32 x1 = 1.0f;
+  f32 xmid;
+  f32 fmid;
+
+  constexpr const i32 max_num_iterations = 12;
+  for (i32 i = 0; i < max_num_iterations; ++i) {
+    xmid = 0.5f * (x0 + x1);
+    fmid = bssrdf_dipole_compute_Rd(xmid, fourthirdA);
+    if (fmid < rd) {
+      x0 = xmid;
+    }
+    else {
+      x1 = xmid;
+    }
+  }
+
+  return xmid;
+}
+
+inline void bssrdf_setup_radius( Bssrdf *bssrdf, const ClosureType type)
+{
+  if (type == CLOSURE_BSSRDF_BURLEY_ID || type == CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID) {
+    /* Scale mean free path length so that Burley and Random Walk Legacy look similar to before. */
+    bssrdf->radius *= 0.25f * M_1_PI_F;
+  }
+  else if (type == CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID) {
+    /* Adjust radius based on IOR and albedo. */
+    const f32 inv_eta = 1.0f / bssrdf->ior;
+    const f32 F_dr = inv_eta * (-1.440f * inv_eta + 0.710f) + 0.668f + 0.0636f * bssrdf->ior;
+    const f32 fourthirdA = (4.0f / 3.0f) * (1.0f + F_dr) /
+                             (1.0f - F_dr); /* From Jensen's `Fdr` ratio formula. */
+
+    Spectrum alpha_prime;
+    for (i32 i = 0; i < SPECTRUM_CHANNELS; i++) {
+      ((( f32 *)(&(alpha_prime)))[i]) = bssrdf_dipole_compute_alpha_prime(
+          ((( f32 *)(&(bssrdf->albedo)))[i]), fourthirdA);
+    }
+
+    bssrdf->radius *= sqrt(3.0f * (one_float3() - alpha_prime));
+  }
+}
+
+/* Christensen-Burley BSSRDF.
+ *
+ * Approximate Reflectance Profiles from
+ * http://graphics.pixar.com/library/ApproxBSSRDF/paper.pdf
+ */
+
+/* This is a bit arbitrary, just need big enough radius so it matches
+ * the mean free length, but still not too big so sampling is still
+ * effective. */
+
+inline __attribute__((always_inline)) f32 bssrdf_burley_fitting(const f32 A)
+{
+  /* Diffuse surface transmission, equation (6). */
+  return 1.9f - A + 3.5f * (A - 0.8f) * (A - 0.8f);
+}
+
+/* Scale mean free path length so it gives similar looking result
+ * to Cubic and Gaussian models. */
+inline __attribute__((always_inline)) Spectrum bssrdf_burley_compatible_mfp(Spectrum r) { return 0.25f * M_1_PI_F * r; }
+
+inline void bssrdf_burley_setup( Bssrdf *bssrdf)
+{
+  /* Mean free path length. */
+  const Spectrum l = bssrdf_burley_compatible_mfp(bssrdf->radius);
+  /* Surface albedo. */
+  const Spectrum A = bssrdf->albedo;
+  Spectrum s;
+  for (i32 i = 0; i < SPECTRUM_CHANNELS; i++) {
+    ((( f32 *)(&(s)))[i]) = bssrdf_burley_fitting(((( f32 *)(&(A)))[i]));
+  }
+
+  bssrdf->radius = l / s;
+}
+
+inline f32 bssrdf_burley_eval(const f32 d, const f32 r)
+{
+  const f32 Rm = BURLEY_TRUNCATE * d;
+
+  if (r >= Rm) {
+    return 0.0f;
+  }
+
+  /* Burley reflectance profile, equation (3).
+   *
+   * NOTES:
+   * - Surface albedo is already included into `sc->weight`, no need to
+   *   multiply by this term here.
+   * - This is normalized diffuse model, so the equation is multiplied
+   *   by `2*pi`, which also matches `cdf()`.
+   */
+  const f32 exp_r_3_d = expf(-r / (3.0f * d));
+  const f32 exp_r_d = exp_r_3_d * exp_r_3_d * exp_r_3_d;
+  return (exp_r_d + exp_r_3_d) / (4.0f * d);
+}
+
+inline f32 bssrdf_burley_pdf(const f32 d, const f32 r)
+{
+  if (r == 0.0f) {
+    return 0.0f;
+  }
+
+  return bssrdf_burley_eval(d, r) * (1.0f / BURLEY_TRUNCATE_CDF);
+}
+
+/* Invert the CDF from equation (11) to find the radius for the desired CDF value.
+ * Returns scaled radius, meaning the result is to be scaled up by d.
+ */
+inline __attribute__((always_inline)) f32 bssrdf_burley_inverse_cdf(const f32 xi)
+{
+  if (xi == 0.0f) {
+    return 0.0f;
+  }
+
+  /* The substitution `x = exp(-r / 3)` turns the CDF into `x^3 + 3x = 4(1 - xi)`.
+   * Its only real root is `x = 2 * sinh(asinh(2 * (1 - xi)) / 3)`.
+   * The identity `asinh(y) = log(y + sqrt(y^2 + 1))`
+   * avoids requiring an `asinh` implementation on every device. */
+  const f32 y = 2.0f - 2.0f * xi;
+  const f32 x = 2.0f * sinhf(logf(y + sqrtf(y * y + 1.0f)) / 3.0f);
+  /* Keep rounding near the endpoints inside the sampled range. */
+  return clamp(-3.0f * logf(x), 0.0f, BURLEY_TRUNCATE);
+}
+
+inline void bssrdf_burley_sample(const f32 d,
+                                        const f32 xi,
+                                      f32 *r,
+                                      f32 *h)
+{
+  const f32 Rm = BURLEY_TRUNCATE * d;
+  const f32 r_ = bssrdf_burley_inverse_cdf(xi * BURLEY_TRUNCATE_CDF) * d;
+
+  *r = r_;
+
+  /* h^2 + r^2 = Rm^2 */
+  *h = safe_sqrtf(Rm * Rm - r_ * r_);
+}
+
+inline f32 bssrdf_num_channels(const Spectrum radius)
+{
+  f32 channels = 0;
+  for (i32 i = 0; i < SPECTRUM_CHANNELS; i++) {
+    if (((( f32 *)(&(radius)))[i]) > 0.0f) {
+      channels += 1.0f;
+    }
+  }
+  return channels;
+}
+
+inline void bssrdf_sample(const Spectrum radius,
+                                 f32 xi,
+                               f32 *r,
+                               f32 *h)
+{
+  const f32 num_channels = bssrdf_num_channels(radius);
+  f32 sampled_radius;
+
+  /* Sample color channel and reuse random number. Only a subset of channels
+   * may be used if their radius was too small to handle as BSSRDF. */
+  xi *= num_channels;
+  sampled_radius = 0.0f;
+
+  f32 sum = 0.0f;
+  for (i32 i = 0; i < SPECTRUM_CHANNELS; i++) {
+    const f32 channel_radius = ((( f32 *)(&(radius)))[i]);
+    if (channel_radius > 0.0f) {
+      const f32 next_sum = sum + 1.0f;
+      if (xi < next_sum) {
+        xi -= sum;
+        sampled_radius = channel_radius;
+        break;
+      }
+      sum = next_sum;
+    }
+  }
+
+  /* Sample BSSRDF. */
+  bssrdf_burley_sample(sampled_radius, xi, r, h);
+}
+
+inline __attribute__((always_inline)) Spectrum bssrdf_eval(const Spectrum radius, const f32 r)
+{
+  Spectrum result;
+  for (i32 i = 0; i < SPECTRUM_CHANNELS; i++) {
+    ((( f32 *)(&(result)))[i]) = bssrdf_burley_pdf(((( f32 *)(&(radius)))[i]), r);
+  }
+  return result;
+}
+
+inline __attribute__((always_inline)) f32 bssrdf_pdf(const Spectrum radius, const f32 r)
+{
+  const Spectrum pdf = bssrdf_eval(radius, r);
+  return reduce_add(pdf) / bssrdf_num_channels(radius);
+}
+
+/* Setup */
+
+inline __attribute__((always_inline))  Bssrdf *bssrdf_alloc( ShaderData *sd, Spectrum weight)
+{
+  const f32 sample_weight = fabsf(average(weight));
+  if (sample_weight < CLOSURE_WEIGHT_CUTOFF) {
+    return nullptr;
+  }
+
+   Bssrdf *bssrdf = ( Bssrdf *)closure_alloc(
+      sd, sizeof(Bssrdf), CLOSURE_NONE_ID, weight);
+
+  if (bssrdf == nullptr) {
+    return nullptr;
+  }
+
+  bssrdf->sample_weight = sample_weight;
+  return bssrdf;
+}
+
+inline i32 bssrdf_setup( ShaderData *sd,
+                             Bssrdf *bssrdf,
+                            const u32 path_flag,
+                            ClosureType type)
+{
+  /* Clamp anisotropy to avoid delta function. */
+  if (type == CLOSURE_BSSRDF_RANDOM_WALK_ID) {
+    bssrdf->anisotropy = clamp(bssrdf->anisotropy, -0.99f, 0.99f);
+  }
+  else {
+    bssrdf->anisotropy = clamp(bssrdf->anisotropy, -0.99f, 0.9f);
+  }
+
+  bssrdf->ior = clamp(bssrdf->ior, 1.01f, 3.8f);
+
+  i32 flag = 0;
+
+  if (type == CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID) {
+    /* CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID uses a fixed roughness. */
+    bssrdf->alpha = 1.0f;
+  }
+
+  /* Verify if the radii are large enough to sample without precision issues. */
+  i32 bssrdf_channels = SPECTRUM_CHANNELS;
+  Spectrum diffuse_weight = zero_float3();
+
+  if (type == CLOSURE_BSSRDF_BURLEY_ID && (path_flag & PATH_RAY_DIFFUSE_ANCESTOR)) {
+    /* Fall back to diffuse after a diffuse ancestor for Christensen-Burley. Can't see it that
+     * well and it adds considerable noise due to probabilities of continuing the path getting
+     * lower and lower. The disk sampling must probe in directions where most of the time
+     * nothing will be hit. */
+    bssrdf_channels = 0;
+    diffuse_weight = bssrdf->weight;
+  }
+  else {
+    for (i32 i = 0; i < SPECTRUM_CHANNELS; i++) {
+      if (((( f32 *)(&(bssrdf->radius)))[i]) < BSSRDF_MIN_RADIUS) {
+        ((( f32 *)(&(diffuse_weight)))[i]) = ((( f32 *)(&(bssrdf->weight)))[i]);
+        ((( f32 *)(&(bssrdf->weight)))[i]) = 0.0f;
+        ((( f32 *)(&(bssrdf->radius)))[i]) = 0.0f;
+        bssrdf_channels--;
+      }
+    }
+  }
+
+  if (bssrdf_channels < SPECTRUM_CHANNELS) {
+    /* Add diffuse BSDF if any radius too small. */
+    bsdf_diffuse_setup(sd, bssrdf->N, diffuse_weight);
+  }
+
+  /* Setup BSSRDF if radius is large enough. */
+  if (bssrdf_channels > 0) {
+    bssrdf->type = type;
+    bssrdf->sample_weight = fabsf(average(bssrdf->weight)) * bssrdf_channels;
+
+    bssrdf_setup_radius(bssrdf, type);
+
+    flag |= SR_BSSRDF;
+  }
+  else {
+    bssrdf->type = CLOSURE_NONE_ID;
+    bssrdf->sample_weight = 0.0f;
+  }
+
+  return flag;
+}
+}

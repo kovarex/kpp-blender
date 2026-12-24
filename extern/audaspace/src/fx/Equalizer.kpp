@@ -1,0 +1,363 @@
+/*******************************************************************************
+ * Copyright 2022 Marcos Perez Gonzalez
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ ******************************************************************************/
+
+namespace aud {
+Equalizer::Equalizer(std::SharedPtr<ISound> sound, std::SharedPtr<Buffer> bufEQ, i32 externalSizeEq, f32 maxFreqEq, i32 sizeConversion) : m_sound(sound), m_bufEQ(bufEQ)
+{
+	this.maxFreqEq = maxFreqEq;
+	this.external_size_eq = externalSizeEq;
+
+	this.filter_length = sizeConversion;
+}
+
+Equalizer::~Equalizer()
+{
+}
+
+std::SharedPtr<IReader> Equalizer::createReader()
+{
+	std::SharedPtr<FFTPlan> fp = std::SharedPtr<FFTPlan>(new FFTPlan(this.filter_length));
+	// 2 threads to start with
+	return std::SharedPtr<ConvolverReader>(new ConvolverReader(this.m_sound->createReader(), this.createImpulseResponse(), std::SharedPtr<ThreadPool>(new ThreadPool(2)), fp));
+}
+
+f32 calculateValueArray(f32* data, f32 minX, f32 maxX, i32 length, f32 posX)
+{
+	if(posX < minX)
+		return 1.0;
+	if(posX > maxX)
+		return data[length - 1];
+	f32 interval = (maxX - minX) / (f32) length;
+	i32 idx = (i32) ((posX - minX) / interval);
+	return data[idx];
+}
+
+void complex_prod(f32 a, f32 b, f32 c, f32 d, f32* r, f32* imag)
+{
+	f32 prod1 = a * c;
+	f32 prod2 = b * d;
+	f32 prod3 = (a + b) * (c + d);
+
+	// Real Part
+	*r = prod1 - prod2;
+
+	// Imaginary Part
+	*imag = prod3 - (prod1 + prod2);
+}
+
+/**
+ * The creation of the ImpuseResponse which will be convoluted with the sound
+ *
+ * The implementation is based on scikit-signal
+ */
+std::SharedPtr<ImpulseResponse> Equalizer::createImpulseResponse()
+{
+	std::SharedPtr<FFTPlan> fp = std::SharedPtr<FFTPlan>(new FFTPlan(this.filter_length));
+	fftwf_complex* buffer = (fftwf_complex*) fp->getBuffer();
+	std::memset(buffer, 0, this.filter_length * sizeof(fftwf_complex));
+	std::SharedPtr<IReader> soundReader = this.m_sound.get()->createReader();
+	Specs specsSound = soundReader.get()->getSpecs();
+
+	i32 sampleRate = specsSound.rate;
+
+	for(u32 i = 0; i < this.filter_length / 2; i++)
+	{
+		f64 freq = (((f32) i) / (f32) this.filter_length) * (f32) sampleRate;
+
+		f64 dbGain = calculateValueArray(this.m_bufEQ->getBuffer(), 0.0, this.maxFreqEq, this.external_size_eq, freq);
+
+		// gain = 10^(decibels / 20.0)
+		// 0 db = 1
+		// 20 db = 10
+		// 40 db = 100
+		f32 gain = (f32) std::pow(10.0, dbGain / 20.0);
+
+		if(i == this.filter_length / 2 - 1)
+		{
+			gain = 0;
+		}
+		// IMPORTANT!!!! It is needed for the minimum phase step.
+		// Without this, the amplitude would be square rooted
+		//
+		gain *= gain;
+
+		// Calculation of exponential with std.. or "by hand"
+		/*
+		std::Complex<float> preShift= std::Complex<float>(0.0, -(filter_length - 1)
+		/ 2. * M_PI * freq / ( sampleRate/2)); std::Complex<float> shift =
+		std::exp(preShift);
+
+		std::Complex<float> cGain = gain * shift;
+		*/
+
+		f32 imaginary_shift = f32(-(this.filter_length - 1) / 2. * 3.14159265358979323846 * freq / (sampleRate / 2));
+		f32 cGain_real = gain * std::cos(imaginary_shift);
+		f32 cGain_imag = gain * std::sin(imaginary_shift);
+
+		i32 i2 = this.filter_length - i - 1;
+
+		buffer[i][0] = cGain_real; // Real
+		buffer[i][1] = cGain_imag; // Imag
+
+		if(i > 0 && i2 < this.filter_length)
+		{
+			buffer[i2][0] = cGain_real; // Real
+			buffer[i2][1] = cGain_imag; // Imag
+		}
+	}
+
+	// In place. From Complex to sample_t
+	fp->IFFT(buffer);
+
+	// Window Hamming
+	sample_t* pt_sample_t = (sample_t*) buffer;
+	[[maybe_unused]] f32 half_filter = ((f32) this.filter_length) / 2.0;
+	for(i32 i = 0; i < this.filter_length; i++)
+	{
+		using std::cos;
+		// Centered in filter_length/2
+		f32 window = 0.54 - 0.46 * cos((2 * 3.14159265358979323846 * (f32) i) / (f32) (this.filter_length - 1));
+		pt_sample_t[i] *= window;
+	}
+
+	std::SharedPtr<Buffer> b2 = std::SharedPtr<Buffer>(new Buffer(this.filter_length * sizeof(sample_t)));
+
+	sample_t* buffer_real = (sample_t*) buffer;
+	sample_t* buffer2 = b2->getBuffer();
+	f32 normaliziter = (f32) this.filter_length;
+	for(i32 i = 0; i < this.filter_length; i++)
+	{
+		buffer2[i] = (buffer_real[i] / normaliziter);
+	}
+
+	fp->freeBuffer(buffer);
+
+	//
+	// Here b2 is the buffer with a "valid" FIR (remember the squared amplitude
+	//
+	std::SharedPtr<Buffer> ir_minimum = this.minimumPhaseFilterHomomorphic(b2, this.filter_length, -1);
+
+	Specs specsIR;
+	specsIR.rate = sampleRate;
+	specsIR.channels = CHANNELS_MONO;
+
+	return std::SharedPtr<ImpulseResponse>(new ImpulseResponse(std::SharedPtr<StreamBuffer>(new StreamBuffer(ir_minimum, specsIR)), fp));
+}
+
+std::SharedPtr<Buffer> Equalizer::minimumPhaseFilterHomomorphic(std::SharedPtr<Buffer> original, i32 lOriginal, i32 lWork)
+{
+	void* b_orig = original->getBuffer();
+
+	if(lWork < lOriginal || lWork < 0)
+	{
+		using std::pow;
+		using std::ceil;
+		lWork = (i32) pow(2, ceil(log2((f32) (2 * (lOriginal - 1) / 0.01))));
+	}
+
+	std::SharedPtr<FFTPlan> fp = std::SharedPtr<FFTPlan>(new FFTPlan(lWork, 0.1));
+	fftwf_complex* buffer = (fftwf_complex*) fp->getBuffer();
+	sample_t* b_work = (sample_t*) buffer;
+	// Padding with 0
+	std::memset(b_work, 0, lWork * sizeof(sample_t));
+	std::memcpy(b_work, b_orig, lOriginal * sizeof(sample_t));
+
+	fp->FFT(b_work);
+
+	for(i32 i = 0; i < lWork / 2; i++)
+	{
+		using std::fabs;
+		using std::sqrt;
+		buffer[i][0] = fabs(sqrt(buffer[i][0] * buffer[i][0] + buffer[i][1] * buffer[i][1]));
+		buffer[i][1] = 0.0;
+		i32 conjugate = lWork - i - 1;
+		buffer[conjugate][0] = buffer[i][0];
+		buffer[conjugate][1] = 0.0;
+	}
+
+	f64 threshold = std::pow(10.0, -7);
+	f32 logThreshold = (f32) std::log(threshold);
+	// take 0.25*log(|H|**2) = 0.5*log(|H|)
+	for(i32 i = 0; i < lWork; i++)
+	{
+		if(buffer[i][0] < threshold)
+		{
+			buffer[i][0] = 0.5 * logThreshold;
+		}
+		else
+		{
+			using std::log;
+			buffer[i][0] = 0.5 * log(buffer[i][0]);
+		}
+	}
+
+	fp->IFFT(buffer);
+
+	// homomorphic filter
+	i32 stop = (lOriginal + 1) / 2;
+	b_work[0] = b_work[0] / (f32) lWork;
+	for(i32 i = 1; i < stop; i++)
+	{
+		b_work[i] = b_work[i] / (f32) lWork * 2.0;
+	}
+	for(i32 i = stop; i < lWork; i++)
+	{
+		b_work[i] = 0;
+	}
+
+	fp->FFT(buffer);
+	// EXP
+	// e^x = e^ (a+bi)= e^a * e^bi = e^a * (cos b + i sin b)
+	for(i32 i = 0; i < lWork / 2; i++)
+	{
+		using std::exp;
+		using std::cos;
+		using std::sin;
+		f32 new_real;
+		f32 new_imag;
+		new_real = exp(buffer[i][0]) * cos(buffer[i][1]);
+		new_imag = exp(buffer[i][0]) * sin(buffer[i][1]);
+
+		buffer[i][0] = new_real;
+		buffer[i][1] = new_imag;
+		i32 conjugate = lWork - i - 1;
+		buffer[conjugate][0] = new_real;
+		buffer[conjugate][1] = new_imag;
+	}
+
+	// IFFT
+	fp->IFFT(buffer);
+
+	// Create new clean Buffer with only the result and normalization
+	i32 lOut = (lOriginal / 2) + lOriginal % 2;
+	std::SharedPtr<Buffer> bOut = std::SharedPtr<Buffer>(new Buffer(sizeof(f32) * lOut));
+	f32* bbOut = (f32*) bOut->getBuffer();
+
+	// Copy and normalize
+	for(i32 i = 0; i < lOut; i++)
+	{
+		bbOut[i] = b_work[i] / (f32) lWork;
+	}
+
+	fp->freeBuffer(buffer);
+	return bOut;
+}
+
+std::SharedPtr<Buffer> Equalizer::minimumPhaseFilterHilbert(std::SharedPtr<Buffer> original, i32 lOriginal, i32 lWork)
+{
+	using std::pow;
+	using std::log;
+	void* b_orig = original->getBuffer();
+
+	if(lWork < lOriginal || lWork < 0)
+	{
+		using std::ceil;
+		lWork = (i32) pow(2, ceil(log2((f32) (2 * (lOriginal - 1) / 0.01))));
+	}
+
+	std::SharedPtr<FFTPlan> fp = std::SharedPtr<FFTPlan>(new FFTPlan(lWork, 0.1));
+	fftwf_complex* buffer = (fftwf_complex*) fp->getBuffer();
+	sample_t* b_work = (sample_t*) buffer;
+	// Padding with 0
+	std::memset(b_work, 0, lWork * sizeof(sample_t));
+	std::memcpy(b_work, b_orig, lOriginal * sizeof(sample_t));
+
+	fp->FFT(b_work);
+	f32 mymax, mymin;
+	f32 n_half = (f32) (lOriginal >> 1);
+	for(i32 i = 0; i < lWork; i++)
+	{
+		f32 w = ((f32) i) * 2.0 * 3.14159265358979323846 / (f32) lWork * n_half;
+		f32 f1 = std::cos(w);
+		f32 f2 = std::sin(w);
+		f32 f3, f4;
+		complex_prod(buffer[i][0], buffer[i][1], f1, f2, &f3, &f4);
+		buffer[i][0] = f3;
+		buffer[i][1] = 0.0;
+		if(i == 0)
+		{
+			mymax = f3;
+			mymin = f3;
+		}
+		else
+		{
+			if(f3 < mymin)
+				mymin = f3;
+			if(f3 > mymax)
+				mymax = f3;
+		}
+	}
+	f32 dp = mymax - 1;
+	f32 ds = 0 - mymin;
+	f32 S = 4.0 / pow(2, (std::sqrt(1 + dp + ds) + std::sqrt(1 - dp + ds)));
+	for(i32 i = 0; i < lWork; i++)
+	{
+		using std::sqrt;
+		buffer[i][0] = sqrt((buffer[i][0] + ds) * S) + 1.0E-10;
+	}
+
+	fftwf_complex* buffer_tmp = (fftwf_complex*) std::malloc(lWork * sizeof(fftwf_complex));
+	std::memcpy(buffer_tmp, buffer, lWork * sizeof(fftwf_complex));
+
+	//
+	// Hilbert transform
+	//
+	i32 midpt = lWork >> 1;
+	for(i32 i = 0; i < lWork; i++)
+		buffer[i][0] = log(buffer[i][0]);
+	fp->IFFT(buffer);
+	b_work[0] = 0.0;
+	for(i32 i = 1; i < midpt; i++)
+	{
+		b_work[i] /= (f32) lWork;
+	}
+	b_work[midpt] = 0.0;
+	for(i32 i = midpt + 1; i < lWork; i++)
+	{
+		b_work[i] /= (-1.0 * lWork);
+	}
+
+	fp->FFT(b_work);
+
+	// Exp
+	for(i32 i = 0; i < lWork; i++)
+	{
+		using std::exp;
+		using std::cos;
+		using std::sin;
+		f32 base = exp(buffer[i][0]);
+		buffer[i][0] = base * cos(buffer[i][1]);
+		buffer[i][1] = base * sin(buffer[i][1]);
+		complex_prod(buffer_tmp[i][0], buffer_tmp[i][1], buffer[i][0], buffer[i][1], &(buffer[i][0]), &(buffer[i][1]));
+	}
+	std::free(buffer_tmp);
+
+	fp->IFFT(buffer);
+
+	//
+	// Copy and normalization
+	//
+	i32 n_out = n_half + lOriginal % 2;
+	std::SharedPtr<Buffer> b_minimum = std::SharedPtr<Buffer>(new Buffer(n_out * sizeof(sample_t)));
+	std::memcpy(b_minimum->getBuffer(), buffer, n_out * sizeof(sample_t));
+	sample_t* b_final = (sample_t*) b_minimum->getBuffer();
+	for(i32 i = 0; i < n_out; i++)
+	{
+		b_final[i] /= (f32) lWork;
+	}
+	return b_minimum;
+}
+}

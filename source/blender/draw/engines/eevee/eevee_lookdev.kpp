@@ -1,0 +1,770 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * World rendering with material handling. Also take care of lookdev
+ * HDRI and default material.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender {
+namespace eevee {
+using draw::Framebuffer;
+using draw::PassSimple;
+using draw::ResourceHandleRange;
+using draw::Texture;
+using draw::View;
+
+/* -------------------------------------------------------------------- */
+/** \name Parameters
+ *
+ * Parameters used to check changes and to configure the world shader node tree.
+ *
+ * \{ */
+struct LookdevParameters {
+  std::String hdri;
+  std::String working_space;
+  f32 rot_z = 0.0f;
+  f32 background_opacity = 0.0f;
+  f32 intensity = 1.0f;
+  f32 blur = 0.0f;
+  bool show_scene_world = true;
+  bool camera_space = true;
+
+  LookdevParameters() { this.working_space = IMB_colormanagement_working_space_get(); }
+
+  implicit LookdevParameters(const blender::View3D *v3d)
+  {
+    this.working_space = IMB_colormanagement_working_space_get();
+
+    if (v3d == nullptr) {
+      return;
+    }
+
+    const blender::View3DShading &shading = v3d->shading;
+    this.show_scene_world = shading.type == OB_RENDER ? shading.flag & V3D_SHADING_SCENE_WORLD_RENDER :
+                                                   shading.flag & V3D_SHADING_SCENE_WORLD;
+    if (!this.show_scene_world) {
+      this.rot_z = shading.studiolight_rot_z;
+      this.background_opacity = shading.studiolight_background;
+      this.blur = shading.studiolight_blur;
+      this.intensity = shading.studiolight_intensity;
+      this.hdri = StringRefNull(shading.lookdev_light);
+      this.camera_space = (shading.flag & V3D_SHADING_STUDIOLIGHT_VIEW_ROTATION) != 0;
+    }
+  }
+
+  bool operator==(const LookdevParameters &other) const
+  {
+    return this.hdri == other.hdri && this.working_space == other.working_space &&
+           this.background_opacity == other.background_opacity && this.blur == other.blur &&
+           this.intensity == other.intensity && this.show_scene_world == other.show_scene_world &&
+           this.camera_space == other.camera_space;
+  }
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Viewport Override World
+ *
+ * In a viewport the world can be overridden by a custom HDRI and some settings.
+ * \{ */
+
+class LookdevWorld {
+ private:
+  bNode *environment_node_ = nullptr;
+  bNodeSocketValueFloat *intensity_socket_ = nullptr;
+  bNodeSocketValueFloat *angle_socket_ = nullptr;
+  /* Vector multiply socket for flipping Y axes when transforming to camera space. */
+  bNodeSocketValueVector *flip_y_socket_ = nullptr;
+  /* Vector transform socket `convert_to`. */
+  i32 *xform_socket_ = nullptr;
+  /* Set to M_PI/2 for rotating the HDRI horizon line in camera space mode. */
+  f32 *rotation_x_socket_ = nullptr;
+  blender::Image *image = nullptr;
+  blender::World *world = nullptr;
+
+  LookdevParameters parameters_;
+
+ public:
+  LookdevWorld()
+  {
+    /* Create a dummy World data block to hold the nodetree generated for studio-lights. */
+    this.world = BKE_id_new_nomain<blender::World>("Lookdev");
+
+    using namespace bke;
+
+    bNodeTree &ntree = *this.world->nodetree;
+    /* Note: We can rename directly safely because #world is not part of any bmain. */
+    BLI_strncpy(ntree.id.name + 2, "Lookdev World Nodetree", MAX_NAME - 2);
+
+    bNode &coordinate = *node_add_static_node(nullptr, ntree, SH_NODE_TEX_COORD);
+    bNodeSocket &generated_sock = *node_find_socket(coordinate, SOCK_OUT, "Generated"_ustr);
+
+    bNode &transform = *node_add_static_node(nullptr, ntree, SH_NODE_VECT_TRANSFORM);
+    bNodeSocket &transform_in = *node_find_socket(transform, SOCK_IN, "Vector"_ustr);
+    bNodeSocket &transform_out = *node_find_socket(transform, SOCK_OUT, "Vector"_ustr);
+    NodeShaderVectTransform &nodeprop = *static_cast<NodeShaderVectTransform *>(transform.storage);
+    nodeprop.convert_from = SHD_VECT_TRANSFORM_SPACE_WORLD;
+    this.xform_socket_ = &nodeprop.convert_to;
+
+    node_add_link(ntree, coordinate, generated_sock, transform, transform_in);
+
+    /* Flip Y axis because of compatibility axis flipping inside the vector transform node. */
+    bNode &flip_y_mul = *node_add_static_node(nullptr, ntree, SH_NODE_VECTOR_MATH);
+    flip_y_mul.custom1 = NODE_VECTOR_MATH_MULTIPLY;
+    auto &flip_y_value_out = *node_find_socket(flip_y_mul, SOCK_OUT, "Vector"_ustr);
+    auto &flip_y_value_in0 = *static_cast<bNodeSocket *>(BLI_findlink(&flip_y_mul.inputs, 0));
+    auto &flip_y_value_in1 = *static_cast<bNodeSocket *>(BLI_findlink(&flip_y_mul.inputs, 1));
+    this.flip_y_socket_ = static_cast<bNodeSocketValueVector *>(flip_y_value_in1.default_value);
+    this.flip_y_socket_->value[0] = 1.0f;
+    this.flip_y_socket_->value[1] = 1.0f;
+    this.flip_y_socket_->value[2] = 1.0f;
+
+    node_add_link(ntree, transform, transform_out, flip_y_mul, flip_y_value_in0);
+
+    bNode &rotate_x = *node_add_static_node(nullptr, ntree, SH_NODE_VECTOR_ROTATE);
+    rotate_x.custom1 = NODE_VECTOR_ROTATE_TYPE_AXIS_X;
+    auto &rotate_x_vector_in = *node_find_socket(rotate_x, SOCK_IN, "Vector"_ustr);
+    auto &rotate_x_vector_angle = *node_find_socket(rotate_x, SOCK_IN, "Angle"_ustr);
+    auto &rotate_x_out = *node_find_socket(rotate_x, SOCK_OUT, "Vector"_ustr);
+    this.rotation_x_socket_ =
+        &static_cast<bNodeSocketValueFloat *>(rotate_x_vector_angle.default_value)->value;
+
+    node_add_link(ntree, flip_y_mul, flip_y_value_out, rotate_x, rotate_x_vector_in);
+
+    bNode &rotate_z = *node_add_static_node(nullptr, ntree, SH_NODE_VECTOR_ROTATE);
+    rotate_z.custom1 = NODE_VECTOR_ROTATE_TYPE_AXIS_Z;
+    auto &rotate_z_vector_in = *node_find_socket(rotate_z, SOCK_IN, "Vector"_ustr);
+    auto &rotate_z_vector_angle = *node_find_socket(rotate_z, SOCK_IN, "Angle"_ustr);
+    auto &rotate_z_out = *node_find_socket(rotate_z, SOCK_OUT, "Vector"_ustr);
+    this.angle_socket_ = static_cast<bNodeSocketValueFloat *>(rotate_z_vector_angle.default_value);
+
+    node_add_link(ntree, rotate_x, rotate_x_out, rotate_z, rotate_z_vector_in);
+
+    /* Discard the previous processing if we are rendering light probes. */
+
+    bNode &light_path = *node_add_static_node(nullptr, ntree, SH_NODE_LIGHT_PATH);
+    bNodeSocket &is_camera_out = *node_find_socket(light_path, SOCK_OUT, "Is Camera Ray"_ustr);
+
+    bNode &path_mix = *node_add_static_node(nullptr, ntree, SH_NODE_MIX);
+    NodeShaderMix &path_mix_data = *static_cast<NodeShaderMix *>(path_mix.storage);
+    path_mix_data.data_type = SOCK_VECTOR;
+    path_mix_data.factor_mode = NODE_MIX_MODE_UNIFORM;
+    path_mix_data.clamp_factor = false;
+    auto &path_mix_out = *node_find_socket(path_mix, SOCK_OUT, "Result_Vector"_ustr);
+    auto &path_mix_fac = *static_cast<bNodeSocket *>(BLI_findlink(&path_mix.inputs, 0));
+    auto &path_mix_in0 = *static_cast<bNodeSocket *>(BLI_findlink(&path_mix.inputs, 4));
+    auto &path_mix_in1 = *static_cast<bNodeSocket *>(BLI_findlink(&path_mix.inputs, 5));
+
+    node_add_link(ntree, light_path, is_camera_out, path_mix, path_mix_fac);
+    node_add_link(ntree, coordinate, generated_sock, path_mix, path_mix_in0);
+    node_add_link(ntree, rotate_z, rotate_z_out, path_mix, path_mix_in1);
+
+    bNode &environment = *node_add_static_node(nullptr, ntree, SH_NODE_TEX_ENVIRONMENT);
+    this.environment_node_ = &environment;
+    NodeTexImage *environment_storage = static_cast<NodeTexImage *>(environment.storage);
+    auto &environment_vector_in = *node_find_socket(environment, SOCK_IN, "Vector"_ustr);
+    auto &environment_out = *node_find_socket(environment, SOCK_OUT, "Color"_ustr);
+
+    node_add_link(ntree, path_mix, path_mix_out, environment, environment_vector_in);
+
+    bNode &background = *node_add_static_node(nullptr, ntree, SH_NODE_BACKGROUND);
+    auto &background_out = *node_find_socket(background, SOCK_OUT, "Background"_ustr);
+    auto &background_color_in = *node_find_socket(background, SOCK_IN, "Color"_ustr);
+    this.intensity_socket_ = static_cast<bNodeSocketValueFloat *>(
+        node_find_socket(background, SOCK_IN, "Strength"_ustr)->default_value);
+
+    node_add_link(ntree, environment, environment_out, background, background_color_in);
+
+    bNode &output = *node_add_static_node(nullptr, ntree, SH_NODE_OUTPUT_WORLD);
+    auto &output_in = *node_find_socket(output, SOCK_IN, "Surface"_ustr);
+
+    node_add_link(ntree, background, background_out, output, output_in);
+    node_set_active(ntree, output);
+    BKE_ntree_update_without_main(ntree);
+
+    /* Create a dummy image data block to hold GPU textures generated by studio-lights. */
+    this.image = BKE_id_new_nomain<blender::Image>("Lookdev");
+    this.image->type = IMA_TYPE_IMAGE;
+    this.image->source = IMA_SRC_GENERATED;
+    ImageTile *base_tile = BKE_image_get_tile(this.image, 0);
+    base_tile->gen_x = 1;
+    base_tile->gen_y = 1;
+    base_tile->gen_type = IMA_GENTYPE_BLANK;
+    copy_v4_fl(base_tile->gen_color, 0.0f);
+    /* TODO: This works around the issue that the first time the texture is accessed the image would
+     * overwrite the set GPU texture. A better solution would be to use image data-blocks as part of
+     * the studio-lights, but that requires a larger refactoring. */
+    if (gpu::Texture *tex = BKE_image_acquire_gpu_texture(this.image, &environment_storage->iuser)) {
+      GPU_texture_free(tex);
+    }
+  }
+
+  ~LookdevWorld()
+  {
+    BKE_id_free(nullptr, &this.image->id);
+    BKE_id_free(nullptr, &this.world->id);
+  }
+
+  /* Returns true if an update was detected. */
+  bool sync(const LookdevParameters &new_parameters)
+  {
+    const bool parameters_changed = assign_if_different(this.parameters_, new_parameters);
+
+    if (parameters_changed) {
+      this.intensity_socket_->value = this.parameters_.intensity;
+
+      BKE_image_assign_gpu_texture(this.image, nullptr);
+      this.environment_node_->id = nullptr;
+
+      StudioLight *sl = BKE_studiolight_find(this.parameters_.hdri.c_str(),
+                                                  STUDIOLIGHT_ORIENTATIONS_MATERIAL_MODE);
+      if (sl) {
+        BKE_studiolight_ensure_flag(sl, STUDIOLIGHT_EQUIRECT_RADIANCE_GPUTEXTURE);
+        gpu::Texture *texture = sl->equirect_radiance_gputexture;
+        if (texture != nullptr) {
+          GPU_texture_ref(texture);
+          BKE_image_assign_gpu_texture(this.image, texture);
+          this.environment_node_->id = &this.image->id;
+        }
+      }
+
+      if (this.parameters_.camera_space) {
+        *this.xform_socket_ = SHD_VECT_TRANSFORM_SPACE_CAMERA;
+        this.flip_y_socket_->value[0] = 1.0f;
+        this.flip_y_socket_->value[1] = -1.0f;
+        this.flip_y_socket_->value[2] = 1.0f;
+        *this.rotation_x_socket_ = -3.14159265358979323846 / 2.0f;
+      }
+      else {
+        *this.xform_socket_ = SHD_VECT_TRANSFORM_SPACE_WORLD;
+        this.flip_y_socket_->value[0] = 1.0f;
+        this.flip_y_socket_->value[1] = 1.0f;
+        this.flip_y_socket_->value[2] = 1.0f;
+        *this.rotation_x_socket_ = 0.0f;
+      }
+    }
+
+    /* This isn't part of the main update check to avoid updating the probe capture.
+     * This should only update the Nodetree UBO. */
+    const bool rotation_changed = assign_if_different(this.angle_socket_->value, new_parameters.rot_z);
+
+    if (rotation_changed || parameters_changed) {
+      /* Propagate changes to nodetree. */
+      GPU_material_free(&this.world->gpumaterial);
+    }
+    return parameters_changed;
+  }
+
+  blender::World *world_get() { return this.world; }
+  f32 background_opacity_get() const { return this.parameters_.background_opacity; }
+  f32 background_blur_get() const { return this.parameters_.blur; }
+  f32 intensity_get() const { return this.parameters_.intensity; }
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Lookdev
+ *
+ * \{ */
+
+using namespace draw;
+
+class LookdevModule {
+ private:
+  Instance &inst_;
+
+  bool use_reference_spheres_ = false;
+
+  bool use_viewspace_lighting_ = false;
+  /* Used for update detection. */
+  float4x4 last_rotation_matrix_ = float4x4::identity();
+  f32 studio_light_rotation_z_ = 0.0f;
+
+  static constexpr i32 num_spheres = 2;
+
+  /**
+   * Shape resolution level of detail.
+   */
+  enum SphereLOD {
+    LOW = 0,
+    MEDIUM = 1,
+    HIGH = 2,
+
+    MAX, /* Max number of level of detail */
+  };
+
+  std::Array<BatchPtr, MAX> sphere_lod_ = {};
+
+  /* Size and position of the look-dev spheres in world space. */
+  f32 sphere_radius_;
+  float3 sphere_position_;
+
+  rcti visible_rect_;
+  bool is_camera_view_ = false;
+
+  /* Dummy textures: required to reuse forward mesh shader and avoid another shader variation. */
+  Texture dummy_cryptomatte_tx_;
+  Texture dummy_aov_color_tx_;
+  Texture dummy_aov_value_tx_;
+
+  struct Sphere {
+    Framebuffer framebuffer = {"Lookdev.Framebuffer"};
+    Texture color_tx_ = {"Lookdev.Color"};
+    PassSimple pass = {"Lookdev.Sphere"};
+  };
+
+  Sphere spheres_[num_spheres];
+  PassSimple display_ps_ = {"Lookdev.Display"};
+
+  /**
+   * Copy of non-rotated world probe values when using the "view space" light overlay option.
+   * These probes are then rotated to match the view direction.
+   * This is faster than trying to recompute all these values for each frame.
+   */
+  Texture world_sphere_probe_ = {"world_sphere_probe_"};
+  StorageBuffer<SphereProbeHarmonic, true> world_volume_probe_ = {"world_volume_probe_"};
+  UniformArrayBuffer<LightData, 2> world_sunlight_ = {"world_sunlight_"};
+
+ public:
+  implicit LookdevModule(Instance &inst) : inst_(inst) {}
+
+  void init(const rcti *visible_rect)
+  {
+    this.visible_rect_ = *visible_rect;
+    this.is_camera_view_ = this.inst_.is_viewport() && this.inst_.rv3d && (this.inst_.rv3d->persp == RV3D_CAMOB);
+    this.use_reference_spheres_ = this.inst_.is_viewport() && this.inst_.overlays_enabled() &&
+                             this.inst_.use_lookdev_overlay();
+
+    if (this.use_reference_spheres_) {
+      const int2 extent_dummy(1);
+      constexpr eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_WRITE |
+                                         GPU_TEXTURE_USAGE_SHADER_READ;
+      this.dummy_cryptomatte_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_32_32_32_32, extent_dummy, usage);
+      this.dummy_aov_color_tx_.ensure_2d_array(
+          gpu::TextureFormat::SFLOAT_16_16_16_16, extent_dummy, 1, usage);
+      this.dummy_aov_value_tx_.ensure_2d_array(gpu::TextureFormat::SFLOAT_16, extent_dummy, 1, usage);
+    }
+
+    if (this.inst_.is_viewport()) {
+      const blender::View3DShading &shading = this.inst_.v3d->shading;
+      bool use_viewspace_lighting = (shading.flag & V3D_SHADING_STUDIOLIGHT_VIEW_ROTATION) != 0;
+      if (assign_if_different(this.use_viewspace_lighting_, use_viewspace_lighting)) {
+        this.inst_.sampling.reset();
+      }
+      if (assign_if_different(this.studio_light_rotation_z_, shading.studiolight_rot_z)) {
+        this.inst_.sampling.reset();
+      }
+    }
+  }
+
+  void sync()
+  {
+    if (!this.use_reference_spheres_) {
+      return;
+    }
+    const f32 viewport_scale = this.calc_viewport_scale();
+    const int2 extent = int2(calc_sphere_extent(viewport_scale));
+
+    const gpu::TextureFormat color_format = gpu::TextureFormat::SFLOAT_16_16_16_16;
+
+    for (i32 index : IndexRange(This::num_spheres)) {
+      if (this.spheres_[index].color_tx_.ensure_2d(color_format, extent)) {
+        /* Request redraw if the light-probe were off and the sampling was already finished. */
+        if (this.inst_.is_viewport() && this.inst_.sampling.finished_viewport()) {
+          this.inst_.sampling.reset();
+        }
+      }
+
+      this.spheres_[index].framebuffer.ensure(GPUAttachment    {      nullptr, -1, 0,    },
+                                         GPUAttachment { this.spheres_[index].color_tx_, -1, 0, });
+    }
+
+    const Camera &cam = this.inst_.camera;
+    f32 sphere_distance = cam.data_get().clip_near;
+    int2 display_extent = this.inst_.film.display_extent_get();
+    f32 pixel_radius = View::screen_pixel_radius(
+        cam.data_get().wininv, cam.is_perspective(), display_extent);
+
+    if (cam.is_perspective()) {
+      pixel_radius *= sphere_distance;
+    }
+
+    this.sphere_radius_ = (extent.x / 2) * pixel_radius;
+    this.sphere_position_ = cam.position() -
+                             cam.forward() * (sphere_distance + this.sphere_radius_);
+
+    float4x4 model_m4 = float4x4(float3x3(cam.data_get().viewmat));
+    model_m4.location() = this.sphere_position_;
+    model_m4 = math::scale(model_m4, float3(this.sphere_radius_));
+
+    ResourceHandleRange handle = this.inst_.manager->resource_handle(model_m4);
+    draw::Batch *geom = this.sphere_get(this.calc_level_of_detail(viewport_scale));
+
+    this.sync_pass(this.spheres_[0].pass, geom, this.inst_.materials.metallic_mat, handle);
+    this.sync_pass(this.spheres_[1].pass, geom, this.inst_.materials.diffuse_mat, handle);
+    this.sync_display();
+  }
+
+  void draw(View &view)
+  {
+    if (!this.use_reference_spheres_) {
+      return;
+    }
+
+    this.inst_.volume_probes.set_view(view);
+    this.inst_.sphere_probes.set_view(view);
+
+    if (assign_if_different(this.inst_.pipelines.data.use_monochromatic_transmittance, bool32_t(true))) {
+      this.inst_.uniform_data.pipeline.push_update();
+    }
+
+    for (Sphere &sphere : this.spheres_) {
+      sphere.framebuffer.bind();
+      this.inst_.manager->submit(sphere.pass, view);
+    }
+  }
+
+  void display()
+  {
+    if (!this.use_reference_spheres_) {
+      return;
+    }
+
+    assert(this.inst_.is_viewport());
+
+    DefaultFramebufferList *dfbl = this.inst_.draw_ctx->viewport_framebuffer_list_get();
+    /* The viewport of the framebuffer can be modified when border rendering is enabled. */
+    GPU_framebuffer_viewport_reset(dfbl->default_fb);
+    GPU_framebuffer_bind(dfbl->default_fb);
+    this.inst_.manager->submit(this.display_ps_);
+  }
+
+  void rotate_world()
+  {
+    if (!this.inst_.is_viewport() || !this.inst_.use_studio_light()) {
+      return;
+    }
+
+    AxisAngle axis_angle_rotation(AxisSigned::Z_NEG, this.studio_light_rotation_z_);
+    float4x4 rotation = math::from_rotation<float4x4>(axis_angle_rotation);
+    if (this.use_viewspace_lighting_) {
+      CartesianBasis target(AxisSigned::X_POS, AxisSigned::Z_NEG, AxisSigned::Y_POS);
+      rotation = this.inst_.camera.data_get().viewinv * math::from_rotation<float4x4>(target) * rotation;
+    }
+
+    if (assign_if_different(this.last_rotation_matrix_, rotation)) {
+      this.rotate_world_probe_data(this.inst_.sphere_probes.octahedral_probes_texture(),
+                              this.inst_.sphere_probes.world_sphere_probe().atlas_coord,
+                              this.inst_.sphere_probes.spherical_harmonics_buf(),
+                              this.inst_.world.sunlight,
+                              rotation);
+    }
+  }
+
+  void store_world_probe_data(Texture &in_sphere_probe,
+                              const SphereProbeAtlasCoord &atlas_coord,
+                              StorageBuffer<SphereProbeHarmonic, true> &in_volume_probe,
+                              UniformArrayBuffer<LightData, 2> &in_sunlight)
+  {
+    SphereProbeUvArea read_coord = atlas_coord.as_sampling_coord();
+    SphereProbePixelArea write_coord_mip0 = atlas_coord.as_write_coord(0);
+    SphereProbePixelArea write_coord_mip1 = atlas_coord.as_write_coord(1);
+    SphereProbePixelArea write_coord_mip2 = atlas_coord.as_write_coord(2);
+    SphereProbePixelArea write_coord_mip3 = atlas_coord.as_write_coord(3);
+    SphereProbePixelArea write_coord_mip4 = atlas_coord.as_write_coord(4);
+
+    if (this.world_sphere_probe_.ensure_2d_array(gpu::TextureFormat::SFLOAT_16_16_16_16,
+                                                 in_sphere_probe.size().xy(),
+                                                 1,
+                                                 GPU_TEXTURE_USAGE_GENERAL,
+                                                 nullptr,
+                                                 5))
+    {
+      GPU_texture_mipmap_mode(this.world_sphere_probe_, true, true);
+      this.world_sphere_probe_.ensure_mip_views();
+    }
+
+    PassSimple pass = {"store_world_probe_data"};
+    pass.init();
+    pass.shader_set(this.inst_.shaders.static_shader_get(LOOKDEV_COPY_WORLD));
+    pass.push_constant("read_coord_packed", reinterpret_cast<int4 *>(&read_coord));
+    pass.push_constant("write_coord_mip0_packed", reinterpret_cast<int4 *>(&write_coord_mip0));
+    pass.push_constant("write_coord_mip1_packed", reinterpret_cast<int4 *>(&write_coord_mip1));
+    pass.push_constant("write_coord_mip2_packed", reinterpret_cast<int4 *>(&write_coord_mip2));
+    pass.push_constant("write_coord_mip3_packed", reinterpret_cast<int4 *>(&write_coord_mip3));
+    pass.push_constant("write_coord_mip4_packed", reinterpret_cast<int4 *>(&write_coord_mip4));
+    pass.push_constant("lookdev_rotation", float4x4::identity());
+    pass.bind_texture("in_sphere_tx", in_sphere_probe);
+    pass.bind_image("out_sphere_mip0", this.world_sphere_probe_.mip_view(0));
+    pass.bind_image("out_sphere_mip1", this.world_sphere_probe_.mip_view(1));
+    pass.bind_image("out_sphere_mip2", this.world_sphere_probe_.mip_view(2));
+    pass.bind_image("out_sphere_mip3", this.world_sphere_probe_.mip_view(3));
+    pass.bind_image("out_sphere_mip4", this.world_sphere_probe_.mip_view(4));
+    pass.bind_ssbo("in_sh", in_volume_probe);
+    pass.bind_ssbo("out_sh", this.world_volume_probe_);
+    pass.bind_ssbo("in_sun", in_sunlight); /* Note only the 1st member of the array is read. */
+    pass.bind_ssbo("out_sun", this.world_sunlight_);
+    int3 dispatch_size = int3(
+        int2(math::divide_ceil(int2(write_coord_mip0.extent), int2(SPHERE_PROBE_REMAP_GROUP_SIZE))),
+        1);
+    pass.dispatch(dispatch_size);
+
+    this.inst_.manager->submit(pass);
+
+    this.last_rotation_matrix_ = float4x4::identity();
+  }
+
+  void rotate_world_probe_data(Texture &dst_sphere_probe,
+                               const SphereProbeAtlasCoord &atlas_coord,
+                               StorageBuffer<SphereProbeHarmonic, true> &dst_volume_probe,
+                               UniformArrayBuffer<LightData, 2> &dst_sunlight,
+                               float4x4 &rotation)
+  {
+    SphereProbeUvArea read_coord = atlas_coord.as_sampling_coord();
+    SphereProbePixelArea write_coord_mip0 = atlas_coord.as_write_coord(0);
+    SphereProbePixelArea write_coord_mip1 = atlas_coord.as_write_coord(1);
+    SphereProbePixelArea write_coord_mip2 = atlas_coord.as_write_coord(2);
+    SphereProbePixelArea write_coord_mip3 = atlas_coord.as_write_coord(3);
+    SphereProbePixelArea write_coord_mip4 = atlas_coord.as_write_coord(4);
+
+    PassSimple pass = {"rotate_world_probe_data"};
+    pass.init();
+    pass.shader_set(this.inst_.shaders.static_shader_get(LOOKDEV_COPY_WORLD));
+    pass.push_constant("read_coord_packed", reinterpret_cast<int4 *>(&read_coord));
+    pass.push_constant("write_coord_mip0_packed", reinterpret_cast<int4 *>(&write_coord_mip0));
+    pass.push_constant("write_coord_mip1_packed", reinterpret_cast<int4 *>(&write_coord_mip1));
+    pass.push_constant("write_coord_mip2_packed", reinterpret_cast<int4 *>(&write_coord_mip2));
+    pass.push_constant("write_coord_mip3_packed", reinterpret_cast<int4 *>(&write_coord_mip3));
+    pass.push_constant("write_coord_mip4_packed", reinterpret_cast<int4 *>(&write_coord_mip4));
+    pass.push_constant("lookdev_rotation", rotation);
+    pass.bind_texture("in_sphere_tx", &this.world_sphere_probe_);
+    pass.bind_image("out_sphere_mip0", dst_sphere_probe.mip_view(0));
+    pass.bind_image("out_sphere_mip1", dst_sphere_probe.mip_view(1));
+    pass.bind_image("out_sphere_mip2", dst_sphere_probe.mip_view(2));
+    pass.bind_image("out_sphere_mip3", dst_sphere_probe.mip_view(3));
+    pass.bind_image("out_sphere_mip4", dst_sphere_probe.mip_view(4));
+    pass.bind_ssbo("in_sh", this.world_volume_probe_);
+    pass.bind_ssbo("out_sh", dst_volume_probe);
+    pass.bind_ssbo("in_sun", this.world_sunlight_);
+    pass.bind_ssbo("out_sun", dst_sunlight);
+    int3 dispatch_size = int3(
+        int2(math::divide_ceil(int2(write_coord_mip0.extent), int2(SPHERE_PROBE_REMAP_GROUP_SIZE))),
+        1);
+    pass.dispatch(dispatch_size);
+
+    this.inst_.manager->submit(pass);
+    /* Tag world to update the SH stored in the volume probe atlas.
+     * If any volume probe is visible, this will reupload the baked data.
+     * This is the costly part of this feature. */
+    this.inst_.volume_probes.update_world_irradiance();
+  }
+
+ private:
+  void sync_pass(PassSimple &pass,
+                 draw::Batch *geom,
+                 blender::Material *mat,
+                 ResourceHandleRange res_handle)
+  {
+    pass.init();
+    pass.clear_color_depth_stencil(float4(0.0, 0.0, 0.0, 1.0), this.inst_.film.depth.clear_value, 0);
+
+    const DRWState state = DRW_STATE_WRITE_COLOR | DRW_STATE_CULL_BACK;
+
+    GPUMaterial *gpumat = this.inst_.shaders.material_shader_get(
+        mat, mat->nodetree, MAT_PIPE_FORWARD, MAT_GEOM_MESH, false, this.inst_.materials.default_surface);
+    pass.state_set(state);
+    pass.material_set(*this.inst_.manager, gpumat, false, this.inst_.anisotropic_filtering);
+    pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, this.inst_.pipelines.utility_tx);
+    pass.bind_resources(this.inst_.uniform_data);
+    pass.bind_resources(this.inst_.lights);
+    pass.bind_resources(this.inst_.shadows);
+    pass.bind_resources(this.inst_.volume.result);
+    pass.bind_resources(this.inst_.sampling);
+    pass.bind_resources(this.inst_.hiz_buffer.front);
+    pass.bind_resources(this.inst_.volume_probes);
+    pass.bind_resources(this.inst_.sphere_probes);
+    pass.bind_resources(this.inst_.planar_probes);
+    pass.draw(geom, res_handle, 0);
+  }
+
+  void sync_display()
+  {
+    PassSimple &pass = this.display_ps_;
+
+    const float2 viewport_size = this.inst_.draw_ctx->viewport_size_get();
+    const DRWState state = DRW_STATE_WRITE_COLOR | DRW_STATE_WRITE_DEPTH | DRW_STATE_DEPTH_ALWAYS |
+                           DRW_STATE_BLEND_ALPHA;
+    pass.init();
+    pass.state_set(state);
+    pass.shader_set(this.inst_.shaders.static_shader_get(LOOKDEV_DISPLAY));
+    pass.push_constant("viewportSize", viewport_size);
+    pass.push_constant("invertedViewportSize", 1.0f / viewport_size);
+    pass.push_constant("anchor", int2(this.visible_rect_.xmax, this.visible_rect_.ymin));
+    pass.bind_texture("metallic_tx", &this.spheres_[0].color_tx_);
+    pass.bind_texture("diffuse_tx", &this.spheres_[1].color_tx_);
+
+    pass.draw_procedural(GPU_PRIM_TRIS, 2, 6);
+  }
+
+  f32 calc_viewport_scale()
+  {
+    const f32 scale = f32(BLI_rcti_size_x(&this.visible_rect_) / (2000.0f * ((void)0, U.scale_factor)));
+    const f32 min_scale = this.is_camera_view_ ? 0.0f : 0.5f;
+    return clamp_f(scale, min_scale, 1.0f);
+  }
+
+  SphereLOD calc_level_of_detail(const f32 viewport_scale)
+  {
+    f32 res_scale = clamp_f(
+        (U.lookdev_sphere_size / 400.0f) * viewport_scale * ((void)0, U.scale_factor), 0.1f, 1.0f);
+
+    if (res_scale > 0.7f) {
+      return LookdevModule::SphereLOD::HIGH;
+    }
+    if (res_scale > 0.25f) {
+      return LookdevModule::SphereLOD::MEDIUM;
+    }
+    return LookdevModule::SphereLOD::LOW;
+  }
+
+  draw::Batch *sphere_get(const SphereLOD level_of_detail)
+  {
+    assert(level_of_detail >= SphereLOD::LOW && level_of_detail < SphereLOD::MAX);
+
+    /* GCC 14.x and newer trigger an array-bounds warning without this. */
+
+    if (this.sphere_lod_[level_of_detail] != nullptr) {
+      return this.sphere_lod_[level_of_detail].get();
+    }
+
+    i32 lat_res;
+    i32 lon_res;
+    switch (level_of_detail) {
+      case 2:
+        lat_res = 80;
+        lon_res = 60;
+      case 1:
+        lat_res = 64;
+        lon_res = 48;
+      default:
+        fallthrough;
+      case 0:
+        lat_res = 32;
+        lon_res = 24;
+    }
+
+    GPUVertFormat format = {0};
+    GPU_vertformat_attr_add(&format, "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+    GPU_vertformat_attr_add(&format, "nor", gpu::VertAttrType::SFLOAT_32_32_32);
+    struct Vert {
+      f32 x, y, z;
+      f32 nor_x, nor_y, nor_z;
+    };
+
+    gpu::VertBuf *vbo = GPU_vertbuf_create_with_format(format);
+    i32 v_len = (lat_res - 1) * lon_res * 6;
+    GPU_vertbuf_data_alloc(*vbo, v_len);
+
+    const f32 lon_inc = f32(2 * 3.14159265358979323846 / lon_res);
+    const f32 lat_inc = f32(3.14159265358979323846 / lat_res);
+    f32 lon, lat;
+
+    i32 v = 0;
+    lon = 0.0f;
+
+    auto sphere_lat_lon_vert = [&](f32 lat, f32 lon) {
+      Vert vert;
+      vert.nor_x = vert.x = sinf(lat) * cosf(lon);
+      vert.nor_y = vert.y = cosf(lat);
+      vert.nor_z = vert.z = sinf(lat) * sinf(lon);
+      GPU_vertbuf_vert_set(vbo, v, &vert);
+      v++;
+    };
+
+    for (i32 i = 0; i < lon_res; i++, lon += lon_inc) {
+      lat = 0.0f;
+      for (i32 j = 0; j < lat_res; j++, lat += lat_inc) {
+        if (j != lat_res - 1) { /* Pole */
+          sphere_lat_lon_vert(lat + lat_inc, lon + lon_inc);
+          sphere_lat_lon_vert(lat + lat_inc, lon);
+          sphere_lat_lon_vert(lat, lon);
+        }
+        if (j != 0) { /* Pole */
+          sphere_lat_lon_vert(lat, lon + lon_inc);
+          sphere_lat_lon_vert(lat + lat_inc, lon + lon_inc);
+          sphere_lat_lon_vert(lat, lon);
+        }
+      }
+    }
+
+    this.sphere_lod_[level_of_detail] = make_batch(
+        GPU_batch_create_ex(GPU_PRIM_TRIS, vbo, nullptr, GPU_BATCH_OWNS_VBO));
+    return this.sphere_lod_[level_of_detail].get();
+  }
+
+  friend class LookdevView;
+};
+
+/** \} */
+}  // namespace eevee
+}  // namespace blender
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ */
+
+namespace blender::eevee {
+/* -------------------------------------------------------------------- */
+/** \name Viewport Override Node-Tree
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Lookdev
+ *
+ * \{ */
+
+private i32 calc_sphere_extent(const f32 viewport_scale)
+{
+  const i32 sphere_radius = U.lookdev_sphere_size * ((void)0, U.scale_factor) * viewport_scale;
+  return max_ii(sphere_radius * 2, 4);
+}
+
+/* This is called as soon as possible inside the frame drawing and tag world probe volume
+ * to update. Volume probe update is the only thing that needs to be triggered to make sure the SH
+ * are copied to all volume probes. Sphere probes are already updated by this function. */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Parameters
+ * \{ */
+
+/** \} */
+}  // namespace blender::eevee

@@ -1,0 +1,402 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: BSD-3-Clause and Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+namespace OpenImageIO { inline namespace v3_1 {
+class PNGOutput final : public ImageOutput {
+public:
+    PNGOutput() { this.init(); }
+
+    ~PNGOutput() override
+    {
+        // Close, if not already done.
+        try {
+            this.close();
+        } catch (...) {
+        }
+    }
+
+    const char* format_name(void) const override { return "png"; }
+
+    i32 supports(string_view feature) const override
+    {
+        return (feature == "alpha" || feature == "ioproxy"
+                || feature == "exif"
+                || feature == "cicp"
+        );
+    }
+
+    bool open(const std::String& name, const ImageSpec& userspec,
+              OpenMode mode = Create) override
+    {
+        if (!this.check_open(mode, userspec, OpenImageIO::v3_1::ROI{ 0, 1 << 30, 0, 1 << 30, 0, 1, 0, 4 }))
+            return false;
+
+        // If not uint8 or uint16, default to uint8
+        if (this.m_spec.format != TypeDesc::UINT8 && this.m_spec.format != TypeDesc::UINT16)
+            this.m_spec.set_format(TypeDesc::UINT8);
+
+        // See if we were requested to write to a memory buffer, and if so,
+        // extract the pointer.
+        this.ioproxy_retrieve_from_config(this.m_spec);
+        if (!this.ioproxy_use_or_open(name))
+            return false;
+
+        std::String s = PNG_pvt::create_write_struct(this.m_png, this.m_info, this.m_color_type,
+                                                     this.m_spec, &this);
+        if (s.length()) {
+            this.close();
+            this.errorfmt("{}", s);
+            return false;
+        }
+
+        png_set_write_fn(this.m_png, &this, This::PngWriteCallback, This::PngFlushCallback);
+
+        png_set_compression_level(
+            this.m_png, std::max(std::min(this.m_spec.get_int_attribute(
+                                         "png:compressionLevel",
+                                         6 /* medium speed vs size tradeoff */),
+                                               Z_BEST_COMPRESSION),
+                                 Z_NO_COMPRESSION));
+        std::String compression = this.m_spec.get_string_attribute("compression");
+        if (compression.empty()) {
+            png_set_compression_strategy(this.m_png, Z_DEFAULT_STRATEGY);
+        } else if (Strutil::iequals(compression, "default")) {
+            png_set_compression_strategy(this.m_png, Z_DEFAULT_STRATEGY);
+        } else if (Strutil::iequals(compression, "filtered")) {
+            png_set_compression_strategy(this.m_png, Z_FILTERED);
+        } else if (Strutil::iequals(compression, "huffman")) {
+            png_set_compression_strategy(this.m_png, Z_HUFFMAN_ONLY);
+        } else if (Strutil::iequals(compression, "rle")) {
+            png_set_compression_strategy(this.m_png, Z_RLE);
+        } else if (Strutil::iequals(compression, "fixed")) {
+            png_set_compression_strategy(this.m_png, Z_FIXED);
+        } else if (Strutil::iequals(compression, "pngfast")) {
+            png_set_compression_strategy(this.m_png, Z_DEFAULT_STRATEGY);
+            png_set_compression_level(this.m_png, Z_BEST_SPEED);
+        } else if (Strutil::iequals(compression, "none")) {
+            png_set_compression_strategy(this.m_png, Z_NO_COMPRESSION);
+            png_set_compression_level(this.m_png, 0);
+        } else {
+            png_set_compression_strategy(this.m_png, Z_DEFAULT_STRATEGY);
+        }
+
+        this.m_need_swap = (this.m_spec.format == TypeDesc::UINT16 && littleendian());
+
+        this.m_linear_premult = this.m_spec.get_int_attribute("png:linear_premult",
+                                                              OIIO::get_int_attribute(
+                                                                  "png:linear_premult"));
+
+        png_set_filter(this.m_png, 0,
+                       this.spec().get_int_attribute("png:filter", PNG_NO_FILTERS));
+        // https://www.w3.org/TR/PNG-Encoders.html#E.Filter-selection
+        // https://www.w3.org/TR/PNG-Rationale.html#R.Filtering
+        // The official advice is to PNG_NO_FILTER for palette or < 8 bpp
+        // images, but we and one of the others may be fine for >= 8 bit
+        // greyscale or color images (they aren't very prescriptive, noting that
+        // different filters may be better for different images.
+        // We have found the tradeoff complex, in fact as seen in
+        // https://github.com/AcademySoftwareFoundation/OpenImageIO/issues/2645
+        // where we showed that across several images, 8 (PNG_FILTER_NONE --
+        // don't ask me how that's different from PNG_NO_FILTERS) had the
+        // fastest performance, but also made the largest files. I had trouble
+        // finding a filter choice that for "ordinary" images consistently
+        // performed better than the default on both time and resulting file
+        // size. So for now, we are keeping the default 0 (PNG_NO_FILTERS).
+
+        // libpng by default checks ICC profiles and are very strict, treating
+        // it as a serious error if it doesn't match the profile it thinks is
+        // right for sRGB. This call disables that behavior, which tends to have
+        // many false positives. Some references to discussion about this:
+        //    https://github.com/kornelski/pngquant/issues/190
+        //    https://sourceforge.net/p/png-mng/mailman/message/32003609/
+        //    https://bugzilla.gnome.org/show_bug.cgi?id=721135
+        png_set_option(this.m_png, PNG_SKIP_sRGB_CHECK_PROFILE, PNG_OPTION_ON);
+
+        s = PNG_pvt::write_info(this.m_png, this.m_info, this.m_color_type, this.m_spec, this.m_pngtext,
+                                this.m_convert_alpha, this.m_srgb, this.m_gamma);
+
+        if (s.length()) {
+            this.close();
+            this.errorfmt("{}", s);
+            return false;
+        }
+
+        this.m_dither = (this.m_spec.format == TypeDesc::UINT8)
+                       ? this.m_spec.get_int_attribute("oiio:dither", 0)
+                       : 0;
+
+        this.m_convert_alpha = this.m_spec.alpha_channel != -1
+                          && !this.m_spec.get_int_attribute("oiio:UnassociatedAlpha", 0);
+
+        // If user asked for tiles -- which this format doesn't support, emulate
+        // it by buffering the whole image.
+        if (this.m_spec.tile_width && this.m_spec.tile_height)
+            this.m_tilebuffer.resize(this.m_spec.image_bytes());
+
+        return true;
+    }
+
+    bool close() override
+    {
+        if (!this.ioproxy_opened()) {  // already closed
+            this.init();
+            return true;
+        }
+
+        bool ok = true;
+        if (this.m_spec.tile_width) {
+            // Handle tile emulation -- output the buffered pixels
+            ((__builtin_expect(bool(this.m_tilebuffer.size()), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "pngoutput.cpp", 264, "close", "m_tilebuffer.size()"), (void)0));
+            ok &= this.write_scanlines(this.m_spec.y, this.m_spec.y + this.m_spec.height, 0,
+                                  this.m_spec.format, &this.m_tilebuffer[0]);
+            std::Vector<u8>().swap(this.m_tilebuffer);
+        }
+
+        if (this.m_png) {
+            PNG_pvt::write_end(this.m_png, this.m_info);
+            if (this.m_png || this.m_info)
+                PNG_pvt::destroy_write_struct(this.m_png, this.m_info);
+            this.m_png  = nullptr;
+            this.m_info = nullptr;
+        }
+
+        this.init();  // re-initialize
+        return ok;
+    }
+
+    bool write_scanline(i32 y, i32 z, TypeDesc format, const void* data,
+                        stride_t xstride) override
+    {
+        this.m_spec.auto_stride(xstride, format, this.spec().nchannels);
+        const void* origdata = data;
+        if (format == TypeUnknown)
+            format = this.m_spec.format;
+
+        // PNG specifically dictates unassociated (un-"premultiplied") alpha.
+        // If we need to unassociate alpha, do it in float.
+        std::UniqueArray<f32> unassoc_scratch;
+        if (this.m_convert_alpha) {
+            usize nvals     = usize(this.m_spec.width) * usize(this.m_spec.nchannels);
+            f32* floatvals = nullptr;
+            if (nvals * sizeof(f32) <= (1 << 16)) {
+                floatvals = (([&] { assert(nvals < (1<<20)); }()), (nvals) != 0 ? ((f32*)__builtin_alloca((nvals) * sizeof(f32))) : nullptr);  // small enough for stack
+            } else {
+                unassoc_scratch.reset(new f32[nvals]);
+                floatvals = unassoc_scratch.get();
+            }
+            // Contiguize and convert to float
+            OIIO::convert_image(this.m_spec.nchannels, this.m_spec.width, 1, 1, data, format,
+                                     xstride, AutoStride, AutoStride, floatvals,
+                                     TypeFloat, AutoStride, AutoStride, AutoStride);
+            // Deassociate alpha
+            this.deassociateAlpha(floatvals, usize(this.m_spec.width), this.m_spec.nchannels,
+                             this.m_spec.alpha_channel, this.m_srgb, this.m_gamma);
+            data    = floatvals;
+            format  = TypeFloat;
+            xstride = usize(this.m_spec.nchannels) * sizeof(f32);
+        }
+
+        data = this.to_native_scanline(format, data, xstride, this.m_scratch, this.m_dither, y, z);
+        if (data == origdata && (this.m_convert_alpha || this.m_need_swap)) {
+            this.m_scratch.assign((u8*)data,
+                                  (u8*)data + this.m_spec.scanline_bytes());
+            data = &this.m_scratch[0];
+        }
+
+        // PNG is always big endian
+        if (this.m_need_swap)
+            swap_endian((u16*)data, this.m_spec.width * this.m_spec.nchannels);
+
+        if (!PNG_pvt::write_row(this.m_png, (png_byte*)data)) {
+            this.errorfmt("PNG library error");
+            return false;
+        }
+
+        return true;
+    }
+
+    bool write_scanlines(i32 ybegin, i32 yend, i32 z, TypeDesc format,
+                         const void* data, stride_t xstride = AutoStride,
+                         stride_t ystride = AutoStride) override
+    {
+        stride_t zstride = AutoStride;
+        this.m_spec.auto_stride(xstride, ystride, zstride, format, this.m_spec.nchannels,
+                           this.m_spec.width, this.m_spec.height);
+        const void* origdata = data;
+        if (format == TypeUnknown)
+            format = this.m_spec.format;
+
+        // PNG specifically dictates unassociated (un-"premultiplied") alpha.
+        // If we need to unassociate alpha, do it in float.
+        std::UniqueArray<f32> unassoc_scratch;
+        usize npixels = usize(this.m_spec.width) * usize(yend - ybegin);
+        usize nvals   = npixels * usize(this.m_spec.nchannels);
+        if (this.m_convert_alpha) {
+            unassoc_scratch.reset(new f32[nvals]);
+            f32* floatvals = unassoc_scratch.get();
+            // Contiguize and convert to float
+            OIIO::convert_image(this.m_spec.nchannels, this.m_spec.width, yend - ybegin, 1,
+                                     data, format, xstride, ystride, AutoStride,
+                                     floatvals, TypeFloat, AutoStride, AutoStride,
+                                     AutoStride);
+            // Deassociate alpha
+            this.deassociateAlpha(floatvals, npixels, this.m_spec.nchannels,
+                             this.m_spec.alpha_channel, this.m_srgb, this.m_gamma);
+            data    = floatvals;
+            format  = TypeFloat;
+            xstride = usize(this.m_spec.nchannels) * sizeof(f32);
+            ystride = xstride * usize(this.m_spec.width);
+            zstride = ystride * usize(this.m_spec.height);
+        }
+
+        data = this.to_native_rectangle(this.m_spec.x, this.m_spec.x + this.m_spec.width, ybegin, yend,
+                                             z, z + 1, format, data, xstride, ystride,
+                                             zstride, this.m_scratch, this.m_dither, 0, ybegin, z);
+        if (data == origdata && (this.m_convert_alpha || this.m_need_swap)) {
+            this.m_scratch.assign((u8*)data,
+                                  (u8*)data + nvals * this.m_spec.format.size());
+            data = this.m_scratch.data();
+        }
+
+        // PNG is always big endian
+        if (this.m_need_swap)
+            swap_endian((u16*)data, nvals);
+
+        if (!PNG_pvt::write_rows(this.m_png, (png_byte*)data, yend - ybegin,
+                                      stride_t(this.m_spec.width) * this.m_spec.nchannels
+                                     * this.m_spec.format.size())) {
+            this.errorfmt("PNG library error");
+            return false;
+        }
+
+        return true;
+    }
+
+    bool write_tile(i32 x, i32 y, i32 z, TypeDesc format, const void* data,
+                    stride_t xstride, stride_t ystride,
+                    stride_t zstride) override
+    {
+        // Emulate tiles by buffering the whole image
+        return this.copy_tile_to_image_buffer(x, y, z, format, data, xstride, ystride,
+                                              zstride, &this.m_tilebuffer[0]);
+    }
+
+private:
+    std::String m_filename;  ///< Stash the filename
+    png_structp m_png;       ///< PNG read structure pointer
+    png_infop m_info;        ///< PNG image info structure pointer
+    u32 m_dither;
+    i32 m_color_type;       ///< PNG color model type
+    bool m_convert_alpha;   ///< Do we deassociate alpha?
+    bool m_need_swap;       ///< Do we need to swap bytes?
+    bool m_linear_premult;  ///< Do premult for sRGB images in linear
+    bool m_srgb   = false;  ///< It's an sRGB image (not gamma)
+    f32 m_gamma = 1.0f;   ///< Gamma to use for alpha conversion
+    std::Vector<u8> m_scratch;
+    std::Vector<png_text> m_pngtext;
+    std::Vector<u8> m_tilebuffer;
+    bool m_err = false;
+
+    // Initialize private members to pre-opened state
+    void init(void)
+    {
+        this.m_png            = nullptr;
+        this.m_info           = nullptr;
+        this.m_convert_alpha  = true;
+        this.m_need_swap      = false;
+        this.m_linear_premult = false;
+        this.m_srgb           = false;
+        this.m_err            = false;
+        this.m_gamma          = 1.0;
+        this.m_pngtext.clear();
+        this.ioproxy_clear();
+    }
+
+    // Add a parameter to the output
+    bool put_parameter(const std::String& name, TypeDesc type,
+                       const void* data);
+
+    // Callback for PNG that writes via an IOProxy instead of writing
+    // to a file.
+    static void PngWriteCallback(png_structp png_ptr, png_bytep data,
+                                 png_size_t length)
+    {
+        PNGOutput* pngoutput = (PNGOutput*)png_get_io_ptr(png_ptr);
+        ((void)sizeof(pngoutput));
+        if (!pngoutput->iowrite(data, length))
+            pngoutput->m_err = true;
+    }
+
+    static void PngFlushCallback(png_structp png_ptr)
+    {
+        PNGOutput* pngoutput = (PNGOutput*)png_get_io_ptr(png_ptr);
+        ((void)sizeof(pngoutput));
+        pngoutput->ioproxy()->flush();
+    }
+
+    template<class T>
+    void deassociateAlpha(T* data, usize npixels, i32 channels,
+                          i32 alpha_channel, bool srgb, f32 gamma);
+};
+
+// Obligatory material to make this a recognizable imageio plugin:
+
+__attribute__((visibility("default"))) ImageOutput*
+png_output_imageio_create() { return new PNGOutput; }
+
+// OIIO_EXPORT int png_imageio_version = OIIO_PLUGIN_VERSION;   // it's in pnginput.cpp
+
+__attribute__((visibility("default"))) const char* png_output_extensions[] = { "png", nullptr };
+
+template<class T>
+void
+PNGOutput::deassociateAlpha(T* data, usize npixels, i32 channels,
+                            i32 alpha_channel, bool srgb, f32 gamma)
+{
+    if (srgb && this.m_linear_premult) {
+        // sRGB with request to do unpremult in linear space
+        for (usize x = 0; x < npixels; ++x, data += channels) {
+            DataArrayProxy<T, f32> val(data);
+            f32 alpha = val[alpha_channel];
+            if (alpha != 0.0f && alpha != 1.0f) {
+                for (i32 c = 0; c < channels; c++) {
+                    if (c != alpha_channel) {
+                        f32 f = sRGB_to_linear(val[c]);
+                        val[c]  = linear_to_sRGB(f / alpha);
+                    }
+                }
+            }
+        }
+    } else if (gamma != 1.0f && this.m_linear_premult) {
+        // Gamma correction with request to do unpremult in linear space
+        for (usize x = 0; x < npixels; ++x, data += channels) {
+            DataArrayProxy<T, f32> val(data);
+            f32 alpha = val[alpha_channel];
+            if (alpha != 0.0f && alpha != 1.0f) {
+                using std::pow;
+                // See associateAlpha() for an explanation.
+                f32 alpha_deassociate = pow(1.0f / val[alpha_channel], gamma);
+                for (i32 c = 0; c < channels; c++) {
+                    if (c != alpha_channel)
+                        val[c] = val[c] * alpha_deassociate;
+                }
+            }
+        }
+    } else {
+        // Do the unpremult directly on the values. This is correct for the
+        // "gamma=1" case, and is also commonly what is needed for many sRGB
+        // images (even though it's technically wrong in that case).
+        for (usize x = 0; x < npixels; ++x, data += channels) {
+            DataArrayProxy<T, f32> val(data);
+            f32 alpha = val[alpha_channel];
+            if (alpha != 0.0f && alpha != 1.0f) {
+                for (i32 c = 0; c < channels; c++) {
+                    if (c != alpha_channel)
+                        val[c] = data[c] / alpha;
+                }
+            }
+        }
+    }
+}
+} }

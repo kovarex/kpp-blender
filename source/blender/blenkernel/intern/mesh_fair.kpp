@@ -1,0 +1,345 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bke
+ * Mesh Fairing algorithm designed by Brett Fedack, used in the addon "Mesh Fairing":
+ * https://github.com/fedackb/mesh-fairing.
+ */
+
+namespace blender {
+class VertexWeight {
+ public:
+  virtual f32 weight_at_index(const i32 index) const = 0;
+  virtual ~VertexWeight() = default;
+};
+
+class LoopWeight {
+ public:
+  virtual f32 weight_at_index(const i32 index) const = 0;
+  virtual ~LoopWeight() = default;
+};
+
+class FairingContext {
+ public:
+  /* Get coordinates of vertices which are adjacent to the loop with specified index. */
+  virtual void adjacents_coords_from_loop(const i32 loop,
+                                          f32 r_adj_next[3],
+                                          f32 r_adj_prev[3]) = 0;
+
+  /* Get the other vertex index for a loop. */
+  virtual i32 other_vertex_index_from_loop(const i32 loop, const i32 v) = 0;
+
+  i32 vertex_count_get() { return this.totvert_; }
+  i32 loop_count_get() { return this.totvert_; }
+  Span<i32> vertex_loop_map_get(const i32 v) { return this.vlmap_[v]; }
+  f32 *vertex_deformation_co_get(const i32 v) { return this.co_[v]; }
+
+  virtual ~FairingContext() = default;
+
+  void fair_verts(const bool affected_verts[],
+                  const eMeshFairingDepth depth,
+                  const VertexWeight &vertex_weight,
+                  const LoopWeight &loop_weight) { this.fair_verts_ex(affected_verts, i32(depth), vertex_weight, loop_weight); }
+
+ protected:
+  Vector<f32 *> co_;
+
+  i32 totvert_;
+  i32 totloop_;
+
+  GroupedSpan<i32> vlmap_;
+
+ private:
+  void fair_setup_fairing(const i32 v,
+                          const i32 i,
+                          LinearSolver *solver,
+                          f32 multiplier,
+                          const i32 depth,
+                          Map<i32, i32> &vert_col_map,
+                          const VertexWeight &vertex_weight,
+                          const LoopWeight &loop_weight)
+  {
+    if (depth == 0) {
+      if (vert_col_map.contains(v)) {
+        const i32 j = vert_col_map.lookup(v);
+        EIG_linear_solver_matrix_add(solver, i, j, -multiplier);
+        return;
+      }
+      for (i32 j = 0; j < 3; j++) {
+        EIG_linear_solver_right_hand_side_add(solver, j, i, multiplier * this.co_[v][j]);
+      }
+      return;
+    }
+
+    f32 w_ij_sum = 0;
+    const f32 w_i = vertex_weight.weight_at_index(v);
+    const Span<i32> vlmap_elem = this.vlmap_[v];
+    for (const i32 l : vlmap_elem.index_range()) {
+      const i32 l_index = vlmap_elem[l];
+      const i32 other_vert = this.other_vertex_index_from_loop(l_index, v);
+      const f32 w_ij = loop_weight.weight_at_index(l_index);
+      w_ij_sum += w_ij;
+      this.fair_setup_fairing(other_vert,
+                              i,
+                              solver,
+                              w_i * w_ij * multiplier,
+                              depth - 1,
+                              vert_col_map,
+                              vertex_weight,
+                              loop_weight);
+    }
+    this.fair_setup_fairing(v,
+                            i,
+                            solver,
+                            -1 * w_i * w_ij_sum * multiplier,
+                            depth - 1,
+                            vert_col_map,
+                            vertex_weight,
+                            loop_weight);
+  }
+
+  void fair_verts_ex(const bool affected_verts[],
+                     const i32 order,
+                     const VertexWeight &vertex_weight,
+                     const LoopWeight &loop_weight)
+  {
+    Map<i32, i32> vert_col_map;
+    i32 affected_verts_num = 0;
+    for (i32 i = 0; i < this.totvert_; i++) {
+      if (!affected_verts[i]) {
+        continue;
+      }
+      vert_col_map.add(i, affected_verts_num);
+      affected_verts_num++;
+    }
+
+    /* Early return, nothing to do. */
+    if ((((affected_verts_num) == (0)) || ((affected_verts_num) == (this.totvert_)))) {
+      return;
+    }
+
+    /* Setup fairing matrices */
+    LinearSolver *solver = EIG_linear_solver_new(affected_verts_num, affected_verts_num, 3);
+    for (auto item : vert_col_map.items()) {
+      const i32 v = item.key;
+      const i32 col = item.value;
+      this.fair_setup_fairing(v, col, solver, 1.0f, order, vert_col_map, vertex_weight, loop_weight);
+    }
+
+    /* Solve linear system */
+    EIG_linear_solver_solve(solver);
+
+    /* Copy the result back to the mesh */
+    for (auto item : vert_col_map.items()) {
+      const i32 v = item.key;
+      const i32 col = item.value;
+      for (i32 j = 0; j < 3; j++) {
+        this.co_[v][j] = EIG_linear_solver_variable_get(solver, j, col);
+      }
+    }
+
+    /* Free solver data */
+    EIG_linear_solver_delete(solver);
+  }
+};
+
+class MeshFairingContext : public FairingContext {
+ public:
+  MeshFairingContext() = delete;
+
+  MeshFairingContext(Mesh *mesh, MutableSpan<float3> deform_positions)
+  {
+    this.totvert_ = mesh->verts_num;
+    this.totloop_ = mesh->corners_num;
+
+    MutableSpan<float3> positions = mesh->vert_positions_for_write();
+    this.edges_ = mesh->edges();
+    this.faces = mesh->faces();
+    this.corner_verts_ = mesh->corner_verts();
+    this.corner_edges_ = mesh->corner_edges();
+    this.vlmap_ = mesh->vert_to_corner_map();
+
+    /* Deformation coords. */
+    this.co_.resize(mesh->verts_num);
+    if (!deform_positions.is_empty()) {
+      for (i32 i = 0; i < mesh->verts_num; i++) {
+        this.co_[i] = deform_positions[i];
+      }
+    }
+    else {
+      for (i32 i = 0; i < mesh->verts_num; i++) {
+        this.co_[i] = positions[i];
+      }
+    }
+
+    this.loop_to_face_map_ = mesh->corner_to_face_map();
+  }
+
+  void adjacents_coords_from_loop(const i32 loop,
+                                  f32 r_adj_next[3],
+                                  f32 r_adj_prev[3]) override
+  {
+    const i32 vert = this.corner_verts_[loop];
+    const IndexRange face = this.faces[this.loop_to_face_map_[loop]];
+    const int2 adjacent_verts = bke::mesh::face_find_adjacent_verts(face, this.corner_verts_, vert);
+    copy_v3_v3(r_adj_next, this.co_[adjacent_verts[0]]);
+    copy_v3_v3(r_adj_prev, this.co_[adjacent_verts[1]]);
+  }
+
+  i32 other_vertex_index_from_loop(const i32 loop, const i32 v) override
+  {
+    const int2 &edge = this.edges_[this.corner_edges_[loop]];
+    return bke::mesh::edge_other_vert(edge, v);
+  }
+
+ protected:
+  Mesh *mesh_;
+  Span<i32> corner_verts_;
+  Span<i32> corner_edges_;
+  OffsetIndices<i32> faces;
+  Span<int2> edges_;
+  Span<i32> loop_to_face_map_;
+};
+
+class UniformVertexWeight : public VertexWeight {
+ public:
+  UniformVertexWeight() = delete;
+
+  implicit UniformVertexWeight(FairingContext &fairing_context)
+  {
+    const i32 totvert = fairing_context.vertex_count_get();
+    this.vertex_weights_.resize(totvert);
+    for (i32 i = 0; i < totvert; i++) {
+      const i32 tot_loop = fairing_context.vertex_loop_map_get(i).size();
+      if (tot_loop != 0) {
+        this.vertex_weights_[i] = 1.0f / tot_loop;
+      }
+      else {
+        this.vertex_weights_[i] = FLT_MAX;
+      }
+    }
+  }
+
+  f32 weight_at_index(const i32 index) const override { return this.vertex_weights_[index]; }
+
+ private:
+  Vector<f32> vertex_weights_;
+};
+
+class VoronoiVertexWeight : public VertexWeight {
+ public:
+  VoronoiVertexWeight() = delete;
+
+  implicit VoronoiVertexWeight(FairingContext &fairing_context)
+  {
+    const i32 totvert = fairing_context.vertex_count_get();
+    this.vertex_weights_.resize(totvert);
+    for (i32 i = 0; i < totvert; i++) {
+      f32 area = 0.0f;
+      f32 a[3];
+      copy_v3_v3(a, fairing_context.vertex_deformation_co_get(i));
+      const f32 acute_threshold = 1.57079632679489661923;
+
+      const Span<i32> vlmap_elem = fairing_context.vertex_loop_map_get(i);
+      for (const i32 l : vlmap_elem.index_range()) {
+        const i32 l_index = vlmap_elem[l];
+
+        f32 b[3], c[3], d[3];
+        fairing_context.adjacents_coords_from_loop(l_index, b, c);
+
+        if (angle_v3v3v3(c, fairing_context.vertex_deformation_co_get(i), b) < acute_threshold) {
+          this.calc_circumcenter(d, a, b, c);
+        }
+        else {
+          add_v3_v3v3(d, b, c);
+          mul_v3_fl(d, 0.5f);
+        }
+
+        f32 t[3];
+        add_v3_v3v3(t, a, b);
+        mul_v3_fl(t, 0.5f);
+        area += area_tri_v3(a, t, d);
+
+        add_v3_v3v3(t, a, c);
+        mul_v3_fl(t, 0.5f);
+        area += area_tri_v3(a, d, t);
+      }
+
+      this.vertex_weights_[i] = area != 0.0f ? 1.0f / area : 1e12;
+    }
+  }
+
+  f32 weight_at_index(const i32 index) const override { return this.vertex_weights_[index]; }
+
+ private:
+  Vector<f32> vertex_weights_;
+
+  void calc_circumcenter(f32 r[3], const f32 a[3], const f32 b[3], const f32 c[3])
+  {
+    f32 ab[3];
+    sub_v3_v3v3(ab, b, a);
+
+    f32 ac[3];
+    sub_v3_v3v3(ac, c, a);
+
+    f32 ab_cross_ac[3];
+    cross_v3_v3v3(ab_cross_ac, ab, ac);
+
+    if (len_squared_v3(ab_cross_ac) > 0.0f) {
+      f32 d[3];
+      cross_v3_v3v3(d, ab_cross_ac, ab);
+      mul_v3_fl(d, len_squared_v3(ac));
+
+      f32 t[3];
+      cross_v3_v3v3(t, ac, ab_cross_ac);
+      mul_v3_fl(t, len_squared_v3(ab));
+
+      add_v3_v3(d, t);
+
+      mul_v3_fl(d, 1.0f / (2.0f * len_squared_v3(ab_cross_ac)));
+
+      add_v3_v3v3(r, a, d);
+      return;
+    }
+    copy_v3_v3(r, a);
+  }
+};
+
+class UniformLoopWeight : public LoopWeight {
+ public:
+  f32 weight_at_index(const i32 /*index*/) const override
+  {
+    return 1.0f;
+  }
+};
+
+private void prefair_and_fair_verts(FairingContext &fairing_context,
+                                    const bool affected_verts[],
+                                    const eMeshFairingDepth depth)
+{
+  /* Pre-fair. */
+  UniformVertexWeight uniform_vertex_weights(fairing_context);
+  UniformLoopWeight uniform_loop_weights;
+  fairing_context.fair_verts(affected_verts, depth, uniform_vertex_weights, uniform_loop_weights);
+
+  /* Fair. */
+  VoronoiVertexWeight voronoi_vertex_weights(fairing_context);
+  /* TODO: Implement cotangent loop weights. */
+  fairing_context.fair_verts(affected_verts, depth, voronoi_vertex_weights, uniform_loop_weights);
+}
+
+void BKE_mesh_prefair_and_fair_verts(Mesh *mesh,
+                                     MutableSpan<float3> deform_vert_positions,
+                                     const bool affected_verts[],
+                                     const eMeshFairingDepth depth)
+{
+  MutableSpan<float3> deform_positions_span;
+  if (!deform_vert_positions.is_empty()) {
+    deform_positions_span = deform_vert_positions;
+  }
+  MeshFairingContext fairing_context(mesh, deform_positions_span);
+  prefair_and_fair_verts(fairing_context, affected_verts, depth);
+}
+}  // namespace blender

@@ -1,0 +1,1172 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+struct OSLGlobals;
+
+/* Device Types */
+
+enum DeviceType {
+  DEVICE_NONE = 0,
+  DEVICE_CPU,
+  DEVICE_CUDA,
+  DEVICE_MULTI,
+  DEVICE_OPTIX,
+  DEVICE_HIP,
+  DEVICE_HIPRT,
+  DEVICE_METAL,
+  DEVICE_ONEAPI,
+  DEVICE_DUMMY,
+};
+
+enum DeviceTypeMask {
+  DEVICE_MASK_CPU = (1 << DEVICE_CPU),
+  DEVICE_MASK_CUDA = (1 << DEVICE_CUDA),
+  DEVICE_MASK_OPTIX = (1 << DEVICE_OPTIX),
+  DEVICE_MASK_HIP = (1 << DEVICE_HIP),
+  DEVICE_MASK_METAL = (1 << DEVICE_METAL),
+  DEVICE_MASK_ONEAPI = (1 << DEVICE_ONEAPI),
+  DEVICE_MASK_ALL = ~0
+};
+
+enum KernelOptimizationLevel {
+  KERNEL_OPTIMIZATION_LEVEL_OFF = 0,
+  KERNEL_OPTIMIZATION_LEVEL_INTERSECT = 1,
+  KERNEL_OPTIMIZATION_LEVEL_FULL = 2,
+
+  KERNEL_OPTIMIZATION_NUM_LEVELS
+};
+
+enum MetalRTSetting {
+  METALRT_OFF = 0,
+  METALRT_ON = 1,
+  METALRT_AUTO = 2,
+
+  METALRT_NUM_SETTINGS
+};
+
+class DeviceInfo {
+ public:
+  DeviceType type = DEVICE_CPU;
+  std::String description;
+  /* used for user preferences, should stay fixed with changing hardware config */
+  std::String id = "CPU";
+  i32 num = 0;
+  bool display_device = false;          /* GPU is used as a display device. */
+  bool has_nanovdb = false;             /* Support NanoVDB volumes. */
+  bool has_mnee_ = true;                /* Support MNEE. */
+  bool has_osl = false;                 /* Support Open Shading Language. */
+  bool has_guiding = false;             /* Support path guiding. */
+  bool has_profiling = false;           /* Supports runtime collection of profiling info. */
+  bool has_peer_memory = false;         /* GPU has P2P access to memory of another GPU. */
+  bool has_gpu_queue = false;           /* Device supports GPU queue. */
+  bool use_hardware_raytracing = false; /* Use hardware instructions to accelerate ray tracing. */
+  bool use_metalrt_by_default = false;  /* Use MetalRT by default. */
+  /* Indicate that device execution has been optimized by Blender or vendor developers.
+   * For LTS versions, this helps communicate that newer versions may have better performance. */
+  bool has_execution_optimization = true;
+  /* True if device's driver is above the minimal Blender required version, false otherwise.
+   * Needed for properly communicating this fact back to the user, who then can choose to upgrade
+   * the driver or do nothing.
+   *
+   * Default value is chosen to be true intentionally - assume compliant unless proven otherwise,
+   * especially since CPU devices do not have any minimal versions, as well as some GPU backends,
+   * for example CUDA. */
+  bool meets_driver_requirement = true;
+
+  KernelOptimizationLevel kernel_optimization_level =
+      KERNEL_OPTIMIZATION_LEVEL_FULL;         /* Optimization level applied to path tracing
+                                               * kernels (Metal only). */
+  DenoiserTypeMask denoisers = DENOISER_NONE; /* Supported denoiser types. */
+  i32 cpu_threads = 0;
+  vector<DeviceInfo> multi_devices;
+  std::String error_msg;
+
+  DeviceInfo() = default;
+
+  bool operator==(const DeviceInfo &info) const
+  {
+    /* Multiple Devices with the same ID would be very bad. */
+    assert(this.id != info.id ||
+                (this.type == info.type && this.num == info.num && this.description == info.description));
+    return this.id == info.id && this.use_hardware_raytracing == info.use_hardware_raytracing &&
+           this.kernel_optimization_level == info.kernel_optimization_level;
+  }
+
+  bool has_mnee() const
+  {
+    if (!this.has_mnee_) {
+      return false;
+    }
+
+    /* Shadow caustics not supported on HIP without hardware ray-tracing, see #160089.
+     * This is a more complex condition that can't be determined in device_hip_info,
+     * so there is a helper for it here. */
+    if (this.type == DEVICE_HIP && !this.use_hardware_raytracing) {
+      return false;
+    }
+    for (const DeviceInfo &info : this.multi_devices) {
+      if (info.type == DEVICE_HIP && !info.use_hardware_raytracing) {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
+/* Device */
+
+class Device {
+  friend class device_sub_ptr;
+
+ protected:
+  Device(const DeviceInfo &info_, Stats &stats_, Profiler &profiler_, bool headless_)
+      : info(info_), stats(stats_), profiler(profiler_), headless(headless_)
+  {
+  }
+
+  std::String error_msg;
+  KernelImageLoadRequestedGPU image_load_requested_gpu_;
+
+  virtual device_ptr mem_alloc_sub_ptr(device_memory & /*mem*/, usize /*offset*/, usize /*size*/)
+  {
+    /* Only required for devices that implement denoising. */
+    assert(false);
+    return (device_ptr)0;
+  }
+
+  virtual void mem_free_sub_ptr(device_ptr /*ptr*/){};
+
+ public:
+  /* noexcept needed to silence TBB warning. */
+  virtual ~Device() noexcept(false);
+
+  /* info */
+  DeviceInfo info;
+  virtual const std::String &error_message() { return this.error_msg; }
+  bool have_error() { return !this.error_message().empty(); }
+
+  virtual void set_error(const std::String &error)
+  {
+    if (!this.have_error()) {
+      this.error_msg = error;
+    }
+    if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "device.cpp" ":" "" "" "84", "set_error").stream() << error;
+    fflush(stderr);
+  }
+
+  virtual BVHLayoutMask get_bvh_layout_mask(u64 kernel_features) const = 0;
+
+  /* statistics */
+  Stats &stats;
+  Profiler &profiler;
+  bool headless = true;
+
+  /* constant memory */
+  virtual void const_copy_to(const char *name, void *host, const usize size) = 0;
+
+  /* load/compile kernels, must be called before adding tasks */
+  virtual bool load_kernels(const u64 /*kernel_features*/)
+  {
+    return true;
+  }
+
+  virtual bool load_osl_kernels() { return true; }
+
+  /* Request cancellation of any long-running work. */
+  virtual void cancel() {}
+
+  /* Report status and return true if device is ready for rendering. */
+  virtual bool is_ready(std::String & /*status*/) const
+  {
+    return true;
+  }
+
+  /* GPU device only functions.
+   * These may not be used on CPU or multi-devices. */
+
+  /* Create new queue for executing kernels in. */
+  virtual std::UniquePtr<DeviceQueue> gpu_queue_create()
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_FATAL <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_FATAL, "device.cpp" ":" "" "" "541", "gpu_queue_create").stream() << "Device does not support queues.";
+    return nullptr;
+  }
+
+  /* CPU device only functions.
+   * These may not be used on GPU or multi-devices. */
+
+  /* Get CPU kernel functions for native instruction set. */
+  static const CPUKernels &get_cpu_kernels()
+  {
+    /* Initialize CPU kernels once and reuse. */
+    static const CPUKernels kernels;
+    return kernels;
+  }
+
+  /* Acquire thread globals for CPU kernel execution. Creates them if needed,
+   * and updates all data pointers from the device's kernel globals. */
+  virtual vector<ThreadKernelGlobalsCPU> *acquire_cpu_kernel_thread_globals()
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_FATAL <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_FATAL, "device.cpp" ":" "" "" "554", "acquire_cpu_kernel_thread_globals").stream() << "Device does not support CPU kernels.";
+    return nullptr;
+  }
+
+  /* Release thread globals, allowing them to be destroyed. */
+  virtual void release_cpu_kernel_thread_globals()
+  {
+    /* No-op for non-CPU devices. */
+  }
+
+  /* Get OpenShadingLanguage memory buffer. */
+  virtual OSLGlobals *get_cpu_osl_memory() { return nullptr; }
+
+  /* Image Cache. */
+  virtual void set_image_cache_func(KernelImageLoadRequestedCPU /*image_load_requested_cpu*/,
+                                    KernelImageLoadRequestedGPU image_load_requested_gpu)
+  {
+    this.image_load_requested_gpu_ = image_load_requested_gpu;
+  }
+
+  void image_load_requested_gpu(DeviceQueue &queue)
+  {
+    if (this.image_load_requested_gpu_) {
+      this.image_load_requested_gpu_(queue);
+    }
+  }
+
+  /* Acceleration structure building. */
+  virtual void build_bvh(BVH *bvh, Progress &progress, bool refit)
+  {
+    assert(bvh->params.bvh_layout == BVH_LAYOUT_BVH2);
+
+    BVH2 *const bvh2 = static_cast<BVH2 *>(bvh);
+    if (refit) {
+      bvh2->refit(progress);
+    }
+    else {
+      bvh2->build(progress, &this.stats);
+    }
+  }
+
+  /* Used by Metal and OptiX. */
+  virtual void release_bvh(BVH * /*bvh*/) {}
+
+  /* Inform of BVH limits, return true to force-rebuild all BVHs and kernels. */
+  virtual bool set_bvh_limits(usize /*instance_count*/, usize /*max_prim_count*/)
+  {
+    return false;
+  }
+
+  /* multi device */
+  virtual i32 device_number(Device * /*sub_device*/)
+  {
+    return 0;
+  }
+
+  /* Called after kernel texture setup, and prior to integrator state setup. */
+  virtual void optimize_for_scene(Scene * /*scene*/) {}
+
+  virtual bool is_resident(device_ptr /*key*/, Device *sub_device)
+  {
+    /* Memory is always resident if this is not a multi device, regardless of whether the pointer
+     * is valid or not (since it may not have been allocated yet). */
+    return sub_device == &this;
+  }
+
+  /* Return the real device pointer for mem on the given sub_device. */
+  virtual device_ptr mem_device_ptr(const device_memory &mem, Device *sub_device)
+  {
+    assert(sub_device == &this);
+    (void)sub_device;
+    return mem.device_pointer;
+  }
+
+  virtual bool check_peer_access(Device * /*peer_device*/)
+  {
+    return false;
+  }
+
+  /* Return true if all devices have unified image memory, where a host write to an image
+   * is immediately visible to the device. */
+  virtual bool has_unified_image_memory_all() const { return false; }
+
+  virtual bool is_shared(const void * /*shared_pointer*/,
+                         const device_ptr /*device_pointer*/,
+                         Device * /*sub_device*/)
+  {
+    return false;
+  }
+
+  /* Graphics resources interoperability.
+   *
+   * The interoperability comes here by the meaning that the device is capable of computing result
+   * directly into a OpenGL, Vulkan or Metal buffer. */
+
+  /* Check display is to be updated using graphics interoperability.
+   * The interoperability can not be used is it is not supported by the device. But the device
+   * might also force disable the interoperability if it detects that it will be slower than
+   * copying pixels from the render buffer. */
+  virtual bool should_use_graphics_interop(const GraphicsInteropDevice & /*interop_device*/,
+                                           const bool /*log*/ = false)
+  {
+    return false;
+  }
+
+  /* Returns native buffer handle for device pointer. */
+  virtual void *get_native_buffer(device_ptr /*ptr*/)
+  {
+    return nullptr;
+  }
+
+  /* Guiding */
+
+  /* Returns path guiding device handle. */
+  virtual void *get_guiding_device() const
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "device.cpp" ":" "" "" "570", "get_guiding_device").stream() << "Request guiding field from a device which does not support it.";
+    return nullptr;
+  }
+
+  /* Read back a device_memory byte buffer from device and OR values into the host buffer.
+   * The host buffer is not zeroed as part of this. */
+  virtual void mem_or_from_device(device_memory &mem)
+  {
+    /* Note that we always accumulate into the host buffer without zeroing, as CPU and unified
+     * memory write into the host buffer and we need to combine with those flags. */
+    const usize size = mem.memory_size();
+    vector<u8> tmp(size);
+    u8 *combined = static_cast<u8 *>(mem.host_pointer);
+    mem.host_pointer = tmp.data();
+    this.mem_copy_from(
+        mem, 0, mem.data_width, (mem.data_height == 0) ? 1 : mem.data_height, sizeof(u8));
+    const u8 *src = (const u8 *)mem.host_pointer;
+    for (usize i = 0; i < size; i++) {
+      combined[i] |= src[i];
+    }
+    mem.host_pointer = combined;
+  }
+
+  /* Sub-devices */
+
+  /* Run given callback for every individual device which will be handling rendering.
+   * For the single device the callback is called for the device itself. For the multi-device the
+   * callback is only called for the sub-devices. */
+  virtual void foreach_device(const std::Function<void(Device *)> &callback) { callback(&this); }
+
+  /* static */
+  static std::UniquePtr<Device> create(const DeviceInfo &info,
+                                       Stats &stats,
+                                       Profiler &profiler,
+                                       bool headless)
+  {
+    if (!info.multi_devices.empty()) {
+      /* Always create a multi device when info contains multiple devices.
+       * This is done so that the type can still be e.g. DEVICE_CPU to indicate
+       * that it is a homogeneous collection of devices, which simplifies checks. */
+      return device_multi_create(info, stats, profiler, headless);
+    }
+
+    std::UniquePtr<Device> device;
+
+    switch (info.type) {
+      case DEVICE_CPU:
+        device = device_cpu_create(info, stats, profiler, headless);
+      case DEVICE_CUDA:
+        if (device_cuda_init()) {
+          device = device_cuda_create(info, stats, profiler, headless);
+        }
+
+      case DEVICE_HIP:
+        if (device_hip_init()) {
+          device = device_hip_create(info, stats, profiler, headless);
+        }
+
+      default:
+    }
+
+    if (device == nullptr) {
+      device = device_dummy_create(info, stats, profiler, headless);
+    }
+
+    return device;
+  }
+
+  static DeviceType type_from_string(const char *name)
+  {
+    if (strcmp(name, "CPU") == 0) {
+      return DEVICE_CPU;
+    }
+    if (strcmp(name, "CUDA") == 0) {
+      return DEVICE_CUDA;
+    }
+    if (strcmp(name, "OPTIX") == 0) {
+      return DEVICE_OPTIX;
+    }
+    if (strcmp(name, "MULTI") == 0) {
+      return DEVICE_MULTI;
+    }
+    if (strcmp(name, "HIP") == 0) {
+      return DEVICE_HIP;
+    }
+    if (strcmp(name, "METAL") == 0) {
+      return DEVICE_METAL;
+    }
+    if (strcmp(name, "ONEAPI") == 0) {
+      return DEVICE_ONEAPI;
+    }
+    if (strcmp(name, "HIPRT") == 0) {
+      return DEVICE_HIPRT;
+    }
+
+    return DEVICE_NONE;
+  }
+
+  static std::String string_from_type(DeviceType type)
+  {
+    if (type == DEVICE_CPU) {
+      return "CPU";
+    }
+    if (type == DEVICE_CUDA) {
+      return "CUDA";
+    }
+    if (type == DEVICE_OPTIX) {
+      return "OPTIX";
+    }
+    if (type == DEVICE_MULTI) {
+      return "MULTI";
+    }
+    if (type == DEVICE_HIP) {
+      return "HIP";
+    }
+    if (type == DEVICE_METAL) {
+      return "METAL";
+    }
+    if (type == DEVICE_ONEAPI) {
+      return "ONEAPI";
+    }
+    if (type == DEVICE_HIPRT) {
+      return "HIPRT";
+    }
+
+    return "";
+  }
+
+  static vector<DeviceType> available_types()
+  {
+    vector<DeviceType> types;
+    types.push_back(DEVICE_CPU);
+    types.push_back(DEVICE_CUDA);
+    types.push_back(DEVICE_HIP);
+    return types;
+  }
+
+  static vector<DeviceInfo> available_devices(const uint mask = DEVICE_MASK_ALL)
+  {
+    /* Lazy initialize devices. On some platforms OpenCL or CUDA drivers can
+     * be broken and cause crashes when only trying to get device info, so
+     * we don't want to do any initialization until the user chooses to. */
+    const thread_scoped_lock lock(This::device_mutex);
+    vector<DeviceInfo> devices;
+
+    if (mask & (DEVICE_MASK_CUDA | DEVICE_MASK_OPTIX)) {
+      if (!(This::devices_initialized_mask & DEVICE_MASK_CUDA)) {
+        if (device_cuda_init()) {
+          device_cuda_info(This::cuda_devices());
+        }
+        This::devices_initialized_mask |= DEVICE_MASK_CUDA;
+      }
+      if (mask & DEVICE_MASK_CUDA) {
+        for (DeviceInfo &info : This::cuda_devices()) {
+          devices.push_back(info);
+        }
+      }
+    }
+
+    if (mask & DEVICE_MASK_HIP) {
+      if (!(This::devices_initialized_mask & DEVICE_MASK_HIP)) {
+        bool meets_amd_driver_requirement = true;
+        if (device_hip_init(&meets_amd_driver_requirement)) {
+          device_hip_info(This::hip_devices());
+          for (DeviceInfo &info : This::hip_devices()) {
+            info.meets_driver_requirement = meets_amd_driver_requirement;
+          }
+        }
+        else if (meets_amd_driver_requirement == false) {
+          /* If we are here, then hipewInit has failed with HIPEW_ERROR_OLD_DRIVER. */
+          /* It is unclear if proper device info can be collected at this point, so we create
+           * a placeholder device to communicate the need to upgrade the driver, as presumably
+           * the hardware is available. */
+          DeviceInfo info = DeviceInfo();
+          info.type = DEVICE_HIP;
+          info.description = "Unknown AMD device";
+          info.id = "unknown_amd_device_with_outdated_driver";
+          info.num = 0;
+          info.meets_driver_requirement = false;
+          This::hip_devices().push_back(info);
+        }
+        else {
+          /* `device_hip_init` has failed but not because of the driver being too old.
+           * Nothing to do in this case. */
+        }
+        This::devices_initialized_mask |= DEVICE_MASK_HIP;
+      }
+      for (DeviceInfo &info : This::hip_devices()) {
+        devices.push_back(info);
+      }
+    }
+
+    if (mask & DEVICE_MASK_CPU) {
+      if (!(This::devices_initialized_mask & DEVICE_MASK_CPU)) {
+        device_cpu_info(This::cpu_devices());
+        This::devices_initialized_mask |= DEVICE_MASK_CPU;
+      }
+      for (const DeviceInfo &info : This::cpu_devices()) {
+        devices.push_back(info);
+      }
+    }
+
+    return devices;
+  }
+
+  static DeviceInfo dummy_device(const std::String &error_msg = "")
+  {
+    DeviceInfo info;
+    info.type = DEVICE_DUMMY;
+    info.error_msg = error_msg;
+    return info;
+  }
+
+  static std::String device_capabilities(const uint mask = DEVICE_MASK_ALL)
+  {
+    const thread_scoped_lock lock(This::device_mutex);
+    std::String capabilities;
+
+    if (mask & DEVICE_MASK_CPU) {
+      capabilities << "\nCPU device capabilities: ";
+      capabilities << device_cpu_capabilities() + "\n";
+    }
+
+    if (mask & DEVICE_MASK_CUDA) {
+      if (device_cuda_init()) {
+        const std::String device_capabilities = device_cuda_capabilities();
+        if (!device_capabilities.empty()) {
+          capabilities << "\nCUDA device capabilities:\n";
+          capabilities << device_capabilities;
+        }
+      }
+    }
+
+    if (mask & DEVICE_MASK_HIP) {
+      if (device_hip_init()) {
+        const std::String device_capabilities = device_hip_capabilities();
+        if (!device_capabilities.empty()) {
+          capabilities << "\nHIP device capabilities:\n";
+          capabilities << device_capabilities;
+        }
+      }
+    }
+
+    return capabilities;
+  }
+
+  static DeviceInfo get_multi_device(const vector<DeviceInfo> &subdevices,
+                                     const i32 threads,
+                                     bool background)
+  {
+    assert(!subdevices.empty());
+
+    if (subdevices.size() == 1) {
+      /* No multi device needed. */
+      return subdevices.front();
+    }
+
+    DeviceInfo info;
+    info.type = DEVICE_NONE;
+    info.id = "MULTI";
+    info.description = "Multi Device";
+    info.num = 0;
+
+    info.has_nanovdb = true;
+    info.has_mnee_ = true;
+    info.has_osl = true;
+    info.has_guiding = true;
+    info.has_profiling = true;
+    info.has_peer_memory = false;
+    info.use_hardware_raytracing = false;
+    info.denoisers = DENOISER_ALL;
+
+    for (const DeviceInfo &device : subdevices) {
+      /* Ensure CPU device does not slow down GPU. */
+      if (device.type == DEVICE_CPU && subdevices.size() > 1) {
+        if (background) {
+          const i32 orig_cpu_threads = (threads) ? threads : TaskScheduler::max_concurrency();
+          const i32 cpu_threads = max(orig_cpu_threads - (subdevices.size() - 1), usize(0));
+
+          if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device.cpp" ":" "" "" "477", "get_multi_device").stream() << "CPU render threads reduced from " << orig_cpu_threads << " to " << cpu_threads
+                   << ", to dedicate to GPU.";
+
+          if (cpu_threads >= 1) {
+            DeviceInfo cpu_device = device;
+            cpu_device.cpu_threads = cpu_threads;
+            info.multi_devices.push_back(cpu_device);
+          }
+          else {
+            continue;
+          }
+        }
+        else {
+          if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device.cpp" ":" "" "" "490", "get_multi_device").stream() << "CPU render threads disabled for interactive render.";
+          continue;
+        }
+      }
+      else {
+        info.multi_devices.push_back(device);
+      }
+
+      /* Create unique ID for this combination of devices. */
+      info.id << device.id;
+
+      /* Set device type to MULTI if subdevices are not of a common type. */
+      if (info.type == DEVICE_NONE) {
+        info.type = device.type;
+      }
+      else if (device.type != info.type) {
+        info.type = DEVICE_MULTI;
+      }
+
+      /* Accumulate device info. */
+      info.has_nanovdb &= device.has_nanovdb;
+      info.has_mnee_ &= device.has_mnee_;
+      info.has_osl &= device.has_osl;
+      info.has_guiding &= device.has_guiding;
+      info.has_profiling &= device.has_profiling;
+      info.has_peer_memory |= device.has_peer_memory;
+      info.use_hardware_raytracing |= device.use_hardware_raytracing;
+      info.denoisers &= device.denoisers;
+    }
+
+    return info;
+  }
+
+  /* Tag devices lists for update. */
+  static void tag_update() { This::free_memory(); }
+
+  static void free_memory()
+  {
+    This::devices_initialized_mask = 0;
+    This::cuda_devices().free_memory();
+    This::optix_devices().free_memory();
+    This::hip_devices().free_memory();
+    This::oneapi_devices().free_memory();
+    This::cpu_devices().free_memory();
+    This::metal_devices().free_memory();
+  }
+
+ protected:
+  /* Memory allocation, only accessed through device_memory. */
+  friend class MultiDevice;
+  friend class DeviceServer;
+  friend class device_memory;
+
+  virtual void *host_alloc(const MemoryType, const usize size) { return util_aligned_malloc(size, MIN_ALIGNMENT_DEVICE_MEMORY); }
+  virtual void host_free(const MemoryType, void *host_pointer, const usize size) { util_aligned_free(host_pointer, size); }
+
+  virtual void mem_alloc(device_memory &mem) = 0;
+  virtual void mem_copy_to(device_memory &mem) = 0;
+  virtual void mem_move_to_host(device_memory &mem) = 0;
+  virtual void mem_copy_from(
+      device_memory &mem, const usize y, usize w, const usize h, usize elem) = 0;
+  virtual void mem_zero(device_memory &mem) = 0;
+  virtual void mem_free(device_memory &mem) = 0;
+
+ private:
+  /* Indicted whether device types and devices lists were initialized. */
+  static bool need_types_update, need_devices_update;
+  static thread_mutex device_mutex;
+
+  static vector<DeviceInfo> &cuda_devices()
+  {
+    static vector<DeviceInfo> devices_;
+    return devices_;
+  }
+
+  static vector<DeviceInfo> &optix_devices()
+  {
+    static vector<DeviceInfo> devices_;
+    return devices_;
+  }
+
+  static vector<DeviceInfo> &cpu_devices()
+  {
+    static vector<DeviceInfo> devices_;
+    return devices_;
+  }
+
+  static vector<DeviceInfo> &hip_devices()
+  {
+    static vector<DeviceInfo> devices_;
+    return devices_;
+  }
+
+  static vector<DeviceInfo> &metal_devices()
+  {
+    static vector<DeviceInfo> devices_;
+    return devices_;
+  }
+
+  static vector<DeviceInfo> &oneapi_devices()
+  {
+    static vector<DeviceInfo> devices_;
+    return devices_;
+  }
+
+  static uint devices_initialized_mask;
+};
+
+/* Device, which is GPU, with some common functionality for GPU back-ends. */
+class GPUDevice : public Device {
+ protected:
+  GPUDevice() = delete;
+
+  GPUDevice(const DeviceInfo &info_, Stats &stats_, Profiler &profiler_, bool headless_)
+      : Device(info_, stats_, profiler_, headless_),
+        image_info(&this, "image_info", MEM_GLOBAL, MEM_FLAG_NO_HOST_FALLBACK)
+  {
+  }
+
+ public:
+  ~GPUDevice() noexcept(false) override;
+
+  /* For GPUs that can use bindless textures in some way or another. */
+  device_vector<KernelImageInfo> image_info;
+  thread_mutex image_info_mutex;
+  thread_mutex image_info_resize_mutex;
+  bool need_image_info = false;
+
+  /* Returns true if the image info was copied to the device (meaning, some more
+   * re-initialization might be needed). */
+  virtual bool load_image_info(DeviceQueue *queue)
+  {
+    /* Note image_info is never host mapped, and load_image_info() should only
+     * be called right before kernel enqueue when all memory operations have completed. */
+
+    /* Guard against concurrent #GPUDevice::image_info_update() resizes. */
+    const thread_scoped_lock resize_lock(this.image_info_resize_mutex);
+
+    {
+      /* Clear the flag before copying and under a lock, multiple GPU host threads
+       * may call this function in parallel. */
+      const thread_scoped_lock lock(this.image_info_mutex);
+      if (!this.need_image_info) {
+        return false;
+      }
+      this.need_image_info = false;
+    }
+
+    /* If the host buffer was grown with host_only_resize() while a kernel was reading the old
+     * device buffer, we now free and reallocate it. */
+    if (this.image_info.device_size < this.image_info.memory_size()) {
+      this.generic_free(this.image_info);
+    }
+    if (queue) {
+      queue->copy_to_device(this.image_info);
+    }
+    else {
+      this.image_info.copy_to_device();
+    }
+    return true;
+  }
+
+ protected:
+  /* Memory allocation, only accessed through device_memory. */
+  friend class device_memory;
+
+  bool can_map_host = false;
+  usize map_host_used = 0;
+  usize map_host_limit = 0;
+  usize device_image_headroom = 0;
+  usize device_working_headroom = 0;
+  using texMemObject = u64;
+  using arrayMemObject = u64;
+
+  struct Mem {
+    Mem() = default;
+
+    texMemObject texobject = 0;
+    arrayMemObject array = 0;
+  };
+
+  using MemMap = std::Map<device_memory *, Mem>;
+  MemMap device_mem_map;
+  thread_mutex device_mem_map_mutex;
+
+  virtual void init_host_memory(const usize preferred_texture_headroom = 0,
+                                const usize preferred_working_headroom = 0)
+  {
+    /* Limit amount of host mapped memory, because allocating too much can
+     * cause system instability. Leave at least half or 4 GB of system
+     * memory free, whichever is smaller. */
+    const usize default_limit = 4 * 1024 * 1024 * 1024LL;
+    const usize system_ram = system_physical_ram();
+
+    if (system_ram > 0) {
+      if (system_ram / 2 > default_limit) {
+        this.map_host_limit = system_ram - default_limit;
+      }
+      else {
+        this.map_host_limit = system_ram / 2;
+      }
+    }
+    else {
+      if (__builtin_expect(!!(LOG_LEVEL_WARNING <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_WARNING, "device.cpp" ":" "" "" "681", "init_host_memory").stream() << "Mapped host memory disabled, failed to get system RAM";
+      this.map_host_limit = 0;
+    }
+
+    /* Amount of device memory to keep free after texture memory
+     * and working memory allocations respectively. We set the working
+     * memory limit headroom lower than the working one so there
+     * is space left for it. */
+    this.device_working_headroom = preferred_working_headroom > 0 ? preferred_working_headroom :
+                                                               32 * 1024 * 1024LL;  // 32MB
+    this.device_image_headroom = preferred_texture_headroom > 0 ? preferred_texture_headroom :
+                                                             128 * 1024 * 1024LL;  // 128MB
+
+    if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device.cpp" ":" "" "" "694", "init_host_memory").stream() << "Mapped host memory limit set to " << string_human_readable_number(this.map_host_limit)
+             << " bytes. (" << string_human_readable_size(this.map_host_limit) << ")";
+  }
+
+  virtual void move_textures_to_host(const usize size,
+                                     const usize headroom,
+                                     const bool for_texture);
+
+  /* Allocation, deallocation and copy functions, with corresponding
+   * support of device/host allocations. */
+  virtual GPUDevice::Mem *generic_alloc(device_memory &mem, const usize pitch_padding = 0)
+  {
+    void *device_pointer = nullptr;
+    const usize size = mem.memory_size() + pitch_padding;
+
+    bool mem_alloc_result = false;
+    const char *status = "";
+
+    /* First try allocating in device memory, respecting headroom. We make
+     * an exception for image info. It is small and frequently accessed,
+     * so treat it as working memory.
+     *
+     * If there is not enough room for other working memory, we will try to move
+     * textures to host memory, assuming the performance impact would have
+     * been worse for working memory. */
+    const bool is_texture = (mem.type == MEM_IMAGE_TEXTURE || mem.type == MEM_GLOBAL) &&
+                            (&mem != &this.image_info);
+    const bool is_image = is_texture && (mem.data_height > 1);
+
+    const usize headroom = (is_texture) ? this.device_image_headroom : this.device_working_headroom;
+
+    const bool no_host_fallback = (mem.type == MEM_DEVICE_ONLY) ||
+                                  ((mem.flags & MEM_FLAG_NO_HOST_FALLBACK) && !mem.move_to_host);
+
+    if (!mem.move_to_host) {
+      /* Move textures to host memory if needed.
+       *
+       * Not for image_info, it's reallocated right before kernel enqueue while
+       * other devices may be using the textures. Without host fallback it may use
+       * the working memory headroom, which is much larger than image_info. */
+      if (!is_image && this.can_map_host && &mem != &this.image_info) {
+        this.move_textures_to_host(size, headroom, is_texture);
+      }
+
+      usize total = 0;
+      usize free = 0;
+      this.get_device_memory_info(total, free);
+
+      /* Allocate in device memory. */
+      if ((size + headroom) < free || no_host_fallback) {
+        mem_alloc_result = this.alloc_device(device_pointer, size);
+        if (mem_alloc_result) {
+          status = " in device memory";
+        }
+      }
+    }
+
+    /* Fall back to mapped host memory if needed and possible. */
+
+    void *shared_pointer = nullptr;
+
+    if (!mem_alloc_result && this.can_map_host && !no_host_fallback) {
+      if (mem.shared_pointer) {
+        /* Another device already allocated host memory. */
+        mem_alloc_result = true;
+        shared_pointer = mem.shared_pointer;
+      }
+      else if (this.map_host_used + size < this.map_host_limit) {
+        /* Allocate host memory ourselves. */
+        mem_alloc_result = this.shared_alloc(shared_pointer, size);
+
+        assert((mem_alloc_result && shared_pointer != nullptr) ||
+               (!mem_alloc_result && shared_pointer == nullptr));
+      }
+
+      if (mem_alloc_result) {
+        device_pointer = this.shared_to_device_pointer(shared_pointer);
+        this.map_host_used += size;
+        status = " in host memory";
+      }
+    }
+
+    if (!mem_alloc_result) {
+      if (no_host_fallback) {
+        status = " failed, out of device memory";
+        this.set_error("System is out of GPU memory");
+      }
+      else {
+        status = " failed, out of device and host memory";
+        this.set_error("System is out of GPU and shared host memory");
+      }
+    }
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "device.cpp" ":" "" "" "862", "generic_alloc").stream() << "Buffer allocate: " << mem.log_name() << ", "
+              << string_human_readable_number(mem.memory_size()) << " bytes. ("
+              << string_human_readable_size(mem.memory_size()) << ")" << status;
+
+    mem.device_pointer = (device_ptr)device_pointer;
+    mem.device_size = size;
+    this.stats.mem_alloc(size);
+
+    if (!mem.device_pointer) {
+      return nullptr;
+    }
+
+    /* Insert into map of allocations. */
+    const thread_scoped_lock lock(this.device_mem_map_mutex);
+    Mem *cmem = &this.device_mem_map[&mem];
+    if (shared_pointer != nullptr) {
+      /* Replace host pointer with our host allocation. Only works if
+       * memory layout is the same and has no pitch padding. Also
+       * does not work if we move textures to host during a render,
+       * since other devices might be using the memory. */
+
+      if (!mem.move_to_host && pitch_padding == 0 && mem.host_pointer &&
+          mem.host_pointer != shared_pointer)
+      {
+        memcpy(shared_pointer, mem.host_pointer, size);
+        this.host_free(mem.type, mem.host_pointer, mem.memory_size());
+        mem.host_pointer = shared_pointer;
+      }
+      mem.shared_pointer = shared_pointer;
+      mem.shared_counter++;
+    }
+
+    return cmem;
+  }
+
+  virtual void generic_free(device_memory &mem)
+  {
+    if (!(mem.device_pointer && mem.is_resident(&this))) {
+      return;
+    }
+
+    /* Host pointer should already have been freed at this point. If not we might
+     * end up freeing shared memory and can't recover original host memory. */
+    assert(mem.host_pointer == nullptr || mem.move_to_host || !mem.is_shared(&this));
+
+    const thread_scoped_lock lock(this.device_mem_map_mutex);
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !(this.device_mem_map.find(&mem) != this.device_mem_map.end()))), 0)) LogMessage(LOG_LEVEL_DFATAL, "device.cpp" ":" "" "" "908", "generic_free").stream() << "" "" "device_mem_map.find(&mem) != device_mem_map.end()" << " ";
+
+    /* For host mapped memory, reference counting is used to safely free it. */
+    if (mem.is_shared(&this)) {
+      assert(mem.shared_counter > 0);
+      if (--mem.shared_counter == 0) {
+        if (mem.host_pointer == mem.shared_pointer) {
+          /* Safely move the device-side data back to the host before it is freed.
+           * We should actually never reach this code as it is inefficient, but
+           * better than to crash if there is a bug. */
+          assert(!"GPU device should not copy memory back to host");
+          const usize size = mem.memory_size();
+          mem.host_pointer = mem.host_alloc(size);
+          memcpy(mem.host_pointer, mem.shared_pointer, size);
+        }
+        this.shared_free(mem.shared_pointer, mem.device_size);
+        mem.shared_pointer = nullptr;
+      }
+      this.map_host_used -= mem.device_size;
+    }
+    else {
+      /* Free device memory. */
+      this.free_device((void *)mem.device_pointer);
+    }
+
+    this.stats.mem_free(mem.device_size);
+    mem.device_pointer = 0;
+    mem.device_size = 0;
+
+    this.device_mem_map.erase(this.device_mem_map.find(&mem));
+  }
+
+  virtual void generic_copy_to(device_memory &mem)
+  {
+    if (!mem.host_pointer || !mem.device_pointer) {
+      return;
+    }
+
+    /* If not host mapped, the current device only uses device memory allocated by backend
+     * device allocation regardless of mem.host_pointer and mem.shared_pointer, and should
+     * copy data from mem.host_pointer. */
+    if (!(mem.is_shared(&this) && mem.host_pointer == mem.shared_pointer)) {
+      this.copy_host_to_device((void *)mem.device_pointer, mem.host_pointer, mem.memory_size());
+    }
+  }
+
+  /* total - amount of device memory, free - amount of available device memory */
+  virtual void get_device_memory_info(usize &total, usize &free) = 0;
+
+  /* Device side memory. */
+  virtual bool alloc_device(void *&device_pointer, const usize size) = 0;
+  virtual void free_device(void *device_pointer) = 0;
+
+  /* Shared memory. */
+  virtual bool shared_alloc(void *&shared_pointer, const usize size) = 0;
+  virtual void shared_free(void *shared_pointer, const usize size) = 0;
+
+  bool is_shared(const void *shared_pointer,
+                 const device_ptr device_pointer,
+                 Device *) override
+  {
+    return (shared_pointer && device_pointer &&
+            (device_ptr)this.shared_to_device_pointer(shared_pointer) == device_pointer);
+  }
+
+  /* This function should return device pointer corresponding to shared pointer, which
+   * is host buffer, allocated in `shared_alloc`. */
+  virtual void *shared_to_device_pointer(const void *shared_pointer) = 0;
+
+  /* Memory copy. */
+  virtual void copy_host_to_device(void *device_pointer,
+                                   void *host_pointer,
+                                   const usize size) = 0;
+
+  /* Update image info on the host, growing buffer if needed. */
+  void image_info_update(uint image_info_id, const KernelImageInfo &info)
+  {
+    thread_scoped_lock lock(this.image_info_mutex);
+
+    if (image_info_id >= this.image_info.size()) {
+      /* Wait for GPUDevice::load_image_info() to finish copying. */
+      lock.unlock();
+      const thread_scoped_lock resize_lock(this.image_info_resize_mutex);
+      lock.lock();
+
+      if (image_info_id >= this.image_info.size()) {
+        /* Geometric growth to amortize reallocation cost. */
+        const usize new_size = max(usize(image_info_id) + 128, this.image_info.size() * 2);
+        this.image_info.host_only_resize(new_size);
+      }
+    }
+
+    this.image_info[image_info_id] = info;
+    this.need_image_info = true;
+  }
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+bool Device::need_types_update = true;
+bool Device::need_devices_update = true;
+thread_mutex Device::device_mutex;
+uint Device::devices_initialized_mask = 0;
+
+/* Lazily init inside function so they get destructed before guardedalloc leak check. */
+
+/* Device */
+
+Device::~Device() noexcept(false) = default;
+
+GPUDevice::~GPUDevice() noexcept(false) = default;
+
+void GPUDevice::move_textures_to_host(usize size, const usize headroom, const bool for_texture)
+{
+  static thread_mutex move_mutex;
+  const thread_scoped_lock lock(move_mutex);
+
+  /* Check if there is enough space. Within mutex locks so that multiple threads
+   * calling take into account memory freed by another thread. */
+  usize total = 0;
+  usize free = 0;
+  this.get_device_memory_info(total, free);
+  if (size + headroom < free) {
+    return;
+  }
+
+  while (size > 0) {
+    /* Find suitable memory allocation to move. */
+    device_memory *max_mem = nullptr;
+    usize max_size = 0;
+    bool max_is_image = false;
+
+    thread_scoped_lock lock(this.device_mem_map_mutex);
+    for (MemMap::value_type &pair : this.device_mem_map) {
+      device_memory &mem = *pair.first;
+      Mem *cmem = &pair.second;
+
+      /* Can only move textures allocated on this device (and not those from peer devices).
+       * And need to ignore memory that is already on the host. */
+      if (!mem.is_resident(&this) || mem.is_shared(&this)) {
+        continue;
+      }
+
+      const bool is_texture = (mem.type == MEM_IMAGE_TEXTURE || mem.type == MEM_GLOBAL) &&
+                              (&mem != &this.image_info);
+      const bool is_image = is_texture && (mem.data_height > 1);
+
+      /* Can't move this type of memory. */
+      if (!is_texture || cmem->array || (mem.flags & MEM_FLAG_NO_HOST_FALLBACK)) {
+        continue;
+      }
+
+      /* For other textures, only move image textures. */
+      if (for_texture && !is_image) {
+        continue;
+      }
+
+      /* Try to move largest allocation, prefer moving images. */
+      if (is_image > max_is_image || (is_image == max_is_image && mem.device_size > max_size)) {
+        max_is_image = is_image;
+        max_size = mem.device_size;
+        max_mem = &mem;
+      }
+    }
+    lock.unlock();
+
+    /* Move to host memory. This part is mutex protected since
+     * multiple backend devices could be moving the memory. The
+     * first one will do it, and the rest will adopt the pointer. */
+    if (max_mem) {
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "device.cpp" ":" "" "" "756", "move_textures_to_host").stream() << "Move memory from device to host: " << max_mem->log_name();
+
+      /* Potentially need to call back into multi device, so pointer mapping
+       * and peer devices are updated. This is also necessary since the device
+       * pointer may just be a key here, so cannot be accessed and freed directly.
+       * Unfortunately it does mean that memory is reallocated on all other
+       * devices as well, which is potentially dangerous when still in use (since
+       * a thread rendering on another devices would only be caught in this mutex
+       * if it so happens to do an allocation at the same time as well. */
+      max_mem->move_to_host = true;
+      max_mem->device_move_to_host();
+      max_mem->move_to_host = false;
+      size = (max_size >= size) ? 0 : size - max_size;
+
+      /* Tag image info update for new pointers. */
+      this.need_image_info = true;
+    }
+    else {
+      break;
+    }
+  }
+}
+
+/* DeviceInfo */
+}

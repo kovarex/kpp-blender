@@ -1,0 +1,306 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+using TaskRunFunction = std::Function<void()>;
+
+/* Task Pool
+ *
+ * Pool of tasks that will be executed by the central TaskScheduler. For each
+ * pool, we can wait for all tasks to be done, or cancel them before they are
+ * done.
+ *
+ * TaskRunFunction may be created with std::bind or lambda expressions. */
+
+class TaskPool {
+ public:
+  struct Summary {
+    /* Time spent to handle all tasks. */
+    f64 time_total;
+
+    /* Number of all tasks handled by this pool. */
+    i32 num_tasks_handled;
+
+    /* A full multi-line description of the state of the pool after
+     * all work is done.
+     */
+    std::String full_report() const
+    {
+      std::String report;
+      report << string_printf("Total time:    %f\n", this.time_total);
+      report << string_printf("Tasks handled: %d", this.num_tasks_handled);
+      return report;
+    }
+  };
+
+  TaskPool() : start_time(time_dt()), num_tasks_pushed(0) {}
+  ~TaskPool() { this.cancel(); }
+
+  void push(TaskRunFunction &&task)
+  {
+    this.tbb_group.run(std::move(task));
+    this.num_tasks_pushed++;
+  }
+
+  void wait_work(Summary *stats = nullptr)
+  {
+    this.tbb_group.wait();
+
+    if (stats != nullptr) {
+      stats->time_total = time_dt() - this.start_time;
+      stats->num_tasks_handled = this.num_tasks_pushed;
+    }
+
+    this.num_tasks_pushed = 0;
+  } /* work and wait until all tasks are done */
+
+  void cancel()
+  {
+    if (this.num_tasks_pushed > 0) {
+      this.tbb_group.cancel();
+      this.tbb_group.wait();
+      this.num_tasks_pushed = 0;
+    }
+  } /* cancel all tasks and wait until they are no longer executing */
+
+  static bool canceled()
+  {
+    return tbb::is_current_task_group_canceling();
+  } /* For worker threads, test if current task pool canceled. */
+
+ protected:
+  tbb::task_group tbb_group;
+
+  /* ** Statistics ** */
+
+  /* Time stamp of first task pushed. */
+  f64 start_time;
+
+  /* Number of all tasks pushed to the pool. Cleared after wait_work() and cancel(). */
+  i32 num_tasks_pushed;
+};
+
+/**
+ * Task Scheduler
+ *
+ * Central scheduler that holds running threads ready to execute tasks. A single
+ * queue holds the task from all pools.
+ */
+class TaskScheduler {
+ public:
+  static void init(const i32 num_threads = 0)
+  {
+    const thread_scoped_lock lock(This::mutex);
+    /* Multiple cycles instances can use this task scheduler, sharing the same
+     * threads, so we keep track of the number of users. */
+    ++This::users;
+    if (This::users != 1) {
+      return;
+    }
+    if (num_threads > 0) {
+      /* Automatic number of threads. */
+      if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "task.cpp" ":" "" "" "71", "init").stream() << "Overriding number of TBB threads to " << num_threads << ".";
+      This::global_control = std::makeUnique<tbb::global_control>(tbb::global_control::max_allowed_parallelism,
+                                                                  num_threads);
+      This::active_num_threads = num_threads;
+    }
+    else {
+      This::active_num_threads = tbb::this_task_arena::max_concurrency();
+    }
+  }
+
+  static void exit()
+  {
+    const thread_scoped_lock lock(This::mutex);
+    This::users--;
+    if (This::users == 0) {
+      This::global_control.reset();
+      This::active_num_threads = 0;
+    }
+  }
+
+  static void free_memory() { assert(This::users == 0); }
+
+  /* Maximum number of threads that will work on task. Use as little as
+   * possible and leave scheduling and splitting up tasks to the scheduler. */
+  static i32 max_concurrency()
+  {
+    const thread_scoped_lock lock(This::mutex);
+    return (This::users > 0) ? This::active_num_threads : tbb::this_task_arena::max_concurrency();
+  }
+
+ protected:
+  static thread_mutex mutex;
+  static i32 users;
+  static i32 active_num_threads;
+
+  static std::UniquePtr<tbb::global_control> global_control;
+};
+
+/* Dedicated Task Pool
+ *
+ * Like a TaskPool, but will launch one dedicated thread to execute all tasks.
+ *
+ * The run callback can be a lambda without arguments. */
+
+class DedicatedTaskPool {
+ public:
+  DedicatedTaskPool()
+  {
+    this.do_cancel = false;
+    this.do_exit = false;
+    this.num = 0;
+
+    this.worker_thread = std::makeUnique<thread>([&this] { this.thread_run(); });
+  }
+
+  ~DedicatedTaskPool()
+  {
+    this.wait();
+
+    this.do_exit = true;
+    this.queue_cond.notify_all();
+
+    this.worker_thread->join();
+    this.worker_thread.reset();
+  }
+
+  void push(TaskRunFunction &&run, bool front = false)
+  {
+    this.num_increase();
+
+    /* add task to queue */
+    this.queue_mutex.lock();
+    if (front) {
+      this.queue.emplace_front(std::move(run));
+    }
+    else {
+      this.queue.emplace_back(std::move(run));
+    }
+
+    this.queue_cond.notify_one();
+    this.queue_mutex.unlock();
+  }
+
+  void wait()
+  {
+    thread_scoped_lock num_lock(this.num_mutex);
+
+    while (this.num) {
+      this.num_cond.wait(num_lock);
+    }
+  }   /* wait until all tasks are done */
+
+  void cancel()
+  {
+    this.do_cancel = true;
+
+    this.clear();
+    this.wait();
+
+    this.do_cancel = false;
+  } /* cancel all tasks, keep worker thread running */
+
+  bool canceled() { return this.do_cancel; } /* for worker thread, test if canceled */
+
+ protected:
+  void num_decrease(const i32 done)
+  {
+    const thread_scoped_lock num_lock(this.num_mutex);
+    this.num -= done;
+
+    assert(this.num >= 0);
+    if (this.num == 0) {
+      this.num_cond.notify_all();
+    }
+  }
+
+  void num_increase()
+  {
+    const thread_scoped_lock num_lock(this.num_mutex);
+    this.num++;
+    this.num_cond.notify_all();
+  }
+
+  void thread_run()
+  {
+    TaskRunFunction task;
+
+    /* keep popping off tasks */
+    while (this.thread_wait_pop(task)) {
+      /* run task */
+      task();
+
+      /* delete task */
+      task = nullptr;
+
+      /* notify task was done */
+      this.num_decrease(1);
+    }
+  }
+
+  bool thread_wait_pop(TaskRunFunction &task)
+  {
+    thread_scoped_lock queue_lock(this.queue_mutex);
+
+    while (this.queue.empty() && !this.do_exit) {
+      this.queue_cond.wait(queue_lock);
+    }
+
+    if (this.queue.empty()) {
+      assert(this.do_exit);
+      return false;
+    }
+
+    task = this.queue.front();
+    this.queue.pop_front();
+
+    return true;
+  }
+
+  void clear()
+  {
+    thread_scoped_lock queue_lock(this.queue_mutex);
+
+    /* erase all tasks from the queue */
+    const i32 done = this.queue.size();
+    this.queue.clear();
+
+    queue_lock.unlock();
+
+    /* notify done */
+    this.num_decrease(done);
+  }
+
+  thread_mutex num_mutex;
+  thread_condition_variable num_cond;
+
+  std::List<TaskRunFunction> queue;
+  thread_mutex queue_mutex;
+  thread_condition_variable queue_cond;
+
+  i32 num;
+  bool do_cancel;
+  bool do_exit;
+
+  std::UniquePtr<thread> worker_thread;
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Task Pool */
+
+/* Task Scheduler */
+
+thread_mutex TaskScheduler::mutex;
+i32 TaskScheduler::users = 0;
+i32 TaskScheduler::active_num_threads = 0;
+std::UniquePtr<tbb::global_control> TaskScheduler::global_control;
+
+/* Dedicated Task Pool */
+}

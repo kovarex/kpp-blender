@@ -1,0 +1,1232 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+class CUDADevice : public GPUDevice {
+  friend class CUDAContextScope;
+
+ public:
+  CUdevice cuDevice;
+  CUcontext cuContext;
+  CUmodule cuModule;
+  bool integrated_gpu = false;
+  i32 pitch_alignment;
+  i32 max_shared_mem_bytes = 0;
+  i32 cuDevId;
+  i32 cuDevArchitecture;
+  bool first_error;
+  i32 scene_max_shaders_ = 0;
+
+  CUDADeviceKernels kernels;
+
+  static bool have_precompiled_kernels();
+
+  BVHLayoutMask get_bvh_layout_mask(u64 kernel_features) const override;
+
+  void set_error(const std::String &error) override;
+
+  CUDADevice() = delete;
+  CUDADevice(const DeviceInfo &info, Stats &stats, Profiler &profiler, bool headless);
+
+  ~CUDADevice() override;
+
+  bool support_device(const u64 kernel_features);
+
+  bool check_peer_access(Device *peer_device) override;
+
+  bool use_adaptive_compilation();
+
+  std::String compile_kernel_get_common_cflags(u64 kernel_features);
+
+  std::String compile_kernel(const std::String &cflags, const char *name, bool optix = false);
+
+  bool load_kernels(u64 kernel_features) override;
+  void reserve_local_memory(u64 kernel_features);
+
+  /* All memory types. */
+  void mem_alloc(device_memory &mem) override;
+  void mem_copy_to(device_memory &mem) override;
+  void mem_move_to_host(device_memory &mem) override;
+  void mem_copy_from(
+      device_memory &mem, const usize y, usize w, const usize h, usize elem) override;
+  void mem_zero(device_memory &mem) override;
+  void mem_free(device_memory &mem) override;
+
+  device_ptr mem_alloc_sub_ptr(device_memory &mem, const usize offset, usize /*size*/) override;
+
+  /* Global memory. */
+  void global_alloc(device_memory &mem);
+  void global_copy_to(device_memory &mem);
+  void global_free(device_memory &mem);
+
+  /* Image memory. */
+  void image_alloc(device_image &mem);
+  void image_copy_to(device_image &mem);
+  void image_free(device_image &mem);
+
+  /* Device side memory. */
+  GPUDevice::Mem *generic_alloc(device_memory &mem, const usize pitch_padding = 0) override;
+  void get_device_memory_info(usize &total, usize &free) override;
+  bool alloc_device(void *&device_pointer, const usize size) override;
+  void free_device(void *device_pointer) override;
+
+  /* Shared memory. */
+  bool shared_alloc(void *&shared_pointer, const usize size) override;
+  void shared_free(void *shared_pointer, const usize size) override;
+  void *shared_to_device_pointer(const void *shared_pointer) override;
+
+  /* Memory copy. */
+  void copy_host_to_device(void *device_pointer, void *host_pointer, const usize size) override;
+  void const_copy_to(const char *name, void *host, const usize size) override;
+
+  bool should_use_graphics_interop(const GraphicsInteropDevice &interop_device,
+                                   const bool log) override;
+
+  std::UniquePtr<DeviceQueue> gpu_queue_create() override;
+
+  i32 get_num_multiprocessors();
+  i32 get_max_num_threads_per_multiprocessor();
+
+ protected:
+  bool get_device_attribute(CUdevice_attribute attribute, i32 *value);
+  i32 get_device_default_attribute(CUdevice_attribute attribute, const i32 default_value);
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+bool CUDADevice::have_precompiled_kernels()
+{
+  std::String cubins_path = path_get("lib");
+  return path_exists(cubins_path);
+}
+
+BVHLayoutMask CUDADevice::get_bvh_layout_mask(const u64 /*kernel_features*/) const
+{
+  return BVH_LAYOUT_BVH2;
+}
+
+void CUDADevice::set_error(const std::String &error)
+{
+  Device::set_error(error);
+
+  if (this.first_error) {
+    if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "device_impl.cpp" ":" "" "" "57", "set_error").stream() << "Refer to the Cycles GPU rendering documentation for possible solutions:\n"
+                 "https://docs.blender.org/manual/en/latest/render/cycles/gpu_rendering.html\n";
+    this.first_error = false;
+  }
+}
+
+CUDADevice::CUDADevice(const DeviceInfo &info, Stats &stats, Profiler &profiler, bool headless)
+    : GPUDevice(info, stats, profiler, headless)
+{
+  /* Verify that base class types can be used with specific backend types */
+  static_assert(sizeof(texMemObject) == sizeof(CUtexObject));
+  static_assert(sizeof(arrayMemObject) == sizeof(CUarray));
+
+  this.first_error = true;
+
+  this.cuDevId = info.num;
+  this.cuDevice = 0;
+  this.cuContext = nullptr;
+
+  this.cuModule = nullptr;
+
+  this.need_image_info = false;
+
+  this.pitch_alignment = 0;
+
+  /* Initialize CUDA. */
+  CUresult result = cuInit(0);
+  if (result != CUDA_SUCCESS) {
+    this.set_error(string_printf("Failed to initialize CUDA runtime (%s)", cuewErrorString(result)));
+    return;
+  }
+
+  /* Setup device and context. */
+  result = cuDeviceGet(&this.cuDevice, this.cuDevId);
+  if (result != CUDA_SUCCESS) {
+    this.set_error(string_printf("Failed to get CUDA device handle from ordinal (%s)",
+                                 cuewErrorString(result)));
+    return;
+  }
+
+  /* CU_CTX_MAP_HOST for mapping host memory when out of device memory.
+   * CU_CTX_LMEM_RESIZE_TO_MAX for reserving local memory ahead of render,
+   * so we can predict which memory to map to host. */
+  i32 value;
+  { CUresult result = cuDeviceGetAttribute(&value, CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY, this.cuDevice); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuDeviceGetAttribute(&value, CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY, cuDevice)", "device_impl.cpp", 101)); } } (void)0;
+  this.can_map_host = value != 0;
+
+  { CUresult result = cuDeviceGetAttribute(&value, CU_DEVICE_ATTRIBUTE_INTEGRATED, this.cuDevice); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuDeviceGetAttribute(&value, CU_DEVICE_ATTRIBUTE_INTEGRATED, cuDevice)", "device_impl.cpp", 104)); } } (void)0;
+  this.integrated_gpu = value != 0;
+
+  { CUresult result = cuDeviceGetAttribute(
+      &this.pitch_alignment, CU_DEVICE_ATTRIBUTE_TEXTURE_PITCH_ALIGNMENT, this.cuDevice); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuDeviceGetAttribute( &pitch_alignment, CU_DEVICE_ATTRIBUTE_TEXTURE_PITCH_ALIGNMENT, cuDevice)", "device_impl.cpp", 107)); } } (void)0;
+
+  { CUresult result = cuDeviceGetAttribute(
+      &this.max_shared_mem_bytes, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, this.cuDevice); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuDeviceGetAttribute( &max_shared_mem_bytes, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, cuDevice)", "device_impl.cpp", 110)); } } (void)0;
+
+  if (this.can_map_host) {
+    this.init_host_memory();
+  }
+
+  i32 active = 0;
+  u32 ctx_flags = 0;
+  { CUresult result = cuDevicePrimaryCtxGetState(this.cuDevice, &ctx_flags, &active); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuDevicePrimaryCtxGetState(cuDevice, &ctx_flags, &active)", "device_impl.cpp", 119)); } } (void)0;
+
+  /* Configure primary context only once. */
+  if (active == 0) {
+    ctx_flags |= CU_CTX_LMEM_RESIZE_TO_MAX;
+    result = cuDevicePrimaryCtxSetFlags(this.cuDevice, ctx_flags);
+    if (result != CUDA_SUCCESS && result != CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE) {
+      this.set_error(string_printf("Failed to configure CUDA context (%s)", cuewErrorString(result)));
+      return;
+    }
+  }
+
+  /* Create context. */
+  result = cuDevicePrimaryCtxRetain(&this.cuContext, this.cuDevice);
+
+  if (result != CUDA_SUCCESS) {
+    this.set_error(string_printf("Failed to retain CUDA context (%s)", cuewErrorString(result)));
+    return;
+  }
+
+  i32 major, minor;
+  cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, this.cuDevId);
+  cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, this.cuDevId);
+  this.cuDevArchitecture = major * 100 + minor * 10;
+}
+
+CUDADevice::~CUDADevice()
+{
+  this.image_info.free();
+  if (this.cuModule) {
+    { CUresult result = cuModuleUnload(this.cuModule); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuModuleUnload(cuModule)", "device_impl.cpp", 149)); } } (void)0;
+  }
+  { CUresult result = cuDevicePrimaryCtxRelease(this.cuDevice); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuDevicePrimaryCtxRelease(cuDevice)", "device_impl.cpp", 151)); } } (void)0;
+}
+
+bool CUDADevice::support_device(const u64 /*kernel_features*/)
+{
+  i32 major, minor;
+  cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, this.cuDevId);
+  cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, this.cuDevId);
+
+  /* We only support sm_50 and above */
+  if (major < 5) {
+    this.set_error(string_printf(
+        "CUDA backend requires compute capability 5.0 or up, but found %d.%d.", major, minor));
+    return false;
+  }
+
+  return true;
+}
+
+bool CUDADevice::check_peer_access(Device *peer_device)
+{
+  if (peer_device == &this) {
+    return false;
+  }
+  if (peer_device->info.type != DEVICE_CUDA && peer_device->info.type != DEVICE_OPTIX) {
+    return false;
+  }
+
+  CUDADevice *const peer_device_cuda = static_cast<CUDADevice *>(peer_device);
+
+  i32 can_access = 0;
+  { CUresult result = cuDeviceCanAccessPeer(&can_access, this.cuDevice, peer_device_cuda->cuDevice); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuDeviceCanAccessPeer(&can_access, cuDevice, peer_device_cuda->cuDevice)", "device_impl.cpp", 182)); } } (void)0;
+  if (can_access == 0) {
+    return false;
+  }
+
+  // Ensure array access over the link is possible as well (for 3D images)
+  { CUresult result = cuDeviceGetP2PAttribute(&can_access,
+                                      CU_DEVICE_P2P_ATTRIBUTE_CUDA_ARRAY_ACCESS_SUPPORTED,
+                                      this.cuDevice,
+                                      peer_device_cuda->cuDevice); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuDeviceGetP2PAttribute(&can_access, CU_DEVICE_P2P_ATTRIBUTE_CUDA_ARRAY_ACCESS_SUPPORTED, cuDevice, peer_device_cuda->cuDevice)", "device_impl.cpp", 188)); } } (void)0;
+  if (can_access == 0) {
+    return false;
+  }
+
+  // Enable peer access in both directions
+  {
+    const CUDAContextScope scope(&this);
+    CUresult result = cuCtxEnablePeerAccess(peer_device_cuda->cuContext, 0);
+    if (result != CUDA_SUCCESS && result != CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED) {
+      this.set_error(string_printf("Failed to enable peer access on CUDA context (%s)",
+                                   cuewErrorString(result)));
+      return false;
+    }
+  }
+  {
+    const CUDAContextScope scope(peer_device_cuda);
+    CUresult result = cuCtxEnablePeerAccess(this.cuContext, 0);
+    if (result != CUDA_SUCCESS && result != CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED) {
+      this.set_error(string_printf("Failed to enable peer access on CUDA context (%s)",
+                                   cuewErrorString(result)));
+      return false;
+    }
+  }
+
+  return true;
+}
+
+bool CUDADevice::use_adaptive_compilation() { return DebugFlags::get().cuda.adaptive_compile; }
+
+/* Common NVCC flags which stays the same regardless of shading model,
+ * kernel sources md5 and only depends on compiler or compilation settings.
+ */
+std::String CUDADevice::compile_kernel_get_common_cflags(const u64 kernel_features)
+{
+  const i32 machine = system_cpu_bits();
+  const std::String source_path = path_get("source");
+  const std::String include_path = source_path;
+  std::String cflags = string_printf(
+      "-std=c++17 "
+      "-m%d "
+      "--ptxas-options=\"-v\" "
+      "--use_fast_math "
+      "-DNVCC "
+      "-I\"%s\"",
+      machine,
+      include_path.c_str());
+  if (this.use_adaptive_compilation()) {
+    cflags << " -D__KERNEL_FEATURES__=" + to_string(kernel_features);
+  }
+  const char *extra_cflags = getenv("CYCLES_CUDA_EXTRA_CFLAGS");
+  if (extra_cflags) {
+    cflags << std::String(" ") + std::String(extra_cflags);
+  }
+
+  return cflags;
+}
+
+std::String CUDADevice::compile_kernel(const std::String &common_cflags, const char *name, bool optix)
+{
+  /* Compute kernel name. */
+  i32 major, minor;
+  cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, this.cuDevId);
+  cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, this.cuDevId);
+
+  if (optix) {
+    /* CUDA 13 introduced PTX verification for compute_90+, which is not compatible with OptiX
+     * device intrinsics, so avoid triggering it by targeting a lower version. */
+    if (major >= 9) {
+      major = 8;
+      minor = 9;
+    }
+  }
+  /* Attempt to use kernel provided with Blender. */
+  else if (!this.use_adaptive_compilation()) {
+    /* Binaries within a major version are compatible, so find the closest one. */
+    i32 cubin_minor = minor;
+    while (cubin_minor >= 0) {
+      const std::String cubin = path_get(
+          string_printf("lib/%s_sm_%d%d.cubin.zst", name, major, cubin_minor));
+      if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "287", "compile_kernel").stream() << "Testing for pre-compiled kernel " << cubin << ".";
+      if (path_exists(cubin)) {
+        if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "289", "compile_kernel").stream() << "Using precompiled kernel.";
+        return cubin;
+      }
+
+      cubin_minor--;
+    }
+
+    /* The driver can JIT-compile PTX generated for older generations, so find the closest one. */
+    i32 ptx_major = major, ptx_minor = minor;
+    while (ptx_major >= 5) {
+      const std::String ptx = path_get(
+          string_printf("lib/%s_compute_%d%d.ptx.zst", name, ptx_major, ptx_minor));
+      if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "301", "compile_kernel").stream() << "Testing for pre-compiled kernel " << ptx << ".";
+      if (path_exists(ptx)) {
+        if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "303", "compile_kernel").stream() << "Using precompiled kernel.";
+        return ptx;
+      }
+
+      if (ptx_minor > 0) {
+        ptx_minor--;
+      }
+      else {
+        ptx_major--;
+        ptx_minor = 9;
+      }
+    }
+  }
+
+  /* Try to use locally compiled kernel. */
+  std::String source_path = path_get("source");
+  const std::String source_md5 = path_files_md5_hash(source_path);
+
+  /* We include cflags into md5 so changing cuda toolkit or changing other
+   * compiler command line arguments makes sure cubin gets re-built.
+   */
+  const std::String kernel_md5 = util_md5_string(source_md5 + common_cflags);
+
+  const char *const kernel_ext = optix ? "ptx" : "cubin";
+  const char *const kernel_arch = optix ? "compute" : "sm";
+  const std::String cubin_file = string_printf(
+      "cycles_%s_%s_%d%d_%s.%s", name, kernel_arch, major, minor, kernel_md5.c_str(), kernel_ext);
+  const std::String cubin = path_cache_get(path_join("kernels", cubin_file));
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "331", "compile_kernel").stream() << "Testing for locally compiled kernel " << cubin << ".";
+  if (path_exists(cubin)) {
+    if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "333", "compile_kernel").stream() << "Using locally compiled kernel.";
+    return cubin;
+  }
+
+  /* Compile. */
+  const char *const nvcc = cuewCompilerPath();
+  if (nvcc == nullptr) {
+    this.set_error(
+        "CUDA nvcc compiler not found. "
+        "Install CUDA toolkit in default location.");
+    return std::String();
+  }
+
+  const i32 nvcc_cuda_version = cuewCompilerVersion();
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "367", "compile_kernel").stream() << "Found nvcc " << nvcc << ", CUDA version " << nvcc_cuda_version << ".";
+  if (nvcc_cuda_version < 101) {
+    if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "device_impl.cpp" ":" "" "" "369", "compile_kernel").stream() << "Unsupported CUDA version " << nvcc_cuda_version / 10 << "."
+              << nvcc_cuda_version % 10 << ", you need CUDA 10.1 or newer";
+    return std::String();
+  }
+  if (!(nvcc_cuda_version >= 102 && nvcc_cuda_version < 130)) {
+    if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "device_impl.cpp" ":" "" "" "374", "compile_kernel").stream() << "CUDA version " << nvcc_cuda_version / 10 << "." << nvcc_cuda_version % 10
+              << " detected, build may succeed but only CUDA 10.1 to 12 are officially supported.";
+  }
+
+  f64 starttime = time_dt();
+
+  path_create_directories(cubin);
+
+  source_path = path_join(
+      path_join(source_path, "kernel"),
+      path_join("device", path_join(optix ? "optix" : "cuda", string_printf("%s.cu", name))));
+
+  std::String command = string_printf(
+      "\"%s\" "
+      "-arch=%s_%d%d "
+      "--%s \"%s\" "
+      "-o \"%s\" "
+      "%s",
+      nvcc,
+      kernel_arch,
+      major,
+      minor,
+      kernel_ext,
+      source_path.c_str(),
+      cubin.c_str(),
+      common_cflags.c_str());
+
+  if (__builtin_expect(!!(LOG_LEVEL_INFO_IMPORTANT <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO_IMPORTANT, "device_impl.cpp" ":" "" "" "401", "compile_kernel").stream() << "Compiling " << ((this.use_adaptive_compilation()) ? "adaptive " : "")
+                     << "CUDA kernel ...";
+  if (__builtin_expect(!!(LOG_LEVEL_INFO_IMPORTANT <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO_IMPORTANT, "device_impl.cpp" ":" "" "" "403", "compile_kernel").stream() << command;
+
+  if (system(command.c_str()) != 0) {
+    this.set_error(
+        "Failed to execute compilation command, "
+        "see console for details.");
+    return std::String();
+  }
+
+  /* Verify if compilation succeeded */
+  if (!path_exists(cubin)) {
+    this.set_error(
+        "CUDA kernel compilation failed, "
+        "see console for details.");
+    return std::String();
+  }
+
+  if (__builtin_expect(!!(LOG_LEVEL_INFO_IMPORTANT <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO_IMPORTANT, "device_impl.cpp" ":" "" "" "423", "compile_kernel").stream() << "Kernel compilation finished in " << std::fixed << std::setprecision(2)
+                     << time_dt() - starttime << "s";
+
+  return cubin;
+}
+
+bool CUDADevice::load_kernels(const u64 kernel_features)
+{
+  /* TODO(sergey): Support kernels re-load for CUDA devices adaptive compile.
+   *
+   * Currently re-loading kernel will invalidate memory pointers,
+   * causing problems in cuCtxSynchronize.
+   */
+  if (this.cuModule) {
+    if (this.use_adaptive_compilation()) {
+      if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "438", "load_kernels").stream() << "Skipping CUDA kernel reload for adaptive compilation, not currently supported.";
+    }
+    return true;
+  }
+
+  /* check if cuda init succeeded */
+  if (this.cuContext == nullptr) {
+    return false;
+  }
+
+  /* check if GPU is supported */
+  if (!this.support_device(kernel_features)) {
+    return false;
+  }
+
+  /* get kernel */
+  const char *kernel_name = "kernel";
+  std::String cflags = this.compile_kernel_get_common_cflags(kernel_features);
+  std::String cubin = this.compile_kernel(cflags, kernel_name);
+  if (cubin.empty()) {
+    return false;
+  }
+
+  /* open module */
+  CUDAContextScope scope(&this);
+
+  std::String cubin_data;
+  CUresult result;
+
+  if (path_read_compressed_text(cubin, cubin_data)) {
+    result = cuModuleLoadData(&this.cuModule, cubin_data.c_str());
+  }
+  else {
+    result = CUDA_ERROR_FILE_NOT_FOUND;
+  }
+
+  if (result != CUDA_SUCCESS) {
+    this.set_error(string_printf(
+        "Failed to load CUDA kernel from '%s' (%s)", cubin.c_str(), cuewErrorString(result)));
+  }
+
+  if (result == CUDA_SUCCESS) {
+    this.kernels.load(&this);
+    this.reserve_local_memory(kernel_features);
+  }
+
+  return (result == CUDA_SUCCESS);
+}
+
+void CUDADevice::reserve_local_memory(const u64 kernel_features)
+{
+  /* Together with CU_CTX_LMEM_RESIZE_TO_MAX, this reserves local memory
+   * needed for kernel launches, so that we can reliably figure out when
+   * to allocate scene data in mapped host memory. */
+  usize total = 0, free_before = 0, free_after = 0;
+
+  {
+    CUDAContextScope scope(&this);
+    cuMemGetInfo_v2(&free_before, &total);
+  }
+
+  {
+    /* Use the biggest kernel for estimation. */
+    const DeviceKernel test_kernel = (kernel_features & KERNEL_FEATURE_NODE_RAYTRACE) ?
+                                         DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE :
+                                         DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE;
+
+    /* Launch kernel, using just 1 block appears sufficient to reserve memory for all
+     * multiprocessors. It would be good to do this in parallel for the multi GPU case
+     * still to make it faster. */
+    CUDADeviceQueue queue(&this);
+
+    device_ptr d_path_index = 0;
+    device_ptr d_render_buffer = 0;
+    i32 d_work_size = 0;
+    DeviceKernelArguments args(&d_path_index, &d_render_buffer, &d_work_size);
+
+    queue.init_execution();
+    queue.enqueue(test_kernel, 1, args);
+    queue.synchronize();
+  }
+
+  {
+    CUDAContextScope scope(&this);
+    cuMemGetInfo_v2(&free_after, &total);
+  }
+
+  if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "525", "reserve_local_memory").stream() << "Local memory reserved " << string_human_readable_number(free_before - free_after)
+           << " bytes. (" << string_human_readable_size(free_before - free_after) << ")";
+}
+
+GPUDevice::Mem *CUDADevice::generic_alloc(device_memory &mem, const usize pitch_padding)
+{
+  /* Force frequently copied allocations into shared memory on integrated GPUs. */
+  if (this.integrated_gpu && mem.type == MEM_READ_WRITE && mem.host_pointer) {
+    mem.move_to_host = true;
+    Mem *const cmem = GPUDevice::generic_alloc(mem, pitch_padding);
+    mem.move_to_host = false;
+
+    if (cmem && mem.shared_pointer && mem.host_pointer != mem.shared_pointer) {
+      memcpy(mem.shared_pointer, mem.host_pointer, mem.memory_size());
+      this.host_free(mem.type, mem.host_pointer, mem.memory_size());
+      mem.host_pointer = mem.shared_pointer;
+    }
+    return cmem;
+  }
+
+  return GPUDevice::generic_alloc(mem, pitch_padding);
+}
+
+void CUDADevice::get_device_memory_info(usize &total, usize &free)
+{
+  CUDAContextScope scope(&this);
+
+  cuMemGetInfo_v2(&free, &total);
+}
+
+bool CUDADevice::alloc_device(void *&device_pointer, const usize size)
+{
+  CUDAContextScope scope(&this);
+
+  CUresult mem_alloc_result = cuMemAlloc_v2((CUdeviceptr *)&device_pointer, size);
+  return mem_alloc_result == CUDA_SUCCESS;
+}
+
+void CUDADevice::free_device(void *device_pointer)
+{
+  CUDAContextScope scope(&this);
+
+  { CUresult result = cuMemFree_v2((CUdeviceptr)device_pointer); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemFree_v2((CUdeviceptr)device_pointer)", "device_impl.cpp", 578)); } } (void)0;
+}
+
+bool CUDADevice::shared_alloc(void *&shared_pointer, const usize size)
+{
+  const CUDAContextScope scope(&this);
+
+  /* Register memory aligned to large page boundaries, since on integrated GPUs that is currently
+   * the most optimal path for performance. */
+  shared_pointer = util_page_aligned_malloc(size);
+  if (!shared_pointer) {
+    return false;
+  }
+  const u32 flags = CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP;
+  if (cuMemHostRegister_v2(shared_pointer, size, flags) == CUDA_SUCCESS) {
+    return true;
+  }
+  util_page_aligned_free(shared_pointer, size);
+  shared_pointer = nullptr;
+  return false;
+}
+
+void CUDADevice::shared_free(void *shared_pointer, const usize size)
+{
+  const CUDAContextScope scope(&this);
+
+  cuMemHostUnregister(shared_pointer);
+  util_page_aligned_free(shared_pointer, size);
+}
+
+void *CUDADevice::shared_to_device_pointer(const void *shared_pointer)
+{
+  const CUDAContextScope scope(&this);
+
+  void *device_pointer = nullptr;
+  { CUresult result = cuMemHostGetDevicePointer_v2((CUdeviceptr *)&device_pointer, (void *)shared_pointer, 0); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemHostGetDevicePointer_v2((CUdeviceptr *)&device_pointer, (void *)shared_pointer, 0)", "device_impl.cpp", 623)); } } (void)0;
+  return device_pointer;
+}
+
+void CUDADevice::copy_host_to_device(void *device_pointer, void *host_pointer, const usize size)
+{
+  const CUDAContextScope scope(&this);
+
+  { CUresult result = cuMemcpyHtoD_v2((CUdeviceptr)device_pointer, host_pointer, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2((CUdeviceptr)device_pointer, host_pointer, size)", "device_impl.cpp", 632)); } } (void)0;
+}
+
+void CUDADevice::mem_alloc(device_memory &mem)
+{
+  if (mem.type == MEM_IMAGE_TEXTURE) {
+    assert(!"mem_alloc not supported for images.");
+  }
+  else if (mem.type == MEM_GLOBAL) {
+    assert(!"mem_alloc not supported for global memory.");
+  }
+  else {
+    this.generic_alloc(mem);
+  }
+}
+
+void CUDADevice::mem_copy_to(device_memory &mem)
+{
+  if (mem.type == MEM_GLOBAL) {
+    this.global_copy_to(mem);
+  }
+  else if (mem.type == MEM_IMAGE_TEXTURE) {
+    this.image_copy_to((device_image &)mem);
+  }
+  else {
+    if (!mem.device_pointer) {
+      this.generic_alloc(mem);
+      this.generic_copy_to(mem);
+    }
+    else if (mem.is_resident(&this)) {
+      this.generic_copy_to(mem);
+    }
+  }
+}
+
+void CUDADevice::mem_move_to_host(device_memory &mem)
+{
+  if (mem.type == MEM_GLOBAL) {
+    this.global_free(mem);
+    this.global_alloc(mem);
+  }
+  else if (mem.type == MEM_IMAGE_TEXTURE) {
+    this.image_free((device_image &)mem);
+    this.image_alloc((device_image &)mem);
+  }
+  else {
+    assert(!"mem_move_to_host only supported for image and global memory");
+  }
+}
+
+void CUDADevice::mem_copy_from(
+    device_memory &mem, const usize y, usize w, const usize h, usize elem)
+{
+  if (mem.type == MEM_IMAGE_TEXTURE) {
+    assert(!"mem_copy_from not supported for images.");
+    return;
+  }
+
+  const usize size = elem * w * h;
+  const usize offset = elem * y * w;
+
+  if (!mem.host_pointer) {
+    return;
+  }
+  if (!mem.device_pointer) {
+    memset((char *)mem.host_pointer + offset, 0, size);
+    return;
+  }
+
+  if (mem.is_shared(&this) && mem.host_pointer == mem.shared_pointer) {
+    return;
+  }
+
+  const CUDAContextScope scope(&this);
+
+  { CUresult result = cuMemcpyDtoH_v2(
+      (char *)mem.host_pointer + offset, (CUdeviceptr)mem.device_pointer + offset, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyDtoH_v2( (char *)mem.host_pointer + offset, (CUdeviceptr)mem.device_pointer + offset, size)", "device_impl.cpp", 707)); } } (void)0;
+}
+
+void CUDADevice::mem_zero(device_memory &mem)
+{
+  if (!mem.device_pointer) {
+    this.mem_alloc(mem);
+  }
+  if (!mem.device_pointer) {
+    return;
+  }
+
+  if (mem.is_shared(&this) && mem.host_pointer == mem.shared_pointer) {
+    memset(mem.host_pointer, 0, mem.memory_size());
+    return;
+  }
+
+  const CUDAContextScope scope(&this);
+
+  { CUresult result = cuMemsetD8_v2((CUdeviceptr)mem.device_pointer, 0, mem.memory_size()); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemsetD8_v2((CUdeviceptr)mem.device_pointer, 0, mem.memory_size())", "device_impl.cpp", 727)); } } (void)0;
+}
+
+void CUDADevice::mem_free(device_memory &mem)
+{
+  if (mem.type == MEM_GLOBAL) {
+    this.global_free(mem);
+  }
+  else if (mem.type == MEM_IMAGE_TEXTURE) {
+    this.image_free((device_image &)mem);
+  }
+  else {
+    this.generic_free(mem);
+  }
+}
+
+device_ptr CUDADevice::mem_alloc_sub_ptr(device_memory &mem, const usize offset, usize /*size*/)
+{
+  return (device_ptr)(((char *)mem.device_pointer) + mem.memory_elements_size(offset));
+}
+
+void CUDADevice::const_copy_to(const char *name, void *host, const usize size)
+{
+  CUDAContextScope scope(&this);
+  CUdeviceptr mem;
+  usize bytes;
+
+  { CUresult result = cuModuleGetGlobal_v2(&mem, &bytes, this.cuModule, "kernel_params"); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuModuleGetGlobal_v2(&mem, &bytes, cuModule, \"kernel_params\")", "device_impl.cpp", 754)); } } (void)0;
+  assert(bytes == sizeof(KernelParamsCUDA));
+
+  if (strcmp(name, "data") == 0) {
+    /* We need this value for shared memory size when launching integrator_sort_bucket_pass
+     * and integrator_sort_write_pass kernels. */
+    this.scene_max_shaders_ = static_cast<const KernelData *>(host)->max_shaders;
+  }
+
+  /* Update data storage pointers in launch parameters. */
+  if (strcmp(name, "data") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, data), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, data), host, size)", "device_impl.cpp", 769)); } } (void)0; return; }
+  if (strcmp(name, "integrator_state") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, integrator_state), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, integrator_state), host, size)", "device_impl.cpp", 770)); } } (void)0; return; }
+// data_arrays.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/* BVH2, not used for OptiX or Embree. */
+if (strcmp(name, "bvh_nodes") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, bvh_nodes), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, bvh_nodes), host, size)", "data_arrays.h", 15)); } } (void)0; return; }
+if (strcmp(name, "bvh_leaf_nodes") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, bvh_leaf_nodes), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, bvh_leaf_nodes), host, size)", "data_arrays.h", 16)); } } (void)0; return; }
+if (strcmp(name, "prim_type") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, prim_type), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, prim_type), host, size)", "data_arrays.h", 17)); } } (void)0; return; }
+if (strcmp(name, "prim_visibility") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, prim_visibility), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, prim_visibility), host, size)", "data_arrays.h", 18)); } } (void)0; return; }
+if (strcmp(name, "prim_index") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, prim_index), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, prim_index), host, size)", "data_arrays.h", 19)); } } (void)0; return; }
+if (strcmp(name, "prim_object") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, prim_object), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, prim_object), host, size)", "data_arrays.h", 20)); } } (void)0; return; }
+if (strcmp(name, "object_node") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, object_node), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, object_node), host, size)", "data_arrays.h", 21)); } } (void)0; return; }
+if (strcmp(name, "prim_time") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, prim_time), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, prim_time), host, size)", "data_arrays.h", 22)); } } (void)0; return; }
+
+/* objects */
+if (strcmp(name, "objects") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, objects), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, objects), host, size)", "data_arrays.h", 25)); } } (void)0; return; }
+if (strcmp(name, "object_motion_pass") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, object_motion_pass), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, object_motion_pass), host, size)", "data_arrays.h", 26)); } } (void)0; return; }
+if (strcmp(name, "object_motion") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, object_motion), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, object_motion), host, size)", "data_arrays.h", 27)); } } (void)0; return; }
+if (strcmp(name, "object_flag") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, object_flag), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, object_flag), host, size)", "data_arrays.h", 28)); } } (void)0; return; }
+if (strcmp(name, "object_prim_offset") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, object_prim_offset), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, object_prim_offset), host, size)", "data_arrays.h", 29)); } } (void)0; return; }
+
+/* cameras */
+if (strcmp(name, "camera_motion") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, camera_motion), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, camera_motion), host, size)", "data_arrays.h", 32)); } } (void)0; return; }
+
+/* triangles */
+if (strcmp(name, "tri_shader") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, tri_shader), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, tri_shader), host, size)", "data_arrays.h", 35)); } } (void)0; return; }
+if (strcmp(name, "tri_vindex") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, tri_vindex), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, tri_vindex), host, size)", "data_arrays.h", 36)); } } (void)0; return; }
+if (strcmp(name, "tri_verts") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, tri_verts), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, tri_verts), host, size)", "data_arrays.h", 37)); } } (void)0; return; }
+
+/* curves */
+if (strcmp(name, "curves") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, curves), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, curves), host, size)", "data_arrays.h", 40)); } } (void)0; return; }
+if (strcmp(name, "curve_keys") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, curve_keys), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, curve_keys), host, size)", "data_arrays.h", 41)); } } (void)0; return; }
+if (strcmp(name, "curve_segments") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, curve_segments), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, curve_segments), host, size)", "data_arrays.h", 42)); } } (void)0; return; }
+
+/* pointclouds */
+if (strcmp(name, "points") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, points), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, points), host, size)", "data_arrays.h", 45)); } } (void)0; return; }
+if (strcmp(name, "points_shader") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, points_shader), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, points_shader), host, size)", "data_arrays.h", 46)); } } (void)0; return; }
+
+/* attributes */
+if (strcmp(name, "attributes_map") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_map), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_map), host, size)", "data_arrays.h", 49)); } } (void)0; return; }
+if (strcmp(name, "attributes_float") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_float), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_float), host, size)", "data_arrays.h", 50)); } } (void)0; return; }
+if (strcmp(name, "attributes_float2") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_float2), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_float2), host, size)", "data_arrays.h", 51)); } } (void)0; return; }
+if (strcmp(name, "attributes_float3") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_float3), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_float3), host, size)", "data_arrays.h", 52)); } } (void)0; return; }
+if (strcmp(name, "attributes_float4") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_float4), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_float4), host, size)", "data_arrays.h", 53)); } } (void)0; return; }
+if (strcmp(name, "attributes_uchar4") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_uchar4), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_uchar4), host, size)", "data_arrays.h", 54)); } } (void)0; return; }
+if (strcmp(name, "attributes_normal") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_normal), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_normal), host, size)", "data_arrays.h", 55)); } } (void)0; return; }
+if (strcmp(name, "attributes_quaternion") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_quaternion), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_quaternion), host, size)", "data_arrays.h", 56)); } } (void)0; return; }
+if (strcmp(name, "attributes_spherical_harmonics_rest") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_spherical_harmonics_rest), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, attributes_spherical_harmonics_rest), host, size)", "data_arrays.h", 57)); } } (void)0; return; }
+
+/* lights */
+if (strcmp(name, "light_distribution") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, light_distribution), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, light_distribution), host, size)", "data_arrays.h", 60)); } } (void)0; return; }
+if (strcmp(name, "lights") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, lights), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, lights), host, size)", "data_arrays.h", 61)); } } (void)0; return; }
+if (strcmp(name, "light_background_marginal_cdf") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, light_background_marginal_cdf), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, light_background_marginal_cdf), host, size)", "data_arrays.h", 62)); } } (void)0; return; }
+if (strcmp(name, "light_background_conditional_cdf") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, light_background_conditional_cdf), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, light_background_conditional_cdf), host, size)", "data_arrays.h", 63)); } } (void)0; return; }
+
+/* light tree */
+if (strcmp(name, "light_tree_nodes") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, light_tree_nodes), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, light_tree_nodes), host, size)", "data_arrays.h", 66)); } } (void)0; return; }
+if (strcmp(name, "light_tree_emitters") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, light_tree_emitters), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, light_tree_emitters), host, size)", "data_arrays.h", 67)); } } (void)0; return; }
+if (strcmp(name, "light_to_tree") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, light_to_tree), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, light_to_tree), host, size)", "data_arrays.h", 68)); } } (void)0; return; }
+if (strcmp(name, "object_lookup_offset") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, object_lookup_offset), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, object_lookup_offset), host, size)", "data_arrays.h", 69)); } } (void)0; return; }
+if (strcmp(name, "triangle_to_tree") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, triangle_to_tree), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, triangle_to_tree), host, size)", "data_arrays.h", 70)); } } (void)0; return; }
+
+/* particles */
+if (strcmp(name, "particles") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, particles), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, particles), host, size)", "data_arrays.h", 73)); } } (void)0; return; }
+
+/* shaders */
+if (strcmp(name, "svm_nodes") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, svm_nodes), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, svm_nodes), host, size)", "data_arrays.h", 76)); } } (void)0; return; }
+if (strcmp(name, "shaders") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, shaders), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, shaders), host, size)", "data_arrays.h", 77)); } } (void)0; return; }
+
+/* lookup tables */
+if (strcmp(name, "lookup_table") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, lookup_table), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, lookup_table), host, size)", "data_arrays.h", 80)); } } (void)0; return; }
+
+/* tabulated Sobol sample pattern */
+if (strcmp(name, "sample_pattern_lut") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, sample_pattern_lut), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, sample_pattern_lut), host, size)", "data_arrays.h", 83)); } } (void)0; return; }
+
+/* ies lights */
+if (strcmp(name, "ies") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, ies), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, ies), host, size)", "data_arrays.h", 86)); } } (void)0; return; }
+
+/* Volume. */
+if (strcmp(name, "volume_tree_nodes") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, volume_tree_nodes), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, volume_tree_nodes), host, size)", "data_arrays.h", 89)); } } (void)0; return; }
+if (strcmp(name, "volume_tree_roots") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, volume_tree_roots), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, volume_tree_roots), host, size)", "data_arrays.h", 90)); } } (void)0; return; }
+if (strcmp(name, "volume_tree_root_ids") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, volume_tree_root_ids), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, volume_tree_root_ids), host, size)", "data_arrays.h", 91)); } } (void)0; return; }
+if (strcmp(name, "volume_step_size") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, volume_step_size), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, volume_step_size), host, size)", "data_arrays.h", 92)); } } (void)0; return; }
+
+/* image textures */
+if (strcmp(name, "image_textures") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, image_textures), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, image_textures), host, size)", "data_arrays.h", 95)); } } (void)0; return; }
+if (strcmp(name, "image_texture_tile_descriptors") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, image_texture_tile_descriptors), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, image_texture_tile_descriptors), host, size)", "data_arrays.h", 96)); } } (void)0; return; }
+if (strcmp(name, "image_texture_tile_access_state") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, image_texture_tile_access_state), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, image_texture_tile_access_state), host, size)", "data_arrays.h", 97)); } } (void)0; return; }
+if (strcmp(name, "image_texture_udims") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, image_texture_udims), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, image_texture_udims), host, size)", "data_arrays.h", 98)); } } (void)0; return; }
+if (strcmp(name, "image_info") == 0) { { CUresult result = cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, image_info), host, size); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem + offsetof(KernelParamsCUDA, image_info), host, size)", "data_arrays.h", 99)); } } (void)0; return; }
+
+// (the end of data_arrays.h)
+}
+
+void CUDADevice::global_alloc(device_memory &mem)
+{
+  if (mem.is_resident(&this)) {
+    this.generic_alloc(mem);
+    this.generic_copy_to(mem);
+  }
+
+  this.const_copy_to(mem.global_name(), &mem.device_pointer, sizeof(mem.device_pointer));
+}
+
+void CUDADevice::global_copy_to(device_memory &mem)
+{
+  if (!mem.device_pointer) {
+    this.generic_alloc(mem);
+    this.generic_copy_to(mem);
+  }
+  else if (mem.is_resident(&this)) {
+    this.generic_copy_to(mem);
+  }
+
+  this.const_copy_to(mem.global_name(), &mem.device_pointer, sizeof(mem.device_pointer));
+}
+
+void CUDADevice::global_free(device_memory &mem)
+{
+  if (mem.is_resident(&this) && mem.device_pointer) {
+    this.generic_free(mem);
+  }
+}
+
+private usize tex_src_pitch(const device_image &mem) { return mem.data_width * datatype_size(mem.data_type) * mem.data_elements; }
+
+private CUDA_MEMCPY2D tex_2d_copy_param(const device_image &mem, const i32 pitch_alignment)
+{
+  /* 2D image using pitch aligned linear memory. */
+  const usize src_pitch = tex_src_pitch(mem);
+  const usize dst_pitch = align_up(src_pitch, pitch_alignment);
+
+  CUDA_MEMCPY2D param;
+  memset(&param, 0, sizeof(param));
+  param.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+  param.dstDevice = mem.device_pointer;
+  param.dstPitch = dst_pitch;
+  param.srcMemoryType = CU_MEMORYTYPE_HOST;
+  param.srcHost = mem.host_pointer;
+  param.srcPitch = src_pitch;
+  param.WidthInBytes = param.srcPitch;
+  param.Height = mem.data_height;
+
+  return param;
+}
+
+void CUDADevice::image_alloc(device_image &mem)
+{
+  CUDAContextScope scope(&this);
+
+  CUaddress_mode address_mode = CU_TR_ADDRESS_MODE_WRAP;
+  switch (mem.info.extension) {
+    case EXTENSION_REPEAT:
+      address_mode = CU_TR_ADDRESS_MODE_WRAP;
+    case EXTENSION_EXTEND:
+      address_mode = CU_TR_ADDRESS_MODE_CLAMP;
+    case EXTENSION_CLIP:
+      address_mode = CU_TR_ADDRESS_MODE_BORDER;
+    case EXTENSION_MIRROR:
+      address_mode = CU_TR_ADDRESS_MODE_MIRROR;
+    default:
+      assert(0);
+  }
+
+  CUfilter_mode filter_mode;
+  if (mem.info.interpolation == INTERPOLATION_CLOSEST) {
+    filter_mode = CU_TR_FILTER_MODE_POINT;
+  }
+  else {
+    filter_mode = CU_TR_FILTER_MODE_LINEAR;
+  }
+
+  /* Image Texture Storage
+   *
+   * Cycles expects to read all image data as normalized float values in
+   * kernel/device/gpu/image.h. But storing all data as floats would be very inefficient due to the
+   * huge size of float images. So in the code below, we define different texture types including
+   * integer types, with the aim of using CUDA's default promotion behavior of integer data to
+   * floating point data in the range [0, 1], as noted in the CUDA documentation on
+   * cuTexObjectCreate API Call.
+   *
+   * Note that 32-bit integers are not supported by this promotion behavior and cannot be used
+   * with Cycles's current implementation in kernel/device/gpu/image.h.
+   */
+  CUarray_format_enum format;
+  switch (mem.data_type) {
+    case TYPE_UCHAR:
+      format = CU_AD_FORMAT_UNSIGNED_INT8;
+    case TYPE_UINT16:
+      format = CU_AD_FORMAT_UNSIGNED_INT16;
+    case TYPE_FLOAT:
+      format = CU_AD_FORMAT_FLOAT;
+    case TYPE_HALF:
+      format = CU_AD_FORMAT_HALF;
+    default:
+      assert(0);
+      return;
+  }
+
+  Mem *cmem = nullptr;
+
+  if (!mem.is_resident(&this)) {
+    thread_scoped_lock lock(this.device_mem_map_mutex);
+    cmem = &this.device_mem_map[&mem];
+    cmem->texobject = 0;
+  }
+  else if (mem.data_height > 0) {
+    /* 2D image, using pitch aligned linear memory. */
+    const usize dst_pitch = align_up(tex_src_pitch(mem), this.pitch_alignment);
+    const usize dst_size = dst_pitch * mem.data_height;
+
+    cmem = this.generic_alloc(mem, dst_size - mem.memory_size());
+    if (!cmem) {
+      return;
+    }
+
+    if (!(mem.is_shared(&this) && mem.host_pointer == mem.shared_pointer)) {
+      const CUDA_MEMCPY2D param = tex_2d_copy_param(mem, this.pitch_alignment);
+      { CUresult result = cuMemcpy2DUnaligned_v2(&param); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpy2DUnaligned_v2(&param)", "device_impl.cpp", 911)); } } (void)0;
+    }
+  }
+  else {
+    /* 1D image, using linear memory. */
+    cmem = this.generic_alloc(mem);
+    if (!cmem) {
+      return;
+    }
+
+    if (!(mem.is_shared(&this) && mem.host_pointer == mem.shared_pointer)) {
+      { CUresult result = cuMemcpyHtoD_v2(mem.device_pointer, mem.host_pointer, mem.memory_size()); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpyHtoD_v2(mem.device_pointer, mem.host_pointer, mem.memory_size())", "device_impl.cpp", 922)); } } (void)0;
+    }
+  }
+
+  /* Set Mapping and tag that we need to (re-)upload to device */
+  KernelImageInfo tex_info = mem.info;
+
+  if (!is_nanovdb_type(mem.info.data_type)) {
+    CUDA_RESOURCE_DESC resDesc;
+    memset(&resDesc, 0, sizeof(resDesc));
+
+    if (mem.data_height > 0) {
+      const usize dst_pitch = align_up(tex_src_pitch(mem), this.pitch_alignment);
+
+      resDesc.resType = CU_RESOURCE_TYPE_PITCH2D;
+      resDesc.res.pitch2D.devPtr = mem.device_pointer;
+      resDesc.res.pitch2D.format = format;
+      resDesc.res.pitch2D.numChannels = mem.data_elements;
+      resDesc.res.pitch2D.height = mem.data_height;
+      resDesc.res.pitch2D.width = mem.data_width;
+      resDesc.res.pitch2D.pitchInBytes = dst_pitch;
+    }
+    else {
+      resDesc.resType = CU_RESOURCE_TYPE_LINEAR;
+      resDesc.res.linear.devPtr = mem.device_pointer;
+      resDesc.res.linear.format = format;
+      resDesc.res.linear.numChannels = mem.data_elements;
+      resDesc.res.linear.sizeInBytes = mem.device_size;
+    }
+
+    CUDA_TEXTURE_DESC texDesc;
+    memset(&texDesc, 0, sizeof(texDesc));
+    texDesc.addressMode[0] = address_mode;
+    texDesc.addressMode[1] = address_mode;
+    texDesc.addressMode[2] = address_mode;
+    texDesc.filterMode = filter_mode;
+    /* CUDA's flag CU_TRSF_READ_AS_INTEGER is intentionally not used and it is
+     * significant, see above an explanation about how Blender treat images. */
+    texDesc.flags = CU_TRSF_NORMALIZED_COORDINATES;
+
+    thread_scoped_lock lock(this.device_mem_map_mutex);
+    cmem = &this.device_mem_map[&mem];
+
+    { CUresult result = cuTexObjectCreate(&cmem->texobject, &resDesc, &texDesc, nullptr); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuTexObjectCreate(&cmem->texobject, &resDesc, &texDesc, nullptr)", "device_impl.cpp", 965)); } } (void)0;
+
+    tex_info.data = (u64)cmem->texobject;
+  }
+  else {
+    tex_info.data = (u64)mem.device_pointer;
+  }
+
+  /* Update image info. */
+  this.image_info_update(mem.image_info_id, tex_info);
+}
+
+void CUDADevice::image_copy_to(device_image &mem)
+{
+  if (!mem.device_pointer) {
+    /* Not yet allocated on device. */
+    this.image_alloc(mem);
+  }
+  else if (!mem.is_resident(&this)) {
+    /* Peering with another device, may still need to create image info and object. */
+    bool image_allocated = false;
+    {
+      thread_scoped_lock lock(this.image_info_mutex);
+      image_allocated = mem.image_info_id < this.image_info.size() &&
+                        this.image_info[mem.image_info_id].data != 0;
+    }
+    if (!image_allocated) {
+      this.image_alloc(mem);
+    }
+  }
+  else if (!(mem.is_shared(&this) && mem.host_pointer == mem.shared_pointer)) {
+    /* Resident and fully allocated, only copy. */
+    if (mem.data_height > 0) {
+      CUDAContextScope scope(&this);
+      const CUDA_MEMCPY2D param = tex_2d_copy_param(mem, this.pitch_alignment);
+      { CUresult result = cuMemcpy2DUnaligned_v2(&param); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuMemcpy2DUnaligned_v2(&param)", "device_impl.cpp", 1000)); } } (void)0;
+    }
+    else {
+      this.generic_copy_to(mem);
+    }
+  }
+}
+
+void CUDADevice::image_free(device_image &mem)
+{
+  CUDAContextScope scope(&this);
+  thread_scoped_lock lock(this.device_mem_map_mutex);
+
+  /* Check if the memory was allocated for this device. */
+  auto it = this.device_mem_map.find(&mem);
+  if (it == this.device_mem_map.end()) {
+    return;
+  }
+
+  const Mem &cmem = it->second;
+
+  /* Always clear image info and image object, regardless of residency. */
+  {
+    thread_scoped_lock lock(this.image_info_mutex);
+    this.image_info[mem.image_info_id] = KernelImageInfo();
+  }
+
+  if (cmem.texobject) {
+    /* Free bindless texture. */
+    cuTexObjectDestroy(cmem.texobject);
+  }
+
+  if (!mem.is_resident(&this)) {
+    /* Do not free memory here, since it was allocated on a different device. */
+    this.device_mem_map.erase(this.device_mem_map.find(&mem));
+  }
+  else if (cmem.array) {
+    /* Free array. */
+    cuArrayDestroy(reinterpret_cast<CUarray>(cmem.array));
+    this.stats.mem_free(mem.device_size);
+    mem.device_pointer = 0;
+    mem.device_size = 0;
+
+    this.device_mem_map.erase(this.device_mem_map.find(&mem));
+  }
+  else {
+    lock.unlock();
+    this.generic_free(mem);
+  }
+}
+
+std::UniquePtr<DeviceQueue> CUDADevice::gpu_queue_create() { return std::makeUnique<CUDADeviceQueue>(&this); }
+
+bool CUDADevice::should_use_graphics_interop(const GraphicsInteropDevice &interop_device,
+                                             const bool log)
+{
+  if (this.headless) {
+    /* Avoid any call which might involve interaction with a graphics backend when we know that
+     * we don't have active graphics context. This avoid crash on certain platforms when calling
+     * cuGLGetDevices(). */
+    return false;
+  }
+
+  CUDAContextScope scope(&this);
+
+  switch (interop_device.type) {
+    case GraphicsInteropDevice::OPENGL: {
+      /* Check whether this device is part of OpenGL context.
+       *
+       * Using CUDA device for graphics interoperability which is not part of the OpenGL context is
+       * possible, but from the empiric measurements it can be considerably slower than using naive
+       * pixels copy. */
+      i32 num_all_devices = 0;
+      { CUresult result = cuDeviceGetCount(&num_all_devices); if (result != CUDA_SUCCESS) { const char *name = cuewErrorString(result); this.set_error( string_printf("%s in %s (%s:%d)", name, "cuDeviceGetCount(&num_all_devices)", "device_impl.cpp", 1076)); } } (void)0;
+
+      if (num_all_devices == 0) {
+        return false;
+      }
+
+      vector<CUdevice> gl_devices(num_all_devices);
+      uint num_gl_devices = 0;
+      cuGLGetDevices_v2(&num_gl_devices, gl_devices.data(), num_all_devices, CU_GL_DEVICE_LIST_ALL);
+
+      bool found = false;
+      for (uint i = 0; i < num_gl_devices; ++i) {
+        if (gl_devices[i] == this.cuDevice) {
+          found = true;
+          break;
+        }
+      }
+
+      if (log) {
+        if (found) {
+          if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "1096", "should_use_graphics_interop").stream() << "Graphics interop: found matching OpenGL device for CUDA";
+        }
+        else {
+          if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "1099", "should_use_graphics_interop").stream() << "Graphics interop: no matching OpenGL device for CUDA";
+        }
+      }
+
+      return found;
+    }
+    case ccl::GraphicsInteropDevice::VULKAN: {
+      /* Only do interop with matching device UUID. */
+      CUuuid uuid = {};
+      cuDeviceGetUuid(&uuid, this.cuDevice);
+      const bool found = (sizeof(uuid.bytes) == interop_device.uuid.size() &&
+                          memcmp(uuid.bytes, interop_device.uuid.data(), sizeof(uuid.bytes)) == 0);
+
+      if (log) {
+        if (found) {
+          if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "1114", "should_use_graphics_interop").stream() << "Graphics interop: found matching Vulkan device for CUDA";
+        }
+        else {
+          if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "1117", "should_use_graphics_interop").stream() << "Graphics interop: no matching Vulkan device for CUDA";
+        }
+
+        if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "device_impl.cpp" ":" "" "" "1120", "should_use_graphics_interop").stream() << "Graphics Interop: CUDA UUID "
+                 << string_hex(reinterpret_cast<u8 *>(uuid.bytes), sizeof(uuid.bytes))
+                 << ", Vulkan UUID "
+                 << string_hex(interop_device.uuid.data(), interop_device.uuid.size());
+      }
+
+      return found;
+    }
+    case GraphicsInteropDevice::METAL, GraphicsInteropDevice::NONE: {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+i32 CUDADevice::get_num_multiprocessors()
+{
+  return this.get_device_default_attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, 0);
+}
+
+i32 CUDADevice::get_max_num_threads_per_multiprocessor()
+{
+  return this.get_device_default_attribute(CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR, 0);
+}
+
+bool CUDADevice::get_device_attribute(CUdevice_attribute attribute, i32 *value)
+{
+  CUDAContextScope scope(&this);
+
+  return cuDeviceGetAttribute(value, attribute, this.cuDevice) == CUDA_SUCCESS;
+}
+
+i32 CUDADevice::get_device_default_attribute(CUdevice_attribute attribute, const i32 default_value)
+{
+  i32 value = 0;
+  if (!this.get_device_attribute(attribute, &value)) {
+    return default_value;
+  }
+  return value;
+}
+}

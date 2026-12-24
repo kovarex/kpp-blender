@@ -1,0 +1,1386 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup shader_tool
+ *
+ * Grammar parsing and AST building of shader sources.
+ * This need to be flexible enough to take as input MSL, GLSL, BSL and our intermediate macro heavy
+ * language.
+ */
+
+namespace bsl {
+/*
+ * Simple Recursive Descent Parser that creates AST nodes.
+ *
+ * Follows the Blender Shading Language Specification.
+ */
+class BSLParser {
+public:
+  using Token = blender::gpu::shader::parser::Token;
+  using NodeType = blender::gpu::shader::parser::ast::NodeType;
+  using Nodes = blender::gpu::shader::parser::ast::Nodes;
+  using Node = blender::gpu::shader::parser::ast::NodeData;
+  using TokenID = blender::gpu::shader::parser::ast::TokenID;
+  using NodeID = blender::gpu::shader::parser::ast::NodeID;
+
+  Token curr;
+
+  blender::gpu::shader::parser::ParserBase &parser;
+
+  Nodes nodes;
+  NodeID curr_node = -1;
+
+  struct NodeScope {
+    BSLParser *parser;
+    NodeScope() = delete;
+    NodeScope(BSLParser *p, NodeType type) : parser(p) { this.parser->push_node(type); }
+    ~NodeScope() { this.parser->pop_node(); }
+  };
+
+  void push_node(NodeType type)
+  {
+    NodeID id = this.nodes.size();
+    this.nodes.emplace_back(this.nodes, id, this.curr_node, this.curr, type);
+    this.curr_node = id;
+  }
+
+  void pop_node()
+  {
+    assert(this.curr_node != -1);
+    this.nodes[this.curr_node].back = this.curr.index_ - 1;
+    this.curr_node = this.nodes[this.curr_node].parent;
+  }
+
+  blender::gpu::shader::parser::ErrorHandler &error_handler;
+
+  BSLParser(blender::gpu::shader::parser::ParserBase &parser, Token tok, blender::gpu::shader::parser::ErrorHandler &error_handler)
+      : curr(tok), parser(parser), error_handler(error_handler)
+  {
+  }
+
+  void translation_unit()
+  {
+    NodeScope node(&this, NodeType::LocalScope);;
+
+    /* Skip first whitespace token if it exists. */
+    if (this.peek() == blender::gpu::shader::parser::NewLine || this.peek() == blender::gpu::shader::parser::Space) {
+      this.next();
+    }
+    this.external_decl();
+    this.match(blender::gpu::shader::parser::EndOfFile);
+  }
+
+  void external_decl()
+  {
+    while (true) {
+      switch (this.peek().type()) {
+        case blender::gpu::shader::parser::Hash:
+          this.preprocessor_directive();
+        case blender::gpu::shader::parser::Namespace:
+          this.namespace_decl();
+        case blender::gpu::shader::parser::Using:
+          this.using_statement();
+        case blender::gpu::shader::parser::Union, blender::gpu::shader::parser::Class, blender::gpu::shader::parser::Struct:
+          this.struct_decl_or_var_decl();
+        case blender::gpu::shader::parser::Enum:
+          this.enum_decl();
+        case blender::gpu::shader::parser::Template:
+          this.template_decl_or_spec_or_inst();
+        /* Attr. */
+        case blender::gpu::shader::parser::SquareOpen, blender::gpu::shader::parser::Const,
+             blender::gpu::shader::parser::Constexpr, blender::gpu::shader::parser::Static, blender::gpu::shader::parser::Inline,
+             blender::gpu::shader::parser::Word:
+          this.pipeline_or_func_or_var_decl();
+        case blender::gpu::shader::parser::EndOfFile, blender::gpu::shader::parser::BracketClose: /* For namespaces. */
+          return;
+        default:
+          this.error("Unexpected token \"" + blender::gpu::shader::parser::to_str(this.peek().type()) + "\", expected declaration");
+          return;
+      }
+    }
+  }
+
+  /* Example: `#define A\n`. */
+  void preprocessor_directive()
+  {
+    NodeScope node(&this, NodeType::Preprocessor);;
+    const blender::gpu::shader::parser::LexerBase &lex = this.parser;
+
+    i32 tok_id = this.curr.index_;
+    while (true) {
+      const blender::gpu::shader::parser::TokenType type = lex.types_[tok_id];
+      if (type == blender::gpu::shader::parser::EndOfFile) {
+        tok_id--;
+        break;
+      }
+      std::StringView tok_str = lex[tok_id].str_with_whitespace();
+      usize new_line = -1;
+      while ((new_line = tok_str.find("\n", new_line + 1)) != std::String::npos) {
+        if (new_line == 0 || tok_str[new_line - 1] != '\\') {
+          break;
+        }
+      }
+      if (new_line != std::String::npos) {
+        break;
+      }
+      tok_id++;
+    }
+    this.curr = lex[tok_id + 1];
+  }
+
+  /* Example: `namespace A::B {}`. */
+  void namespace_decl()
+  {
+    NodeScope node(&this, NodeType::Namespace);;
+    this.match(blender::gpu::shader::parser::Namespace);
+    this.qualified_id();
+    {
+      NodeScope node(&this, NodeType::LocalScope);;
+      this.match('{');
+      this.external_decl();
+      this.match('}');
+    }
+  }
+
+  /* Example : `struct [[a]] A {}`. */
+  bool struct_decl(bool expect_template_params = false, bool expect_body = true)
+  {
+    NodeScope node(&this, NodeType::ClassDecl);;
+    this.match(blender::gpu::shader::parser::Union, blender::gpu::shader::parser::Struct, blender::gpu::shader::parser::Class);
+    /* Optional attributes. */
+    this.attribute_optional();
+
+    if (this.peek() == '{' && !expect_template_params && expect_body) {
+      /* Nameless struct */
+    }
+    else {
+      this.qualified_id(expect_template_params);
+      if (!expect_body) {
+        this.match(';');
+        return this.curr.is_valid();
+      }
+      Token at_semi_colon = this.curr;
+      if (this.match_if(';')) {
+        if (!expect_body) {
+          return true; /* Template explicit instantiation. */
+        }
+        this.curr = at_semi_colon; /* For correct error token. */
+        this.error("Forward declaration of classes is not supported");
+        this.curr = at_semi_colon.next();
+        return false;
+      }
+      if (this.peek() == blender::gpu::shader::parser::Word) {
+        /* Struct keyword usage in variable declaration. */
+        /* Supported because of explicit host shared struct members and C++ shared code. */
+        return this.next().is_valid();
+      }
+      if (this.match_if(':')) {
+        /* Inheritance. */
+        do {
+          this.match_if(blender::gpu::shader::parser::Public, blender::gpu::shader::parser::Private, blender::gpu::shader::parser::Protected);
+          this.qualified_id();
+        } while (this.match_if(','));
+      }
+    }
+    {
+      NodeScope node(&this, NodeType::LocalScope);;
+      this.match('{');
+      this.members_decl();
+      this.match('}');
+    }
+    return this.match(';').is_valid();
+  }
+
+  void members_decl()
+  {
+    while (true) {
+      switch (this.peek().type()) {
+        case blender::gpu::shader::parser::Hash:
+          this.preprocessor_directive();
+        case blender::gpu::shader::parser::Protected, blender::gpu::shader::parser::Private, blender::gpu::shader::parser::Public: {
+          NodeScope node(&this, NodeType::AccessSpecifier);;
+          this.next();
+          this.match(':');
+        }
+        case blender::gpu::shader::parser::Template:
+          this.template_declaration();
+        case blender::gpu::shader::parser::Union, blender::gpu::shader::parser::Class, blender::gpu::shader::parser::Struct,
+             blender::gpu::shader::parser::Enum:
+          this.struct_decl_or_var_decl(true);
+        case blender::gpu::shader::parser::SquareOpen, blender::gpu::shader::parser::Const, blender::gpu::shader::parser::Static,
+             blender::gpu::shader::parser::Constexpr, blender::gpu::shader::parser::Word:
+          this.func_or_var_decl(true);
+        case blender::gpu::shader::parser::BracketClose:
+          return;
+        default:
+          this.error("Unexpected token \"" + blender::gpu::shader::parser::to_str(this.peek().type()) + "\", expected member declaration");
+          return;
+      }
+    }
+  }
+
+  void pipeline_or_func_or_var_decl()
+  {
+    {
+      auto state = this.save_state();
+      if (this.pipeline_decl()) {
+        return;
+      }
+      this.restore_state(state);
+    }
+    this.func_or_var_decl();
+  }
+
+  bool pipeline_decl()
+  {
+    std::StringView tok_str = this.curr.str();
+    if (!tok_str.starts_with("Pipeline")) {
+      return false;
+    }
+
+    /* TODO(fclem): Maybe introduce a pipeline keyword. */
+    if (tok_str != "PipelineGraphic" && tok_str != "PipelineCompute") {
+      return false;
+    }
+
+    /* Report errors even when parsing speculatively, as no other declaration accepts these
+     * keywords. Otherwise a syntax error silently stops parsing at the end of file sentinel. */
+    this.no_error = false;
+
+    NodeScope node(&this, NodeType::PipelineDecl);;
+    /* PipelineGraphic / PipelineCompute. */
+    this.qualified_id();
+    /* Name. */
+    this.qualified_id();
+    this.function_parameter_list();
+    this.match(';');
+    return true;
+  }
+
+  void struct_decl_or_var_decl(bool is_member = false)
+  {
+    {
+      /* C++ explicit member type. Needed for legacy code-style. */
+      auto state = this.save_state();
+      if (this.var_decl(is_member)) {
+        return;
+      }
+      this.restore_state(state);
+    }
+    if (this.peek() == blender::gpu::shader::parser::Enum) {
+      this.enum_decl();
+      return;
+    }
+    this.struct_decl();
+  }
+
+  void func_or_var_decl(bool is_member = false)
+  {
+    {
+      auto state = this.save_state();
+      if (this.var_decl(is_member)) {
+        return;
+      }
+      this.restore_state(state);
+    }
+    this.func_decl();
+  }
+
+  void static_qualifier()
+  {
+    NodeScope node(&this, NodeType::StaticStmt);;
+    this.match(blender::gpu::shader::parser::Static);
+  }
+
+  bool static_qualifier_optional()
+  {
+    if (this.peek() == blender::gpu::shader::parser::Static) {
+      this.static_qualifier();
+      return true;
+    }
+    return false;
+  }
+
+  void const_qualifier()
+  {
+    NodeScope node(&this, NodeType::Const);;
+    this.match(blender::gpu::shader::parser::Const);
+  }
+
+  bool const_qualifier_optional()
+  {
+    if (this.peek() == blender::gpu::shader::parser::Const) {
+      this.const_qualifier();
+      return true;
+    }
+    return false;
+  }
+
+  void constexpr_qualifier()
+  {
+    NodeScope node(&this, NodeType::Constexpr);;
+    this.match(blender::gpu::shader::parser::Constexpr);
+
+    if (this.peek() == blender::gpu::shader::parser::Static) {
+      /* Report even when parsing speculatively, as no other declaration accepts this. */
+      this.panic("Static keyword must be placed before constexpr");
+    }
+  }
+
+  bool constexpr_qualifier_optional()
+  {
+    if (this.peek() == blender::gpu::shader::parser::Constexpr) {
+      this.constexpr_qualifier();
+      return true;
+    }
+    return false;
+  }
+
+  void id_type(bool is_member = false)
+  {
+    NodeScope node(&this, NodeType::IdType);;
+    if (this.peek() == "constant") {
+      /* MSL constant keyword. Used for enum values. */
+      this.next();
+    }
+    this.static_qualifier_optional();
+    this.constexpr_qualifier_optional();
+    this.const_qualifier_optional();
+    if (is_member) {
+      /* Supported because of explicit host shared struct members. */
+      this.match_if(blender::gpu::shader::parser::Struct, blender::gpu::shader::parser::Class, blender::gpu::shader::parser::Enum);
+    }
+    this.id_type_qualified_id();
+  }
+
+  void id_type_qualified_id()
+  {
+    if (this.peek() == "decltype") {
+      this.match(blender::gpu::shader::parser::Word);
+      this.match('(');
+      this.expression(true, false);
+      this.match(')');
+    }
+    else {
+      this.qualified_id();
+    }
+  }
+
+  bool var_decl(bool is_member = false, bool expect_semicolon = true)
+  {
+    NodeScope node(&this, NodeType::VarDecl);;
+    this.attribute_optional();
+    this.id_type(is_member);
+    do {
+      this.declarator(false, is_member);
+    } while (this.match_if(','));
+    /* Check if current token is valid. Otherwise we could be at end of file after the last
+     * semicolon. */
+    bool valid = this.peek() == ';' || this.peek() == ')' || this.peek() == '}';
+    if (expect_semicolon) {
+      valid = this.match(';').is_valid();
+    }
+    return valid;
+  }
+
+  void pointer()
+  { /* Note that '*' is parsed as multi-token. The parser code will check the number of stars.
+     * Doing the check here would make the error disappear because 'var_decl' is optional. */
+    NodeScope node(&this, NodeType::Pointer);;
+    this.match('*');
+  }
+
+  bool pointer_optional()
+  {
+    if (this.peek() == '*') {
+      this.pointer();
+      return true;
+    }
+    return false;
+  }
+
+  void reference()
+  {
+    NodeScope node(&this, NodeType::Reference);;
+    this.match('&');
+  }
+
+  bool reference_optional()
+  {
+    if (this.peek() == '&') {
+      this.reference();
+      return true;
+    }
+    return false;
+  }
+
+  void declarator(bool optional_id_name = true, bool optional_bitfield = false)
+  {
+    NodeScope node(&this, NodeType::Declarator);;
+    this.pointer_optional();
+
+    /* Note that these should be unqualified. But for simplicity of the Symbol Table API we parse
+     * them as qualified. */
+    if (this.match_if('(')) {
+      /* NOTE: Require Ampersand after parenthesis to avoid mistaking the decl with a func call. */
+      this.reference();
+      optional_id_name ? this.qualified_id_optional() : this.qualified_id();
+      this.match(')');
+    }
+    else {
+      this.reference_optional();
+      optional_id_name ? this.qualified_id_optional() : this.qualified_id();
+    }
+
+    if (optional_bitfield) {
+      this.bitfield_optional();
+    }
+
+    if (this.peek() == '{') {
+      this.initializer_list();
+    }
+    else {
+      this.array_optional();
+      this.assignment_optional();
+    }
+  }
+
+  void bitfield_optional()
+  {
+    if (this.peek() != ':') {
+      return;
+    }
+    NodeScope node(&this, NodeType::BitField);;
+    this.match_if(blender::gpu::shader::parser::Colon);
+    /* Stop at a default member initializer, it is not part of the bit width. */
+    this.expression(true, true);
+  }
+
+  void virtual_qualifier_optional()
+  {
+    if (this.peek() == "virtual") {
+      NodeScope node(&this, NodeType::VirtualStmt);;
+      this.match(blender::gpu::shader::parser::Word);
+    }
+  }
+
+  void virtual_specifiers_optional()
+  {
+    /* Note that override and final are only keywords in this context. Match them individually. */
+    while (this.peek() == "override" || this.peek() == "final") {
+      NodeScope node(&this, NodeType::VirtualSpecifier);;
+      this.match(blender::gpu::shader::parser::Word);
+    }
+  }
+
+  void func_specifier_optional()
+  {
+    if (this.peek() != '=') {
+      return;
+    }
+    switch (this.peek_next(1).type()) {
+      case blender::gpu::shader::parser::Number: {
+        /* Assume the literal is a 0 and is a pure specifier. The C++ linter ensures that. */
+        NodeScope node(&this, NodeType::PureSpecifier);;
+        this.match('=');
+        this.match(blender::gpu::shader::parser::Number);
+      }
+      case blender::gpu::shader::parser::Default: {
+        NodeScope node(&this, NodeType::DefaultedBody);;
+        this.match('=');
+        this.match(blender::gpu::shader::parser::Default);
+      }
+      case blender::gpu::shader::parser::Delete: {
+        NodeScope node(&this, NodeType::DeletedBody);;
+        this.match('=');
+        this.match(blender::gpu::shader::parser::Delete);
+      }
+      default:
+        this.error("Unexpected token \"" + blender::gpu::shader::parser::to_str(this.peek_next(1).type()) +
+                   "\", expected 'default', 'delete' or pure specifier");
+    }
+  }
+
+  bool func_decl(bool expect_template_params = false, bool expect_body = true)
+  {
+    NodeScope node(&this, NodeType::FuncDecl);;
+    this.attribute_optional();
+    this.static_qualifier_optional();
+    this.virtual_qualifier_optional();
+    this.match_if(blender::gpu::shader::parser::Inline);
+    {
+      NodeScope node(&this, NodeType::IdType);;
+      this.id_type_qualified_id();
+    }
+    this.qualified_id(expect_template_params);
+    this.function_argument_list();
+    this.const_qualifier_optional();
+    this.virtual_specifiers_optional();
+    this.func_specifier_optional();
+    if (!expect_body) {
+      this.nodes[this.curr_node].type = NodeType::FuncForwardDecl;
+      return this.match(';').is_valid();
+    }
+    if (this.match_if(';')) {
+      /* Template instantiation or forward declaration. */
+      this.nodes[this.curr_node].type = NodeType::FuncForwardDecl;
+      return true;
+    }
+    if (this.peek() == '{') {
+      this.local_scope();
+      return true;
+    }
+    return false;
+  }
+
+  /* Example: `enum [[a]] A : a {}`. */
+  void enum_decl()
+  {
+    NodeScope node(&this, NodeType::ClassDecl);;
+    this.match(blender::gpu::shader::parser::Enum);
+    /* Optional class qualifier. */
+    this.match_if(blender::gpu::shader::parser::Class);
+    /* Optional attributes. */
+    this.attribute_optional();
+    /* Optional name. */
+    this.qualified_id_optional();
+    /* Underlying type. */
+    this.match(':', "enum declaration must explicitly use an underlying type");
+    this.qualified_id();
+
+    this.enum_values();
+    this.match(';');
+  }
+
+  void enum_values()
+  {
+    NodeScope node(&this, NodeType::LocalScope);;
+    this.match('{');
+    while (true) {
+      switch (this.peek().type()) {
+        case blender::gpu::shader::parser::Hash:
+          this.preprocessor_directive();
+        case blender::gpu::shader::parser::Word: {
+          NodeScope node(&this, NodeType::EnumValue);;
+          this.qualified_id();
+          this.assignment_optional();
+          this.match_if(',');
+        }
+        case blender::gpu::shader::parser::BracketClose:
+          this.match('}');
+          return;
+        default:
+          this.error("Unexpected token \"" + blender::gpu::shader::parser::to_str(this.peek().type()) + "\", expected enum value");
+          return;
+      }
+    }
+  }
+
+  void assignment_optional()
+  {
+    if (this.peek() == '=') {
+      this.assignment();
+    }
+  }
+
+  void assignment()
+  {
+    NodeScope node(&this, NodeType::AssignStmt);;
+    this.match('=');
+    this.init_expression_or_initializer_list();
+  }
+
+  void init_expression_or_initializer_list()
+  {
+    if (this.peek() == '{') {
+      this.initializer_list();
+    }
+    else {
+      this.expression(true);
+    }
+  }
+
+  void initializer_list()
+  {
+    NodeScope node(&this, NodeType::InitializerList);;
+    this.match('{');
+    const bool designated = (this.peek() == '.');
+
+    while (true) {
+      switch (this.peek().type()) {
+        case blender::gpu::shader::parser::BracketClose:
+          this.match('}');
+          return;
+        case blender::gpu::shader::parser::Dot, This_, blender::gpu::shader::parser::Word, blender::gpu::shader::parser::Number,
+             blender::gpu::shader::parser::Minus, blender::gpu::shader::parser::Plus, blender::gpu::shader::parser::ParOpen,
+             blender::gpu::shader::parser::BracketOpen:
+          if (designated) {
+            NodeScope node(&this, NodeType::DesignatedInitializer);;
+            this.match('.');
+            this.unqualified_id();
+            this.assignment();
+          }
+          else {
+            NodeScope node(&this, NodeType::Initializer);;
+            this.init_expression_or_initializer_list();
+          }
+          this.match_if(',');
+        default:
+          this.error("Unexpected token \"" + blender::gpu::shader::parser::to_str(this.peek().type()) + "\", expected initializer");
+          return;
+      }
+    }
+  }
+
+  void function_argument_list()
+  {
+    NodeScope node(&this, NodeType::FuncArgList);;
+    this.match('(');
+    if (this.match_if(')')) {
+      return;
+    }
+    do {
+      NodeScope node(&this, NodeType::FuncArg);;
+      this.attribute_optional();
+      {
+        NodeScope node(&this, NodeType::IdType);;
+        this.const_qualifier_optional();
+        this.id_type_qualified_id();
+      }
+      this.declarator();
+    } while (this.match_if(','));
+    this.match(')');
+  }
+
+  void function_parameter_list()
+  {
+    NodeScope node(&this, NodeType::FuncParamList);;
+    this.match('(');
+    if (this.match_if(')')) {
+      return;
+    }
+    do {
+      this.expression(true);
+    } while (this.match_if(','));
+    this.match(')');
+  }
+
+  void template_decl_or_spec_or_inst()
+  {
+    if (this.peek_next(1) != blender::gpu::shader::parser::TemplateOpen) {
+      this.template_instantiation();
+    }
+    else if (this.peek_next(2) == blender::gpu::shader::parser::TemplateClose) {
+      this.template_specialization();
+    }
+    else {
+      this.template_declaration();
+    }
+  }
+
+  void template_instantiation()
+  {
+    NodeScope node(&this, NodeType::TemplateInst);;
+    this.match(blender::gpu::shader::parser::Template);
+    this.templated_declaration(true, false);
+  }
+
+  void template_specialization()
+  {
+    NodeScope node(&this, NodeType::TemplateSpec);;
+    this.match(blender::gpu::shader::parser::Template);
+    this.template_argument_list(); /* Should be empty. */
+    this.templated_declaration(true, true);
+  }
+
+  void template_declaration()
+  {
+    NodeScope node(&this, NodeType::TemplateDecl);;
+    this.match(blender::gpu::shader::parser::Template);
+    this.template_argument_list();
+    this.templated_declaration(false, true);
+  }
+
+  void templated_declaration(bool expect_template_params, bool expect_body)
+  {
+    if (this.peek() == blender::gpu::shader::parser::Union || this.peek() == blender::gpu::shader::parser::Struct || this.peek() == blender::gpu::shader::parser::Class) {
+      this.struct_decl(expect_template_params, expect_body);
+    }
+    else {
+      this.func_decl(expect_template_params, expect_body);
+    }
+  }
+
+  void template_argument_list()
+  {
+    NodeScope node(&this, NodeType::TemplateArgList);;
+    this.match(blender::gpu::shader::parser::TemplateOpen);
+    while (true) {
+      switch (this.peek().type()) {
+        case blender::gpu::shader::parser::Typename: {
+          {
+            NodeScope node(&this, NodeType::TemplateArg);;
+            this.match(blender::gpu::shader::parser::Typename);
+            this.qualified_id(); /* ID. */
+          }
+          this.match_if(',');
+        }
+        case blender::gpu::shader::parser::Struct, blender::gpu::shader::parser::Class, blender::gpu::shader::parser::Enum, blender::gpu::shader::parser::Word: {
+          {
+            NodeScope node(&this, NodeType::TemplateArg);;
+            this.match_if(blender::gpu::shader::parser::Struct, blender::gpu::shader::parser::Class, blender::gpu::shader::parser::Enum);
+            this.qualified_id(); /* Type. */
+            this.qualified_id(); /* ID. */
+          }
+          if (this.peek() == '=') {
+            this.error("Default arguments are not supported inside template declaration");
+          }
+          this.match_if(',');
+        }
+        case blender::gpu::shader::parser::TemplateClose:
+          this.match(blender::gpu::shader::parser::TemplateClose);
+          return;
+        default:
+          this.error("Unexpected token \"" + blender::gpu::shader::parser::to_str(this.peek().type()) + "\", expected template argument");
+          return;
+      }
+    }
+  }
+
+  bool template_parameter_list_optional()
+  {
+    if (this.peek() == blender::gpu::shader::parser::TemplateOpen) {
+      this.template_parameter_list();
+      return true;
+    }
+    return false;
+  }
+
+  void template_parameter_list()
+  {
+    NodeScope node(&this, NodeType::TemplateParamList);;
+    this.match(blender::gpu::shader::parser::TemplateOpen);
+    if (this.match_if(blender::gpu::shader::parser::TemplateClose)) {
+      return;
+    }
+    do {
+      this.expression(true);
+    } while (this.match_if(','));
+    this.match(blender::gpu::shader::parser::TemplateClose);
+  }
+
+  void numerical_constant()
+  {
+    NodeScope node(&this, NodeType::NumConst);;
+    this.match_if(blender::gpu::shader::parser::Minus);
+    this.match(blender::gpu::shader::parser::Number);
+  }
+
+  void expression(bool break_on_comma = false, bool break_on_equal = false)
+  {
+    NodeScope node(&this, NodeType::Expr);;
+    bool is_first_statement = true;
+    while (true) {
+      switch (this.peek().type()) {
+        case blender::gpu::shader::parser::SquareOpen:
+          this.subscript();
+        case blender::gpu::shader::parser::Template: {
+          {
+            NodeScope node(&this, NodeType::TemplateExplicit);;
+            this.match(blender::gpu::shader::parser::Template);
+            {
+              NodeScope node(&this, NodeType::FuncCall);;
+              this.qualified_id(true);
+              this.function_parameter_list();
+            }
+          }
+        }
+        case blender::gpu::shader::parser::Colon:
+          if (this.peek_next(1) != ':') {
+            /* This is the end of a scope. */
+            return;
+          }
+          /* This is the start of an identifier. */
+          fallthrough;
+        case blender::gpu::shader::parser::Word:
+          this.function_call_or_id_or_initializer();
+        case blender::gpu::shader::parser::ParOpen: {
+          NodeScope node(&this, NodeType::ExprSub);;
+          this.match('(');
+          this.expression();
+          this.match(')');
+        }
+        case blender::gpu::shader::parser::String: {
+          NodeScope node(&this, NodeType::StringConst);;
+          this.match(blender::gpu::shader::parser::String);
+        }
+        case This_: {
+          NodeScope node(&this, NodeType::LocalVar);;
+          {
+            NodeScope node(&this, NodeType::IdQualified);;
+            {
+              NodeScope node(&this, NodeType::Id);;
+              this.match(This_);
+            }
+          }
+        }
+        case blender::gpu::shader::parser::Number: {
+          NodeScope node(&this, NodeType::NumConst);;
+          this.match(blender::gpu::shader::parser::Number);
+        }
+        case blender::gpu::shader::parser::Question: {
+          {
+            NodeScope node(&this, NodeType::Op);;
+            this.match('?');
+          }
+          this.expression();
+          {
+            NodeScope node(&this, NodeType::Op);;
+            this.match(':');
+          }
+        }
+        case blender::gpu::shader::parser::Minus: {
+          NodeScope node(&this, NodeType::Op);;
+          this.next();
+          if (this.peek() == '>') {
+            this.nodes[this.curr_node].type = NodeType::OpDeref;
+            this.next();
+          }
+        }
+        case blender::gpu::shader::parser::Assign:
+          if (break_on_equal) {
+            return;
+          }
+          fallthrough;
+        case blender::gpu::shader::parser::AssignAdd, blender::gpu::shader::parser::AssignSub, blender::gpu::shader::parser::AssignMul, blender::gpu::shader::parser::AssignDiv, blender::gpu::shader::parser::AssignLShift, blender::gpu::shader::parser::AssignRShift, blender::gpu::shader::parser::Ampersand, blender::gpu::shader::parser::BitwiseNot, blender::gpu::shader::parser::Decrement, blender::gpu::shader::parser::Dot, blender::gpu::shader::parser::Divide, blender::gpu::shader::parser::Equal, blender::gpu::shader::parser::GEqual, blender::gpu::shader::parser::GThan, blender::gpu::shader::parser::Increment, blender::gpu::shader::parser::LEqual, blender::gpu::shader::parser::LogicalAnd, blender::gpu::shader::parser::LogicalOr, blender::gpu::shader::parser::LThan, blender::gpu::shader::parser::Modulo, blender::gpu::shader::parser::Multiply, blender::gpu::shader::parser::Not, blender::gpu::shader::parser::NotEqual, blender::gpu::shader::parser::Or, blender::gpu::shader::parser::Plus, blender::gpu::shader::parser::LShift, blender::gpu::shader::parser::RShift, blender::gpu::shader::parser::Xor: {
+          NodeScope node(&this, NodeType::Op);;
+          this.next();
+        }
+        case blender::gpu::shader::parser::Comma: {
+          if (break_on_comma) {
+            return;
+          }
+          /* Comma operator. */
+          NodeScope node(&this, NodeType::Op);;
+          this.match(',');
+        }
+        case blender::gpu::shader::parser::Struct: /* Legacy BSL `union_t<struct A>` syntax. Support for now. */
+          this.next();
+        case blender::gpu::shader::parser::BracketClose, blender::gpu::shader::parser::SquareClose,
+             blender::gpu::shader::parser::TemplateClose, blender::gpu::shader::parser::SemiColon,
+             blender::gpu::shader::parser::ParClose:
+          return;
+        case blender::gpu::shader::parser::BracketOpen:
+          if (is_first_statement) {
+            this.initializer_list();
+            break;
+          }
+          fallthrough;
+        default:
+          this.error("Unexpected token \"" + blender::gpu::shader::parser::to_str(this.peek().type()) + "\", expected expression operand");
+          return;
+      }
+      is_first_statement = false;
+    }
+  }
+
+  void function_call_or_id_or_initializer()
+  {
+    NodeScope node(&this, NodeType::LocalVar);;
+    this.qualified_id();
+    switch (this.peek().type()) {
+      case blender::gpu::shader::parser::ParOpen:
+        this.nodes[this.curr_node].type = NodeType::FuncCall;
+        this.function_parameter_list();
+      case blender::gpu::shader::parser::BracketOpen:
+        this.nodes[this.curr_node].type = NodeType::Constructor;
+        this.initializer_list();
+      default:
+    }
+  }
+
+  void local_scope(bool optional_brackets = false)
+  {
+    NodeScope node(&this, NodeType::LocalScope);;
+    bool has_brackets = true;
+    if (optional_brackets) {
+      has_brackets = this.match_if('{');
+    }
+    else {
+      this.match('{');
+    }
+    while (true) {
+      switch (this.peek().type()) {
+        case blender::gpu::shader::parser::Hash:
+          this.preprocessor_directive();
+        case blender::gpu::shader::parser::BracketOpen:
+          this.local_scope();
+        case blender::gpu::shader::parser::For:
+          this.for_loop();
+        case blender::gpu::shader::parser::While:
+          this.while_loop();
+        case blender::gpu::shader::parser::Do:
+          this.do_while_loop();
+        case blender::gpu::shader::parser::Switch:
+          this.switch_statement();
+        case blender::gpu::shader::parser::If:
+          this.if_statement();
+        case blender::gpu::shader::parser::Continue: {
+          NodeScope node(&this, NodeType::ContinueStmt);;
+          this.match(blender::gpu::shader::parser::Continue);
+          this.match(';');
+        }
+        case blender::gpu::shader::parser::Break: {
+          NodeScope node(&this, NodeType::BreakStmt);;
+          this.match(blender::gpu::shader::parser::Break);
+          this.match(';');
+        }
+        case blender::gpu::shader::parser::Return: {
+          NodeScope node(&this, NodeType::ReturnStmt);;
+          this.match(blender::gpu::shader::parser::Return);
+          this.expression();
+          this.match(';');
+        }
+        case blender::gpu::shader::parser::Using:
+          this.using_statement();
+        case blender::gpu::shader::parser::Default, blender::gpu::shader::parser::Case,
+             blender::gpu::shader::parser::BracketClose:
+          if (has_brackets) {
+            this.match('}');
+          }
+          return;
+        case blender::gpu::shader::parser::EndOfFile:
+          this.error("Unexpected token \"" + blender::gpu::shader::parser::to_str(this.peek().type()) + "\", expected local statement");
+          return;
+        default:
+          this.local_statement();
+      }
+    }
+  }
+
+  void local_statement(bool expect_semicolon = true)
+  {
+    {
+      auto state = this.save_state();
+      if (this.var_decl(false, expect_semicolon)) {
+        return;
+      }
+      /* Restore state after failing to parse a declaration. */
+      this.restore_state(state);
+    }
+
+    if (this.curr.str() == "auto" && this.peek_next(1) == '[') {
+      this.structured_bindings();
+      return;
+    }
+
+    NodeScope node(&this, NodeType::LocalStmt);;
+    this.attribute_optional();
+    this.expression();
+    if (expect_semicolon) {
+      this.match(';');
+    }
+  }
+
+  void structured_bindings()
+  {
+    NodeScope node(&this, NodeType::StructuredBinding);;
+    this.match(blender::gpu::shader::parser::Word); /* auto */
+    this.match('[');
+    do {
+      this.unqualified_id();
+    } while (this.match_if(','));
+    this.match(']');
+    this.assignment();
+    this.match(';');
+  }
+
+  void using_statement()
+  {
+    NodeScope node(&this, NodeType::UsingStmt);;
+    this.match(blender::gpu::shader::parser::Using);
+    this.match_if(blender::gpu::shader::parser::Namespace);
+    this.qualified_id();
+    if (this.match_if(blender::gpu::shader::parser::Assign)) {
+      this.id_type();
+    }
+    this.match(';');
+  }
+
+  void array_optional()
+  {
+    if (this.peek() == '[') {
+      NodeScope node(&this, NodeType::ArrayDecl);;
+      do {
+        this.subscript();
+      } while (this.peek() == '[');
+    }
+  }
+
+  void subscript()
+  {
+    NodeScope node(&this, NodeType::Subscript);;
+    this.match('[');
+    if (this.peek() == '[') {
+      this.error("Unexpected attribute specifier");
+      return;
+    }
+    if (!this.match_if(']')) {
+      this.expression(true);
+      this.match(']');
+    }
+  }
+
+  void attribute_optional()
+  {
+    if (this.peek() == '[') {
+      this.attribute();
+    }
+  }
+
+  void attribute()
+  {
+    NodeScope node(&this, NodeType::AttrList);;
+    this.match('[');
+    this.match('[');
+
+    while (true) {
+      switch (this.peek().type()) {
+        case blender::gpu::shader::parser::SquareClose:
+          this.match(']');
+          this.match(']');
+          /* Attrs can be chained. Nest them so we can make AST traversal easier. */
+          if (this.peek() == '[') {
+            this.attribute();
+          }
+          return;
+        case blender::gpu::shader::parser::Word: {
+          {
+            NodeScope node(&this, NodeType::Attr);;
+            this.unqualified_id();
+            if (this.peek() == '(') {
+              this.function_parameter_list();
+            }
+          }
+          this.match_if(',');
+        }
+        default:
+          this.error("Unexpected token \"" + blender::gpu::shader::parser::to_str(this.peek().type()) + "\", expected attribute");
+          return;
+      }
+    }
+  }
+
+  /* Example: `union {}`. */
+  void union_decl()
+  {
+    NodeScope node(&this, NodeType::ClassDecl);;
+    this.match(blender::gpu::shader::parser::Union);
+    this.match('{');
+    this.members_decl();
+    this.match('}');
+    this.match(';');
+  }
+
+  void if_statement()
+  {
+    {
+      NodeScope node(&this, NodeType::IfStmt);;
+      this.match(blender::gpu::shader::parser::If);
+      this.match_if(blender::gpu::shader::parser::Constexpr);
+      this.condition(1);
+      this.local_scope();
+      while (this.peek() == '#') {
+        this.preprocessor_directive();
+      }
+    }
+    while (this.peek() == blender::gpu::shader::parser::Else) {
+      if (this.peek_next(1) == blender::gpu::shader::parser::If) {
+        NodeScope node(&this, NodeType::ElseIfStmt);;
+        this.match(blender::gpu::shader::parser::Else);
+        this.match(blender::gpu::shader::parser::If);
+        this.match_if(blender::gpu::shader::parser::Constexpr);
+        this.condition(1);
+        this.local_scope();
+        while (this.peek() == '#') {
+          this.preprocessor_directive();
+        }
+      }
+      else {
+        NodeScope node(&this, NodeType::ElseStmt);;
+        this.match(blender::gpu::shader::parser::Else);
+        this.local_scope();
+        break;
+      }
+    }
+  }
+
+  void switch_statement()
+  {
+    NodeScope node(&this, NodeType::SwitchStmt);;
+    this.match(blender::gpu::shader::parser::Switch);
+    this.condition(1);
+    this.match('{');
+    while (true) {
+      switch (this.peek().type()) {
+        case blender::gpu::shader::parser::Hash:
+          this.preprocessor_directive();
+        case blender::gpu::shader::parser::Case: {
+          NodeScope node(&this, NodeType::SwitchCase);;
+          this.match(blender::gpu::shader::parser::Case);
+          if (this.peek() == blender::gpu::shader::parser::Number || this.peek() == blender::gpu::shader::parser::Minus) {
+            this.numerical_constant();
+          }
+          else {
+            this.qualified_id();
+          }
+          this.match(blender::gpu::shader::parser::Colon);
+          this.local_scope(true);
+        }
+        case blender::gpu::shader::parser::Default: {
+          NodeScope node(&this, NodeType::SwitchCase);;
+          this.match(blender::gpu::shader::parser::Default);
+          this.match(blender::gpu::shader::parser::Colon);
+          this.local_scope(true);
+        }
+        case blender::gpu::shader::parser::BracketClose:
+          this.match('}');
+          return;
+        default:
+          this.error("Unexpected token \"" + blender::gpu::shader::parser::to_str(this.peek().type()) + "\", expected switch case");
+          return;
+      }
+    }
+  }
+
+  void for_loop()
+  {
+    NodeScope node(&this, NodeType::ForLoop);;
+    this.match(blender::gpu::shader::parser::For);
+    this.condition(3);
+    this.local_scope();
+  }
+
+  void while_loop()
+  {
+    NodeScope node(&this, NodeType::WhileLoop);;
+    this.match(blender::gpu::shader::parser::While);
+    this.condition(1);
+    this.local_scope();
+  }
+
+  void do_while_loop()
+  {
+    NodeScope node(&this, NodeType::DoWhileLoop);;
+    this.match(blender::gpu::shader::parser::Do);
+    this.local_scope();
+    this.match(blender::gpu::shader::parser::While);
+    this.condition(1);
+    this.match(';');
+  }
+
+  void condition(i32 arg_needed)
+  {
+    {
+      NodeScope node(&this, NodeType::Condition);;
+      this.match('(');
+      for (i32 i = 0; i < arg_needed && this.curr.is_valid(); i++) {
+        this.local_statement(false);
+        if (i != arg_needed - 1) {
+          this.match(';');
+        }
+      }
+      this.match(')');
+    }
+    this.attribute_optional();
+  }
+
+  void unqualified_id_optional()
+  {
+    if (this.peek() == blender::gpu::shader::parser::Word) {
+      this.unqualified_id();
+    }
+  }
+
+  /* Example: `a3234`. */
+  void unqualified_id()
+  {
+    NodeScope node(&this, NodeType::Id);;
+    this.match(blender::gpu::shader::parser::Word);
+  }
+
+  bool qualified_id_optional()
+  {
+    if (this.peek() == blender::gpu::shader::parser::Word || (this.peek() == ':' && this.peek_next(1) == ':')) {
+      this.qualified_id();
+      return true;
+    }
+    return false;
+  }
+
+  /* Example: `A<1>::B<2>`. */
+  bool qualified_id(bool must_end_with_template_arg = false)
+  {
+    NodeScope node(&this, NodeType::IdQualified);;
+    /* Global scope specifier. */
+    if (this.peek() == ':') {
+      NodeScope node(&this, NodeType::NamespaceSeparator);;
+      this.match(':');
+      this.match(':');
+    }
+    this.unqualified_id();
+    bool ends_with_template = this.template_parameter_list_optional();
+    while (this.peek() == ':' && this.peek_next(1) == ':') {
+      {
+        NodeScope node(&this, NodeType::NamespaceSeparator);;
+        this.match(':');
+        this.match(':');
+      }
+      this.unqualified_id();
+      ends_with_template = this.template_parameter_list_optional();
+    }
+
+    if (must_end_with_template_arg && !ends_with_template) {
+      this.error("Expected template arguments");
+      return false;
+    }
+    return true;
+  }
+
+ private:
+  Token peek() const { return this.curr; }
+  Token peek_next(i32 i) const { return this.curr.next(i); }
+
+  void error(const std::String &str)
+  {
+    if (!this.no_error) {
+      this.error_handler.report(this.curr, str);
+    }
+    /* Set token to EndOfFile/Invalid. */
+    this.curr = Token(this.parser);
+  }
+
+  /* Same as error but still emit error during speculative parsing. */
+  void panic(const std::String &str)
+  {
+    this.no_error = false;
+    this.error(str);
+  }
+
+  Token match(char expected, const char *error_msg = nullptr)
+  {
+    if (this.curr != blender::gpu::shader::parser::TokenType(expected)) {
+      if (error_msg) {
+        this.error(error_msg);
+      }
+      else {
+        this.error("Syntax Error: Expected token \"" + blender::gpu::shader::parser::to_str(blender::gpu::shader::parser::TokenType(expected)) + "\" but got \"" +
+             blender::gpu::shader::parser::to_str(this.curr.type()) + "\"");
+      }
+    }
+    Token tok = this.curr;
+    this.next();
+    return tok;
+  }
+
+  Token match(char expected, char expected2, const char *error_msg = nullptr)
+  {
+    if (this.curr != blender::gpu::shader::parser::TokenType(expected) && this.curr != blender::gpu::shader::parser::TokenType(expected2)) {
+      if (error_msg) {
+        this.error(error_msg);
+      }
+      else {
+        this.error("Syntax Error: Expected token \"" + blender::gpu::shader::parser::to_str(blender::gpu::shader::parser::TokenType(expected)) + "\" or \"" +
+             blender::gpu::shader::parser::to_str(blender::gpu::shader::parser::TokenType(expected2)) + "\" but got \"" + blender::gpu::shader::parser::to_str(this.curr.type()) + "\"");
+      }
+    }
+    Token tok = this.curr;
+    this.next();
+    return tok;
+  }
+
+  Token match(char expected, char expected2, char expected3, const char *error_msg = nullptr)
+  {
+    if (this.curr != blender::gpu::shader::parser::TokenType(expected) && this.curr != blender::gpu::shader::parser::TokenType(expected2) &&
+        this.curr != blender::gpu::shader::parser::TokenType(expected3))
+    {
+      if (error_msg) {
+        this.error(error_msg);
+      }
+      else {
+        this.error("Syntax Error: Expected token \"" + blender::gpu::shader::parser::to_str(blender::gpu::shader::parser::TokenType(expected)) + "\" or \"" +
+             blender::gpu::shader::parser::to_str(blender::gpu::shader::parser::TokenType(expected2)) + "\" or \"" + blender::gpu::shader::parser::to_str(blender::gpu::shader::parser::TokenType(expected3)) +
+             "\" but got \"" + blender::gpu::shader::parser::to_str(this.curr.type()) + "\"");
+      }
+    }
+    Token tok = this.curr;
+    this.next();
+    return tok;
+  }
+
+  /* Only go to next token if matching an optional token. */
+  template<typename... Args> bool match_if(Args... expected)
+  {
+    if (((this.curr == blender::gpu::shader::parser::TokenType(expected)) || ...)) {
+      this.next();
+      return true;
+    }
+    return false;
+  }
+
+  Token next() { return this.curr = this.curr.next(); }
+
+  struct ParserState {
+    BSLParser *parser;
+    Token curr;
+    NodeID curr_node;
+    usize node_count;
+    Node node;
+
+    ~ParserState() { this.parser->no_error = false; }
+  };
+
+  /* Reporting error is super costly (has to find the source filename and line).
+   * Disable it when doing backtracing. */
+  bool no_error = false;
+
+  /* No error can be generated until the ParserState is destroyed. */
+  ParserState save_state()
+  {
+    this.no_error = true;
+    return {&this, this.curr, this.curr_node, this.nodes.size(), this.nodes[this.curr_node]};
+  }
+
+  void restore_state(const ParserState &state)
+  {
+    this.curr = state.curr;
+    this.curr_node = state.curr_node;
+    this.nodes.resize(state.node_count);
+    this.nodes[this.curr_node] = state.node;
+    this.error_handler.reset();
+  }
+};
+}  // namespace bsl
+
+namespace blender::gpu::shader::parser {
+void ParserBase::parse_bsl(ErrorHandler &err_handler)
+{
+  LexerBase &lex = this;
+
+  lex.identify_template_tokens();
+
+  bsl::BSLParser p(this, lex[0], err_handler);
+  p.translation_unit();
+
+  this.ast_nodes = std::move(p.nodes);
+  /* Add a trailing Node to ease iterator implementations. */
+  this.ast_nodes.emplace_back();
+
+  lex.reset_template_tokens();
+}
+
+void ParserBase::print_ast() const { ast::Node(&this, 0).print_ast(); }
+ast::LocalScope ParserBase::root() const { return ast::LocalScope(ast::Node(&this, 0)); }
+}  // namespace blender::gpu::shader::parser

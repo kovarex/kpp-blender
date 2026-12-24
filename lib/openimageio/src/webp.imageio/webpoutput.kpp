@@ -1,0 +1,247 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+namespace OpenImageIO { inline namespace v3_1 {
+namespace webp_pvt {
+class WebpOutput final : public ImageOutput {
+public:
+    WebpOutput() { this.init(); }
+    ~WebpOutput() override { this.close(); }
+    const char* format_name() const override { return "webp"; }
+
+    bool open(const std::String& name, const ImageSpec& spec,
+              OpenMode mode = Create) override
+    {
+        if (!this.check_open(mode, spec, OpenImageIO::v3_1::ROI{ 0, 16383, 0, 16383, 0, 1, 0, 4 },
+                             u64(OpenChecks::Disallow1or2Channel)))
+            return false;
+
+        this.m_filename = name;
+
+        this.ioproxy_retrieve_from_config(this.m_spec);
+        if (!this.ioproxy_use_or_open(name))
+            return false;
+
+        constexpr i32 default_lossy_quality   = 100;
+        constexpr i32 default_lossless_effort = 70;
+
+        // Support both 'compression=webp:value' and 'compression=lossless:value'
+        // The 'webp' form indicates that lossy compression is requested.
+        bool is_lossless = false;
+        i32 quality      = default_lossy_quality;
+        auto comp_qual   = this.m_spec.decode_compression_metadata("webp",
+                                                                   default_lossy_quality);
+        if (Strutil::iequals(comp_qual.first, "webp")) {
+            quality = OIIO::clamp(comp_qual.second, 0, 100);
+        } else {
+            comp_qual = this.m_spec.decode_compression_metadata("lossless",
+                                                                default_lossless_effort);
+            if (Strutil::iequals(comp_qual.first, "lossless")) {
+                is_lossless = true;
+                quality     = OIIO::clamp(comp_qual.second, 0, 100);
+            }
+        }
+
+        if (!WebPConfigPreset(&this.m_webp_config, WEBP_PRESET_DEFAULT, quality)) {
+            this.errorfmt("Couldn't initialize WebPConfig\n");
+            this.close();
+            return false;
+        }
+
+        if (!WebPPictureInit(&this.m_webp_picture)) {
+            this.errorfmt("Couldn't initialize WebPPicture\n");
+            this.close();
+            return false;
+        }
+
+        // Quality/speed trade-off (0=fast, 6=slower-better)
+        const i32 method     = this.m_spec.get_int_attribute("webp:method", 6);
+        this.m_webp_config.method = OIIO::clamp(method, 0, 6);
+
+        // Lossless encoding (0=lossy(default), 1=lossless).
+        this.m_webp_config.lossless = i32(is_lossless);
+
+        this.m_webp_picture.use_argb = this.m_webp_config.lossless;
+        this.m_webp_picture.width    = this.m_spec.width;
+        this.m_webp_picture.height   = this.m_spec.height;
+
+        // forcing UINT8 format
+        this.m_spec.set_format(TypeDesc::UINT8);
+        this.m_dither        = this.m_spec.get_int_attribute("oiio:dither", 0);
+        this.m_convert_alpha = this.m_spec.alpha_channel != -1
+                          && !this.m_spec.get_int_attribute("oiio:UnassociatedAlpha", 0);
+
+        this.m_scanline_size = this.m_spec.scanline_bytes();
+        this.m_uncompressed_image.resize(this.m_spec.image_bytes(), 0);
+        return true;
+    }
+
+    i32 supports(string_view feature) const override
+    {
+        return feature == "tiles" || feature == "alpha" || feature == "ioproxy"
+               || feature == "random_access" || feature == "rewrite";
+    }
+
+    bool write_scanline(i32 y, i32 z, TypeDesc format, const void* data,
+                        stride_t xstride) override
+    {
+        if (y > this.m_spec.height) {
+            this.errorfmt("Attempt to write too many scanlines to {}", this.m_filename);
+            this.close();
+            return false;
+        }
+        std::Vector<u8> scratch;
+        data = this.to_native_scanline(format, data, xstride, scratch, this.m_dither, y, z);
+        memcpy(&this.m_uncompressed_image[y * this.m_scanline_size], data, this.m_scanline_size);
+        return true;
+    }
+
+    bool write_tile(i32 x, i32 y, i32 z, TypeDesc format, const void* data,
+                    stride_t xstride, stride_t ystride,
+                    stride_t zstride) override
+    {
+        // Emulate tiles by buffering the whole image
+        return this.copy_tile_to_image_buffer(x, y, z, format, data, xstride, ystride,
+                                              zstride, &this.m_uncompressed_image[0]);
+    }
+
+    bool close() override
+    {
+        if (!this.ioproxy_opened())
+            return true;  // already closed
+
+        bool ok = true;
+        if (this.m_spec.tile_width) {
+            // We've been emulating tiles; now dump as scanlines.
+            ((void)sizeof(this.m_uncompressed_image.size()));
+            ok &= this.write_scanlines(this.m_spec.y, this.m_spec.y + this.m_spec.height, 0,
+                                  this.m_spec.format, &this.m_uncompressed_image[0]);
+        }
+
+        // Write the complete image data on close, not during write_scanline.
+        // This allows scanlines to be written in any order.
+        if (ok && this.m_uncompressed_image.size()) {
+            ok = this.write_complete_data();
+        }
+
+        std::Vector<u8>().swap(this.m_uncompressed_image);
+        WebPPictureFree(&this.m_webp_picture);
+        this.init();
+        return ok;
+    }
+
+private:
+    WebPPicture m_webp_picture;
+    WebPConfig m_webp_config;
+    std::String m_filename;
+    imagesize_t m_scanline_size;
+    u32 m_dither;
+    bool m_convert_alpha;  // Do we deassociate alpha?
+    std::Vector<u8> m_uncompressed_image;
+
+    void init()
+    {
+        this.m_scanline_size = 0;
+        this.ioproxy_clear();
+    }
+
+    bool write_complete_data()
+    {
+        // Check if we have an optional ICC Profile to write.
+        const u8* icc_data           = nullptr;
+        u32 icc_data_length                = 0;
+        bool has_icc_data                       = false;
+        const ParamValue* icc_profile_parameter = this.m_spec.find_attribute(
+            "ICCProfile");
+        if (icc_profile_parameter != nullptr) {
+            icc_data        = (const u8*)icc_profile_parameter->data();
+            icc_data_length = icc_profile_parameter->type().size();
+            has_icc_data    = (icc_data && icc_data_length > 0);
+        }
+
+        // If we have ICC data, encode to memory first. This is required in order
+        // to use the WebPMux assembly API below.
+        WebPMemoryWriter wrt;
+        if (has_icc_data) {
+            WebPMemoryWriterInit(&wrt);
+            this.m_webp_picture.writer     = WebPMemoryWrite;
+            this.m_webp_picture.custom_ptr = &wrt;
+        } else {
+            this.m_webp_picture.writer     = WebpImageWriter;
+            this.m_webp_picture.custom_ptr = (void*)this.ioproxy();
+        }
+
+        if (this.m_spec.nchannels == 4) {
+            if (this.m_convert_alpha) {
+                // WebP requires unassociated alpha, and it's sRGB.
+                // Handle this all by wrapping an IB around it.
+                ImageSpec specwrap(this.m_spec.width, this.m_spec.height, 4, TypeUInt8);
+                ImageBuf bufwrap(specwrap, cspan<u8>(this.m_uncompressed_image));
+                ROI rgbroi(0, this.m_spec.width, 0, this.m_spec.height, 0, 1, 0, 3);
+                ImageBufAlgo::pow(bufwrap, bufwrap, 2.2f, rgbroi);
+                ImageBufAlgo::unpremult(bufwrap, bufwrap);
+                ImageBufAlgo::pow(bufwrap, bufwrap, 1.0f / 2.2f, rgbroi);
+            }
+
+            WebPPictureImportRGBA(&this.m_webp_picture, this.m_uncompressed_image.data(),
+                                  this.m_scanline_size);
+        } else {
+            WebPPictureImportRGB(&this.m_webp_picture, this.m_uncompressed_image.data(),
+                                 this.m_scanline_size);
+        }
+
+        if (!WebPEncode(&this.m_webp_config, &this.m_webp_picture)) {
+            this.errorfmt("Failed to encode {} as WebP image", this.m_filename);
+            if (has_icc_data) {
+                WebPMemoryWriterClear(&wrt);
+            }
+            this.close();
+            return false;
+        }
+
+        // If there's no ICC data to write, we are done at this point.
+        bool ok = true;
+
+        // Otherwise, assemble the final WebP package and write it out.
+        if (has_icc_data) {
+            WebPMux* mux = WebPMuxNew();
+
+            WebPData image_data = { wrt.mem, wrt.size };
+            WebPMuxSetImage(mux, &image_data, false);
+
+            WebPData icc_chunk = { icc_data, usize(icc_data_length) };
+            WebPMuxSetChunk(mux, "ICCP", &icc_chunk, false);
+
+            WebPData assembly;
+            if (WebPMuxAssemble(mux, &assembly) != WEBP_MUX_OK) {
+                this.errorfmt("Failed to assemble {} as WebP image", this.m_filename);
+                WebPMuxDelete(mux);
+                WebPMemoryWriterClear(&wrt);
+                return false;
+            }
+
+            ok = this.ioproxy()->write(assembly.bytes, assembly.size) == assembly.size;
+
+            WebPDataClear(&assembly);
+            WebPMuxDelete(mux);
+            WebPMemoryWriterClear(&wrt);
+        }
+
+        return ok;
+    }
+};
+
+private i32
+WebpImageWriter(const u8* img_data, usize data_size,
+                const WebPPicture* const webp_img)
+{
+    auto io = (Filesystem::IOProxy*)webp_img->custom_ptr;
+    return io->write(img_data, data_size) == data_size;
+}
+}  // namespace webp_pvt
+
+__attribute__((visibility("default"))) ImageOutput*
+webp_output_imageio_create() { return new webp_pvt::WebpOutput; }
+__attribute__((visibility("default"))) const char* webp_output_extensions[] = { "webp", nullptr };
+} }

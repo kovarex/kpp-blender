@@ -1,0 +1,661 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup depsgraph
+ */
+
+namespace blender {
+namespace deg::light_linking {
+namespace internal {
+/* Set of light as seen from a receiver perspective. */
+class LightSet {
+ public:
+  /* Maximum possible identifier of a light set. The identifier is 0-based.
+   * The limitation is imposed by the fact that its identifier is converted to a bitmask. */
+  static constexpr i32 MAX_ID = 63;
+
+  /* Identifier of a light set which is not explicitly linked to anything. */
+  static constexpr i32 DEFAULT_ID = 0;
+
+  bool operator==(const LightSet &other) const
+  {
+    return this.include_collection_mask == other.include_collection_mask &&
+           this.exclude_collection_mask == other.exclude_collection_mask;
+  }
+
+  u64 hash() const
+  {
+    return get_default_hash(get_default_hash(this.include_collection_mask),
+                            get_default_hash(this.exclude_collection_mask));
+  }
+
+  /* Lights which are explicitly included/excluded into the light set.
+   *
+   * The light is denoted as a bit mask of a light linking collection. This mask is allocated for
+   * every unique light linking collection on an emitter. */
+  u64 include_collection_mask = 0;
+  u64 exclude_collection_mask = 0;
+};
+
+class EmitterSetMembership {
+ public:
+  /* Bitmask which indicates the emitter belongs to all light sets. */
+  static constexpr u64 SET_MEMBERSHIP_ALL = ~u64(0);
+
+  /* Get final membership mask in the light sets, considering its inclusion and exclusion. */
+  u64 get_mask() const
+  {
+    const u64 effective_included_mask = this.included_sets_mask ? this.included_sets_mask :
+                                                                  This::SET_MEMBERSHIP_ALL;
+    return effective_included_mask & ~this.excluded_sets_mask;
+  }
+
+  /* Bit masks of the emitter membership in the light sets. */
+  u64 included_sets_mask = 0;
+  u64 excluded_sets_mask = 0;
+};
+
+/* Packed information about emitter.
+ * Emitter is actually corresponding to a light linking collection on an object. */
+class EmitterData {
+ public:
+  /* Maximum possible identifier of a light linking collection. The identifier is 0-based.
+   * The limitation is imposed by the fact that its identifier is converted to a bitmask. */
+  static constexpr i32 MAX_COLLECTION_ID = 63;
+
+  /* Mask of a light linking collection this emitter uses in its configuration.
+   * A single bit is set in this bit-field which corresponds to an identifier of a light linking
+   * collection in the scene. */
+  u64 collection_mask = 0;
+
+  /* Membership masks for the light and shadow linking. */
+  EmitterSetMembership light_membership;
+  EmitterSetMembership shadow_membership;
+};
+
+/* Helper class which deals with keeping per-emitter data. */
+class EmitterDataMap {
+  using MapType = Map<const Collection *, EmitterData>;
+
+ public:
+  EmitterDataMap() = delete;
+  EmitterDataMap(const LightLinkingType link_type) : link_type_(link_type) {}
+
+  /* Returns true if there is no information about emitters at all. */
+  bool is_empty() const { return this.emitter_data_map_.is_empty(); }
+
+  /* Entirely clear the state, become ready for a new light linking relations build. */
+  void clear()
+  {
+    this.emitter_data_map_.clear();
+    this.next_collection_id_ = 0;
+  }
+
+  /* Ensure that the data exists for the given emitter.
+   * The emitter must be original and have light linking collection.
+   *
+   * Note that there is limited number of emitters possible within a scene, When this number is
+   * exceeded an error is printed and a nullptr is returned. */
+  EmitterData *ensure_data_if_possible(const Scene &scene, const Object &emitter)
+  {
+    assert(is_valid_input_id(emitter.id));
+
+    const Collection *collection = this.get_collection(emitter);
+    assert(collection);
+
+    /* Performance note.
+     *
+     * Always ensure the emitter data exists in the map, even when an overflow happens. This has a
+     * downside of potentially higher memory usage when there are many emitters with light linking,
+     * but it avoids distinct lookup + add fore the normal cases.
+     *
+     * On the API level the function always returns nullptr on overflow, so it is more of an internal
+     * behavior. */
+
+    EmitterData &emitter_data = this.emitter_data_map_.lookup_or_add_cb(collection, [&]() {
+      const u64 collection_id = this.next_collection_id_++;
+
+      EmitterData new_emitter_data;
+
+      if (collection_id > EmitterData::MAX_COLLECTION_ID) {
+        if (collection_id == EmitterData::MAX_COLLECTION_ID + 1) {
+          printf("Maximum number of light linking collections (%d) exceeded in scene \"%s\".\n",
+                 EmitterData::MAX_COLLECTION_ID + 1,
+                 scene.id.name + 2);
+        }
+        new_emitter_data.collection_mask = 0;
+      }
+      else {
+        new_emitter_data.collection_mask = u64(1) << collection_id;
+      }
+
+      return new_emitter_data;
+    });
+
+    if (!emitter_data.collection_mask) {
+      return nullptr;
+    }
+
+    return &emitter_data;
+  }
+
+  /* Get emitter data for the given original or evaluated object.
+   * If the light linking is not configured for this emitted nullptr is returned. */
+  const EmitterData *get_data(const Object &emitter) const
+  {
+    const Collection *collection_eval = this.get_collection(emitter);
+
+    if (!collection_eval) {
+      return nullptr;
+    }
+
+    const Collection *collection_orig = DEG_get_original(collection_eval);
+
+    return this.emitter_data_map_.lookup_ptr(collection_orig);
+  }
+
+  /* Returns true if the underlying data of the light linking emitter has been handled, and there
+   * is no need to handle the emitter.
+   * The emitter must be original object. */
+  bool can_skip_emitter(const Object &emitter) const
+  {
+    assert(is_valid_input_id(emitter.id));
+
+    const Collection *collection = this.get_collection(emitter);
+
+    if (!collection) {
+      return true;
+    }
+
+    return this.emitter_data_map_.contains(collection);
+  }
+
+  /* Returns an iterator over all emitter data in the map. */
+  MapType::MutableValueIterator values() { return this.emitter_data_map_.values(); }
+
+ private:
+  /* Get linked collection depending on whether this is emitter information for light or shadow
+   * linking. */
+  /* TODO(sergey): Check whether template specialization is preferred here. */
+  const Collection *get_collection(const Object &emitter) const
+  {
+    return BKE_light_linking_collection_get(&emitter, this.link_type_);
+  }
+
+  LightLinkingType link_type_ = LIGHT_LINKING_RECEIVER;
+
+  /* Emitter-centric information: indexed by an original emitter object, contains accumulated
+   * information about emitter. */
+  MapType emitter_data_map_;
+
+  /* Next unique light linking collection ID. */
+  u64 next_collection_id_ = 0;
+};
+
+/* Common part of receiver (for light linking) and blocker (for shadow lining) data. */
+class LinkingData {
+ public:
+  LinkingData() = delete;
+  LinkingData(const LightLinkingType link_type) : link_type_(link_type) {}
+
+  /* Entirely clear the state, become ready for a new light linking relations build. */
+  void clear()
+  {
+    this.light_linked_sets_.clear();
+    this.object_light_sets_.clear();
+  }
+
+  /* Link the given object with the given light linking state. */
+  void link_object(const EmitterData &emitter_data,
+                   eCollectionLightLinkingState link_state,
+                   const Object &object)
+  {
+    LightSet &light_set = this.ensure_light_set_for(object);
+
+    switch (link_state) {
+      case COLLECTION_LIGHT_LINKING_STATE_INCLUDE:
+        light_set.include_collection_mask |= emitter_data.collection_mask;
+        light_set.exclude_collection_mask &= ~emitter_data.collection_mask;
+
+      case COLLECTION_LIGHT_LINKING_STATE_EXCLUDE:
+        light_set.exclude_collection_mask |= emitter_data.collection_mask;
+        light_set.include_collection_mask &= ~emitter_data.collection_mask;
+    }
+  }
+
+  /* Compute unique sets of emitters used by receivers or blockers.
+   *
+   * This must be called at the end of depsgraph relations build after all emitters have been
+   * added, and before runtime data can be set as part of evaluation. */
+  void end_build(const Scene &scene, EmitterDataMap &emitter_data_map)
+  {
+    LightSetIDManager light_set_id_manager(scene);
+
+    for (const auto it : this.light_linked_sets_.items()) {
+      const Object *receiver = it.key;
+      LightSet &light_set = it.value;
+
+      u64 light_set_id;
+      if (!light_set_id_manager.get(light_set, light_set_id)) {
+        continue;
+      }
+
+      const u64 light_set_mask = u64(1) << light_set_id;
+
+      this.object_light_sets_.add(receiver, light_set_id);
+
+      this.update_emitters_membership(emitter_data_map, light_set, light_set_mask);
+    }
+
+    this.clear_after_build();
+  }
+
+  /* Get an unique index the given object is receiving light or casting shadow from.
+   * The object can either be original or evaluated.
+   *
+   * If the object is not linked to any emitter LightSet::DEFAULT_ID is returned. */
+  u64 get_light_set_for(const Object &object) const
+  {
+    const Object *object_orig = DEG_get_original(&object);
+    return this.object_light_sets_.lookup_default(object_orig, LightSet::DEFAULT_ID);
+  }
+
+ private:
+  /* Ensure that the light set exists for the given receiver/blocker object.
+   * The object must be original. */
+  LightSet &ensure_light_set_for(const Object &object)
+  {
+    assert(is_valid_input_id(object.id));
+
+    return this.light_linked_sets_.lookup_or_add_as(&object);
+  }
+
+  /* Update the emitter light/shadow set membership after the final unique light set identifier
+   * is known.
+   * The light_set_mask consists of a single bit set corresponding to the light set index. */
+  void update_emitters_membership(EmitterDataMap &emitter_data_map,
+                                  const LightSet &light_set,
+                                  u64 light_set_mask)
+  {
+    for (EmitterData &emitter_data : emitter_data_map.values()) {
+      EmitterSetMembership &set_membership = this.get_emitter_set_membership(emitter_data);
+
+      if (emitter_data.collection_mask & light_set.include_collection_mask) {
+        set_membership.included_sets_mask |= light_set_mask;
+      }
+      if (emitter_data.collection_mask & light_set.exclude_collection_mask) {
+        set_membership.excluded_sets_mask |= light_set_mask;
+      }
+    }
+  }
+
+  /* Clear data which is only needed during the build. */
+  void clear_after_build() { this.light_linked_sets_.clear(); }
+
+  /* Get light set membership information of the emitter data depending whether this linking
+   * data is a light or shadow linking. */
+  /* TODO(sergey): Check whether template specialization is preferred here. */
+  EmitterSetMembership &get_emitter_set_membership(EmitterData &emitter_data) const
+  {
+    if (this.link_type_ == LIGHT_LINKING_BLOCKER) {
+      return emitter_data.shadow_membership;
+    }
+
+    return emitter_data.light_membership;
+  }
+
+  LightLinkingType link_type_ = LIGHT_LINKING_RECEIVER;
+
+  /* Receiver/blocker-centric view of light sets: indexed by an original receiver object, contains
+   * light set which defines from which emitters it receives light from or casts shadow when is lit
+   * ny.
+   *
+   * NOTE: Only available during build. */
+  Map<const Object *, LightSet> light_linked_sets_;
+
+  /* Map from an original receiver/blocker object: map to index of light set for this
+   * receiver/blocker. */
+  /* TODO(sergey): What is the generic term for receiver and blocker which is less generic than
+   * object? */
+  Map<const Object *, u64> object_light_sets_;
+};
+}  // namespace internal
+
+/* Cached light linking evaluation data.
+ *
+ * This cache is only valid within a specific dependency graph, hence the dependency graph is
+ * expected to own this cache.
+ *
+ * This cache takes care of making it efficient to lookup emitter masks, emitters which affect
+ * given receiver and so on. */
+class Cache {
+  using EmitterData = internal::EmitterData;
+  using EmitterDataMap = internal::EmitterDataMap;
+  using LinkingData = internal::LinkingData;
+
+ public:
+  /* Entirely clear the cache.
+   * Should be called whenever the dependency graph is being re-built, in the beginning of the
+   * build process. */
+  void clear()
+  {
+    this.light_emitter_data_map_.clear();
+    this.shadow_emitter_data_map_.clear();
+
+    this.light_linking_.clear();
+    this.shadow_linking_.clear();
+  }
+
+  /* Add emitter to the cache.
+   *
+   * This call does nothing if the emitter does not have light configured linking (as in, if it
+   * has light linking collection set to nullptr).
+   *
+   * The emitter must be original. This is asserted, but in release builds passing evaluated
+   * object leads to an undefined behavior. */
+  void add_emitter(const Scene &scene, const Object &emitter)
+  {
+    assert(is_valid_input_id(emitter.id));
+
+    this.add_light_linking_emitter(scene, emitter);
+    this.add_shadow_linking_emitter(scene, emitter);
+  }
+
+  /* Compute unique sets of emitters used by receivers and blockers.
+   *
+   * This must be called at the end of depsgraph relations build after all emitters have been
+   * added, and before runtime data can be set as part of evaluation. */
+  void end_build(const Scene &scene)
+  {
+    if (!this.has_light_linking()) {
+      return;
+    }
+
+    this.light_linking_.end_build(scene, this.light_emitter_data_map_);
+    this.shadow_linking_.end_build(scene, this.shadow_emitter_data_map_);
+  }
+
+  /* Set runtime light linking data on evaluated object. */
+  void eval_runtime_data(Object &object_eval) const
+  {
+    static const LightLinkingRuntime runtime_no_links = {
+        EmitterSetMembershipOfdepsgraph_light_linking::SET_MEMBERSHIP_ALL, EmitterSetMembershipOfdepsgraph_light_linking::SET_MEMBERSHIP_ALL, 0, 0};
+
+    if (!this.has_light_linking()) {
+      /* No light linking used in the scene, still reset to default on objects that have
+       * allocated light linking data structures since we can't free them here. */
+      if (object_eval.light_linking) {
+        object_eval.light_linking->runtime = runtime_no_links;
+      }
+
+      return;
+    }
+
+    /* Receiver and blocker configuration. */
+    LightLinkingRuntime runtime = {};
+    runtime.receiver_light_set = this.light_linking_.get_light_set_for(object_eval);
+    runtime.blocker_shadow_set = this.shadow_linking_.get_light_set_for(object_eval);
+
+    /* Emitter configuration. */
+    const EmitterData *light_emitter_data = this.light_emitter_data_map_.get_data(object_eval);
+    if (light_emitter_data) {
+      runtime.light_set_membership = light_emitter_data->light_membership.get_mask();
+    }
+    else {
+      runtime.light_set_membership = EmitterSetMembershipOfdepsgraph_light_linking::SET_MEMBERSHIP_ALL;
+    }
+
+    const EmitterData *shadow_emitter_data = this.shadow_emitter_data_map_.get_data(object_eval);
+    if (shadow_emitter_data) {
+      runtime.shadow_set_membership = shadow_emitter_data->shadow_membership.get_mask();
+    }
+    else {
+      runtime.shadow_set_membership = EmitterSetMembershipOfdepsgraph_light_linking::SET_MEMBERSHIP_ALL;
+    }
+
+    const bool need_runtime = (memcmp(&runtime, &runtime_no_links, sizeof(runtime)) != 0);
+
+    /* Assign, allocating light linking on demand if needed. */
+    if (object_eval.light_linking) {
+      object_eval.light_linking->runtime = runtime;
+      if (!need_runtime) {
+        /* Note that this will only remove lazily allocated light_linking on the evaluated object,
+         * as an empty light_linking is not allowed on the original object. */
+        BKE_light_linking_free_if_empty(&object_eval);
+      }
+    }
+    else if (need_runtime) {
+      BKE_light_linking_ensure(&object_eval);
+      object_eval.light_linking->runtime = runtime;
+    }
+  }
+
+ private:
+  /* Add emitter information specific for light and shadow linking. */
+  void add_light_linking_emitter(const Scene &scene, const Object &emitter)
+  {
+    assert(is_valid_input_id(emitter.id));
+
+    if (this.light_emitter_data_map_.can_skip_emitter(emitter)) {
+      return;
+    }
+
+    const EmitterData *light_emitter_data = this.light_emitter_data_map_.ensure_data_if_possible(scene,
+                                                                                                 emitter);
+    if (light_emitter_data) {
+      foreach_light_collection_object(
+          *emitter.light_linking->receiver_collection,
+          [&](const CollectionLightLinking &collection_light_linking, const Object &receiver) {
+            this.add_receiver_object(*light_emitter_data, collection_light_linking, receiver);
+          });
+    }
+  }
+
+  void add_shadow_linking_emitter(const Scene &scene, const Object &emitter)
+  {
+    assert(is_valid_input_id(emitter.id));
+
+    if (this.shadow_emitter_data_map_.can_skip_emitter(emitter)) {
+      return;
+    }
+
+    const EmitterData *shadow_emitter_data = this.shadow_emitter_data_map_.ensure_data_if_possible(
+        scene, emitter);
+    if (shadow_emitter_data) {
+      foreach_light_collection_object(
+          *emitter.light_linking->blocker_collection,
+          [&](const CollectionLightLinking &collection_light_linking, const Object &receiver) {
+            this.add_blocker_object(*shadow_emitter_data, collection_light_linking, receiver);
+          });
+    }
+  }
+
+  /* Add receiver or blocker object with the given light linking configuration.
+   *
+   * The term receiver here is meant in a wider meaning of it. For the light linking it is a
+   * receiver of light, but for the shadow linking is it actually a shadow caster. */
+  void add_receiver_object(const EmitterData &emitter_data,
+                           const CollectionLightLinking &collection_light_linking,
+                           const Object &receiver)
+  {
+    assert(is_valid_input_id(receiver.id));
+
+    this.light_linking_.link_object(
+        emitter_data, eCollectionLightLinkingState(collection_light_linking.link_state), receiver);
+  }
+
+  void add_blocker_object(const EmitterData &emitter_data,
+                          const CollectionLightLinking &collection_light_linking,
+                          const Object &blocker)
+  {
+    assert(is_valid_input_id(blocker.id));
+
+    this.shadow_linking_.link_object(
+        emitter_data, eCollectionLightLinkingState(collection_light_linking.link_state), blocker);
+  }
+
+  /* Returns true if there is light linking configuration in the scene. */
+  bool has_light_linking() const
+  {
+    return !this.light_emitter_data_map_.is_empty() || !this.shadow_emitter_data_map_.is_empty();
+  }
+
+  /* Per-emitter light and shadow linking information. */
+  EmitterDataMap light_emitter_data_map_{LIGHT_LINKING_RECEIVER};
+  EmitterDataMap shadow_emitter_data_map_{LIGHT_LINKING_BLOCKER};
+
+  /* Light and shadow linking data. */
+  LinkingData light_linking_{LIGHT_LINKING_RECEIVER};
+  LinkingData shadow_linking_{LIGHT_LINKING_BLOCKER};
+};
+}  // namespace deg::light_linking
+}  // namespace blender
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup depsgraph
+ *
+ * Light linking utilities.
+ */
+
+namespace blender {
+/* -------------------------------------------------------------------- */
+/** \name Public C++ API
+ * \{ */
+
+namespace deg::light_linking {
+void eval_runtime_data(const ::blender::Depsgraph *depsgraph, Object &object_eval)
+{
+  const deg::Depsgraph *deg_graph = reinterpret_cast<const deg::Depsgraph *>(depsgraph);
+  deg_graph->light_linking_cache.eval_runtime_data(object_eval);
+}
+}  // namespace deg::light_linking
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Internal builder API
+ * \{ */
+
+/* Check whether the ID is suitable to be an input of the dependency graph. */
+/* TODO(sergey): Move the function and check to a more generic place. */
+if constexpr (config::debug)
+{
+  private bool is_valid_input_id(const ID &id) { return (id.tag & ID_TAG_LOCALIZED) || DEG_is_original(&id); }
+}
+
+  // namespace
+
+namespace deg::light_linking {
+using LightSetOfdepsgraph_light_linking = internal::LightSet;
+using EmitterDataOfdepsgraph_light_linking = internal::EmitterData;
+using EmitterDataMapOfdepsgraph_light_linking = internal::EmitterDataMap;
+using EmitterSetMembershipOfdepsgraph_light_linking = internal::EmitterSetMembership;
+using LinkingDataOfdepsgraph_light_linking = internal::LinkingData;
+
+namespace internal {
+/* Helper class which takes care of allocating an unique light set IDs, performing checks for
+ * overflows. */
+private class LightSetIDManager {
+  using LightSet = internal::LightSet;
+
+ public:
+  LightSetIDManager(const Scene &scene) : scene_(scene) {}
+
+  bool get(const LightSet &light_set, u64 &id)
+  {
+    /* Performance note.
+     *
+     * Always ensure the light set data exists in the map, even when an overflow happens. This has
+     * a downside of potentially higher memory usage and when there are many emitters with light
+     * linking, but it avoids distinct lookup + add fore the normal cases. */
+
+    const u64 light_set_id = this.light_set_id_map_.lookup_or_add_cb(light_set, [&]() {
+      const u64 new_light_set_id = this.next_light_set_id_++;
+
+      if (new_light_set_id == LightSet::MAX_ID + 1) {
+        printf("Maximum number of light linking sets (%d) exceeded scene \"%s\".\n",
+               LightSet::MAX_ID + 1,
+               this.scene_.id.name + 2);
+      }
+
+      return new_light_set_id;
+    });
+
+    id = light_set_id;
+
+    return id <= LightSet::MAX_ID;
+  }
+
+ private:
+  const Scene &scene_;
+
+  /* Next unique ID of a light set. */
+  u64 next_light_set_id_ = LightSet::DEFAULT_ID + 1;
+
+  /* Map from a link set to its original id. */
+  Map<internal::LightSet, u64> light_set_id_map_;
+};
+
+  // namespace
+
+/* LightSet */
+
+/* EmitterSetMembership */
+
+/* EmitterDataMap. */
+
+/* LinkingData */
+}  // namespace internal
+
+/* Iterate over all objects of the collection and invoke the given callback with two arguments:
+ * the given collection light linking settings, and the object (passed as reference).
+ *
+ * Note that if an object is reachable from multiple children collection the callback is invoked
+ * for all of them. */
+private template<class Proc>
+void foreach_light_collection_object_inner(const CollectionLightLinking &collection_light_linking,
+                                           const Collection &collection,
+                                           Proc &&callback)
+{
+  for (const CollectionChild &collection_child : collection.children) {
+    foreach_light_collection_object_inner(
+        collection_light_linking, *collection_child.collection, callback);
+  }
+
+  for (const CollectionObject &collection_object : collection.gobject) {
+    callback(collection_light_linking, *collection_object.ob);
+  }
+}
+
+/* Iterate over all objects of the collection and invoke the given callback with two arguments:
+ * CollectionLightLinking and the actual Object (passed as reference).
+ *
+ * The CollectionLightLinking denotes the effective light linking settings of the object. It comes
+ * from the first level of hierarchy from the given collection.
+ *
+ * Note that if an object is reachable from multiple children collection the callback is invoked
+ * for all of them. */
+private template<class Proc>
+void foreach_light_collection_object(const Collection &collection, Proc &&callback)
+{
+  for (const CollectionChild &collection_child : collection.children) {
+    foreach_light_collection_object_inner(
+        collection_child.light_linking, *collection_child.collection, callback);
+  }
+
+  for (const CollectionObject &collection_object : collection.gobject) {
+    callback(collection_object.light_linking, *collection_object.ob);
+  }
+}
+
+  // namespace
+}  // namespace deg::light_linking
+
+/** \} */
+}  // namespace blender

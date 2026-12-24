@@ -1,0 +1,707 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup fn
+ */
+
+namespace blender::fn::multi_function {
+/**
+ * An multi-function for the powf operation that more optimally handles simple and
+ * common cases like raising to the power of 2.
+ */
+class PowFunction : public MultiFunction {
+ private:
+  static inline const MultiFunction *pow_generic = nullptr;
+  static inline const MultiFunction *pow_2 = nullptr;
+  static inline const MultiFunction *pow_3 = nullptr;
+
+ public:
+  PowFunction()
+  {
+    static Signature signature = []() {
+      This::pow_2 = &registry::lookup("float ** 2"_ustr);
+      This::pow_3 = &registry::lookup("float ** 3"_ustr);
+      static auto pow_generic_fn = build::SI2_SO<f32, f32, f32>(
+          "pow generic",
+          [](const f32 a, const f32 b) { return safe_powf(a, b); },
+          build::exec_presets::Materialized());
+      This::pow_generic = &pow_generic_fn;
+
+      Signature signature;
+      SignatureBuilder builder("float ** float", signature);
+      builder.single_input<f32>("Base");
+      builder.single_input<f32>("Exponent");
+      builder.single_output<f32>("Result");
+      return signature;
+    }();
+    this.set_signature(&signature);
+  }
+
+  void call(const IndexMask &mask, Params params, Context context) const override
+  {
+    /* Use GVArray here to avoid unnecessary conversions to typed virtual arrays. */
+    const GVArray &base = params.readonly_single_input(0, "Base");
+    const GVArray &exponent = params.readonly_single_input(1, "Exponent");
+    MutableSpan<f32> result = params.uninitialized_single_output<f32>(2, "Result");
+
+    if (exponent.is_single()) {
+      f32 exponent_single;
+      exponent.get_internal_single(&exponent_single);
+      const i32 exponent_int = i32(exponent_single);
+      /* Handle some exponents without invoking the general powf function. */
+      if (f32(exponent_int) == exponent_single) {
+        switch (exponent_int) {
+          case 0: {
+            index_mask::masked_fill(result, 1.0f, mask);
+            return;
+          }
+          case 1: {
+            base.materialize_to_uninitialized(mask, result.data());
+            return;
+          }
+          case 2: {
+            ParamsBuilder sub_params{*This::pow_2, &mask};
+            sub_params.add_readonly_single_input(base);
+            sub_params.add_uninitialized_single_output(result);
+            This::pow_2->call(mask, sub_params, context);
+            return;
+          }
+          case 3: {
+            ParamsBuilder sub_params{*This::pow_3, &mask};
+            sub_params.add_readonly_single_input(base);
+            sub_params.add_uninitialized_single_output(result);
+            This::pow_3->call(mask, sub_params, context);
+            return;
+          }
+          default: {
+          }
+        }
+      }
+    }
+    This::pow_generic->call(mask, params, context);
+  }
+};
+
+class DivideFunction : public MultiFunction {
+ private:
+  static inline const MultiFunction *multiply = nullptr;
+  static inline const MultiFunction *divide_generic = nullptr;
+
+ public:
+  DivideFunction()
+  {
+    static Signature signature = []() {
+      This::multiply = &registry::lookup("float * float"_ustr);
+      static auto divide_generic_fn = build::SI2_SO<f32, f32, f32>(
+          "float / float",
+          [](f32 a, f32 b) { return blender::safe_divide(a, b); },
+          build::exec_presets::AllSpanOrSingle());
+      This::divide_generic = &divide_generic_fn;
+
+      Signature signature;
+      SignatureBuilder builder("float / float", signature);
+      builder.single_input<f32>("A");
+      builder.single_input<f32>("B");
+      builder.single_output<f32>("Result");
+      return signature;
+    }();
+    this.set_signature(&signature);
+  }
+
+  void call(const IndexMask &mask, mf::Params params, mf::Context context) const override
+  {
+    const GVArray &a = params.readonly_single_input(0, "A");
+    const GVArray &b = params.readonly_single_input(1, "B");
+    MutableSpan<f32> result = params.uninitialized_single_output<f32>(2, "Result");
+
+    if (b.is_single()) {
+      f32 divisor;
+      b.get_internal_single(&divisor);
+      if (divisor == 0.0f) {
+        /* We define the output to be 0 for division by zero. Same as #safe_divide. */
+        index_mask::masked_fill(result, 0.0f, mask);
+        return;
+      }
+      if (divisor == 1.0f) {
+        /* If the divisor is 1 the result is the dividend. */
+        a.materialize_to_uninitialized(mask, result.data());
+        return;
+      }
+      if (This::is_inverse_exact(divisor)) {
+        /* Use multiplication by the inverse which is more efficient than division. */
+        const f32 inverse = 1.0f / divisor;
+        ParamsBuilder sub_params{*This::multiply, &mask};
+        sub_params.add_readonly_single_input(a);
+        sub_params.add_readonly_single_input_value(inverse);
+        sub_params.add_uninitialized_single_output(result);
+        This::multiply->call(mask, sub_params, context);
+        return;
+      }
+    }
+    if (a.is_single()) {
+      f32 dividend;
+      a.get_internal_single(&dividend);
+      if (dividend == 0.0f) {
+        /* If the dividend is zero the result is always zero regardless of the divisor. */
+        index_mask::masked_fill(result, 0.0f, mask);
+        return;
+      }
+    }
+    /* General case. */
+    This::divide_generic->call(mask, params, context);
+  }
+
+  static bool is_inverse_exact(f32 x)
+  {
+    assert(x != 0.0f);
+    x = fabsf(x);
+    i32 exp;
+    /* Check that x is a power of two. */
+    const f32 fraction = frexpf(x, &exp);
+    return fraction == 0.5f;
+  }
+};
+
+private void register_common_functions_impl()
+{
+  static constexpr auto exec_fast = build::exec_presets::AllSpanOrSingle();
+  static constexpr auto exec_unroll8 = build::exec_presets::MaterializedUnroll<8>();
+
+  registry::add_new_cb([]() {
+    return build::SI1_SO<f32, f32>(
+        "float ** 2", [](const f32 a) { return a * a; }, exec_fast);
+  });
+  registry::add_new_cb([]() {
+    return build::SI1_SO<f32, f32>(
+        "float ** 3", [](const f32 a) { return a * a * a; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>("exp(float)", [](const f32 a) { return expf(a); });
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "sqrt(float)", [](const f32 a) { return safe_sqrtf(a); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "inverse_sqrt(float)", [](const f32 a) { return safe_inverse_sqrtf(a); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "abs(float)", [](const f32 a) { return fabsf(a); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "radians(float)", [](const f32 a) { return f32(((a) * (3.14159265358979323846 / 180.0))); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "degrees(float)", [](const f32 a) { return f32(((a) * (180.0 / 3.14159265358979323846))); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "sign(float)", [](const f32 a) { return compatible_signf(a); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "round(float)", [](const f32 a) { return floorf(a + 0.5f); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "floor(float)", [](const f32 a) { return floorf(a); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "ceil(float)", [](const f32 a) { return ceilf(a); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "frac(float)", [](const f32 a) { return a - floorf(a); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "trunc(float)", [](const f32 a) { return a >= 0.0f ? floorf(a) : ceilf(a); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "sin(float)", [](const f32 a) { return sinf(a); }, exec_unroll8);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "cos(float)", [](const f32 a) { return cosf(a); }, exec_unroll8);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "tan(float)", [](const f32 a) { return tanf(a); }, exec_unroll8);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "sinh(float)", [](const f32 a) { return sinhf(a); }, exec_unroll8);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "cosh(float)", [](const f32 a) { return coshf(a); }, exec_unroll8);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "tanh(float)", [](const f32 a) { return tanhf(a); }, exec_unroll8);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "asin(float)", [](const f32 a) { return safe_asinf(a); }, exec_unroll8);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "acos(float)", [](const f32 a) { return safe_acosf(a); }, exec_unroll8);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<f32, f32>(
+        "atan(float)", [](const f32 a) { return atanf(a); }, exec_unroll8);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<f32, f32, f32>(
+        "float + float", [](const f32 a, const f32 b) { return a + b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<f32, f32, f32>(
+        "float - float", [](const f32 a, const f32 b) { return a - b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<f32, f32, f32>(
+        "float * float", [](const f32 a, const f32 b) { return a * b; }, exec_fast);
+  });
+  registry::add_new_cb([] { return DivideFunction(); });
+  registry::add_new_cb([] { return PowFunction(); });
+  registry::add_new_cb([] {
+    return build::SI2_SO<f32, f32, f32>(
+        "log(float, float)",
+        [](const f32 a, const f32 b) { return safe_logf(a, b); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<f32, f32, f32>(
+        "min(float, float)",
+        [](const f32 a, const f32 b) { return std::min(a, b); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<f32, f32, f32>(
+        "max(float, float)",
+        [](const f32 a, const f32 b) { return std::max(a, b); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<f32, f32, f32>(
+        "float(float < float)",
+        [](const f32 a, const f32 b) { return f32(a < b); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<f32, f32, f32>(
+        "float(float > float)",
+        [](const f32 a, const f32 b) { return f32(a > b); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<f32, f32, f32>(
+        "float % float", [](const f32 a, const f32 b) { return safe_modf(a, b); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<f32, f32, f32>(
+        "floor_mod(float, float)",
+        [](const f32 a, const f32 b) { return safe_floored_modf(a, b); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<f32, f32, f32>(
+        "snap(float, float)",
+        [](const f32 a, const f32 b) { return floorf(blender::safe_divide(a, b)) * b; },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<f32, f32, f32>(
+        "atan2(float, float)",
+        [](const f32 a, const f32 b) { return atan2f(a, b); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<f32, f32, f32>(
+        "pingpong(float, float)",
+        [](const f32 a, const f32 b) { return pingpongf(a, b); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI3_SO<f32, f32, f32, f32>(
+        "float * float + float",
+        [](const f32 a, const f32 b, const f32 c) { return a * b + c; },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI3_SO<f32, f32, f32, f32>(
+        "compare(float, float, float)",
+        [](const f32 a, const f32 b, const f32 c) {
+          return ((a == b) || (fabsf(a - b) <= fmaxf(c, FLT_EPSILON))) ? 1.0f : 0.0f;
+        },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI3_SO<f32, f32, f32, f32>(
+        "smooth_min(float, float, float)",
+        [](const f32 a, const f32 b, const f32 c) { return smoothminf(a, b, c); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI3_SO<f32, f32, f32, f32>(
+        "smooth_max(float, float, float)",
+        [](const f32 a, const f32 b, const f32 c) { return -smoothminf(-a, -b, c); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI3_SO<f32, f32, f32, f32>(
+        "wrap(float, float, float)",
+        [](const f32 a, const f32 b, const f32 c) { return wrapf(a, b, c); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<float3, float3, float3>(
+        "float3 + float3", [](const float3 &a, const float3 &b) { return a + b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<float3, float3, float3>(
+        "float3 - float3", [](const float3 &a, const float3 &b) { return a - b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<float3, float3, float3>(
+        "float3 * float3", [](const float3 &a, const float3 &b) { return a * b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<float3, float3, float3>(
+        "float3 / float3",
+        [](const float3 &a, const float3 &b) { return math::safe_divide(a, b); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<float3, float3, float3>(
+        "cross_product(float3, float3)",
+        [](const float3 &a, const float3 &b) { return math::cross_high_precision(a, b); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<float3, float3, float3>(
+        "project(float3, float3)",
+        [](const float3 &a, const float3 &b) { return math::project(a, b); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<float3, float3, float3>(
+        "reflect(float3, float3)",
+        [](const float3 &a, const float3 &b) { return math::reflect(a, math::normalize(b)); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<float3, float3, float3>(
+        "snap(float3, float3)",
+        [](const float3 &a, const float3 &b) { return math::floor(math::safe_divide(a, b)) * b; },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<float3, float3, float3>(
+        "float3 % float3", [](const float3 &a, const float3 &b) { return math::safe_mod(a, b); });
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<float3, float3, float3>(
+        "min(float3, float3)",
+        [](const float3 &a, const float3 &b) { return math::min(a, b); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<float3, float3, float3>(
+        "max(float3, float3)",
+        [](const float3 &a, const float3 &b) { return math::max(a, b); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<float3, float3, float3>("float3 ** float3", [](float3 a, float3 b) {
+      return float3(safe_powf(a.x, b.x), safe_powf(a.y, b.y), safe_powf(a.z, b.z));
+    });
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<float3, float3, f32>(
+        "dot_product(float3, float3)",
+        [](const float3 &a, const float3 &b) { return math::dot(a, b); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<float3, float3, f32>(
+        "distance(float3, float3)",
+        [](const float3 &a, const float3 &b) { return math::distance(a, b); },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI3_SO<float3, float3, float3, float3>(
+        "float3 * float3 + float3",
+        [](const float3 &a, const float3 &b, const float3 &c) { return a * b + c; },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI3_SO<float3, float3, float3, float3>(
+        "wrap(float3, float3, float3)", [](const float3 &a, const float3 &b, const float3 &c) {
+          return float3(wrapf(a.x, b.x, c.x), wrapf(a.y, b.y, c.y), wrapf(a.z, b.z, c.z));
+        });
+  });
+  registry::add_new_cb([] {
+    return build::SI3_SO<float3, float3, float3, float3>(
+        "faceforward(float3, float3, float3)",
+        [](const float3 &a, const float3 &b, const float3 &c) {
+          return math::faceforward(a, b, c);
+        },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI3_SO<float3, float3, f32, float3>(
+        "refract(float3, float3, float)", [](const float3 &a, const float3 &b, f32 c) {
+          return math::refract(a, math::normalize(b), c);
+        });
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<float3, f32>(
+        "length(float3)", [](const float3 &a) { return math::length(a); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<float3, f32, float3>(
+        "float3 * float", [](const float3 &a, f32 b) { return a * b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<float3, float3>(
+        "normalize(float3)", [](const float3 &a) { return math::normalize(a); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<float3, float3>(
+        "round(float3)", [](const float3 &a) { return math::floor(a + 0.5f); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<float3, float3>("floor(float3)",
+                                         [](const float3 &a) { return math::floor(a); });
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<float3, float3>("ceil(float3)",
+                                         [](const float3 &a) { return math::ceil(a); });
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<float3, float3>(
+        "frac(float3)", [](const float3 &a) { return math::fract(a); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<float3, float3>(
+        "abs(float3)", [](const float3 &a) { return math::abs(a); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<float3, float3>(
+        "sign(float3)", [](const float3 &a) { return math::sign(a); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<float3, float3>(
+        "sin(float3)",
+        [](const float3 &a) { return float3(sinf(a.x), sinf(a.y), sinf(a.z)); },
+        exec_unroll8);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<float3, float3>(
+        "cos(float3)",
+        [](const float3 &a) { return float3(cosf(a.x), cosf(a.y), cosf(a.z)); },
+        exec_unroll8);
+  });
+  registry::add_new_cb([] {
+    return build::SI1_SO<float3, float3>(
+        "tan(float3)",
+        [](const float3 &a) { return float3(tanf(a.x), tanf(a.y), tanf(a.z)); },
+        exec_unroll8);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>(
+        "int + int", [](i32 a, i32 b) { return a + b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>(
+        "int - int", [](i32 a, i32 b) { return a - b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>(
+        "int * int", [](i32 a, i32 b) { return a * b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>(
+        "int / int", [](i32 a, i32 b) { return math::safe_divide(a, b); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>(
+        "floor(int, int)",
+        [](i32 a, i32 b) { return (b != 0) ? divide_floor_i(a, b) : 0; },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>(
+        "divide_ceil(int, int)",
+        [](i32 a, i32 b) { return (b != 0) ? -divide_floor_i(a, -b) : 0; },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>(
+        "divide_round(int, int)",
+        [](i32 a, i32 b) {
+          /* Derived from `divide_round_i` but fixed to be safe and handle negative inputs. */
+          const i32 c = math::abs(b);
+          return (a >= 0) ? math::safe_divide((2 * a + c), (2 * c)) * math::sign(b) :
+                            -math::safe_divide((2 * -a + c), (2 * c)) * math::sign(b);
+        },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>(
+        "int ** int",
+        [](i32 base, i32 exponent) {
+          if (exponent < 0) {
+            if (base == 1 || base == -1) {
+              return (base < 0 && (exponent & 1) != 0) ? -1 : 1;
+            }
+            return 0;
+          }
+          return pow_i(base, exponent);
+        },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI3_SO<i32, i32, i32, i32>(
+        "int * int + int", [](i32 a, i32 b, i32 c) { return a * b + c; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>(
+        "mod_periodic(int, int)",
+        [](i32 a, i32 b) { return b != 0 ? math::mod_periodic(a, b) : 0; },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>(
+        "int % int", [](i32 a, i32 b) { return b != 0 ? a % b : 0; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI1_SO<i32, i32>("abs(int)", [](i32 a) { return math::abs(a); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI1_SO<i32, i32>(
+        "sign(int)", [](i32 a) { return math::sign(a); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>(
+        "min(int, int)", [](i32 a, i32 b) { return math::min(a, b); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>(
+        "max(int, int)", [](i32 a, i32 b) { return math::max(a, b); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>("gcd(int, int)",
+                                            [](i32 a, i32 b) { return std::gcd(a, b); });
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>("lcm(int, int)",
+                                            [](i32 a, i32 b) { return std::lcm(a, b); });
+  });
+  registry::add_new_cb(
+      [] { return mf::build::SI1_SO<i32, i32>("-int", [](i32 a) { return -a; }, exec_fast); });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<bool, bool, bool>(
+        "bool && bool", [](bool a, bool b) { return a && b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<bool, bool, bool>(
+        "bool || bool", [](bool a, bool b) { return a || b; }, exec_fast);
+  });
+  registry::add_new_cb(
+      [] { return mf::build::SI1_SO<bool, bool>("!bool", [](bool a) { return !a; }, exec_fast); });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<bool, bool, bool>(
+        "!(bool && bool)", [](bool a, bool b) { return !(a && b); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<bool, bool, bool>(
+        "!(bool || bool)", [](bool a, bool b) { return !(a || b); }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<bool, bool, bool>(
+        "bool == bool", [](bool a, bool b) { return a == b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<bool, bool, bool>(
+        "bool != bool", [](bool a, bool b) { return a != b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<bool, bool, bool>(
+        "!bool || bool", [](bool a, bool b) { return !a || b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<bool, bool, bool>(
+        "bool && !bool", [](bool a, bool b) { return a && !b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>(
+        "int & int", [](i32 a, i32 b) { return a & b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>(
+        "int | int", [](i32 a, i32 b) { return a | b; }, exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<i32, i32, i32>(
+        "int ^ int", [](i32 a, i32 b) { return a ^ b; }, exec_fast);
+  });
+  registry::add_new_cb(
+      [] { return build::SI1_SO<i32, i32>("~int", [](i32 a) { return ~a; }, exec_fast); });
+  registry::add_new_cb([] {
+    return build::SI2_SO<i32, i32, i32>(
+        "shift(int, int)",
+        [](i32 a, i32 b) {
+          const u32 value = a;
+          const i32 shift = math::clamp(b, -32, 32);
+          const u64 wide_value = u64(value) << 16;
+          const u64 wide_result = shift > 0 ? wide_value << shift : wide_value >> -shift;
+          return u32(wide_result >> 16);
+        },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return build::SI2_SO<i32, i32, i32>(
+        "rotate(int, int)",
+        [](i32 a, i32 b) {
+          const u32 value = a;
+          const i32 shift = math::mod_periodic(b, 32);
+          const u64 wide_value = u64(value) | (u64(value) << 32);
+          const u64 double_result = (wide_value << shift);
+          return u32((double_result | (double_result >> 32)) & ((u64(1) << 33) - 1));
+        },
+        exec_fast);
+  });
+  registry::add_new_cb([] {
+    return mf::build::SI2_SO<float3, i32, f32>(
+        "float3[int]",
+        [](const float3 &vec, const i32 index) {
+          if (index >= 0 && index <= 2) {
+            return vec[index];
+          }
+          return 0.0f;
+        },
+        exec_fast);
+  });
+}
+
+void register_common_functions()
+{
+  /* Make sure the functions are only registered once even if called multiple times. */
+  [[maybe_unused]] static bool registered = []() {
+    register_common_functions_impl();
+    return true;
+  }();
+}
+}  // namespace blender::fn::multi_function

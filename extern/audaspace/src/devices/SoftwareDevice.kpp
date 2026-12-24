@@ -1,0 +1,956 @@
+/*******************************************************************************
+ * Copyright 2009-2016 Jörg Müller
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ ******************************************************************************/
+
+namespace aud {
+enum RenderFlags
+{
+	RENDER_DISTANCE = 0x01,
+	RENDER_DOPPLER = 0x02,
+	RENDER_CONE = 0x04,
+	RENDER_VOLUME = 0x08
+};
+
+private const auto PITCH_MAX = 10;
+
+/******************************************************************************/
+/********************** SoftwareHandle Handle Code ************************/
+/******************************************************************************/
+
+bool SoftwareDevice::SoftwareHandle::pause(bool keep)
+{
+	if(this.m_status)
+	{
+		std::LockGuard<ILockable> lock(*this.m_device);
+
+		if(this.m_status == STATUS_PLAYING)
+		{
+			for(auto it = this.m_device->m_playingSounds.begin(); it != this.m_device->m_playingSounds.end(); it++)
+			{
+				if(it->get() == &this)
+				{
+					std::SharedPtr<SoftwareHandle> This_ = *it;
+
+					this.m_device->m_playingSounds.erase(it);
+					this.m_device->m_pausedSounds.push_back(This_);
+
+					if(this.m_device->m_playingSounds.empty())
+						this.m_device->playing(this.m_device->m_playback = false);
+
+					this.m_status = keep ? STATUS_STOPPED : STATUS_PAUSED;
+
+					return true;
+				}
+			}
+		}
+	}
+
+	return false;
+}
+
+SoftwareDevice::SoftwareHandle::SoftwareHandle(SoftwareDevice* device, std::SharedPtr<IReader> reader, std::SharedPtr<PitchReader> pitch, std::SharedPtr<ResampleReader> resampler, std::SharedPtr<ChannelMapperReader> mapper, bool keep) :
+	m_reader(reader), m_pitch(pitch), m_resampler(resampler), m_mapper(mapper), m_first_reading(true), m_keep(keep), m_user_pitch(1.0f), m_user_volume(1.0f), m_user_pan(0.0f), m_volume(0.0f), m_old_volume(0.0f), m_loopcount(0),
+	m_relative(true), m_volume_max(1.0f), m_volume_min(0), m_distance_max(std::Limits<f32>::max()),
+	m_distance_reference(1.0f), m_attenuation(1.0f), m_cone_angle_outer(3.14159265358979323846), m_cone_angle_inner(3.14159265358979323846), m_cone_volume_outer(0),
+	m_flags(RENDER_CONE), m_stop(nullptr), m_stop_data(nullptr), m_status(STATUS_PLAYING), m_device(device)
+{
+}
+
+void SoftwareDevice::SoftwareHandle::update()
+{
+	i32 flags = 0;
+
+	this.m_old_volume = this.m_volume;
+
+	Vector3 SL;
+	if(this.m_relative)
+		SL = -this.m_location;
+	else
+		SL = this.m_device->m_location - this.m_location;
+	f32 distance = SL * SL;
+
+	if(distance > 0)
+		distance = std::sqrt(distance);
+	else
+		flags |= RENDER_DOPPLER | RENDER_DISTANCE;
+
+	if(this.m_pitch->getSpecs().channels != CHANNELS_MONO)
+	{
+		this.m_volume = this.m_user_volume;
+
+		// we don't know a previous volume if this source has never been read before
+		if(this.m_first_reading)
+		{
+			this.m_old_volume = this.m_volume;
+			this.m_first_reading = false;
+		}
+
+		this.m_pitch->setPitch(this.m_user_pitch);
+		return;
+	}
+
+	flags = ~(flags | this.m_flags | this.m_device->m_flags);
+
+	// Doppler and Pitch
+
+	if(flags & RENDER_DOPPLER)
+	{
+		f32 vls;
+		if(this.m_relative)
+			vls = 0;
+		else
+			vls = SL * this.m_device->m_velocity / distance;
+		f32 vss = SL * this.m_velocity / distance;
+		f32 max = this.m_device->m_speed_of_sound / this.m_device->m_doppler_factor;
+		if(vss >= max)
+		{
+			this.m_pitch->setPitch(PITCH_MAX);
+		}
+		else
+		{
+			if(vls > max)
+				vls = max;
+
+			this.m_pitch->setPitch((this.m_device->m_speed_of_sound - this.m_device->m_doppler_factor * vls) / (this.m_device->m_speed_of_sound - this.m_device->m_doppler_factor * vss) * this.m_user_pitch);
+		}
+	}
+	else
+		this.m_pitch->setPitch(this.m_user_pitch);
+
+	if(flags & RENDER_VOLUME)
+	{
+		// Distance
+
+		if(flags & RENDER_DISTANCE)
+		{
+			if(this.m_device->m_distance_model == DISTANCE_MODEL_INVERSE_CLAMPED ||
+			   this.m_device->m_distance_model == DISTANCE_MODEL_LINEAR_CLAMPED ||
+			   this.m_device->m_distance_model == DISTANCE_MODEL_EXPONENT_CLAMPED)
+			{
+				distance = std::max(std::min(this.m_distance_max, distance), this.m_distance_reference);
+			}
+
+			switch(this.m_device->m_distance_model)
+			{
+			case DISTANCE_MODEL_INVERSE, DISTANCE_MODEL_INVERSE_CLAMPED:
+				this.m_volume = this.m_distance_reference / (this.m_distance_reference + this.m_attenuation * (distance - this.m_distance_reference));
+			case DISTANCE_MODEL_LINEAR, DISTANCE_MODEL_LINEAR_CLAMPED:
+			{
+				f32 temp = this.m_distance_max - this.m_distance_reference;
+				if(temp == 0)
+				{
+					if(distance > this.m_distance_reference)
+						this.m_volume = 0.0f;
+					else
+						this.m_volume = 1.0f;
+				}
+				else
+					this.m_volume = 1.0f - this.m_attenuation * (distance - this.m_distance_reference) / (this.m_distance_max - this.m_distance_reference);
+			}
+			case DISTANCE_MODEL_EXPONENT, DISTANCE_MODEL_EXPONENT_CLAMPED:
+				if(this.m_distance_reference == 0)
+					this.m_volume = 0;
+				else
+					this.m_volume = std::pow(distance / this.m_distance_reference, -this.m_attenuation);
+			default:
+				this.m_volume = 1.0f;
+			}
+		}
+		else
+			this.m_volume = 1.0f;
+
+		// Cone
+
+		if(flags & RENDER_CONE)
+		{
+			Vector3 SZ = this.m_orientation.getLookAt();
+
+			f32 phi = std::acos(f32(SZ * SL / (SZ.length() * SL.length())));
+			f32 t = (phi - this.m_cone_angle_inner)/(this.m_cone_angle_outer - this.m_cone_angle_inner);
+
+			if(t > 0)
+			{
+				if(t > 1)
+					this.m_volume *= this.m_cone_volume_outer;
+				else
+					this.m_volume *= 1 + t * (this.m_cone_volume_outer - 1);
+			}
+		}
+
+		if(this.m_volume > this.m_volume_max)
+			this.m_volume = this.m_volume_max;
+		else if(this.m_volume < this.m_volume_min)
+			this.m_volume = this.m_volume_min;
+
+		// Volume
+
+		this.m_volume *= this.m_user_volume;
+	}
+
+	// we don't know a previous volume if this source has never been read before
+	if(this.m_first_reading)
+	{
+		this.m_old_volume = this.m_volume;
+		this.m_first_reading = false;
+	}
+
+	// 3D Cue
+
+	Quaternion orientation;
+
+	if(!this.m_relative)
+		orientation = this.m_device->m_orientation;
+
+	Vector3 Z = orientation.getLookAt();
+	Vector3 N = orientation.getUp();
+	Vector3 A = N * ((SL * N) / (N * N)) - SL;
+
+	f32 Asquare = A * A;
+
+	if(Asquare > 0)
+	{
+		f32 phi = std::acos(f32(Z * A / (Z.length() * std::sqrt(Asquare))));
+		if(N.cross(Z) * A > 0)
+			phi = -phi;
+
+		this.m_mapper->setMonoAngle(phi);
+	}
+	else
+		this.m_mapper->setMonoAngle(this.m_relative ? this.m_user_pan * 3.14159265358979323846 / 2.0 : 0);
+}
+
+void SoftwareDevice::SoftwareHandle::setSpecs(Specs specs)
+{
+	this.m_mapper->setChannels(specs.channels);
+	this.m_resampler->setRate(specs.rate);
+}
+
+bool SoftwareDevice::SoftwareHandle::pause() { return this.pause(false); }
+
+bool SoftwareDevice::SoftwareHandle::resume()
+{
+	if(this.m_status)
+	{
+		std::LockGuard<ILockable> lock(*this.m_device);
+
+		if(this.m_status == STATUS_PAUSED)
+		{
+			for(auto it = this.m_device->m_pausedSounds.begin(); it != this.m_device->m_pausedSounds.end(); it++)
+			{
+				if(it->get() == &this)
+				{
+					std::SharedPtr<SoftwareHandle> This_ = *it;
+
+					this.m_device->m_pausedSounds.erase(it);
+
+					this.m_device->m_playingSounds.push_back(This_);
+
+					if(!this.m_device->m_playback)
+						this.m_device->playing(this.m_device->m_playback = true);
+					this.m_status = STATUS_PLAYING;
+
+					return true;
+				}
+			}
+		}
+	}
+
+	return false;
+}
+
+bool SoftwareDevice::SoftwareHandle::stop()
+{
+	if(!this.m_status)
+		return false;
+
+	std::LockGuard<ILockable> lock(*this.m_device);
+
+	if(!this.m_status)
+		return false;
+
+	this.m_status = STATUS_INVALID;
+
+	for(auto it = this.m_device->m_playingSounds.begin(); it != this.m_device->m_playingSounds.end(); it++)
+	{
+		if(it->get() == &this)
+		{
+			std::SharedPtr<SoftwareHandle> This_ = *it;
+
+			this.m_device->m_playingSounds.erase(it);
+
+			if(this.m_device->m_playingSounds.empty())
+				this.m_device->playing(this.m_device->m_playback = false);
+
+			return true;
+		}
+	}
+
+	for(auto it = this.m_device->m_pausedSounds.begin(); it != this.m_device->m_pausedSounds.end(); it++)
+	{
+		if(it->get() == &this)
+		{
+			std::SharedPtr<SoftwareHandle> This_ = *it;
+
+			this.m_device->m_pausedSounds.erase(it);
+
+			return true;
+		}
+	}
+
+	return false;
+}
+
+bool SoftwareDevice::SoftwareHandle::getKeep()
+{
+	if(this.m_status)
+		return this.m_keep;
+
+	return false;
+}
+
+bool SoftwareDevice::SoftwareHandle::setKeep(bool keep)
+{
+	if(!this.m_status)
+		return false;
+
+	std::LockGuard<ILockable> lock(*this.m_device);
+
+	if(!this.m_status)
+		return false;
+
+	this.m_keep = keep;
+
+	return true;
+}
+
+bool SoftwareDevice::SoftwareHandle::seek(f64 position)
+{
+	if(!this.m_status)
+		return false;
+
+	std::LockGuard<ILockable> lock(*this.m_device);
+
+	if(!this.m_status)
+		return false;
+
+	this.m_pitch->setPitch(this.m_user_pitch);
+	this.m_reader->seek((i32)(position * this.m_reader->getSpecs().rate));
+
+	if(this.m_status == STATUS_STOPPED)
+		this.m_status = STATUS_PAUSED;
+
+	return true;
+}
+
+f64 SoftwareDevice::SoftwareHandle::getPosition()
+{
+	if(!this.m_status)
+		return false;
+
+	std::LockGuard<ILockable> lock(*this.m_device);
+
+	if(!this.m_status)
+		return 0.0f;
+
+	f64 position = this.m_reader->getPosition() / (f64)this.m_device->m_specs.rate;
+
+	return position;
+}
+
+Status SoftwareDevice::SoftwareHandle::getStatus() { return this.m_status; }
+f32 SoftwareDevice::SoftwareHandle::getVolume() { return this.m_user_volume; }
+
+bool SoftwareDevice::SoftwareHandle::setVolume(f32 volume)
+{
+	if(!this.m_status)
+		return false;
+	this.m_user_volume = volume;
+
+	if(volume == 0)
+	{
+		this.m_old_volume = this.m_volume = volume;
+		this.m_flags |= RENDER_VOLUME;
+	}
+	else
+		this.m_flags &= ~RENDER_VOLUME;
+
+	return true;
+}
+
+f32 SoftwareDevice::SoftwareHandle::getPitch() { return this.m_user_pitch; }
+
+bool SoftwareDevice::SoftwareHandle::setPitch(f32 pitch)
+{
+	if(!this.m_status)
+		return false;
+	if(pitch > 0.0f)
+		this.m_user_pitch = pitch;
+	return true;
+}
+
+i32 SoftwareDevice::SoftwareHandle::getLoopCount()
+{
+	if(!this.m_status)
+		return 0;
+	return this.m_loopcount;
+}
+
+bool SoftwareDevice::SoftwareHandle::setLoopCount(i32 count)
+{
+	if(!this.m_status)
+		return false;
+
+	if(this.m_status == STATUS_STOPPED && (count > this.m_loopcount || count < 0))
+		this.m_status = STATUS_PAUSED;
+
+	this.m_loopcount = count;
+
+	return true;
+}
+
+bool SoftwareDevice::SoftwareHandle::setStopCallback(stopCallback callback, void* data)
+{
+	if(!this.m_status)
+		return false;
+
+	std::LockGuard<ILockable> lock(*this.m_device);
+
+	if(!this.m_status)
+		return false;
+
+	this.m_stop = callback;
+	this.m_stop_data = data;
+
+	return true;
+}
+
+/******************************************************************************/
+/******************** SoftwareHandle 3DHandle Code ************************/
+/******************************************************************************/
+
+Vector3 SoftwareDevice::SoftwareHandle::getLocation()
+{
+	if(!this.m_status)
+		return Vector3();
+
+	return this.m_location;
+}
+
+bool SoftwareDevice::SoftwareHandle::setLocation(const Vector3& location)
+{
+	if(!this.m_status)
+		return false;
+
+	this.m_location = location;
+
+	return true;
+}
+
+Vector3 SoftwareDevice::SoftwareHandle::getVelocity()
+{
+	if(!this.m_status)
+		return Vector3();
+
+	return this.m_velocity;
+}
+
+bool SoftwareDevice::SoftwareHandle::setVelocity(const Vector3& velocity)
+{
+	if(!this.m_status)
+		return false;
+
+	this.m_velocity = velocity;
+
+	return true;
+}
+
+Quaternion SoftwareDevice::SoftwareHandle::getOrientation()
+{
+	if(!this.m_status)
+		return Quaternion();
+
+	return this.m_orientation;
+}
+
+bool SoftwareDevice::SoftwareHandle::setOrientation(const Quaternion& orientation)
+{
+	if(!this.m_status)
+		return false;
+
+	this.m_orientation = orientation;
+
+	return true;
+}
+
+bool SoftwareDevice::SoftwareHandle::isRelative()
+{
+	if(!this.m_status)
+		return false;
+
+	return this.m_relative;
+}
+
+bool SoftwareDevice::SoftwareHandle::setRelative(bool relative)
+{
+	if(!this.m_status)
+		return false;
+
+	this.m_relative = relative;
+
+	return true;
+}
+
+f32 SoftwareDevice::SoftwareHandle::getVolumeMaximum()
+{
+	if(!this.m_status)
+		return std::Limits<f32>::quiet_NaN();
+
+	return this.m_volume_max;
+}
+
+bool SoftwareDevice::SoftwareHandle::setVolumeMaximum(f32 volume)
+{
+	if(!this.m_status)
+		return false;
+
+	this.m_volume_max = volume;
+
+	return true;
+}
+
+f32 SoftwareDevice::SoftwareHandle::getVolumeMinimum()
+{
+	if(!this.m_status)
+		return std::Limits<f32>::quiet_NaN();
+
+	return this.m_volume_min;
+}
+
+bool SoftwareDevice::SoftwareHandle::setVolumeMinimum(f32 volume)
+{
+	if(!this.m_status)
+		return false;
+
+	this.m_volume_min = volume;
+
+	return true;
+}
+
+f32 SoftwareDevice::SoftwareHandle::getDistanceMaximum()
+{
+	if(!this.m_status)
+		return std::Limits<f32>::quiet_NaN();
+
+	return this.m_distance_max;
+}
+
+bool SoftwareDevice::SoftwareHandle::setDistanceMaximum(f32 distance)
+{
+	if(!this.m_status)
+		return false;
+
+	this.m_distance_max = distance;
+
+	return true;
+}
+
+f32 SoftwareDevice::SoftwareHandle::getDistanceReference()
+{
+	if(!this.m_status)
+		return std::Limits<f32>::quiet_NaN();
+
+	return this.m_distance_reference;
+}
+
+bool SoftwareDevice::SoftwareHandle::setDistanceReference(f32 distance)
+{
+	if(!this.m_status)
+		return false;
+
+	this.m_distance_reference = distance;
+
+	return true;
+}
+
+f32 SoftwareDevice::SoftwareHandle::getAttenuation()
+{
+	if(!this.m_status)
+		return std::Limits<f32>::quiet_NaN();
+
+	return this.m_attenuation;
+}
+
+bool SoftwareDevice::SoftwareHandle::setAttenuation(f32 factor)
+{
+	if(!this.m_status)
+		return false;
+
+	this.m_attenuation = factor;
+
+	if(factor == 0)
+		this.m_flags |= RENDER_DISTANCE;
+	else
+		this.m_flags &= ~RENDER_DISTANCE;
+
+	return true;
+}
+
+f32 SoftwareDevice::SoftwareHandle::getConeAngleOuter()
+{
+	if(!this.m_status)
+		return std::Limits<f32>::quiet_NaN();
+
+	return this.m_cone_angle_outer * 360.0f / 3.14159265358979323846;
+}
+
+bool SoftwareDevice::SoftwareHandle::setConeAngleOuter(f32 angle)
+{
+	if(!this.m_status)
+		return false;
+
+	this.m_cone_angle_outer = angle * 3.14159265358979323846 / 360.0f;
+
+	return true;
+}
+
+f32 SoftwareDevice::SoftwareHandle::getConeAngleInner()
+{
+	if(!this.m_status)
+		return std::Limits<f32>::quiet_NaN();
+
+	return this.m_cone_angle_inner * 360.0f / 3.14159265358979323846;
+}
+
+bool SoftwareDevice::SoftwareHandle::setConeAngleInner(f32 angle)
+{
+	if(!this.m_status)
+		return false;
+
+	if(angle >= 360)
+		this.m_flags |= RENDER_CONE;
+	else
+		this.m_flags &= ~RENDER_CONE;
+
+	this.m_cone_angle_inner = angle * 3.14159265358979323846 / 360.0f;
+
+	return true;
+}
+
+f32 SoftwareDevice::SoftwareHandle::getConeVolumeOuter()
+{
+	if(!this.m_status)
+		return std::Limits<f32>::quiet_NaN();
+
+	return this.m_cone_volume_outer;
+}
+
+bool SoftwareDevice::SoftwareHandle::setConeVolumeOuter(f32 volume)
+{
+	if(!this.m_status)
+		return false;
+
+	this.m_cone_volume_outer = volume;
+
+	return true;
+}
+
+/******************************************************************************/
+/**************************** IDevice Code ************************************/
+/******************************************************************************/
+
+void SoftwareDevice::create()
+{
+	this.m_playback = false;
+	this.m_volume = 1.0f;
+	this.m_mixer = std::SharedPtr<Mixer>(new Mixer(this.m_specs));
+	this.m_speed_of_sound = 343.3f;
+	this.m_doppler_factor = 1.0f;
+	this.m_distance_model = DISTANCE_MODEL_INVERSE_CLAMPED;
+	this.m_flags = 0;
+	this.m_quality = ResampleQuality::FASTEST;
+}
+
+void SoftwareDevice::destroy()
+{
+	if(this.m_playback)
+		this.playing(this.m_playback = false);
+
+	this.stopAll();
+}
+
+void SoftwareDevice::mix(data_t* buffer, i32 length)
+{
+	this.m_buffer.assureSize(length * (this.m_specs.channels * sizeof(sample_t)));
+
+	std::LockGuard<ILockable> lock(this);
+
+	{
+		std::SharedPtr<SoftwareDevice::SoftwareHandle> sound;
+		i32 len;
+		i32 pos;
+		bool eos;
+		std::List<std::SharedPtr<SoftwareDevice::SoftwareHandle> > stopSounds;
+		std::List<std::SharedPtr<SoftwareDevice::SoftwareHandle> > pauseSounds;
+		sample_t* buf = this.m_buffer.getBuffer();
+
+		this.m_mixer->clear(length);
+
+		// for all sounds
+		for(auto& sound : this.m_playingSounds)
+		{
+			// get the buffer from the source
+			pos = 0;
+			len = length;
+			eos = false;
+
+			// update 3D Info
+			sound->update();
+
+			try
+			{
+				sound->m_reader->read(len, eos, buf);
+
+				// in case of looping
+				while(pos + len < length && sound->m_loopcount && eos)
+				{
+					this.m_mixer->mix(buf, pos, len, sound->m_volume, sound->m_old_volume);
+
+					sound->m_old_volume = sound->m_volume;
+
+					pos += len;
+
+					if(sound->m_loopcount > 0)
+						sound->m_loopcount--;
+
+					sound->m_reader->seek(0);
+
+					len = length - pos;
+					sound->m_reader->read(len, eos, buf);
+
+					// prevent endless loop
+					if(!len)
+						break;
+				}
+			}
+			catch(Exception& e)
+			{
+				len = 0;
+				std::cerr << "Caught exception while reading sound data during playback with software mixing: " << e.getMessage() << std::endl;
+			}
+
+			this.m_mixer->mix(buf, pos, len, sound->m_volume, sound->m_old_volume);
+
+			// in case the end of the sound is reached
+			if(eos && !sound->m_loopcount)
+			{
+				if(sound->m_stop)
+					sound->m_stop(sound->m_stop_data);
+
+				if(sound->m_keep)
+					pauseSounds.push_back(sound);
+				else
+					stopSounds.push_back(sound);
+			}
+		}
+
+		// superpose
+		this.m_mixer->read(buffer, this.m_volume);
+
+		// cleanup
+		for(auto& sound : pauseSounds)
+			sound->pause(true);
+
+		for(auto& sound :  stopSounds)
+			sound->stop();
+
+		pauseSounds.clear();
+		stopSounds.clear();
+
+		if(this.m_synchronizerState)
+			this.m_synchronizerPosition += length;
+	}
+}
+
+void SoftwareDevice::setPanning(IHandle* handle, f32 pan)
+{
+	SoftwareDevice::SoftwareHandle* h = dynamic_cast<SoftwareDevice::SoftwareHandle*>(handle);
+	h->m_user_pan = pan;
+}
+
+void SoftwareDevice::setQuality(ResampleQuality quality) { this.m_quality = quality; }
+
+void SoftwareDevice::setSpecs(Specs specs)
+{
+	this.m_specs.specs = specs;
+	this.m_mixer->setSpecs(specs);
+
+	for(auto& sound : this.m_playingSounds)
+	{
+		sound->setSpecs(specs);
+	}
+
+	for(auto& sound : this.m_pausedSounds)
+	{
+		sound->setSpecs(specs);
+	}
+}
+
+void SoftwareDevice::setSpecs(DeviceSpecs specs)
+{
+	this.m_specs = specs;
+	this.m_mixer->setSpecs(specs);
+
+	for(auto& sound : this.m_playingSounds)
+	{
+		sound->setSpecs(specs.specs);
+	}
+
+	for(auto& sound : this.m_pausedSounds)
+	{
+		sound->setSpecs(specs.specs);
+	}
+}
+
+SoftwareDevice::SoftwareDevice()
+{
+}
+
+DeviceSpecs SoftwareDevice::getSpecs() const { return this.m_specs; }
+
+std::SharedPtr<IHandle> SoftwareDevice::play(std::SharedPtr<IReader> reader, bool keep)
+{
+	// prepare the reader
+	// pitch
+
+	std::SharedPtr<PitchReader> pitch = std::SharedPtr<PitchReader>(new PitchReader(reader, 1));
+	reader = std::SharedPtr<IReader>(pitch);
+
+	std::SharedPtr<ResampleReader> resampler;
+
+	// resample
+	if (this.m_quality == ResampleQuality::FASTEST)
+	{
+		resampler = std::SharedPtr<ResampleReader>(new LinearResampleReader(reader, this.m_specs.rate));
+	}
+	else
+	{
+		resampler = std::SharedPtr<ResampleReader>(new JOSResampleReader(reader, this.m_specs.rate, this.m_quality));
+	}
+	reader = std::SharedPtr<IReader>(resampler);
+
+	// rechannel
+	std::SharedPtr<ChannelMapperReader> mapper = std::SharedPtr<ChannelMapperReader>(new ChannelMapperReader(reader, this.m_specs.channels));
+	reader = std::SharedPtr<IReader>(mapper);
+
+	if(!reader.get())
+		return std::SharedPtr<IHandle>();
+
+	// play sound
+	std::SharedPtr<SoftwareDevice::SoftwareHandle> sound = std::SharedPtr<SoftwareDevice::SoftwareHandle>(new SoftwareDevice::SoftwareHandle(&this, reader, pitch, resampler, mapper, keep));
+
+	std::LockGuard<ILockable> lock(this);
+
+	this.m_playingSounds.push_back(sound);
+
+	if(!this.m_playback)
+		this.playing(this.m_playback = true);
+
+	return std::SharedPtr<IHandle>(sound);
+}
+
+std::SharedPtr<IHandle> SoftwareDevice::play(std::SharedPtr<ISound> sound, bool keep)
+{
+	return this.play(sound->createReader(), keep);
+}
+
+void SoftwareDevice::stopAll()
+{
+	std::LockGuard<ILockable> lock(this);
+
+	while(!this.m_playingSounds.empty())
+		this.m_playingSounds.front()->stop();
+
+	while(!this.m_pausedSounds.empty())
+		this.m_pausedSounds.front()->stop();
+}
+
+void SoftwareDevice::lock() { this.m_mutex.lock(); }
+void SoftwareDevice::unlock() { this.m_mutex.unlock(); }
+f32 SoftwareDevice::getVolume() const { return this.m_volume; }
+void SoftwareDevice::setVolume(f32 volume) { this.m_volume = volume; }
+
+/******************************************************************************/
+/**************************** 3D Device Code **********************************/
+/******************************************************************************/
+
+Vector3 SoftwareDevice::getListenerLocation() const { return this.m_location; }
+void SoftwareDevice::setListenerLocation(const Vector3& location) { this.m_location = location; }
+Vector3 SoftwareDevice::getListenerVelocity() const { return this.m_velocity; }
+void SoftwareDevice::setListenerVelocity(const Vector3& velocity) { this.m_velocity = velocity; }
+Quaternion SoftwareDevice::getListenerOrientation() const { return this.m_orientation; }
+void SoftwareDevice::setListenerOrientation(const Quaternion& orientation) { this.m_orientation = orientation; }
+f32 SoftwareDevice::getSpeedOfSound() const { return this.m_speed_of_sound; }
+void SoftwareDevice::setSpeedOfSound(f32 speed) { this.m_speed_of_sound = speed; }
+f32 SoftwareDevice::getDopplerFactor() const { return this.m_doppler_factor; }
+
+void SoftwareDevice::setDopplerFactor(f32 factor)
+{
+	this.m_doppler_factor = factor;
+	if(factor == 0)
+		this.m_flags |= RENDER_DOPPLER;
+	else
+		this.m_flags &= ~RENDER_DOPPLER;
+}
+
+DistanceModel SoftwareDevice::getDistanceModel() const { return this.m_distance_model; }
+
+void SoftwareDevice::setDistanceModel(DistanceModel model)
+{
+	this.m_distance_model = model;
+	if(model == DISTANCE_MODEL_INVALID)
+		this.m_flags |= RENDER_DISTANCE;
+	else
+		this.m_flags &= ~RENDER_DISTANCE;
+}
+
+void SoftwareDevice::seekSynchronizer(f64 time)
+{
+	std::LockGuard<ILockable> lock(this);
+
+	this.m_synchronizerPosition = u64(time * this.m_specs.rate);
+}
+
+f64 SoftwareDevice::getSynchronizerPosition() { return this.m_synchronizerPosition / this.m_specs.rate; }
+
+void SoftwareDevice::playSynchronizer()
+{
+	std::LockGuard<ILockable> lock(this);
+
+	this.m_synchronizerState = 1;
+}
+
+void SoftwareDevice::stopSynchronizer()
+{
+	std::LockGuard<ILockable> lock(this);
+
+	this.m_synchronizerState = 0;
+}
+
+void SoftwareDevice::setSyncCallback(syncFunction function, void* data)
+{
+}
+
+i32 SoftwareDevice::isSynchronizerPlaying() { return this.m_synchronizerState; }
+}

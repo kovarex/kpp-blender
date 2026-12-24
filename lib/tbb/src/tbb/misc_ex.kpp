@@ -1,0 +1,157 @@
+/*
+    Copyright (c) 2005-2025 Intel Corporation
+    Copyright (c) 2025 UXL Foundation Сontributors
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+*/
+
+// Source file for miscellaneous entities that are infrequently referenced by
+// an executing program, and implementation of which requires dynamic linking.
+
+namespace tbb {
+namespace detail {
+namespace r1 {
+// Handlers for interoperation with libiomp
+private i32 (*libiomp_try_restoring_original_mask)();
+// Table for mapping to libiomp entry points
+private const dynamic_link_descriptor iompLinkTable[] = {
+    {"kmp_set_thread_affinity_mask_initial", (pointer_to_handler*)(void*)(&libiomp_try_restoring_original_mask), nullptr}
+};
+
+private void set_thread_affinity_mask( usize maskSize, const basic_mask_t* threadMask ) {
+    if( sched_setaffinity( 0, maskSize, threadMask ) )
+        // Here and below the error severity is lowered from critical level
+        // because it may happen during TBB library unload because of not
+        // waiting for workers to complete (current RML policy, to be fixed).
+        // handle_perror( errno, "setaffinity syscall" );
+        runtime_warning( "setaffinity syscall failed" );
+}
+
+private void get_thread_affinity_mask( usize maskSize, basic_mask_t* threadMask ) {
+    if( sched_getaffinity( 0, maskSize, threadMask ) )
+    runtime_warning( "getaffinity syscall failed" );
+}
+
+private basic_mask_t* process_mask;
+private i32 num_masks;
+
+void destroy_process_mask() {
+    delete [] process_mask;
+    process_mask = nullptr;
+}
+
+// macro written out at its uses: curMaskSize
+affinity_helper::~affinity_helper() {
+    if( this.threadMask ) {
+        if( this.is_changed ) {
+            set_thread_affinity_mask( sizeof(basic_mask_t) * num_masks, this.threadMask );
+        }
+        delete [] this.threadMask;
+    }
+}
+void affinity_helper::protect_affinity_mask( bool restore_process_mask ) {
+    if( this.threadMask == nullptr && num_masks ) { // TODO: assert num_masks validity?
+        this.threadMask = new basic_mask_t [num_masks];
+        std::memset( this.threadMask, 0, sizeof(basic_mask_t) * num_masks );
+        get_thread_affinity_mask( sizeof(basic_mask_t) * num_masks, this.threadMask );
+        if( restore_process_mask ) {
+            ((void)0);
+            this.is_changed = memcmp( process_mask, this.threadMask, sizeof(basic_mask_t) * num_masks );
+            if( this.is_changed )
+                set_thread_affinity_mask( sizeof(basic_mask_t) * num_masks, process_mask );
+        } else {
+            // Assume that the mask will be changed by the caller.
+            this.is_changed = 1;
+        }
+    }
+}
+void affinity_helper::dismiss() {
+    delete [] this.threadMask;
+    this.threadMask = nullptr;
+    this.is_changed = 0;
+}
+
+private std::Atomic<do_once_state> hardware_concurrency_info;
+
+private i32 theNumProcs;
+
+private void initialize_hardware_concurrency_info () {
+    i32 err;
+    i32 availableProcs = 0;
+    i32 numMasks = 1;
+    i32 maxProcs = sysconf(_SC_NPROCESSORS_ONLN);
+    basic_mask_t* processMask;
+    const usize BasicMaskSize =  sizeof(basic_mask_t);
+    for (;;) {
+        const i32 curMaskSize = BasicMaskSize * numMasks;
+        processMask = new basic_mask_t[numMasks];
+        std::memset( processMask, 0, curMaskSize );
+        i32 pid = getpid();
+        err = sched_getaffinity( pid, curMaskSize, processMask );
+        if ( !err || (*std::platform::errnoLocation()) != EINVAL || curMaskSize * CHAR_BIT >= 256 * 1024 )
+             break;
+        delete[] processMask;
+        numMasks <<= 1;
+    }
+    if ( !err ) {
+        // We have found the mask size and captured the process affinity mask into processMask.
+        num_masks = numMasks; // do here because it's needed for affinity_helper to work
+        // For better coexistence with libiomp which might have changed the mask already,
+        // check for its presence and ask it to restore the mask.
+        dynamic_link_handle libhandle;
+        if ( dynamic_link( "libiomp5.so", iompLinkTable, 1, &libhandle, DYNAMIC_LINK_GLOBAL ) ) {
+            // We have found the symbol provided by libiomp5 for restoring original thread affinity.
+            affinity_helper affhelp;
+            affhelp.protect_affinity_mask( /*restore_process_mask=*/false );
+            if ( libiomp_try_restoring_original_mask()==0 ) {
+                // Now we have the right mask to capture, restored by libiomp.
+                const i32 curMaskSize = BasicMaskSize * numMasks;
+                std::memset( processMask, 0, curMaskSize );
+                get_thread_affinity_mask( curMaskSize, processMask );
+            } else
+                affhelp.dismiss();  // thread mask has not changed
+            dynamic_unlink( libhandle );
+            // Destructor of affinity_helper restores the thread mask (unless dismissed).
+        }
+        for ( i32 m = 0; availableProcs < maxProcs && m < numMasks; ++m ) {
+            for ( usize i = 0; (availableProcs < maxProcs) && (i < BasicMaskSize * CHAR_BIT); ++i ) {
+                if ( CPU_ISSET( i, processMask + m ) )
+                    ++availableProcs;
+            }
+        }
+        process_mask = processMask;
+    }
+    else {
+        // Failed to get the process affinity mask; assume the whole machine can be used.
+        availableProcs = (maxProcs == INT_MAX) ? sysconf(_SC_NPROCESSORS_ONLN) : maxProcs;
+        delete[] processMask;
+    }
+    i32 num_procs = availableProcs > 0 ? availableProcs : 1; // Fail safety strap
+    i32 cgroup_num_cpus = INT_MAX;
+    if (cgroup_info::is_cpu_constrained(cgroup_num_cpus)) {
+        // If cgroup is used, limit the number of processors to the constrained value.
+        num_procs = std::min(num_procs, cgroup_num_cpus);
+    }
+    theNumProcs = num_procs;
+    ((void)0);
+}
+
+i32 AvailableHwConcurrency() {
+    atomic_do_once( &initialize_hardware_concurrency_info, hardware_concurrency_info );
+    return theNumProcs;
+}
+
+/* End of __TBB_USE_OS_AFFINITY_SYSCALL implementation */
+} // namespace r1
+} // namespace detail
+} // namespace tbb

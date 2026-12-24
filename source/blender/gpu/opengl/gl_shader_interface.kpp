@@ -1,0 +1,569 @@
+/* SPDX-FileCopyrightText: 2020 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ *
+ * GPU shader interface (C --> GLSL)
+ *
+ * Structure detailing needed vertex inputs and resources for a specific shader.
+ * A shader interface can be shared between two similar shaders.
+ */
+
+namespace blender::gpu {
+/**
+ * Implementation of Shader interface using OpenGL.
+ */
+class GLShaderInterface : public ShaderInterface {
+ private:
+  /** Reference to VaoCaches using this interface */
+  Vector<GLVaoCache *> refs_;
+
+ public:
+  GLShaderInterface(GLuint program, const shader::ShaderCreateInfo &info)
+  {
+    using namespace blender::gpu::shader;
+
+    this.shader_builtins_ = info.builtins_combined();
+
+    this.attr_len_ = info.vertex_inputs_.size();
+    this.uniform_len_ = info.push_constants_.size();
+    this.constant_len_ = info.specialization_constants_.size();
+    this.ubo_len_ = 0;
+    this.ssbo_len_ = 0;
+
+    Vector<blender::gpu::shader::ShaderCreateInfo::Resource> all_resources = info.resources_get_all_();
+
+    for (blender::gpu::shader::ShaderCreateInfo::Resource &res : all_resources) {
+      switch (res.bind_type) {
+        case blender::gpu::shader::ShaderCreateInfo::Resource::BindType::UNIFORM_BUFFER:
+          this.ubo_len_++;
+        case blender::gpu::shader::ShaderCreateInfo::Resource::BindType::STORAGE_BUFFER:
+          this.ssbo_len_++;
+        case blender::gpu::shader::ShaderCreateInfo::Resource::BindType::SAMPLER:
+          this.uniform_len_++;
+        case blender::gpu::shader::ShaderCreateInfo::Resource::BindType::IMAGE:
+          this.uniform_len_++;
+        case blender::gpu::shader::ShaderCreateInfo::Resource::BindType::ACCELERATION_STRUCTURE:
+          { _BLI_assert_unreachable_print("gl_shader_interface.cc", 423, "GLShaderInterface"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+      }
+    }
+
+    assert(this.ubo_len_ <= 16, "enabled_ubo_mask_ is uint16_t");
+
+    i32 input_tot_len = this.attr_len_ + this.ubo_len_ + this.uniform_len_ + this.ssbo_len_ + this.constant_len_;
+    this.inputs_ = MEM_new_array_zeroed<ShaderInput>(input_tot_len, "GLShaderInterface");
+    ShaderInput *input = this.inputs_;
+
+    this.name_buffer_ = MEM_new_array_uninitialized<char>(info.interface_names_size_, "name_buffer");
+    u32 name_buffer_offset = 0;
+
+    /* Necessary to make #glUniform works. TODO(fclem) Remove. */
+    GLuint last_program;
+    glGetIntegerv(GL_CURRENT_PROGRAM, reinterpret_cast<GLint *>(&last_program));
+
+    glUseProgram(program);
+
+    /* Attributes */
+    for (const blender::gpu::shader::ShaderCreateInfo::VertIn &attr : info.vertex_inputs_) {
+      this.copy_input_name(input, attr.name, this.name_buffer_, name_buffer_offset);
+      input->location = input->binding = attr.index;
+      this.enabled_attr_mask_ |= (1 << input->location);
+      /* Used in `GPU_shader_get_attribute_info`. */
+      this.attr_types_[input->location] = u8(attr.type);
+
+      input++;
+    }
+
+    /* Uniform Blocks */
+    for (const blender::gpu::shader::ShaderCreateInfo::Resource &res : all_resources) {
+      if (res.bind_type == blender::gpu::shader::ShaderCreateInfo::Resource::BindType::UNIFORM_BUFFER) {
+        this.copy_input_name(input, res.uniformbuf.name, this.name_buffer_, name_buffer_offset);
+        input->location = input->binding = res.slot;
+        this.enabled_ubo_mask_ |= (1 << input->binding);
+        input++;
+      }
+    }
+
+    /* Uniforms & samplers & images */
+    for (const blender::gpu::shader::ShaderCreateInfo::Resource &res : all_resources) {
+      if (res.bind_type == blender::gpu::shader::ShaderCreateInfo::Resource::BindType::SAMPLER) {
+        this.copy_input_name(input, res.sampler.name, this.name_buffer_, name_buffer_offset);
+        input->binding = res.slot;
+        this.enabled_tex_mask_ |= (1ull << input->binding);
+        input++;
+      }
+      else if (res.bind_type == blender::gpu::shader::ShaderCreateInfo::Resource::BindType::IMAGE) {
+        this.copy_input_name(input, res.image.name, this.name_buffer_, name_buffer_offset);
+        input->binding = res.slot;
+        this.enabled_ima_mask_ |= (1 << input->binding);
+        input++;
+      }
+    }
+    for (const blender::gpu::shader::ShaderCreateInfo::PushConst &uni : info.push_constants_) {
+      this.copy_input_name(input, uni.name, this.name_buffer_, name_buffer_offset);
+      input->location = glGetUniformLocation(program, this.name_buffer_ + input->name_offset);
+      input->binding = -1;
+      input++;
+    }
+    this.set_image_formats_from_info(info);
+
+    /* SSBOs */
+    for (const blender::gpu::shader::ShaderCreateInfo::Resource &res : all_resources) {
+      if (res.bind_type == blender::gpu::shader::ShaderCreateInfo::Resource::BindType::STORAGE_BUFFER) {
+        this.copy_input_name(input, res.storagebuf.name, this.name_buffer_, name_buffer_offset);
+        input->location = input->binding = res.slot;
+        this.enabled_ssbo_mask_ |= (1 << input->binding);
+        input++;
+      }
+    }
+
+    for (const blender::gpu::shader::ShaderCreateInfo::Resource &res : info.geometry_resources_) {
+      if (res.bind_type == blender::gpu::shader::ShaderCreateInfo::Resource::BindType::STORAGE_BUFFER) {
+        this.ssbo_attr_mask_ |= (1 << res.slot);
+      }
+      else {
+        assert(0, "Resource type is not supported for Geometry frequency");
+      }
+    }
+
+    /* Constants */
+    i32 constant_id = 0;
+    for (const blender::gpu::shader::SpecializationConstant &constant : info.specialization_constants_) {
+      this.copy_input_name(input, constant.name, this.name_buffer_, name_buffer_offset);
+      input->location = constant_id++;
+      input++;
+    }
+
+    this.sort_inputs();
+
+    /* Resolving builtins must happen after the inputs have been sorted. */
+    /* Builtin Uniforms */
+    for (i32 u_int = 0; u_int < GPU_NUM_UNIFORMS; u_int++) {
+      GPUUniformBuiltin u = static_cast<GPUUniformBuiltin>(u_int);
+      const ShaderInput *uni = this.uniform_get(This::builtin_uniform_name(u));
+      this.builtins_[u] = (uni != nullptr) ? uni->location : -1;
+    }
+
+    /* Builtin Uniforms Blocks */
+    for (i32 u_int = 0; u_int < GPU_NUM_UNIFORM_BLOCKS; u_int++) {
+      GPUUniformBlockBuiltin u = static_cast<GPUUniformBlockBuiltin>(u_int);
+      const ShaderInput *block = this.ubo_get(This::builtin_uniform_block_name(u));
+      this.builtin_blocks_[u] = (block != nullptr) ? block->binding : -1;
+    }
+
+    // this->debug_print();
+
+    glUseProgram(last_program);
+  }
+
+  implicit GLShaderInterface(GLuint program)
+  {
+    GLuint last_program;
+    glGetIntegerv(GL_CURRENT_PROGRAM, reinterpret_cast<GLint *>(&last_program));
+
+    /* Necessary to make #glUniform works. */
+    glUseProgram(program);
+
+    GLint max_attr_name_len = 0, attr_len = 0;
+    glGetProgramiv(program, GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, &max_attr_name_len);
+    glGetProgramiv(program, GL_ACTIVE_ATTRIBUTES, &attr_len);
+
+    GLint max_ubo_name_len = 0, ubo_len = 0;
+    glGetProgramiv(program, GL_ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH, &max_ubo_name_len);
+    glGetProgramiv(program, GL_ACTIVE_UNIFORM_BLOCKS, &ubo_len);
+
+    GLint max_uniform_name_len = 0, active_uniform_len = 0, uniform_len = 0;
+    glGetProgramiv(program, GL_ACTIVE_UNIFORM_MAX_LENGTH, &max_uniform_name_len);
+    glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &active_uniform_len);
+    uniform_len = active_uniform_len;
+
+    GLint max_ssbo_name_len = 0, ssbo_len = 0;
+    glGetProgramInterfaceiv(program, GL_SHADER_STORAGE_BLOCK, GL_ACTIVE_RESOURCES, &ssbo_len);
+    glGetProgramInterfaceiv(
+        program, GL_SHADER_STORAGE_BLOCK, GL_MAX_NAME_LENGTH, &max_ssbo_name_len);
+
+    assert(ubo_len <= 16, "enabled_ubo_mask_ is uint16_t");
+
+    /* Work around driver bug with Intel HD 4600 on Windows 7/8, where
+     * GL_ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH does not work. */
+    if (attr_len > 0 && max_attr_name_len == 0) {
+      max_attr_name_len = 256;
+    }
+    if (ubo_len > 0 && max_ubo_name_len == 0) {
+      max_ubo_name_len = 256;
+    }
+    if (uniform_len > 0 && max_uniform_name_len == 0) {
+      max_uniform_name_len = 256;
+    }
+    if (ssbo_len > 0 && max_ssbo_name_len == 0) {
+      max_ssbo_name_len = 256;
+    }
+
+    /* GL_ACTIVE_UNIFORMS lied to us! Remove the UBO uniforms from the total before
+     * allocating the uniform array. */
+    GLint max_ubo_uni_len = 0;
+    for (i32 i = 0; i < ubo_len; i++) {
+      GLint ubo_uni_len;
+      glGetActiveUniformBlockiv(program, i, GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS, &ubo_uni_len);
+      max_ubo_uni_len = max_ii(max_ubo_uni_len, ubo_uni_len);
+      uniform_len -= ubo_uni_len;
+    }
+    /* Bit set to true if uniform comes from a uniform block. */
+    BLI_bitmap *uniforms_from_blocks = ((BLI_bitmap *)MEM_new_zeroed(((usize)((((active_uniform_len) + _BITMAP_MASK) >> _BITMAP_POWER)) * sizeof(BLI_bitmap)), "GLShaderInterface"));
+    /* Set uniforms from block for exclusion. */
+    GLint *ubo_uni_ids = MEM_new_array_uninitialized<GLint>(max_ubo_uni_len, "GLShaderInterface");
+    for (i32 i = 0; i < ubo_len; i++) {
+      GLint ubo_uni_len;
+      glGetActiveUniformBlockiv(program, i, GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS, &ubo_uni_len);
+      glGetActiveUniformBlockiv(program, i, GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES, ubo_uni_ids);
+      for (i32 u = 0; u < ubo_uni_len; u++) {
+        ((void)0, ((uniforms_from_blocks)[(ubo_uni_ids[u]) >> _BITMAP_POWER] |= (1u << ((ubo_uni_ids[u]) & _BITMAP_MASK))));
+      }
+    }
+    MEM_delete(ubo_uni_ids);
+
+    i32 input_tot_len = attr_len + ubo_len + uniform_len + ssbo_len;
+    this.inputs_ = MEM_new_array_zeroed<ShaderInput>(input_tot_len, "GLShaderInterface");
+
+    const u32 name_buffer_len = attr_len * max_attr_name_len + ubo_len * max_ubo_name_len +
+                                     uniform_len * max_uniform_name_len +
+                                     ssbo_len * max_ssbo_name_len;
+    this.name_buffer_ = MEM_new_array_uninitialized<char>(name_buffer_len, "name_buffer");
+    u32 name_buffer_offset = 0;
+
+    /* Attributes */
+    this.enabled_attr_mask_ = 0;
+    for (i32 i = 0; i < attr_len; i++) {
+      char *name = this.name_buffer_ + name_buffer_offset;
+      GLsizei remaining_buffer = name_buffer_len - name_buffer_offset;
+      GLsizei name_len = 0;
+      GLenum type;
+      GLint size;
+
+      glGetActiveAttrib(program, i, remaining_buffer, &name_len, &size, &type, name);
+      GLint location = glGetAttribLocation(program, name);
+      /* Ignore OpenGL names like `gl_BaseInstanceARB`, `gl_InstanceID` and `gl_VertexID`. */
+      if (location == -1) {
+        continue;
+      }
+
+      ShaderInput *input = &this.inputs_[this.attr_len_++];
+      input->location = input->binding = location;
+
+      name_buffer_offset += this.set_input_name(input, name, name_len);
+      this.enabled_attr_mask_ |= (1 << input->location);
+
+      /* Used in `GPU_shader_get_attribute_info`. */
+      this.attr_types_[input->location] = u8(gpu_type_from_gl_type(type));
+    }
+
+    /* Uniform Blocks */
+    for (i32 i = 0; i < ubo_len; i++) {
+      char *name = this.name_buffer_ + name_buffer_offset;
+      GLsizei remaining_buffer = name_buffer_len - name_buffer_offset;
+      GLsizei name_len = 0;
+
+      glGetActiveUniformBlockName(program, i, remaining_buffer, &name_len, name);
+
+      ShaderInput *input = &this.inputs_[this.attr_len_ + this.ubo_len_++];
+      input->binding = input->location = block_binding(program, i);
+
+      name_buffer_offset += this.set_input_name(input, name, name_len);
+      this.enabled_ubo_mask_ |= (1 << input->binding);
+    }
+
+    /* Uniforms & samplers & images */
+    for (i32 i = 0, sampler = 0, image = 0; i < active_uniform_len; i++) {
+      if (((void)0, ((uniforms_from_blocks)[(i) >> _BITMAP_POWER] & (1u << ((i) & _BITMAP_MASK))))) {
+        continue;
+      }
+      char *name = this.name_buffer_ + name_buffer_offset;
+      GLsizei remaining_buffer = name_buffer_len - name_buffer_offset;
+      GLsizei name_len = 0;
+
+      glGetActiveUniformName(program, i, remaining_buffer, &name_len, name);
+
+      ShaderInput *input = &this.inputs_[this.attr_len_ + this.ubo_len_ + this.uniform_len_++];
+      input->location = glGetUniformLocation(program, name);
+      input->binding = sampler_binding(program, i, input->location, &sampler);
+
+      name_buffer_offset += this.set_input_name(input, name, name_len);
+      this.enabled_tex_mask_ |= (input->binding != -1) ? (1lu << input->binding) : 0lu;
+
+      if (input->binding == -1) {
+        input->binding = image_binding(program, i, input->location, &image);
+
+        this.enabled_ima_mask_ |= (input->binding != -1) ? (1lu << input->binding) : 0lu;
+      }
+    }
+
+    /* SSBOs */
+    for (i32 i = 0; i < ssbo_len; i++) {
+      char *name = this.name_buffer_ + name_buffer_offset;
+      GLsizei remaining_buffer = name_buffer_len - name_buffer_offset;
+      GLsizei name_len = 0;
+      glGetProgramResourceName(
+          program, GL_SHADER_STORAGE_BLOCK, i, remaining_buffer, &name_len, name);
+
+      const GLint binding = ssbo_binding(program, i);
+
+      ShaderInput *input = &this.inputs_[this.attr_len_ + this.ubo_len_ + this.uniform_len_ + this.ssbo_len_++];
+      input->binding = input->location = binding;
+
+      name_buffer_offset += this.set_input_name(input, name, name_len);
+      this.enabled_ssbo_mask_ |= (input->binding != -1) ? (1lu << input->binding) : 0lu;
+    }
+
+    /* Builtin Uniforms */
+    for (i32 u_int = 0; u_int < GPU_NUM_UNIFORMS; u_int++) {
+      GPUUniformBuiltin u = static_cast<GPUUniformBuiltin>(u_int);
+      this.builtins_[u] = glGetUniformLocation(program, This::builtin_uniform_name(u));
+    }
+
+    /* Builtin Uniforms Blocks */
+    for (i32 u_int = 0; u_int < GPU_NUM_UNIFORM_BLOCKS; u_int++) {
+      GPUUniformBlockBuiltin u = static_cast<GPUUniformBlockBuiltin>(u_int);
+      const ShaderInput *block = this.ubo_get(This::builtin_uniform_block_name(u));
+      this.builtin_blocks_[u] = (block != nullptr) ? block->binding : -1;
+    }
+
+    MEM_delete(uniforms_from_blocks);
+
+    /* Resize name buffer to save some memory. */
+    if (name_buffer_offset < name_buffer_len) {
+      char *new_name_buffer = MEM_new_array_uninitialized<char>(name_buffer_offset, "GLShaderInterface");
+      std::copyN(this.name_buffer_, name_buffer_offset, new_name_buffer);
+      MEM_delete(this.name_buffer_);
+      this.name_buffer_ = new_name_buffer;
+    }
+
+    // this->debug_print();
+
+    this.sort_inputs();
+
+    glUseProgram(last_program);
+  }
+
+  ~GLShaderInterface()
+  {
+    for (auto *ref : this.refs_) {
+      if (ref != nullptr) {
+        ref->remove(&this);
+      }
+    }
+  }
+
+  void ref_add(GLVaoCache *ref)
+  {
+    for (i32 i = 0; i < this.refs_.size(); i++) {
+      if (this.refs_[i] == nullptr) {
+        this.refs_[i] = ref;
+        return;
+      }
+    }
+    this.refs_.append(ref);
+  }
+
+  void ref_remove(GLVaoCache *ref)
+  {
+    for (i32 i = 0; i < this.refs_.size(); i++) {
+      if (this.refs_[i] == ref) {
+        this.refs_[i] = nullptr;
+        break; /* cannot have duplicates */
+      }
+    }
+  }
+
+  public: void *operator new(usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "GLShaderInterface", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new(usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "GLShaderInterface", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete(void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new[](usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "GLShaderInterface" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new[](usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "GLShaderInterface" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete[](void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new(usize , void *ptr) { return ptr; }
+  void operator delete(void * , void * ) {};
+};
+}  // namespace blender::gpu
+
+/* SPDX-FileCopyrightText: 2016 by Mike Erwin. All rights reserved.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ *
+ * GPU shader interface (C --> GLSL)
+ */
+
+namespace blender {
+private using blender::gpu::shader::operator<<;
+
+namespace gpu {
+/* -------------------------------------------------------------------- */
+/** \name Binding assignment
+ *
+ * To mimic vulkan, we assign binding at shader creation to avoid shader recompilation.
+ * In the future, we should set it in the shader using layout(binding = i) and query its value.
+ * \{ */
+
+private inline i32 block_binding(i32 program, u32 block_index)
+{
+  /* For now just assign a consecutive index. In the future, we should set it in
+   * the shader using layout(binding = i) and query its value. */
+  glUniformBlockBinding(program, block_index, block_index);
+  return block_index;
+}
+
+private inline i32 sampler_binding(i32 program,
+                                   u32 uniform_index,
+                                   i32 uniform_location,
+                                   i32 *sampler_len)
+{
+  /* Identify sampler uniforms and assign sampler units to them. */
+  GLint type;
+  glGetActiveUniformsiv(program, 1, &uniform_index, GL_UNIFORM_TYPE, &type);
+
+  switch (type) {
+    /* OpenGL 4.0 */
+    case GL_SAMPLER_1D, GL_SAMPLER_2D, GL_SAMPLER_3D, GL_SAMPLER_CUBE, GL_SAMPLER_CUBE_MAP_ARRAY_ARB, GL_SAMPLER_1D_SHADOW, GL_SAMPLER_2D_SHADOW, GL_SAMPLER_1D_ARRAY, GL_SAMPLER_2D_ARRAY, GL_SAMPLER_1D_ARRAY_SHADOW, GL_SAMPLER_2D_ARRAY_SHADOW, GL_SAMPLER_2D_MULTISAMPLE, GL_SAMPLER_2D_MULTISAMPLE_ARRAY, GL_SAMPLER_CUBE_SHADOW, GL_SAMPLER_BUFFER, GL_INT_SAMPLER_1D, GL_INT_SAMPLER_2D, GL_INT_SAMPLER_3D, GL_INT_SAMPLER_CUBE, GL_INT_SAMPLER_1D_ARRAY, GL_INT_SAMPLER_2D_ARRAY, GL_INT_SAMPLER_2D_MULTISAMPLE, GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY, GL_INT_SAMPLER_BUFFER, GL_UNSIGNED_INT_SAMPLER_1D, GL_UNSIGNED_INT_SAMPLER_2D, GL_UNSIGNED_INT_SAMPLER_3D, GL_UNSIGNED_INT_SAMPLER_CUBE, GL_UNSIGNED_INT_SAMPLER_1D_ARRAY, GL_UNSIGNED_INT_SAMPLER_2D_ARRAY, GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE, GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY, GL_UNSIGNED_INT_SAMPLER_BUFFER: {
+      /* For now just assign a consecutive index. In the future, we should set it in
+       * the shader using layout(binding = i) and query its value. */
+      i32 binding = *sampler_len;
+      glUniform1i(uniform_location, binding);
+      (*sampler_len)++;
+      return binding;
+    }
+    default:
+      return -1;
+  }
+}
+
+private inline i32 image_binding(i32 program,
+                                 u32 uniform_index,
+                                 i32 uniform_location,
+                                 i32 *image_len)
+{
+  /* Identify image uniforms and assign image units to them. */
+  GLint type;
+  glGetActiveUniformsiv(program, 1, &uniform_index, GL_UNIFORM_TYPE, &type);
+
+  switch (type) {
+    case GL_IMAGE_1D, GL_IMAGE_2D, GL_IMAGE_3D, GL_IMAGE_CUBE, GL_IMAGE_BUFFER, GL_IMAGE_1D_ARRAY, GL_IMAGE_2D_ARRAY, GL_IMAGE_CUBE_MAP_ARRAY, GL_INT_IMAGE_1D, GL_INT_IMAGE_2D, GL_INT_IMAGE_3D, GL_INT_IMAGE_CUBE, GL_INT_IMAGE_BUFFER, GL_INT_IMAGE_1D_ARRAY, GL_INT_IMAGE_2D_ARRAY, GL_INT_IMAGE_CUBE_MAP_ARRAY, GL_UNSIGNED_INT_IMAGE_1D, GL_UNSIGNED_INT_IMAGE_2D, GL_UNSIGNED_INT_IMAGE_3D, GL_UNSIGNED_INT_IMAGE_CUBE, GL_UNSIGNED_INT_IMAGE_BUFFER, GL_UNSIGNED_INT_IMAGE_1D_ARRAY, GL_UNSIGNED_INT_IMAGE_2D_ARRAY, GL_UNSIGNED_INT_IMAGE_CUBE_MAP_ARRAY: {
+      /* For now just assign a consecutive index. In the future, we should set it in
+       * the shader using layout(binding = i) and query its value. */
+      i32 binding = *image_len;
+      glUniform1i(uniform_location, binding);
+      (*image_len)++;
+      return binding;
+    }
+    default:
+      return -1;
+  }
+}
+
+private inline i32 ssbo_binding(i32 program, u32 ssbo_index)
+{
+  GLint binding = -1;
+  GLenum property = GL_BUFFER_BINDING;
+  GLint values_written = 0;
+  glGetProgramResourceiv(
+      program, GL_SHADER_STORAGE_BLOCK, ssbo_index, 1, &property, 1, &values_written, &binding);
+
+  return binding;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Creation / Destruction
+ * \{ */
+
+private blender::gpu::shader::Type gpu_type_from_gl_type(i32 gl_type)
+{
+  switch (gl_type) {
+    case GL_FLOAT:
+      return blender::gpu::shader::Type::float_t;
+    case GL_FLOAT_VEC2:
+      return blender::gpu::shader::Type::float2_t;
+    case GL_FLOAT_VEC3:
+      return blender::gpu::shader::Type::float3_t;
+    case GL_FLOAT_VEC4:
+      return blender::gpu::shader::Type::float4_t;
+    case GL_FLOAT_MAT3:
+      return blender::gpu::shader::Type::float3x3_t;
+    case GL_FLOAT_MAT4:
+      return blender::gpu::shader::Type::float4x4_t;
+    case GL_UNSIGNED_INT:
+      return blender::gpu::shader::Type::uint_t;
+    case GL_UNSIGNED_INT_VEC2:
+      return blender::gpu::shader::Type::uint2_t;
+    case GL_UNSIGNED_INT_VEC3:
+      return blender::gpu::shader::Type::uint3_t;
+    case GL_UNSIGNED_INT_VEC4:
+      return blender::gpu::shader::Type::uint4_t;
+    case GL_INT:
+      return blender::gpu::shader::Type::int_t;
+    case GL_INT_VEC2:
+      return blender::gpu::shader::Type::int2_t;
+    case GL_INT_VEC3:
+      return blender::gpu::shader::Type::int3_t;
+    case GL_INT_VEC4:
+      return blender::gpu::shader::Type::int4_t;
+    case GL_BOOL:
+      return blender::gpu::shader::Type::bool_t;
+    case GL_FLOAT_MAT2, GL_FLOAT_MAT2x3, GL_FLOAT_MAT2x4, GL_FLOAT_MAT3x2, GL_FLOAT_MAT3x4, GL_FLOAT_MAT4x2, GL_FLOAT_MAT4x3:
+      fallthrough;
+    default:
+      assert(0);
+  }
+  return blender::gpu::shader::Type::float_t;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Batch Reference
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Validation
+ * TODO
+ * \{ */
+
+/** \} */
+}  // namespace gpu
+}  // namespace blender

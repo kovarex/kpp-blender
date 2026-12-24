@@ -1,0 +1,996 @@
+// This file is part of Eigen, a lightweight C++ template library
+// for linear algebra.
+//
+// Copyright (C) 2011 Benoit Jacob <jacob.benoit.1@gmail.com>
+// Copyright (C) 2011-2014 Gael Guennebaud <gael.guennebaud@inria.fr>
+// Copyright (C) 2011-2012 Jitse Niesen <jitse@maths.leeds.ac.uk>
+//
+// This Source Code Form is subject to the terms of the Mozilla
+// Public License v. 2.0. If a copy of the MPL was not distributed
+// with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+// macro written out at its uses: EIGEN_ASSIGN_EVALUATOR_H
+
+// IWYU pragma: private
+
+namespace Eigen {
+// This implementation is based on Assign.h
+
+namespace internal {
+/***************************************************************************
+ * Part 1 : the logic deciding a strategy for traversal and unrolling       *
+ ***************************************************************************/
+
+// copy_using_evaluator_traits is based on assign_traits
+
+template <typename DstEvaluator, typename SrcEvaluator, typename AssignFunc, i32 MaxPacketSize = Dynamic>
+class copy_using_evaluator_traits {
+public:
+  using Src = SrcEvaluator::XprType;
+  using Dst = DstEvaluator::XprType;
+  using DstScalar = Dst::Scalar;
+
+  static constexpr i32 DstFlags = DstEvaluator::Flags;
+  static constexpr i32 SrcFlags = SrcEvaluator::Flags;
+
+ public:
+  static constexpr i32 DstAlignment = DstEvaluator::Alignment;
+  static constexpr i32 SrcAlignment = SrcEvaluator::Alignment;
+  static constexpr i32 JointAlignment = plain_enum_min(This::DstAlignment, This::SrcAlignment);
+  static constexpr bool DstHasDirectAccess = bool(This::DstFlags & DirectAccessBit);
+  static constexpr bool SrcIsRowMajor = bool(This::SrcFlags & RowMajorBit);
+  static constexpr bool DstIsRowMajor = bool(This::DstFlags & RowMajorBit);
+  static constexpr bool IsVectorAtCompileTime = Dst::IsVectorAtCompileTime;
+  static constexpr i32 RowsAtCompileTime = size_prefer_fixed(Src::RowsAtCompileTime, Dst::RowsAtCompileTime);
+  static constexpr i32 ColsAtCompileTime = size_prefer_fixed(Src::ColsAtCompileTime, Dst::ColsAtCompileTime);
+  static constexpr i32 SizeAtCompileTime = size_at_compile_time(This::RowsAtCompileTime, This::ColsAtCompileTime);
+  static constexpr i32 MaxRowsAtCompileTime =
+      min_size_prefer_fixed(Src::MaxRowsAtCompileTime, Dst::MaxRowsAtCompileTime);
+  static constexpr i32 MaxColsAtCompileTime =
+      min_size_prefer_fixed(Src::MaxColsAtCompileTime, Dst::MaxColsAtCompileTime);
+  static constexpr i32 MaxSizeAtCompileTime =
+      min_size_prefer_fixed(Src::MaxSizeAtCompileTime, Dst::MaxSizeAtCompileTime);
+  static constexpr i32 InnerSizeAtCompileTime = This::IsVectorAtCompileTime ? This::SizeAtCompileTime
+                                                : This::DstIsRowMajor       ? This::ColsAtCompileTime
+                                                                      : This::RowsAtCompileTime;
+  static constexpr i32 MaxInnerSizeAtCompileTime = This::IsVectorAtCompileTime ? This::MaxSizeAtCompileTime
+                                                   : This::DstIsRowMajor       ? This::MaxColsAtCompileTime
+                                                                         : This::MaxRowsAtCompileTime;
+  static constexpr i32 RestrictedInnerSize = min_size_prefer_fixed(This::MaxInnerSizeAtCompileTime, MaxPacketSize);
+  static constexpr i32 RestrictedLinearSize = min_size_prefer_fixed(This::MaxSizeAtCompileTime, MaxPacketSize);
+  static constexpr i32 OuterStride = outer_stride_at_compile_time<Dst>::ret;
+
+  // TODO distinguish between linear traversal and inner-traversals
+  using LinearPacketType = typename find_best_packet<DstScalar, This::RestrictedLinearSize>::type;
+  using InnerPacketType = typename find_best_packet<DstScalar, This::RestrictedInnerSize>::type;
+
+  static constexpr i32 LinearPacketSize = unpacket_traits<LinearPacketType>::size;
+  static constexpr i32 InnerPacketSize = unpacket_traits<InnerPacketType>::size;
+
+ public:
+  static constexpr i32 LinearRequiredAlignment = unpacket_traits<LinearPacketType>::alignment;
+  static constexpr i32 InnerRequiredAlignment = unpacket_traits<InnerPacketType>::alignment;
+
+ private:
+  static constexpr bool StorageOrdersAgree = This::DstIsRowMajor == This::SrcIsRowMajor;
+  static constexpr bool MightVectorize = This::StorageOrdersAgree && bool(This::DstFlags & This::SrcFlags & ActualPacketAccessBit) &&
+                                         bool(functor_traits<AssignFunc>::PacketAccess);
+  static constexpr bool MayInnerVectorize = This::MightVectorize && (This::InnerSizeAtCompileTime != Dynamic) &&
+                                            (This::InnerSizeAtCompileTime % This::InnerPacketSize == 0) &&
+                                            (This::OuterStride != Dynamic) && (This::OuterStride % This::InnerPacketSize == 0) &&
+                                            (EIGEN_UNALIGNED_VECTORIZE || This::JointAlignment >= This::InnerRequiredAlignment);
+  static constexpr bool MayLinearize = This::StorageOrdersAgree && (This::DstFlags & This::SrcFlags & LinearAccessBit);
+  static constexpr bool MayLinearVectorize =
+      This::MightVectorize && This::MayLinearize && This::DstHasDirectAccess &&
+      (EIGEN_UNALIGNED_VECTORIZE || (This::DstAlignment >= This::LinearRequiredAlignment) || This::MaxSizeAtCompileTime == Dynamic) &&
+      (This::MaxSizeAtCompileTime == Dynamic || This::MaxSizeAtCompileTime >= This::LinearPacketSize);
+  /* If the destination isn't aligned, we have to do runtime checks and we don't unroll,
+     so it's only good for large enough sizes. */
+  static constexpr i32 InnerSizeThreshold = (EIGEN_UNALIGNED_VECTORIZE ? 1 : 3) * This::InnerPacketSize;
+  static constexpr bool MaySliceVectorize =
+      This::MightVectorize && This::DstHasDirectAccess &&
+      (This::MaxInnerSizeAtCompileTime == Dynamic || This::MaxInnerSizeAtCompileTime >= This::InnerSizeThreshold);
+  /* slice vectorization can be slow, so we only want it if the slices are big, which is
+     indicated by InnerMaxSize rather than InnerSize, think of the case of a dynamic block
+     in a fixed-size matrix
+     However, with EIGEN_UNALIGNED_VECTORIZE and unrolling, slice vectorization is still worth it */
+
+ public:
+  static constexpr i32 Traversal = This::SizeAtCompileTime == 0 ? AllAtOnceTraversal
+                                   : (This::MayLinearVectorize && (This::LinearPacketSize > This::InnerPacketSize))
+                                       ? LinearVectorizedTraversal
+                                   : This::MayInnerVectorize  ? InnerVectorizedTraversal
+                                   : This::MayLinearVectorize ? LinearVectorizedTraversal
+                                   : This::MaySliceVectorize  ? SliceVectorizedTraversal
+                                   : This::MayLinearize       ? LinearTraversal
+                                                        : DefaultTraversal;
+  static constexpr bool Vectorized = This::Traversal == InnerVectorizedTraversal || This::Traversal == LinearVectorizedTraversal ||
+                                     This::Traversal == SliceVectorizedTraversal;
+
+  using PacketType = std::Conditional<This::Traversal == LinearVectorizedTraversal, LinearPacketType, InnerPacketType>;
+
+ private:
+  static constexpr i32 ActualPacketSize = This::Vectorized ? unpacket_traits<PacketType>::size : 1;
+  static constexpr i32 UnrollingLimit = EIGEN_UNROLLING_LIMIT * This::ActualPacketSize;
+  static constexpr i32 CoeffReadCost = i32(DstEvaluator::CoeffReadCost) + i32(SrcEvaluator::CoeffReadCost);
+  static constexpr bool MayUnrollCompletely =
+      (This::SizeAtCompileTime != Dynamic) && (This::SizeAtCompileTime * This::CoeffReadCost <= This::UnrollingLimit);
+  static constexpr bool MayUnrollInner =
+      (This::InnerSizeAtCompileTime != Dynamic) && (This::InnerSizeAtCompileTime * This::CoeffReadCost <= This::UnrollingLimit);
+
+ public:
+  static constexpr i32 Unrolling =
+      (This::Traversal == InnerVectorizedTraversal || This::Traversal == DefaultTraversal)
+          ? (This::MayUnrollCompletely ? CompleteUnrolling
+             : This::MayUnrollInner    ? InnerUnrolling
+                                       : NoUnrolling)
+      : This::Traversal == LinearVectorizedTraversal
+          ? (This::MayUnrollCompletely && (EIGEN_UNALIGNED_VECTORIZE || (This::DstAlignment >= This::LinearRequiredAlignment))
+                 ? CompleteUnrolling
+                 : NoUnrolling)
+      : This::Traversal == LinearTraversal ? (This::MayUnrollCompletely ? CompleteUnrolling : NoUnrolling)
+      : This::Traversal == SliceVectorizedTraversal ? (This::MayUnrollInner ? InnerUnrolling : NoUnrolling)
+                                              : NoUnrolling;
+  static constexpr bool UsePacketSegment = has_packet_segment<PacketType>::value;
+};
+
+/***************************************************************************
+ * Part 2 : meta-unrollers
+ ***************************************************************************/
+
+/************************
+*** Default traversal ***
+************************/
+
+template <typename Kernel, i32 Index_, i32 Stop>
+struct copy_using_evaluator_DefaultTraversal_CompleteUnrolling {
+  static constexpr i32 Outer = Index_ / Kernel::AssignmentTraits::InnerSizeAtCompileTime;
+  static constexpr i32 Inner = Index_ % Kernel::AssignmentTraits::InnerSizeAtCompileTime;
+
+   static inline constexpr void run(Kernel& kernel) {
+    kernel.assignCoeffByOuterInner(This::Outer, This::Inner);
+    copy_using_evaluator_DefaultTraversal_CompleteUnrolling<Kernel, Index_ + 1, Stop>::run(kernel);
+  }
+};
+
+template <typename Kernel, i32 Stop>
+struct copy_using_evaluator_DefaultTraversal_CompleteUnrolling<Kernel, Stop, Stop> {
+   static inline constexpr void run(Kernel&) {}
+};
+
+template <typename Kernel, i32 Index_, i32 Stop>
+struct copy_using_evaluator_DefaultTraversal_InnerUnrolling {
+   static inline constexpr void run(Kernel& kernel, Index outer) {
+    kernel.assignCoeffByOuterInner(outer, Index_);
+    copy_using_evaluator_DefaultTraversal_InnerUnrolling<Kernel, Index_ + 1, Stop>::run(kernel, outer);
+  }
+};
+
+template <typename Kernel, i32 Stop>
+struct copy_using_evaluator_DefaultTraversal_InnerUnrolling<Kernel, Stop, Stop> {
+   static inline constexpr void run(Kernel&, Index) {}
+};
+
+/***********************
+*** Linear traversal ***
+***********************/
+
+template <typename Kernel, i32 Index_, i32 Stop>
+struct copy_using_evaluator_LinearTraversal_CompleteUnrolling {
+   static inline constexpr void run(Kernel& kernel) {
+    kernel.assignCoeff(Index_);
+    copy_using_evaluator_LinearTraversal_CompleteUnrolling<Kernel, Index_ + 1, Stop>::run(kernel);
+  }
+};
+
+template <typename Kernel, i32 Stop>
+struct copy_using_evaluator_LinearTraversal_CompleteUnrolling<Kernel, Stop, Stop> {
+   static inline constexpr void run(Kernel&) {}
+};
+
+/**************************
+*** Inner vectorization ***
+**************************/
+
+template <typename Kernel, i32 Index_, i32 Stop>
+struct copy_using_evaluator_innervec_CompleteUnrolling {
+  using PacketType = Kernel::PacketType;
+  static constexpr i32 Outer = Index_ / Kernel::AssignmentTraits::InnerSizeAtCompileTime;
+  static constexpr i32 Inner = Index_ % Kernel::AssignmentTraits::InnerSizeAtCompileTime;
+  static constexpr i32 NextIndex = Index_ + unpacket_traits<PacketType>::size;
+  static constexpr i32 SrcAlignment = Kernel::AssignmentTraits::SrcAlignment;
+  static constexpr i32 DstAlignment = Kernel::AssignmentTraits::DstAlignment;
+
+   static inline void run(Kernel& kernel) {
+    kernel.assignPacketByOuterInner<This::DstAlignment, This::SrcAlignment, PacketType>(This::Outer, This::Inner);
+    copy_using_evaluator_innervec_CompleteUnrolling<Kernel, This::NextIndex, Stop>::run(kernel);
+  }
+};
+
+template <typename Kernel, i32 Stop>
+struct copy_using_evaluator_innervec_CompleteUnrolling<Kernel, Stop, Stop> {
+   static inline constexpr void run(Kernel&) {}
+};
+
+template <typename Kernel, i32 Index_, i32 Stop, i32 SrcAlignment, i32 DstAlignment>
+struct copy_using_evaluator_innervec_InnerUnrolling {
+  using PacketType = Kernel::PacketType;
+  static constexpr i32 NextIndex = Index_ + unpacket_traits<PacketType>::size;
+
+   static inline void run(Kernel& kernel, Index outer) {
+    kernel.assignPacketByOuterInner<DstAlignment, SrcAlignment, PacketType>(outer, Index_);
+    copy_using_evaluator_innervec_InnerUnrolling<Kernel, This::NextIndex, Stop, SrcAlignment, DstAlignment>::run(kernel,
+                                                                                                                 outer);
+  }
+};
+
+template <typename Kernel, i32 Stop, i32 SrcAlignment, i32 DstAlignment>
+struct copy_using_evaluator_innervec_InnerUnrolling<Kernel, Stop, Stop, SrcAlignment, DstAlignment> {
+   static inline constexpr void run(Kernel&, Index) {}
+};
+
+template <typename Kernel, i32 Start, i32 Stop, i32 SrcAlignment, i32 DstAlignment, bool UsePacketSegment>
+struct copy_using_evaluator_innervec_segment {
+  using PacketType = Kernel::PacketType;
+
+   static inline void run(Kernel& kernel, Index outer) {
+    kernel.assignPacketSegmentByOuterInner<DstAlignment, SrcAlignment, PacketType>(outer, Start, 0,
+                                                                                   Stop - Start);
+  }
+};
+
+template <typename Kernel, i32 Start, i32 Stop, i32 SrcAlignment, i32 DstAlignment>
+struct copy_using_evaluator_innervec_segment<Kernel, Start, Stop, SrcAlignment, DstAlignment,
+                                             /*UsePacketSegment*/ false>
+    : copy_using_evaluator_DefaultTraversal_InnerUnrolling<Kernel, Start, Stop> {};
+
+template <typename Kernel, i32 Stop, i32 SrcAlignment, i32 DstAlignment>
+struct copy_using_evaluator_innervec_segment<Kernel, Stop, Stop, SrcAlignment, DstAlignment,
+                                             /*UsePacketSegment*/ true> {
+   static inline constexpr void run(Kernel&, Index) {}
+};
+
+template <typename Kernel, i32 Stop, i32 SrcAlignment, i32 DstAlignment>
+struct copy_using_evaluator_innervec_segment<Kernel, Stop, Stop, SrcAlignment, DstAlignment,
+                                             /*UsePacketSegment*/ false> {
+   static inline constexpr void run(Kernel&, Index) {}
+};
+
+/***************************************************************************
+ * Part 3 : implementation of all cases
+ ***************************************************************************/
+
+// dense_assignment_loop is based on assign_impl
+
+template <typename Kernel, i32 Traversal = Kernel::AssignmentTraits::Traversal,
+          i32 Unrolling = Kernel::AssignmentTraits::Unrolling>
+struct dense_assignment_loop_impl;
+
+template <typename Kernel, i32 Traversal = Kernel::AssignmentTraits::Traversal,
+          i32 Unrolling = Kernel::AssignmentTraits::Unrolling>
+struct dense_assignment_loop {
+   static inline constexpr void run(Kernel& kernel) {
+    if (std::isConstantEvaluated())
+      dense_assignment_loop_impl<Kernel, Traversal == AllAtOnceTraversal ? AllAtOnceTraversal : DefaultTraversal,
+                                 NoUnrolling>::run(kernel);
+    else
+      dense_assignment_loop_impl<Kernel, Traversal, Unrolling>::run(kernel);
+  }
+};
+
+/************************
+***** Special Cases *****
+************************/
+
+// Zero-sized assignment is a no-op.
+template <typename Kernel, i32 Unrolling>
+struct dense_assignment_loop_impl<Kernel, AllAtOnceTraversal, Unrolling> {
+  static constexpr i32 SizeAtCompileTime = Kernel::AssignmentTraits::SizeAtCompileTime;
+
+   static void inline constexpr run(Kernel& /*kernel*/) {
+    static_assert(This::SizeAtCompileTime == 0, "EIGEN_INTERNAL_ERROR_PLEASE_FILE_A_BUG_REPORT");
+  }
+};
+
+/************************
+*** Default traversal ***
+************************/
+
+template <typename Kernel>
+struct dense_assignment_loop_impl<Kernel, DefaultTraversal, NoUnrolling> {
+   static void inline constexpr run(Kernel& kernel) {
+    for (Index outer = 0; outer < kernel.outerSize(); ++outer) {
+      for (Index inner = 0; inner < kernel.innerSize(); ++inner) {
+        kernel.assignCoeffByOuterInner(outer, inner);
+      }
+    }
+  }
+};
+
+template <typename Kernel>
+struct dense_assignment_loop_impl<Kernel, DefaultTraversal, CompleteUnrolling> {
+  static constexpr i32 SizeAtCompileTime = Kernel::AssignmentTraits::SizeAtCompileTime;
+
+   static inline constexpr void run(Kernel& kernel) {
+    copy_using_evaluator_DefaultTraversal_CompleteUnrolling<Kernel, 0, This::SizeAtCompileTime>::run(kernel);
+  }
+};
+
+template <typename Kernel>
+struct dense_assignment_loop_impl<Kernel, DefaultTraversal, InnerUnrolling> {
+  static constexpr i32 InnerSizeAtCompileTime = Kernel::AssignmentTraits::InnerSizeAtCompileTime;
+
+   static inline constexpr void run(Kernel& kernel) {
+    const Index outerSize = kernel.outerSize();
+    for (Index outer = 0; outer < outerSize; ++outer)
+      copy_using_evaluator_DefaultTraversal_InnerUnrolling<Kernel, 0, This::InnerSizeAtCompileTime>::run(kernel, outer);
+  }
+};
+
+/***************************
+*** Linear vectorization ***
+***************************/
+
+// The goal of unaligned_dense_assignment_loop is simply to factorize the handling
+// of the non vectorizable beginning and ending parts
+
+template <typename PacketType, i32 DstAlignment, i32 SrcAlignment, bool UsePacketSegment, bool Skip>
+struct unaligned_dense_assignment_loop {
+  // if Skip == true, then do nothing
+  template <typename Kernel>
+   static inline constexpr void run(Kernel& /*kernel*/, Index /*start*/, Index /*end*/) {}
+  template <typename Kernel>
+   static inline constexpr void run(Kernel& /*kernel*/, Index /*outer*/,
+                                    Index /*innerStart*/, Index /*innerEnd*/) {}
+};
+
+template <typename PacketType, i32 DstAlignment, i32 SrcAlignment>
+struct unaligned_dense_assignment_loop<PacketType, DstAlignment, SrcAlignment, /*UsePacketSegment*/ true,
+                                       /*Skip*/ false> {
+  template <typename Kernel>
+   static inline constexpr void run(Kernel& kernel, Index start, Index end) {
+    Index count = end - start;
+    assert(count <= unpacket_traits<PacketType>::size);
+    if (count > 0) kernel.assignPacketSegment<DstAlignment, SrcAlignment, PacketType>(start, 0, count);
+  }
+  template <typename Kernel>
+   static inline constexpr void run(Kernel& kernel, Index outer, Index start, Index end) {
+    Index count = end - start;
+    assert(count <= unpacket_traits<PacketType>::size);
+    if (count > 0)
+      kernel.assignPacketSegmentByOuterInner<DstAlignment, SrcAlignment, PacketType>(outer, start, 0, count);
+  }
+};
+
+template <typename PacketType, i32 DstAlignment, i32 SrcAlignment>
+struct unaligned_dense_assignment_loop<PacketType, DstAlignment, SrcAlignment, /*UsePacketSegment*/ false,
+                                       /*Skip*/ false> {
+  template <typename Kernel>
+   static inline constexpr void run(Kernel& kernel, Index start, Index end) {
+    for (Index index = start; index < end; ++index) kernel.assignCoeff(index);
+  }
+  template <typename Kernel>
+   static inline constexpr void run(Kernel& kernel, Index outer, Index innerStart,
+                                    Index innerEnd) {
+    for (Index inner = innerStart; inner < innerEnd; ++inner) kernel.assignCoeffByOuterInner(outer, inner);
+  }
+};
+
+template <typename Kernel, i32 Index_, i32 Stop>
+struct copy_using_evaluator_linearvec_CompleteUnrolling {
+  using PacketType = Kernel::PacketType;
+  static constexpr i32 SrcAlignment = Kernel::AssignmentTraits::SrcAlignment;
+  static constexpr i32 DstAlignment = Kernel::AssignmentTraits::DstAlignment;
+  static constexpr i32 NextIndex = Index_ + unpacket_traits<PacketType>::size;
+
+   static inline void run(Kernel& kernel) {
+    kernel.assignPacket<This::DstAlignment, This::SrcAlignment, PacketType>(Index_);
+    copy_using_evaluator_linearvec_CompleteUnrolling<Kernel, This::NextIndex, Stop>::run(kernel);
+  }
+};
+
+template <typename Kernel, i32 Stop>
+struct copy_using_evaluator_linearvec_CompleteUnrolling<Kernel, Stop, Stop> {
+   static inline constexpr void run(Kernel&) {}
+};
+
+template <typename Kernel, i32 Index_, i32 Stop, bool UsePacketSegment>
+struct copy_using_evaluator_linearvec_segment {
+  using PacketType = Kernel::PacketType;
+  static constexpr i32 SrcAlignment = Kernel::AssignmentTraits::SrcAlignment;
+  static constexpr i32 DstAlignment = Kernel::AssignmentTraits::DstAlignment;
+
+   static inline void run(Kernel& kernel) {
+    kernel.assignPacketSegment<This::DstAlignment, This::SrcAlignment, PacketType>(Index_, 0, Stop - Index_);
+  }
+};
+
+template <typename Kernel, i32 Index_, i32 Stop>
+struct copy_using_evaluator_linearvec_segment<Kernel, Index_, Stop, /*UsePacketSegment*/ false>
+    : copy_using_evaluator_LinearTraversal_CompleteUnrolling<Kernel, Index_, Stop> {};
+
+template <typename Kernel, i32 Stop>
+struct copy_using_evaluator_linearvec_segment<Kernel, Stop, Stop, /*UsePacketSegment*/ true> {
+   static inline constexpr void run(Kernel&) {}
+};
+
+template <typename Kernel, i32 Stop>
+struct copy_using_evaluator_linearvec_segment<Kernel, Stop, Stop, /*UsePacketSegment*/ false> {
+   static inline constexpr void run(Kernel&) {}
+};
+
+template <typename Kernel>
+struct dense_assignment_loop_impl<Kernel, LinearVectorizedTraversal, NoUnrolling> {
+  using Scalar = Kernel::Scalar;
+  using PacketType = Kernel::PacketType;
+  static constexpr i32 PacketSize = unpacket_traits<PacketType>::size;
+  static constexpr i32 SrcAlignment = Kernel::AssignmentTraits::JointAlignment;
+  static constexpr i32 DstAlignment = plain_enum_max(Kernel::AssignmentTraits::DstAlignment, alignof(Scalar));
+  static constexpr i32 RequestedAlignment = unpacket_traits<PacketType>::alignment;
+  static constexpr bool Alignable =
+      (This::DstAlignment >= This::RequestedAlignment) || ((This::RequestedAlignment - This::DstAlignment) % sizeof(Scalar) == 0);
+  static constexpr i32 Alignment = This::Alignable ? This::RequestedAlignment : This::DstAlignment;
+  static constexpr bool DstIsAligned = This::DstAlignment >= This::Alignment;
+  static constexpr bool UsePacketSegment = Kernel::AssignmentTraits::UsePacketSegment;
+
+  using head_loop =
+      unaligned_dense_assignment_loop<PacketType, This::DstAlignment, This::SrcAlignment, This::UsePacketSegment, This::DstIsAligned>;
+  using tail_loop = unaligned_dense_assignment_loop<PacketType, This::Alignment, This::SrcAlignment, This::UsePacketSegment, false>;
+
+   static inline constexpr void run(Kernel& kernel) {
+    const Index size = kernel.size();
+    const Index alignedStart = This::DstIsAligned ? 0 : first_aligned<This::Alignment>(kernel.dstDataPtr(), size);
+    const Index alignedEnd = alignedStart + numext::round_down(size - alignedStart, This::PacketSize);
+
+    head_loop::run(kernel, 0, alignedStart);
+
+    for (Index index = alignedStart; index < alignedEnd; index += This::PacketSize)
+      kernel.assignPacket<This::Alignment, This::SrcAlignment, PacketType>(index);
+
+    tail_loop::run(kernel, alignedEnd, size);
+  }
+};
+
+template <typename Kernel>
+struct dense_assignment_loop_impl<Kernel, LinearVectorizedTraversal, CompleteUnrolling> {
+  using PacketType = Kernel::PacketType;
+  static constexpr i32 PacketSize = unpacket_traits<PacketType>::size;
+  static constexpr i32 Size = Kernel::AssignmentTraits::SizeAtCompileTime;
+  static constexpr i32 AlignedSize = numext::round_down(This::Size, This::PacketSize);
+  static constexpr bool UsePacketSegment = Kernel::AssignmentTraits::UsePacketSegment;
+
+   static inline constexpr void run(Kernel& kernel) {
+    copy_using_evaluator_linearvec_CompleteUnrolling<Kernel, 0, This::AlignedSize>::run(kernel);
+    copy_using_evaluator_linearvec_segment<Kernel, This::AlignedSize, This::Size, This::UsePacketSegment>::run(kernel);
+  }
+};
+
+/**************************
+*** Inner vectorization ***
+**************************/
+
+template <typename Kernel>
+struct dense_assignment_loop_impl<Kernel, InnerVectorizedTraversal, NoUnrolling> {
+  using PacketType = Kernel::PacketType;
+  static constexpr i32 PacketSize = unpacket_traits<PacketType>::size;
+  static constexpr i32 SrcAlignment = Kernel::AssignmentTraits::JointAlignment;
+  static constexpr i32 DstAlignment = Kernel::AssignmentTraits::DstAlignment;
+
+   static inline constexpr void run(Kernel& kernel) {
+    const Index innerSize = kernel.innerSize();
+    const Index outerSize = kernel.outerSize();
+    for (Index outer = 0; outer < outerSize; ++outer)
+      for (Index inner = 0; inner < innerSize; inner += This::PacketSize)
+        kernel.assignPacketByOuterInner<This::DstAlignment, This::SrcAlignment, PacketType>(outer, inner);
+  }
+};
+
+template <typename Kernel>
+struct dense_assignment_loop_impl<Kernel, InnerVectorizedTraversal, CompleteUnrolling> {
+  static constexpr i32 SizeAtCompileTime = Kernel::AssignmentTraits::SizeAtCompileTime;
+
+   static inline void run(Kernel& kernel) {
+    copy_using_evaluator_innervec_CompleteUnrolling<Kernel, 0, This::SizeAtCompileTime>::run(kernel);
+  }
+};
+
+template <typename Kernel>
+struct dense_assignment_loop_impl<Kernel, InnerVectorizedTraversal, InnerUnrolling> {
+  static constexpr i32 InnerSize = Kernel::AssignmentTraits::InnerSizeAtCompileTime;
+  static constexpr i32 SrcAlignment = Kernel::AssignmentTraits::SrcAlignment;
+  static constexpr i32 DstAlignment = Kernel::AssignmentTraits::DstAlignment;
+
+   static inline void run(Kernel& kernel) {
+    const Index outerSize = kernel.outerSize();
+    for (Index outer = 0; outer < outerSize; ++outer)
+      copy_using_evaluator_innervec_InnerUnrolling<Kernel, 0, This::InnerSize, This::SrcAlignment, This::DstAlignment>::run(kernel,
+                                                                                                                            outer);
+  }
+};
+
+/***********************
+*** Linear traversal ***
+***********************/
+
+template <typename Kernel>
+struct dense_assignment_loop_impl<Kernel, LinearTraversal, NoUnrolling> {
+   static inline constexpr void run(Kernel& kernel) {
+    const Index size = kernel.size();
+    for (Index i = 0; i < size; ++i) kernel.assignCoeff(i);
+  }
+};
+
+template <typename Kernel>
+struct dense_assignment_loop_impl<Kernel, LinearTraversal, CompleteUnrolling> {
+   static inline constexpr void run(Kernel& kernel) {
+    copy_using_evaluator_LinearTraversal_CompleteUnrolling<Kernel, 0, Kernel::AssignmentTraits::SizeAtCompileTime>::run(
+        kernel);
+  }
+};
+
+/**************************
+*** Slice vectorization ***
+***************************/
+
+template <typename Kernel>
+struct dense_assignment_loop_impl<Kernel, SliceVectorizedTraversal, NoUnrolling> {
+  using Scalar = Kernel::Scalar;
+  using PacketType = Kernel::PacketType;
+  static constexpr i32 PacketSize = unpacket_traits<PacketType>::size;
+  static constexpr i32 SrcAlignment = Kernel::AssignmentTraits::JointAlignment;
+  static constexpr i32 DstAlignment = plain_enum_max(Kernel::AssignmentTraits::DstAlignment, alignof(Scalar));
+  static constexpr i32 RequestedAlignment = unpacket_traits<PacketType>::alignment;
+  static constexpr bool Alignable =
+      (This::DstAlignment >= This::RequestedAlignment) || ((This::RequestedAlignment - This::DstAlignment) % sizeof(Scalar) == 0);
+  static constexpr i32 Alignment = This::Alignable ? This::RequestedAlignment : This::DstAlignment;
+  static constexpr bool DstIsAligned = This::DstAlignment >= This::Alignment;
+  static constexpr bool UsePacketSegment = Kernel::AssignmentTraits::UsePacketSegment;
+
+  using head_loop = unaligned_dense_assignment_loop<PacketType, This::DstAlignment, Unaligned, This::UsePacketSegment, !This::Alignable>;
+  using tail_loop = unaligned_dense_assignment_loop<PacketType, This::Alignment, Unaligned, This::UsePacketSegment, false>;
+
+   static inline constexpr void run(Kernel& kernel) {
+    const Scalar* dst_ptr = kernel.dstDataPtr();
+    const Index innerSize = kernel.innerSize();
+    const Index outerSize = kernel.outerSize();
+    const Index alignedStep = This::Alignable ? (This::PacketSize - kernel.outerStride() % This::PacketSize) % This::PacketSize : 0;
+    Index alignedStart = ((!This::Alignable) || This::DstIsAligned) ? 0 : internal::first_aligned<This::Alignment>(dst_ptr, innerSize);
+
+    for (Index outer = 0; outer < outerSize; ++outer) {
+      const Index alignedEnd = alignedStart + numext::round_down(innerSize - alignedStart, This::PacketSize);
+
+      head_loop::run(kernel, outer, 0, alignedStart);
+
+      // do the vectorizable part of the assignment
+      for (Index inner = alignedStart; inner < alignedEnd; inner += This::PacketSize)
+        kernel.assignPacketByOuterInner<This::Alignment, Unaligned, PacketType>(outer, inner);
+
+      tail_loop::run(kernel, outer, alignedEnd, innerSize);
+
+      alignedStart = numext::mini((alignedStart + alignedStep) % This::PacketSize, innerSize);
+    }
+  }
+};
+
+template <typename Kernel>
+struct dense_assignment_loop_impl<Kernel, SliceVectorizedTraversal, InnerUnrolling> {
+  using PacketType = Kernel::PacketType;
+  static constexpr i32 PacketSize = unpacket_traits<PacketType>::size;
+  static constexpr i32 InnerSize = Kernel::AssignmentTraits::InnerSizeAtCompileTime;
+  static constexpr i32 VectorizableSize = numext::round_down(This::InnerSize, This::PacketSize);
+  static constexpr bool UsePacketSegment = Kernel::AssignmentTraits::UsePacketSegment;
+
+  using packet_loop = copy_using_evaluator_innervec_InnerUnrolling<Kernel, 0, This::VectorizableSize, Unaligned, Unaligned>;
+  using packet_segment_loop = copy_using_evaluator_innervec_segment<Kernel, This::VectorizableSize, This::InnerSize, Unaligned,
+                                                                    Unaligned, This::UsePacketSegment>;
+
+   static inline constexpr void run(Kernel& kernel) {
+    for (Index outer = 0; outer < kernel.outerSize(); ++outer) {
+      packet_loop::run(kernel, outer);
+      packet_segment_loop::run(kernel, outer);
+    }
+  }
+};
+
+/***************************************************************************
+ * Part 4 : Generic dense assignment kernel
+ ***************************************************************************/
+
+// This class generalize the assignment of a coefficient (or packet) from one dense evaluator
+// to another dense writable evaluator.
+// It is parametrized by the two evaluators, and the actual assignment functor.
+// This abstraction level permits to keep the evaluation loops as simple and as generic as possible.
+// One can customize the assignment using this generic dense_assignment_kernel with different
+// functors, or by completely overloading it, by-passing a functor.
+template <typename DstEvaluatorTypeT, typename SrcEvaluatorTypeT, typename Functor, i32 Version = Specialized>
+class generic_dense_assignment_kernel {
+ protected:
+  typedef DstEvaluatorTypeT::XprType DstXprType;
+  typedef SrcEvaluatorTypeT::XprType SrcXprType;
+
+ public:
+  typedef DstEvaluatorTypeT DstEvaluatorType;
+  typedef SrcEvaluatorTypeT SrcEvaluatorType;
+  typedef DstEvaluatorType::Scalar Scalar;
+  typedef copy_using_evaluator_traits<DstEvaluatorTypeT, SrcEvaluatorTypeT, Functor> AssignmentTraits;
+  typedef AssignmentTraits::PacketType PacketType;
+
+   inline constexpr generic_dense_assignment_kernel(DstEvaluatorType& dst,
+                                                    const SrcEvaluatorType& src,
+                                                    const Functor& func,
+                                                    DstXprType& dstExpr)
+      : m_dst(dst), m_src(src), m_functor(func), m_dstExpr(dstExpr) {
+  }
+
+   constexpr Index size() const noexcept { return this.m_dstExpr.size(); }
+   constexpr Index innerSize() const noexcept { return this.m_dstExpr.innerSize(); }
+   constexpr Index outerSize() const noexcept { return this.m_dstExpr.outerSize(); }
+   constexpr Index rows() const noexcept { return this.m_dstExpr.rows(); }
+   constexpr Index cols() const noexcept { return this.m_dstExpr.cols(); }
+   constexpr Index outerStride() const noexcept { return this.m_dstExpr.outerStride(); }
+   DstEvaluatorType& dstEvaluator() noexcept { return this.m_dst; }
+   const SrcEvaluatorType& srcEvaluator() const noexcept { return this.m_src; }
+
+  /// Assign src(row,col) to dst(row,col) through the assignment functor.
+   inline constexpr void assignCoeff(Index row, Index col) {
+    this.m_functor.assignCoeff(this.m_dst.coeffRef(row, col), this.m_src.coeff(row, col));
+  }
+
+  /// \sa assignCoeff(Index,Index)
+   inline void assignCoeff(Index index) {
+    this.m_functor.assignCoeff(this.m_dst.coeffRef(index), this.m_src.coeff(index));
+  }
+
+  /// \sa assignCoeff(Index,Index)
+   inline constexpr void assignCoeffByOuterInner(Index outer, Index inner) {
+    Index row = This::rowIndexByOuterInner(outer, inner);
+    Index col = This::colIndexByOuterInner(outer, inner);
+    this.assignCoeff(row, col);
+  }
+
+  template <i32 StoreMode, i32 LoadMode, typename Packet>
+   inline void assignPacket(Index row, Index col) {
+    this.m_functor.assignPacket<StoreMode>(&this.m_dst.coeffRef(row, col),
+                                               this.m_src.packet<LoadMode, Packet>(row, col));
+  }
+
+  template <i32 StoreMode, i32 LoadMode, typename Packet>
+   inline void assignPacket(Index index) {
+    this.m_functor.assignPacket<StoreMode>(&this.m_dst.coeffRef(index), this.m_src.packet<LoadMode, Packet>(index));
+  }
+
+  template <i32 StoreMode, i32 LoadMode, typename Packet>
+   inline void assignPacketByOuterInner(Index outer, Index inner) {
+    Index row = This::rowIndexByOuterInner(outer, inner);
+    Index col = This::colIndexByOuterInner(outer, inner);
+    this.assignPacket<StoreMode, LoadMode, Packet>(row, col);
+  }
+
+  template <i32 StoreMode, i32 LoadMode, typename Packet>
+   inline void assignPacketSegment(Index row, Index col, Index begin, Index count) {
+    this.m_functor.assignPacketSegment<StoreMode>(
+        &this.m_dst.coeffRef(row, col), this.m_src.packetSegment<LoadMode, Packet>(row, col, begin, count), begin,
+        count);
+  }
+
+  template <i32 StoreMode, i32 LoadMode, typename Packet>
+   inline void assignPacketSegment(Index index, Index begin, Index count) {
+    this.m_functor.assignPacketSegment<StoreMode>(
+        &this.m_dst.coeffRef(index), this.m_src.packetSegment<LoadMode, Packet>(index, begin, count), begin, count);
+  }
+
+  template <i32 StoreMode, i32 LoadMode, typename Packet>
+   inline void assignPacketSegmentByOuterInner(Index outer, Index inner, Index begin,
+                                               Index count) {
+    Index row = This::rowIndexByOuterInner(outer, inner);
+    Index col = This::colIndexByOuterInner(outer, inner);
+    this.assignPacketSegment<StoreMode, LoadMode, Packet>(row, col, begin, count);
+  }
+
+   static inline constexpr Index rowIndexByOuterInner(Index outer, Index inner) {
+    typedef DstEvaluatorType::ExpressionTraits Traits;
+    return i32(Traits::RowsAtCompileTime) == 1          ? 0
+           : i32(Traits::ColsAtCompileTime) == 1        ? inner
+           : i32(DstEvaluatorType::Flags) & RowMajorBit ? outer
+                                                        : inner;
+  }
+
+   static inline constexpr Index colIndexByOuterInner(Index outer, Index inner) {
+    typedef DstEvaluatorType::ExpressionTraits Traits;
+    return i32(Traits::ColsAtCompileTime) == 1          ? 0
+           : i32(Traits::RowsAtCompileTime) == 1        ? inner
+           : i32(DstEvaluatorType::Flags) & RowMajorBit ? inner
+                                                        : outer;
+  }
+
+   const Scalar* dstDataPtr() const { return this.m_dstExpr.data(); }
+
+ protected:
+  DstEvaluatorType& m_dst;
+  const SrcEvaluatorType& m_src;
+  const Functor& m_functor;
+  // TODO find a way to avoid the needs of the original expression
+  DstXprType& m_dstExpr;
+};
+
+// Special kernel used when computing small products whose operands have dynamic dimensions.  It ensures that the
+// PacketSize used is no larger than 4, thereby increasing the chance that vectorized instructions will be used
+// when computing the product.
+
+template <typename DstEvaluatorTypeT, typename SrcEvaluatorTypeT, typename Functor>
+class restricted_packet_dense_assignment_kernel
+    : public generic_dense_assignment_kernel<DstEvaluatorTypeT, SrcEvaluatorTypeT, Functor, BuiltIn> {
+ protected:
+  typedef generic_dense_assignment_kernel<DstEvaluatorTypeT, SrcEvaluatorTypeT, Functor, BuiltIn> Base;
+
+ public:
+  typedef Base::Scalar Scalar;
+  typedef Base::DstXprType DstXprType;
+  typedef copy_using_evaluator_traits<DstEvaluatorTypeT, SrcEvaluatorTypeT, Functor, 4> AssignmentTraits;
+  typedef AssignmentTraits::PacketType PacketType;
+
+  restricted_packet_dense_assignment_kernel() = delete;
+   restricted_packet_dense_assignment_kernel(DstEvaluatorTypeT& dst, const SrcEvaluatorTypeT& src,
+                                                              const Functor& func, DstXprType& dstExpr)
+      : Base(dst, src, func, dstExpr) {}
+};
+
+/***************************************************************************
+ * Part 5 : Entry point for dense rectangular assignment
+ ***************************************************************************/
+
+template <typename DstXprType, typename SrcXprType, typename Functor>
+ inline constexpr void resize_if_allowed(DstXprType& dst, const SrcXprType& src,
+                                         const Functor& /*func*/) {
+  Eigen::internal::ignore_unused_variable(dst);;
+  Eigen::internal::ignore_unused_variable(src);;
+  assert(dst.rows() == src.rows() && dst.cols() == src.cols());
+}
+
+template <typename DstXprType, typename SrcXprType, typename T1, typename T2>
+ inline constexpr void resize_if_allowed(DstXprType& dst, const SrcXprType& src,
+                                         const internal::assign_op<T1, T2>& /*func*/) {
+  Index dstRows = src.rows();
+  Index dstCols = src.cols();
+  if (((dst.rows() != dstRows) || (dst.cols() != dstCols))) dst.resize(dstRows, dstCols);
+  assert(dst.rows() == dstRows && dst.cols() == dstCols);
+}
+
+template <typename DstXprType, typename SrcXprType, typename Functor>
+ __attribute__((always_inline)) inline constexpr void call_dense_assignment_loop(DstXprType& dst, const SrcXprType& src,
+                                                                                 const Functor& func) {
+  typedef evaluator<DstXprType> DstEvaluatorType;
+  typedef evaluator<SrcXprType> SrcEvaluatorType;
+
+  SrcEvaluatorType srcEvaluator(src);
+
+  // NOTE To properly handle A = (A*A.transpose())/s with A rectangular,
+  // we need to resize the destination after the source evaluator has been created.
+  resize_if_allowed(dst, src, func);
+
+  DstEvaluatorType dstEvaluator(dst);
+
+  typedef generic_dense_assignment_kernel<DstEvaluatorType, SrcEvaluatorType, Functor> Kernel;
+  Kernel kernel(dstEvaluator, srcEvaluator, func, dst.const_cast_derived());
+
+  dense_assignment_loop<Kernel>::run(kernel);
+}
+
+template <typename DstXprType, typename SrcXprType>
+ __attribute__((always_inline)) inline void call_dense_assignment_loop(DstXprType& dst, const SrcXprType& src) {
+  call_dense_assignment_loop(dst, src, internal::assign_op<DstXprType::Scalar, SrcXprType::Scalar>());
+}
+
+/***************************************************************************
+ * Part 6 : Generic assignment
+ ***************************************************************************/
+
+// Based on the respective shapes of the destination and source,
+// the class AssignmentKind determine the kind of assignment mechanism.
+// AssignmentKind must define a Kind typedef.
+
+// Assignment kind defined in this file:
+struct Dense2Dense {};
+struct EigenBase2EigenBase {};
+
+template <typename, typename>
+struct AssignmentKind {
+  typedef EigenBase2EigenBase Kind;
+};
+
+template <>
+struct AssignmentKind<DenseShape, DenseShape> {
+  typedef Dense2Dense Kind;
+};
+
+// This is the main assignment class
+template <typename DstXprType, typename SrcXprType, typename Functor,
+          typename Kind = typename AssignmentKind<typename evaluator_traits<DstXprType>::Shape,
+                                                  typename evaluator_traits<SrcXprType>::Shape>::Kind,
+          typename EnableIf = void>
+struct Assignment;
+
+// The only purpose of this call_assignment() function is to deal with noalias() / "assume-aliasing" and automatic
+// transposition. Indeed, I (Gael) think that this concept of "assume-aliasing" was a mistake, and it makes thing quite
+// complicated. So this intermediate function removes everything related to "assume-aliasing" such that Assignment does
+// not has to bother about these annoying details.
+
+template <typename Dst, typename Src>
+ inline constexpr void call_assignment(Dst& dst, const Src& src) {
+  call_assignment(dst, src, internal::assign_op<Dst::Scalar, Src::Scalar>());
+}
+template <typename Dst, typename Src>
+ inline void call_assignment(const Dst& dst, const Src& src) {
+  call_assignment(dst, src, internal::assign_op<Dst::Scalar, Src::Scalar>());
+}
+
+// Deal with "assume-aliasing"
+template <typename Dst, typename Src, typename Func>
+ inline constexpr void call_assignment(
+    Dst& dst, const Src& src, const Func& func, std::EnableIf<evaluator_assume_aliasing<Src>::value, void*> = 0) {
+  typename plain_matrix_type<Src>::type tmp(src);
+  call_assignment_no_alias(dst, tmp, func);
+}
+
+template <typename Dst, typename Src, typename Func>
+ inline constexpr void call_assignment(
+    Dst& dst, const Src& src, const Func& func, std::EnableIf<!evaluator_assume_aliasing<Src>::value, void*> = 0) {
+  call_assignment_no_alias(dst, src, func);
+}
+
+// by-pass "assume-aliasing"
+// When there is no aliasing, we require that 'dst' has been properly resized
+template <typename Dst, template <typename> class StorageBase, typename Src, typename Func>
+ inline constexpr void call_assignment(NoAlias<Dst, StorageBase>& dst, const Src& src,
+                                       const Func& func) {
+  call_assignment_no_alias(dst.expression(), src, func);
+}
+
+template <typename Dst, typename Src, typename Func>
+ inline constexpr void call_assignment_no_alias(Dst& dst, const Src& src,
+                                                const Func& func) {
+  enum {
+    NeedToTranspose = ((i32(Dst::RowsAtCompileTime) == 1 && i32(Src::ColsAtCompileTime) == 1) ||
+                       (i32(Dst::ColsAtCompileTime) == 1 && i32(Src::RowsAtCompileTime) == 1)) &&
+                      i32(Dst::SizeAtCompileTime) != 1
+  };
+
+  typedef std::Conditional<NeedToTranspose, Transpose<Dst>, Dst> ActualDstTypeCleaned;
+  typedef std::Conditional<NeedToTranspose, Transpose<Dst>, Dst&> ActualDstType;
+  ActualDstType actualDst(dst);
+
+  // TODO check whether this is the right place to perform these checks:
+  static_assert(Eigen::internal::is_lvalue<Dst>::value, "THIS_EXPRESSION_IS_NOT_A_LVALUE__IT_IS_READ_ONLY");
+  static_assert(((i32(Eigen::internal::size_of_xpr_at_compile_time<ActualDstTypeCleaned>::ret) == 0 && i32(Eigen::internal::size_of_xpr_at_compile_time<Src>::ret) == 0) || ((i32(ActualDstTypeCleaned::RowsAtCompileTime) == Eigen::Dynamic || i32(Src::RowsAtCompileTime) == Eigen::Dynamic || i32(ActualDstTypeCleaned::RowsAtCompileTime) == i32(Src::RowsAtCompileTime)) && (i32(ActualDstTypeCleaned::ColsAtCompileTime) == Eigen::Dynamic || i32(Src::ColsAtCompileTime) == Eigen::Dynamic || i32(ActualDstTypeCleaned::ColsAtCompileTime) == i32(Src::ColsAtCompileTime)))), "YOU_MIXED_MATRICES_OF_DIFFERENT_SIZES");
+  static_assert((Eigen::internal::has_ReturnType<ScalarBinaryOpTraits<ActualDstTypeCleaned::Scalar, Src::Scalar, Func>>::value), "YOU_MIXED_DIFFERENT_NUMERIC_TYPES__YOU_NEED_TO_USE_THE_CAST_METHOD_OF_MATRIXBASE_TO_CAST_NUMERIC_TYPES_EXPLICITLY");;
+
+  Assignment<ActualDstTypeCleaned, Src, Func>::run(actualDst, src, func);
+}
+
+template <typename Dst, typename Src, typename Func>
+ inline void call_restricted_packet_assignment_no_alias(Dst& dst, const Src& src,
+                                                        const Func& func) {
+  typedef evaluator<Dst> DstEvaluatorType;
+  typedef evaluator<Src> SrcEvaluatorType;
+  typedef restricted_packet_dense_assignment_kernel<DstEvaluatorType, SrcEvaluatorType, Func> Kernel;
+
+  static_assert(Eigen::internal::is_lvalue<Dst>::value, "THIS_EXPRESSION_IS_NOT_A_LVALUE__IT_IS_READ_ONLY");
+  static_assert((Eigen::internal::has_ReturnType<ScalarBinaryOpTraits<Dst::Scalar, Src::Scalar, Func>>::value), "YOU_MIXED_DIFFERENT_NUMERIC_TYPES__YOU_NEED_TO_USE_THE_CAST_METHOD_OF_MATRIXBASE_TO_CAST_NUMERIC_TYPES_EXPLICITLY");;
+
+  SrcEvaluatorType srcEvaluator(src);
+  resize_if_allowed(dst, src, func);
+
+  DstEvaluatorType dstEvaluator(dst);
+  Kernel kernel(dstEvaluator, srcEvaluator, func, dst.const_cast_derived());
+
+  dense_assignment_loop<Kernel>::run(kernel);
+}
+
+template <typename Dst, typename Src>
+ inline constexpr void call_assignment_no_alias(Dst& dst, const Src& src) {
+  call_assignment_no_alias(dst, src, internal::assign_op<Dst::Scalar, Src::Scalar>());
+}
+
+template <typename Dst, typename Src, typename Func>
+ inline constexpr void call_assignment_no_alias_no_transpose(Dst& dst, const Src& src,
+                                                             const Func& func) {
+  // TODO check whether this is the right place to perform these checks:
+  static_assert(Eigen::internal::is_lvalue<Dst>::value, "THIS_EXPRESSION_IS_NOT_A_LVALUE__IT_IS_READ_ONLY");
+  static_assert(((i32(Eigen::internal::size_of_xpr_at_compile_time<Dst>::ret) == 0 && i32(Eigen::internal::size_of_xpr_at_compile_time<Src>::ret) == 0) || ((i32(Dst::RowsAtCompileTime) == Eigen::Dynamic || i32(Src::RowsAtCompileTime) == Eigen::Dynamic || i32(Dst::RowsAtCompileTime) == i32(Src::RowsAtCompileTime)) && (i32(Dst::ColsAtCompileTime) == Eigen::Dynamic || i32(Src::ColsAtCompileTime) == Eigen::Dynamic || i32(Dst::ColsAtCompileTime) == i32(Src::ColsAtCompileTime)))), "YOU_MIXED_MATRICES_OF_DIFFERENT_SIZES");
+  static_assert((Eigen::internal::has_ReturnType<ScalarBinaryOpTraits<Dst::Scalar, Src::Scalar, Func>>::value), "YOU_MIXED_DIFFERENT_NUMERIC_TYPES__YOU_NEED_TO_USE_THE_CAST_METHOD_OF_MATRIXBASE_TO_CAST_NUMERIC_TYPES_EXPLICITLY");;
+
+  Assignment<Dst, Src, Func>::run(dst, src, func);
+}
+template <typename Dst, typename Src>
+ inline constexpr void call_assignment_no_alias_no_transpose(Dst& dst, const Src& src) {
+  call_assignment_no_alias_no_transpose(dst, src, internal::assign_op<Dst::Scalar, Src::Scalar>());
+}
+
+// forward declaration
+
+// Generic Dense to Dense assignment
+// Note that the last template argument "Weak" is needed to make it possible to perform
+// both partial specialization+SFINAE without ambiguous specialization
+template <typename DstXprType, typename SrcXprType, typename Functor, typename Weak>
+struct Assignment<DstXprType, SrcXprType, Functor, Dense2Dense, Weak> {
+   static inline constexpr void run(DstXprType& dst, const SrcXprType& src,
+                                    const Functor& func) {
+    if (!std::isConstantEvaluated()) {
+      internal::check_for_aliasing(dst, src);
+    }
+
+    call_dense_assignment_loop(dst, src, func);
+  }
+};
+
+template <typename DstXprType, typename SrcPlainObject, typename Weak>
+struct Assignment<DstXprType, CwiseNullaryOp<scalar_constant_op<DstXprType::Scalar>, SrcPlainObject>,
+                  assign_op<DstXprType::Scalar, DstXprType::Scalar>, Dense2Dense, Weak> {
+  using Scalar = DstXprType::Scalar;
+  using NullaryOp = scalar_constant_op<Scalar>;
+  using SrcXprType = CwiseNullaryOp<NullaryOp, SrcPlainObject>;
+  using Functor = assign_op<Scalar, Scalar>;
+   static inline void run(DstXprType& dst, const SrcXprType& src,
+                          const Functor& /*func*/) {
+    eigen_fill_impl<DstXprType>::run(dst, src);
+  }
+};
+
+template <typename DstXprType, typename SrcPlainObject, typename Weak>
+struct Assignment<DstXprType, CwiseNullaryOp<scalar_zero_op<DstXprType::Scalar>, SrcPlainObject>,
+                  assign_op<DstXprType::Scalar, DstXprType::Scalar>, Dense2Dense, Weak> {
+  using Scalar = DstXprType::Scalar;
+  using NullaryOp = scalar_zero_op<Scalar>;
+  using SrcXprType = CwiseNullaryOp<NullaryOp, SrcPlainObject>;
+  using Functor = assign_op<Scalar, Scalar>;
+   static inline void run(DstXprType& dst, const SrcXprType& src,
+                          const Functor& /*func*/) {
+    eigen_zero_impl<DstXprType>::run(dst, src);
+  }
+};
+
+// Generic assignment through evalTo.
+// TODO: not sure we have to keep that one, but it helps porting current code to new evaluator mechanism.
+// Note that the last template argument "Weak" is needed to make it possible to perform
+// both partial specialization+SFINAE without ambiguous specialization
+template <typename DstXprType, typename SrcXprType, typename Functor, typename Weak>
+struct Assignment<DstXprType, SrcXprType, Functor, EigenBase2EigenBase, Weak> {
+   static inline void run(
+      DstXprType& dst, const SrcXprType& src,
+      const internal::assign_op<DstXprType::Scalar, SrcXprType::Scalar>& /*func*/) {
+    Index dstRows = src.rows();
+    Index dstCols = src.cols();
+    if ((dst.rows() != dstRows) || (dst.cols() != dstCols)) dst.resize(dstRows, dstCols);
+
+    assert(dst.rows() == src.rows() && dst.cols() == src.cols());
+    src.evalTo(dst);
+  }
+
+  // NOTE The following two functions are templated to avoid their instantiation if not needed
+  //      This is needed because some expressions supports evalTo only and/or have 'void' as scalar type.
+  template <typename SrcScalarType>
+   static inline void run(
+      DstXprType& dst, const SrcXprType& src,
+      const internal::add_assign_op<DstXprType::Scalar, SrcScalarType>& /*func*/) {
+    Index dstRows = src.rows();
+    Index dstCols = src.cols();
+    if ((dst.rows() != dstRows) || (dst.cols() != dstCols)) dst.resize(dstRows, dstCols);
+
+    assert(dst.rows() == src.rows() && dst.cols() == src.cols());
+    src.addTo(dst);
+  }
+
+  template <typename SrcScalarType>
+   static inline void run(
+      DstXprType& dst, const SrcXprType& src,
+      const internal::sub_assign_op<DstXprType::Scalar, SrcScalarType>& /*func*/) {
+    Index dstRows = src.rows();
+    Index dstCols = src.cols();
+    if ((dst.rows() != dstRows) || (dst.cols() != dstCols)) dst.resize(dstRows, dstCols);
+
+    assert(dst.rows() == src.rows() && dst.cols() == src.cols());
+    src.subTo(dst);
+  }
+};
+}  // namespace internal
+}  // end namespace Eigen

@@ -1,0 +1,290 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bke
+ */
+
+namespace blender::bke {
+/* -------------------------------------------------------------------- */
+/** \name Geometry Component Implementation
+ * \{ */
+
+CurveComponent::CurveComponent() : GeometryComponent(Type::Curve) {}
+
+CurveComponent::CurveComponent(Curves *curve, GeometryOwnershipType ownership)
+    : GeometryComponent(Type::Curve), curves_(curve), ownership_(ownership)
+{
+}
+
+CurveComponent::~CurveComponent() { this.clear(); }
+
+GeometryComponentPtr CurveComponent::copy() const
+{
+  CurveComponent *new_component = new CurveComponent();
+  if (this.curves_ != nullptr) {
+    new_component->curves_ = BKE_curves_copy_for_eval(this.curves_);
+    new_component->ownership_ = GeometryOwnershipType::Owned;
+  }
+  return GeometryComponentPtr(new_component);
+}
+
+void CurveComponent::clear()
+{
+  assert(this.is_mutable() || this.is_expired());
+  if (this.curves_ != nullptr) {
+    if (this.ownership_ == GeometryOwnershipType::Owned) {
+      BKE_id_free(nullptr, this.curves_);
+    }
+    if (this.curve_for_render_ != nullptr) {
+      /* The curve created by this component should not have any edit mode data. */
+      assert(this.curve_for_render_->editfont == nullptr && this.curve_for_render_->editnurb == nullptr);
+      BKE_id_free(nullptr, this.curve_for_render_);
+      this.curve_for_render_ = nullptr;
+    }
+
+    this.curves_ = nullptr;
+  }
+}
+
+bool CurveComponent::has_curves() const { return this.curves_ != nullptr; }
+
+void CurveComponent::replace(Curves *curves, GeometryOwnershipType ownership)
+{
+  assert(this.is_mutable());
+  this.clear();
+  this.curves_ = curves;
+  this.ownership_ = ownership;
+}
+
+Curves *CurveComponent::release()
+{
+  assert(this.is_mutable());
+  Curves *curves = this.curves_;
+  this.curves_ = nullptr;
+  return curves;
+}
+
+const Curves *CurveComponent::get() const { return this.curves_; }
+
+Curves *CurveComponent::get_for_write()
+{
+  assert(this.is_mutable());
+  if (this.ownership_ == GeometryOwnershipType::ReadOnly) {
+    this.curves_ = BKE_curves_copy_for_eval(this.curves_);
+    this.ownership_ = GeometryOwnershipType::Owned;
+  }
+  return this.curves_;
+}
+
+bool CurveComponent::is_empty() const { return this.curves_ == nullptr; }
+bool CurveComponent::owns_direct_data() const { return this.ownership_ == GeometryOwnershipType::Owned; }
+
+void CurveComponent::ensure_owns_direct_data()
+{
+  assert(this.is_mutable());
+  if (this.ownership_ != GeometryOwnershipType::Owned) {
+    if (this.curves_) {
+      this.curves_ = BKE_curves_copy_for_eval(this.curves_);
+    }
+    this.ownership_ = GeometryOwnershipType::Owned;
+  }
+}
+
+void CurveComponent::count_memory(MemoryCounter &memory) const
+{
+  if (this.curves_) {
+    this.curves_->geometry.wrap().count_memory(memory);
+  }
+}
+
+const Curve *CurveComponent::get_curve_for_render() const
+{
+  if (this.curves_ == nullptr) {
+    return nullptr;
+  }
+  if (this.curve_for_render_ != nullptr) {
+    return this.curve_for_render_;
+  }
+  std::LockGuard lock{this.curve_for_render_mutex_};
+  if (this.curve_for_render_ != nullptr) {
+    return this.curve_for_render_;
+  }
+
+  this.curve_for_render_ = BKE_id_new_nomain<Curve>(nullptr);
+  this.curve_for_render_->curve_eval = this.curves_;
+
+  return this.curve_for_render_;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Curve Normals Access
+ * \{ */
+
+private Array<float3> curve_normal_point_domain(const CurvesGeometry &curves)
+{
+  const OffsetIndices points_by_curve = curves.points_by_curve();
+  const OffsetIndices evaluated_points_by_curve = curves.evaluated_points_by_curve();
+  const VArray<i8> types = curves.curve_types();
+  const VArray<i32> resolutions = curves.resolution();
+  const VArray<bool> curves_cyclic = curves.cyclic();
+  const AttributeAccessor attributes = curves.attributes();
+  const VArray<float3> custom_normals = *attributes.lookup_or_default<float3>(
+      "custom_normal", AttrDomain::Point, float3(0, 0, 1));
+
+  const Span<float3> positions = curves.positions();
+  const VArray<i8> normal_modes = curves.normal_mode();
+
+  const Span<float3> evaluated_normals = curves.evaluated_normals();
+
+  Array<float3> results(curves.points_num());
+
+  threading::parallel_for(curves.curves_range(), 128, [&](IndexRange range) {
+    Vector<float3> nurbs_tangents;
+
+    for (const i32 i_curve : range) {
+      const IndexRange points = points_by_curve[i_curve];
+      const IndexRange evaluated_points = evaluated_points_by_curve[i_curve];
+
+      MutableSpan<float3> curve_normals = results.as_mutable_span().slice(points);
+
+      switch (types[i_curve]) {
+        case CURVE_TYPE_CATMULL_ROM: {
+          const Span<float3> normals = evaluated_normals.slice(evaluated_points);
+          const i32 resolution = resolutions[i_curve];
+          for (const i32 i : IndexRange(points.size())) {
+            curve_normals[i] = normals[resolution * i];
+          }
+        }
+        case CURVE_TYPE_POLY:
+          curve_normals.copy_from(evaluated_normals.slice(evaluated_points));
+        case CURVE_TYPE_BEZIER: {
+          const Span<float3> normals = evaluated_normals.slice(evaluated_points);
+          curve_normals.first() = normals.first();
+          const Span<i32> offsets = curves.bezier_evaluated_offsets_for_curve(i_curve);
+          for (const i32 i : IndexRange(points.size()).drop_front(1)) {
+            curve_normals[i] = normals[offsets[i]];
+          }
+        }
+        case CURVE_TYPE_NURBS: {
+          /* For NURBS curves there is no obvious correspondence between specific evaluated points
+           * and control points, so normals are determined by treating them as poly curves. */
+          nurbs_tangents.clear();
+          nurbs_tangents.resize(points.size());
+          const bool cyclic = curves_cyclic[i_curve];
+          const Span<float3> curve_positions = positions.slice(points);
+          curves::poly::calculate_tangents(curve_positions, cyclic, nurbs_tangents);
+          switch (NormalMode(normal_modes[i_curve])) {
+            case NORMAL_MODE_Z_UP:
+              curves::poly::calculate_normals_z_up(nurbs_tangents, curve_normals);
+            case NORMAL_MODE_MINIMUM_TWIST:
+              curves::poly::calculate_normals_minimum(nurbs_tangents, cyclic, curve_normals);
+            case NORMAL_MODE_FREE:
+              custom_normals.materialize(points, results);
+          }
+        }
+      }
+    }
+  });
+  return results;
+}
+
+VArray<float3> curve_normals_varray(const CurvesGeometry &curves, const AttrDomain domain)
+{
+  const VArray<i8> types = curves.curve_types();
+  if (curves.is_single_type(CURVE_TYPE_POLY)) {
+    return curves.adapt_domain<float3>(
+        VArray<float3>::from_span(curves.evaluated_normals()), AttrDomain::Point, domain);
+  }
+
+  Array<float3> normals = curve_normal_point_domain(curves);
+
+  if (domain == AttrDomain::Point) {
+    return VArray<float3>::from_container(std::move(normals));
+  }
+
+  if (domain == AttrDomain::Curve) {
+    return curves.adapt_domain<float3>(
+        VArray<float3>::from_container(std::move(normals)), AttrDomain::Point, AttrDomain::Curve);
+  }
+
+  return nullptr;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Curve Length Field Input
+ * \{ */
+
+private VArray<f32> construct_curve_length_gvarray(const CurvesGeometry &curves,
+                                                   const AttrDomain domain)
+{
+  curves.ensure_evaluated_lengths();
+
+  VArray<bool> cyclic = curves.cyclic();
+  VArray<f32> lengths = VArray<f32>::from_func(
+      curves.curves_num(), [&curves, cyclic = std::move(cyclic)](i64 index) {
+        return curves.evaluated_length_total_for_curve(index, cyclic[index]);
+      });
+
+  if (domain == AttrDomain::Curve) {
+    return lengths;
+  }
+
+  if (domain == AttrDomain::Point) {
+    return curves.adapt_domain<f32>(std::move(lengths), AttrDomain::Curve, AttrDomain::Point);
+  }
+
+  return {};
+}
+
+CurveLengthFieldInput::CurveLengthFieldInput()
+    : CurvesFieldInput(CPPType::get<f32>(), "Spline Length node")
+{
+}
+
+GVArray CurveLengthFieldInput::get_varray_for_context(const CurvesGeometry &curves,
+                                                      const AttrDomain domain,
+                                                      const IndexMask & /*mask*/) const
+{
+  return construct_curve_length_gvarray(curves, domain);
+}
+
+void CurveLengthFieldInput::hash_unique(UniqueHashBytes &hash,
+                                        fn::FieldHashDeep & /*deep_hash_cache*/) const
+{
+  static constexpr i8 id = 0;
+  hash.add(&id);
+}
+
+std::Optional<AttrDomain> CurveLengthFieldInput::preferred_domain(
+    const CurvesGeometry & /*curves*/) const
+{
+  return AttrDomain::Curve;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Attribute Access
+ * \{ */
+
+std::Optional<AttributeAccessor> CurveComponent::attributes() const
+{
+  return AttributeAccessor(this.curves_ ? &this.curves_->geometry : nullptr,
+                                curves::get_attribute_accessor_functions());
+}
+
+std::Optional<MutableAttributeAccessor> CurveComponent::attributes_for_write()
+{
+  Curves *curves = this.get_for_write();
+  return MutableAttributeAccessor(curves ? &curves->geometry : nullptr,
+                                  curves::get_attribute_accessor_functions());
+}
+
+/** \} */
+}  // namespace blender::bke

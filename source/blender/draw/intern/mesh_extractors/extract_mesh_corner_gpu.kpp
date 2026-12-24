@@ -1,0 +1,188 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup draw
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::draw {
+private template<typename GetIndex>
+gpu::VertBufPtr bm_corner_indices_create(const BMesh &bm, const GetIndex get_index)
+{
+  gpu::VertBufPtr buf = gpu::VertBuf::from_size<i32>(bm.totloop);
+  MutableSpan<i32> data = buf->data<i32>();
+  threading::parallel_for(IndexRange(bm.totface), 2048, [&](const IndexRange range) {
+    for (const i32 face_index : range) {
+      const BMFace &face = *BM_face_at_index(&const_cast<BMesh &>(bm), face_index);
+      const BMLoop *loop = ((&face)->l_first);
+      for ([[maybe_unused]] const i32 i : IndexRange(face.len)) {
+        data[_bm_elem_index_get(&(loop)->head)] = get_index(*loop);
+        loop = loop->next;
+      }
+    }
+  });
+  return buf;
+}
+
+private gpu::VertBuf &corner_verts_ensure(const MeshRenderData &mr, MeshBufferCache &cache)
+{
+  if (!cache.corner_verts) {
+    if (mr.extract_type == MeshExtractType::Mesh) {
+      cache.corner_verts = gpu::VertBuf::from_span(mr.corner_verts);
+    }
+    else {
+      cache.corner_verts = bm_corner_indices_create(
+          *mr.bm, [](const BMLoop &loop) { return _bm_elem_index_get(&(loop.v)->head); });
+    }
+  }
+  return *cache.corner_verts;
+}
+
+private gpu::VertBuf &corner_edges_ensure(const MeshRenderData &mr, MeshBufferCache &cache)
+{
+  if (!cache.corner_edges) {
+    if (mr.extract_type == MeshExtractType::Mesh) {
+      cache.corner_edges = gpu::VertBuf::from_span(mr.corner_edges);
+    }
+    else {
+      cache.corner_edges = bm_corner_indices_create(
+          *mr.bm, [](const BMLoop &loop) { return _bm_elem_index_get(&(loop.e)->head); });
+    }
+  }
+  return *cache.corner_edges;
+}
+
+private gpu::VertBuf &face_offsets_ensure(const MeshRenderData &mr, MeshBufferCache &cache)
+{
+  if (cache.face_offsets) {
+    return *cache.face_offsets;
+  }
+  if (mr.extract_type == MeshExtractType::Mesh) {
+    cache.face_offsets = gpu::VertBuf::from_span(mr.faces.data().cast<uint>());
+    return *cache.face_offsets;
+  }
+  const BMesh &bm = *mr.bm;
+  cache.face_offsets = gpu::VertBuf::from_size<i32>(bm.totface + 1);
+  MutableSpan<i32> data = cache.face_offsets->data<i32>();
+  threading::parallel_for(IndexRange(bm.totface), 4096, [&](const IndexRange range) {
+    for (const i32 face_index : range) {
+      const BMFace &face = *BM_face_at_index(&const_cast<BMesh &>(bm), face_index);
+      data[face_index] = _bm_elem_index_get(&(((&face)->l_first))->head);
+    }
+  });
+  data[bm.totface] = bm.totloop;
+  return *cache.face_offsets;
+}
+
+private void dispatch_batched(gpu::Shader *shader, const i32 size)
+{
+  const i64 max_batch_size = i64(GPU_max_work_group_count(0)) *
+                                 DRW_MESH_TO_CORNER_GROUP_SIZE;
+  i32 start = 0;
+  while (start < size) {
+    const i32 batch_size = std::min(i64(size - start), max_batch_size);
+    GPU_shader_uniform_1i(shader, "start", start);
+    GPU_shader_uniform_1i(shader, "count", batch_size);
+    GPU_compute_dispatch(shader, divide_ceil_u(batch_size, DRW_MESH_TO_CORNER_GROUP_SIZE), 1, 1);
+    start += batch_size;
+  }
+}
+
+private i32 element_size(const gpu::VertBuf &src, const gpu::VertBuf &dst)
+{
+  const i32 size = GPU_vertbuf_get_format(&dst)->stride;
+  assert(GPU_vertbuf_get_format(&src)->stride == size);
+  ((void)(src));
+  return size;
+}
+
+private void gather_to_corner_gpu(const MeshRenderData &mr,
+                                  gpu::VertBuf &src,
+                                  gpu::VertBuf &indices,
+                                  gpu::VertBuf &dst)
+{
+  assert(GPU_vertbuf_get_vertex_len(&dst) >= mr.corners_num);
+  gpu::Shader *shader = DRW_shader_mesh_gather_get(element_size(src, dst));
+
+  /* Shader concurent usage is not thread-safe. */
+  /* TODO(fclem): Lock on the specific shader instead of have a global lock or duplicate shaders
+   * for every thread needing it. */
+  static std::Mutex mutex;
+  std::ScopedLock lock(mutex);
+
+  GPU_shader_bind(shader);
+  GPU_vertbuf_bind_as_ssbo(&src, 0);
+  GPU_vertbuf_bind_as_ssbo(&indices, 1);
+  GPU_vertbuf_bind_as_ssbo(&dst, 2);
+  dispatch_batched(shader, mr.corners_num);
+  GPU_memory_barrier(GPU_BARRIER_VERTEX_ATTRIB_ARRAY | GPU_BARRIER_SHADER_STORAGE);
+  GPU_shader_unbind();
+}
+
+void gather_vert_to_corner_gpu(const MeshRenderData &mr,
+                               MeshBufferCache &cache,
+                               gpu::VertBuf &src,
+                               gpu::VertBuf &dst)
+{
+  if (mr.corners_num == 0) {
+    return;
+  }
+  assert(GPU_vertbuf_get_vertex_len(&src) == mr.verts_num);
+  gather_to_corner_gpu(mr, src, corner_verts_ensure(mr, cache), dst);
+}
+
+void gather_edge_to_corner_gpu(const MeshRenderData &mr,
+                               MeshBufferCache &cache,
+                               gpu::VertBuf &src,
+                               gpu::VertBuf &dst)
+{
+  if (mr.corners_num == 0) {
+    return;
+  }
+  assert(GPU_vertbuf_get_vertex_len(&src) == mr.edges_num);
+  gather_to_corner_gpu(mr, src, corner_edges_ensure(mr, cache), dst);
+}
+
+void scatter_face_to_corner_gpu(const MeshRenderData &mr,
+                                MeshBufferCache &cache,
+                                gpu::VertBuf &src,
+                                gpu::VertBuf &dst)
+{
+  if (mr.corners_num == 0) {
+    return;
+  }
+  assert(GPU_vertbuf_get_vertex_len(&src) == mr.faces_num);
+  assert(GPU_vertbuf_get_vertex_len(&dst) >= mr.corners_num);
+  gpu::Shader *shader = DRW_shader_mesh_scatter_faces_get(element_size(src, dst));
+
+  /* Shader concurent usage is not thread-safe. */
+  /* TODO(fclem): Lock on the specific shader instead of have a global lock or duplicate shaders
+   * for every thread needing it. */
+  static std::Mutex mutex;
+  std::ScopedLock lock(mutex);
+
+  GPU_shader_bind(shader);
+  GPU_vertbuf_bind_as_ssbo(&src, 0);
+  GPU_vertbuf_bind_as_ssbo(&face_offsets_ensure(mr, cache), 1);
+  GPU_vertbuf_bind_as_ssbo(&dst, 2);
+  dispatch_batched(shader, mr.faces_num);
+  GPU_memory_barrier(GPU_BARRIER_VERTEX_ATTRIB_ARRAY | GPU_BARRIER_SHADER_STORAGE);
+  GPU_shader_unbind();
+}
+}  // namespace blender::draw

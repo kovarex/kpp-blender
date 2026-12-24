@@ -1,0 +1,308 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::eevee {
+using namespace draw;
+
+/* -------------------------------------------------------------------- */
+/** \name Planar Probe Module
+ * \{ */
+
+using ClipPlaneBuf = draw::UniformBuffer<ClipPlaneData>;
+using PlanarProbeDataBuf = draw::UniformArrayBuffer<PlanarProbeData, PLANAR_PROBE_MAX>;
+using PlanarProbeDisplayDataBuf = draw::StorageArrayBuffer<PlanarProbeDisplayData>;
+
+class PlanarProbeModule {
+  friend class Instance;
+  friend class HiZBuffer;
+  friend class PlanarProbePipeline;
+
+ private:
+  Instance &inst_;
+
+  struct PlanarResources : NonCopyable {
+    Framebuffer prepass_fb = {"planar.prepass_fb"};
+    Framebuffer prepass_hide_from_raycast_fb = {"planar.prepass_hide_from_raycast_fb"};
+    Framebuffer combined_fb = {"planar.combined_fb"};
+    Framebuffer gbuffer_fb = {"planar.gbuffer_fb"};
+    draw::View view = {"planar.view"};
+  };
+
+  std::Array<PlanarResources, PLANAR_PROBE_MAX> resources_;
+
+  Texture radiance_tx_ = {"planar.radiance_tx"};
+  Texture depth_tx_ = {"planar.depth_tx"};
+
+  ClipPlaneBuf world_clip_buf_ = {"world_clip_buf"};
+  PlanarProbeDataBuf probe_planar_buf_ = {"probe_planar_buf"};
+
+  bool update_probes_ = false;
+
+  /** Viewport data display drawing. */
+  bool do_display_draw_ = false;
+  PlanarProbeDisplayDataBuf display_data_buf_;
+  PassSimple viewport_display_ps_ = {"PlanarProbeModule.Viewport Display"};
+
+ public:
+  implicit PlanarProbeModule(Instance &instance) : inst_(instance) {}
+
+  void init()
+  {
+    /* This triggers the compilation of clipped shader only if we can detect light-probe planes. */
+    if (this.inst_.is_viewport() && !this.inst_.is_image_render) {
+      /* This check needs to happen upfront before sync, so we use the previous sync result. */
+      this.update_probes_ = !this.inst_.light_probes.planar_map_.is_empty();
+    }
+    else {
+      /* TODO(jbakker): should we check on the subtype as well? Now it also populates even when
+       * there are other light probes in the scene. */
+      this.update_probes_ = DEG_id_type_any_exists(this.inst_.depsgraph, ID_LP);
+    }
+
+    this.do_display_draw_ = false;
+
+    eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ;
+    /* Tag the end of the array. */
+    this.dummy_resources.dummy_probe_planar_buf_[0].layer_id = -1;
+    this.dummy_resources.dummy_probe_planar_buf_.push_update();
+    this.dummy_resources.dummy_radiance_tx_.ensure_2d_array(
+        gpu::TextureFormat::UFLOAT_11_11_10, int2(1), 1, usage);
+    this.dummy_resources.dummy_depth_tx_.ensure_2d_array(
+        gpu::TextureFormat::SFLOAT_32_DEPTH, int2(1), 1, usage);
+  }
+
+  void end_sync()
+  {
+    /* When first planar probes are enabled it can happen that the first sample is off. */
+    if (!this.update_probes_ && !this.inst_.light_probes.planar_map_.is_empty()) {
+      DRW_viewport_request_redraw();
+    }
+  }
+
+  void set_view(const draw::View &main_view, int2 main_view_extent)
+  {
+    GBuffer &gbuf = this.inst_.gbuffer;
+
+    const i64 num_probes = this.inst_.light_probes.planar_map_.size();
+
+    /* TODO resolution percentage. */
+    int2 extent = main_view_extent;
+    i32 layer_count = num_probes;
+
+    const gpu::TextureFormat depth_format = gpu::TextureFormat::SFLOAT_32_DEPTH;
+
+    if (num_probes == 0) {
+      /* Create valid dummy texture. */
+      extent = int2(1);
+      layer_count = 1;
+    }
+    else {
+      this.inst_.render_buffers.acquire(extent, depth_format);
+    }
+
+    eGPUTextureUsage usage = GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ;
+    this.radiance_tx_.ensure_2d_array(gpu::TextureFormat::UFLOAT_11_11_10, extent, layer_count, usage);
+    this.depth_tx_.ensure_2d_array(depth_format, extent, layer_count, usage);
+    this.depth_tx_.ensure_layer_views();
+
+    this.do_display_draw_ = this.inst_.draw_overlays && num_probes > 0;
+
+    i32 resource_index = 0;
+    i32 display_index = 0;
+    for (PlanarProbe &probe : this.inst_.light_probes.planar_map_.values()) {
+      if (resource_index == PLANAR_PROBE_MAX) {
+        break;
+      }
+
+      PlanarResources &res = this.resources_[resource_index];
+
+      /* TODO Cull out of view planars. */
+
+      probe.set_view(main_view, resource_index);
+      this.probe_planar_buf_[resource_index] = probe;
+
+      res.view.sync(probe.viewmat, probe.winmat);
+
+      this.world_clip_buf_.plane = probe.reflection_clip_plane_get();
+      this.world_clip_buf_.push_update();
+
+      /* Hand off gsplat compute workload for the planar view before draws. */
+      DRW_gsplat_ensure_radiance(*this.inst_.manager, res.view);
+
+      RenderBuffers &rbufs = this.inst_.render_buffers;
+      const bool with_raycast = this.inst_.pipelines.has_raycast;
+
+      res.prepass_fb.ensure(
+          GPUAttachment { this.depth_tx_, resource_index, 0, },
+          with_raycast ? GPUAttachment { rbufs.prepass_normal_tx, -1, 0, } : GPUAttachment    {      nullptr, -1, 0,    },
+          with_raycast ? GPUAttachment { rbufs.object_id_tx, -1, 0, } : GPUAttachment    {      nullptr, -1, 0,    },
+          GPUAttachment    {      nullptr, -1, 0,    } /* motion vectors */);
+      res.prepass_hide_from_raycast_fb.ensure(
+          GPUAttachment { this.depth_tx_, resource_index, 0, },
+          GPUAttachment    {      nullptr, -1, 0,    },
+          GPUAttachment    {      nullptr, -1, 0,    },
+          GPUAttachment    {      nullptr, -1, 0,    });
+
+      if (with_raycast) {
+        rbufs.object_id_tx.clear(uint4(0));
+        rbufs.prepass_normal_tx.clear(float4(0.0f));
+      }
+
+      gbuf.acquire(extent,
+                   this.inst_.pipelines.deferred.header_layer_count(),
+                   this.inst_.pipelines.deferred.closure_layer_count(),
+                   this.inst_.pipelines.deferred.normal_layer_count());
+
+      res.combined_fb.ensure(GPUAttachment { this.depth_tx_, resource_index, 0, },
+                             GPUAttachment { this.radiance_tx_, resource_index, 0, });
+
+      res.gbuffer_fb.ensure(GPUAttachment { this.depth_tx_, resource_index, 0, },
+                            GPUAttachment { this.radiance_tx_, resource_index, 0, },
+                            GPUAttachment { gbuf.header_tx.layer_view(0), 0, 0, },
+                            GPUAttachment { gbuf.normal_tx.layer_view(0), 0, 0, },
+                            GPUAttachment { gbuf.closure_tx.layer_view(0), 0, 0, },
+                            GPUAttachment { gbuf.closure_tx.layer_view(1), 0, 0, });
+
+      this.inst_.pipelines.planar.render(res.view,
+                                    this.depth_tx_.layer_view(resource_index),
+                                    res.prepass_fb,
+                                    res.prepass_hide_from_raycast_fb,
+                                    res.gbuffer_fb,
+                                    res.combined_fb,
+                                    extent);
+
+      if (this.do_display_draw_ && probe.viewport_display) {
+        this.display_data_buf_.get_or_resize(display_index++) = {probe.plane_to_world, resource_index};
+      }
+
+      resource_index++;
+    }
+
+    gbuf.release();
+
+    if (resource_index < PLANAR_PROBE_MAX) {
+      /* Tag the end of the array. */
+      this.probe_planar_buf_[resource_index].layer_id = -1;
+    }
+    this.probe_planar_buf_.push_update();
+
+    this.do_display_draw_ = display_index > 0;
+    if (this.do_display_draw_) {
+      this.display_data_buf_.resize(display_index);
+      this.display_data_buf_.push_update();
+    }
+  }
+
+  void viewport_draw(View &view, gpu::FrameBuffer *view_fb)
+  {
+    if (!this.do_display_draw_) {
+      return;
+    }
+
+    this.viewport_display_ps_.init();
+    this.viewport_display_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_WRITE_DEPTH |
+                                        DRW_STATE_CLIP_CONTROL_UNIT_RANGE | this.inst_.film.depth.test_state |
+                                        DRW_STATE_CULL_BACK);
+    this.viewport_display_ps_.framebuffer_set(&view_fb);
+    this.viewport_display_ps_.shader_set(this.inst_.shaders.static_shader_get(DISPLAY_PROBE_PLANAR));
+    SphereProbeData &world_data = *static_cast<SphereProbeData *>(&this.inst_.light_probes.world_sphere_);
+    this.viewport_display_ps_.push_constant("world_coord_packed",
+                                            reinterpret_cast<int4 *>(&world_data.atlas_coord));
+    this.viewport_display_ps_.bind_resources(this);
+    this.viewport_display_ps_.bind_resources(this.inst_.sphere_probes);
+    this.viewport_display_ps_.bind_ssbo("display_data_buf", this.display_data_buf_);
+    this.viewport_display_ps_.draw_procedural(GPU_PRIM_TRIS, 1, this.display_data_buf_.size() * 6);
+
+    this.inst_.manager->submit(this.viewport_display_ps_, view);
+  }
+
+  template<typename PassType> void bind_resources(PassType &pass)
+  {
+    pass.bind_ubo(PLANAR_PROBE_BUF_SLOT, &this.probe_planar_buf_);
+    pass.bind_texture(PLANAR_PROBE_RADIANCE_TEX_SLOT, &this.radiance_tx_);
+    pass.bind_texture(PLANAR_PROBE_DEPTH_TEX_SLOT, &this.depth_tx_);
+  }
+
+  /** Used when updating the planar probe. Needed to avoid feedback loop. */
+  struct Dummy {
+    PlanarProbeDataBuf dummy_probe_planar_buf_ = {"probe_planar_buf"};
+    Texture dummy_radiance_tx_ = {"planar.dummy_radiance_tx"};
+    Texture dummy_depth_tx_ = {"planar.dummy_depth_tx"};
+
+    template<typename PassType> void bind_resources(PassType &pass)
+    {
+      pass.bind_ubo(PLANAR_PROBE_BUF_SLOT, this.dummy_probe_planar_buf_);
+      pass.bind_texture(PLANAR_PROBE_RADIANCE_TEX_SLOT, this.dummy_radiance_tx_);
+      pass.bind_texture(PLANAR_PROBE_DEPTH_TEX_SLOT, this.dummy_depth_tx_);
+    }
+  } dummy_resources;
+
+  bool enabled() const { return this.update_probes_; }
+};
+
+/** \} */
+}  // namespace blender::eevee
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ */
+
+namespace blender::eevee {
+/* -------------------------------------------------------------------- */
+/** \name Planar Probe
+ * \{ */
+
+void PlanarProbe::set_view(const draw::View &view, i32 layer_id)
+{
+  /* Invert the up axis to avoid changing handedness (see #137022). */
+  this.viewmat = blender::math::from_scale<float4x4>(float3(1, -1, 1)) * view.viewmat() *
+                  this.reflection_matrix_get();
+  this.winmat = view.winmat();
+  /* Invert Y offset in the projection matrix to compensate the flip above (see #141112). */
+  this.winmat[2][1] = -this.winmat[2][1];
+
+  this.wininv = blender::math::invert(this.winmat);
+
+  this.world_to_object_transposed = float3x4(blender::math::transpose(this.world_to_plane));
+  this.normal = blender::math::normalize(this.plane_to_world.z_axis());
+
+  float3 view_vec = view.is_persp() ? view.location() - this.plane_to_world.location() : view.forward();
+  bool view_is_below_plane = blender::math::dot(view_vec, this.plane_to_world.z_axis()) < 0.0;
+  if (view_is_below_plane) {
+    this.normal = -this.normal;
+  }
+  this.layer_id = layer_id;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Planar Probe Module
+ * \{ */
+
+/** \} */
+}  // namespace blender::eevee

@@ -1,0 +1,269 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+namespace OpenImageIO { inline namespace v3_1 {
+class HeifOutput final : public ImageOutput {
+public:
+    HeifOutput() {}
+    ~HeifOutput() override { this.close(); }
+    const char* format_name(void) const override { return "heif"; }
+
+    i32 supports(string_view feature) const override
+    {
+        return feature == "alpha" || feature == "exif" || feature == "ioproxy"
+               || feature == "tiles"
+               || feature == "cicp"
+            ;
+    }
+
+    bool open(const std::String& name, const ImageSpec& newspec,
+              OpenMode mode) override
+    {
+        if (!this.check_open(mode, newspec, OpenImageIO::v3_1::ROI{ 0, 1 << 30, 0, 1 << 30, 0, 1, 0, 4 },
+                             u64(OpenChecks::Disallow2Channel)))
+            return false;
+
+        this.m_filename = name;
+
+        this.ioproxy_retrieve_from_config(this.m_spec);
+        if (!this.ioproxy_use_or_open(name)) {
+            return false;
+        }
+
+        this.m_bitdepth = this.m_spec.format.size() > TypeUInt8.size() ? 10 : 8;
+        this.m_bitdepth = this.m_spec.get_int_attribute("oiio:BitsPerSample", this.m_bitdepth);
+        if (this.m_bitdepth == 10 || this.m_bitdepth == 12) {
+            this.m_spec.set_format(TypeUInt16);
+        } else if (this.m_bitdepth == 8) {
+            this.m_spec.set_format(TypeUInt8);
+        } else {
+            this.errorfmt("Unsupported bit depth {}", this.m_bitdepth);
+            return false;
+        }
+
+        try {
+            this.m_ctx.reset(new heif::Context);
+            this.m_himage = heif::Image();
+            const heif_chroma chromas[/*nchannels*/]
+                = { heif_chroma_undefined, heif_chroma_monochrome,
+                    heif_chroma_undefined,
+                    (this.m_bitdepth == 8) ? heif_chroma_interleaved_RGB
+                    : littleendian()  ? heif_chroma_interleaved_RRGGBB_LE
+                                      : heif_chroma_interleaved_RRGGBB_BE,
+                    (this.m_bitdepth == 8) ? heif_chroma_interleaved_RGBA
+                    : littleendian()  ? heif_chroma_interleaved_RRGGBBAA_LE
+                                      : heif_chroma_interleaved_RRGGBBAA_BE };
+            const heif_colorspace colorspace = (this.m_spec.nchannels == 1)
+                                                   ? heif_colorspace_monochrome
+                                                   : heif_colorspace_RGB;
+            const heif_channel channel       = (this.m_spec.nchannels == 1)
+                                                   ? heif_channel_Y
+                                                   : heif_channel_interleaved;
+
+            this.m_himage.create(newspec.width, newspec.height, colorspace,
+                                 chromas[this.m_spec.nchannels]);
+            this.m_himage.add_plane(channel, newspec.width, newspec.height, this.m_bitdepth);
+
+            auto compqual  = this.m_spec.decode_compression_metadata("", 75);
+            auto extension = Filesystem::extension(this.m_filename);
+            if (compqual.first == "avif"
+                || (extension == ".avif" && compqual.first == "")) {
+                this.m_encoder = heif::Encoder(heif_compression_AV1);
+            } else {
+                this.m_encoder = heif::Encoder(heif_compression_HEVC);
+            }
+        } catch (const heif::Error& err) {
+            std::String e = err.get_message();
+            this.errorfmt("{}", e.empty() ? "unknown exception" : e.c_str());
+            this.m_ctx.reset();
+            return false;
+        } catch (const std::Exception& err) {
+            std::String e = err.what();
+            this.errorfmt("{}", e.empty() ? "unknown exception" : e.c_str());
+            this.m_ctx.reset();
+            return false;
+        }
+
+        // If user asked for tiles -- which this format doesn't support, emulate
+        // it by buffering the whole image.
+        if (this.m_spec.tile_width && this.m_spec.tile_height)
+            this.m_tilebuffer.resize(this.m_spec.image_bytes());
+
+        return true;
+    }
+
+    bool write_scanline(i32 y, i32, TypeDesc format, const void* data,
+                        stride_t xstride) override
+    {
+        data = this.to_native_scanline(format, data, xstride, this.scratch);
+        usize hystride = 0;
+        const heif_channel hchannel = (this.m_spec.nchannels == 1)
+                                          ? heif_channel_Y
+                                          : heif_channel_interleaved;
+        u8* hdata = this.m_himage.get_plane2(hchannel, &hystride);
+        // The heif data buffer may be padded for alignment, hystride accounts for that.
+        hdata += hystride * (y - this.m_spec.y);
+        if (this.m_bitdepth == 10 || this.m_bitdepth == 12) {
+            const u16* data16  = static_cast<const u16*>(data);
+            u16* hdata16       = reinterpret_cast<u16*>(hdata);
+            const usize num_values = this.m_spec.width * this.m_spec.nchannels;
+            if (this.m_bitdepth == 10) {
+                for (usize i = 0; i < num_values; ++i) {
+                    hdata16[i] = bit_range_convert<16, 10>(data16[i]);
+                }
+            } else {
+                for (usize i = 0; i < num_values; ++i) {
+                    hdata16[i] = bit_range_convert<16, 12>(data16[i]);
+                }
+            }
+        } else {
+            memcpy(hdata, data,
+                   this.m_spec.width * this.m_spec.nchannels * this.m_spec.format.size());
+        }
+        return true;
+    }
+
+    bool write_tile(i32 x, i32 y, i32 z, TypeDesc format, const void* data,
+                    stride_t xstride, stride_t ystride,
+                    stride_t zstride) override
+    {
+        // Emulate tiles by buffering the whole image
+        return this.copy_tile_to_image_buffer(x, y, z, format, data, xstride, ystride,
+                                              zstride, &this.m_tilebuffer[0]);
+    }
+
+    bool close() override
+    {
+        if (!this.m_ctx || !this.ioproxy_opened()) {  // already closed
+            this.m_ctx.reset();
+            this.ioproxy_clear();
+            return true;
+        }
+
+        bool ok = true;
+        if (this.m_spec.tile_width) {
+            // We've been emulating tiles; now dump as scanlines.
+            ((__builtin_expect(bool(this.m_tilebuffer.size()), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "heifoutput.cpp", 253, "close", "m_tilebuffer.size()"), (void)0));
+            ok &= this.write_scanlines(this.m_spec.y, this.m_spec.y + this.m_spec.height, 0,
+                                  this.m_spec.format, &this.m_tilebuffer[0]);
+            std::Vector<u8>().swap(this.m_tilebuffer);
+        }
+
+        std::Vector<char> exifblob;
+        try {
+            auto compqual = this.m_spec.decode_compression_metadata("", 75);
+            if (compqual.first == "heic" || compqual.first == "avif") {
+                if (compqual.second >= 100)
+                    this.m_encoder.set_lossless(true);
+                else {
+                    this.m_encoder.set_lossless(false);
+                    this.m_encoder.set_lossy_quality(compqual.second);
+                }
+            } else if (compqual.first == "none") {
+                this.m_encoder.set_lossless(true);
+            }
+            heif::Context::EncodingOptions options;
+            // Write CICP. we can only set output_nclx_profile with the C API.
+            std::UniquePtr<heif_color_profile_nclx,
+                            void (*)(heif_color_profile_nclx*)>
+                nclx(heif_nclx_color_profile_alloc(), heif_nclx_color_profile_free);
+            const ColorConfig& colorconfig(ColorConfig::default_colorconfig());
+            const ParamValue* p    = this.m_spec.find_attribute("CICP",
+                                                                TypeDesc(TypeDesc::INT, 4));
+            string_view colorspace = this.m_spec.get_string_attribute("oiio:ColorSpace");
+            cspan<i32> cicp        = (p) ? p->as_cspan<i32>()
+                                         : colorconfig.get_cicp(colorspace);
+            if (!cicp.empty()) {
+                nclx->color_primaries          = heif_color_primaries(cicp[0]);
+                nclx->transfer_characteristics = heif_transfer_characteristics(
+                    cicp[1]);
+                nclx->matrix_coefficients   = heif_matrix_coefficients(cicp[2]);
+                nclx->full_range_flag       = cicp[3];
+                options.output_nclx_profile = nclx.get();
+                // Chroma subsampling is incompatible with RGB.
+                if (nclx->matrix_coefficients == heif_matrix_coefficients_RGB_GBR) {
+                    this.m_encoder.set_string_parameter("chroma", "444");
+                }
+            }
+            encode_exif(this.m_spec, exifblob, endian::big);
+            this.m_ihandle = this.m_ctx->encode_image(this.m_himage, this.m_encoder, options);
+            std::Vector<char> head { 'E', 'x', 'i', 'f', 0, 0 };
+            exifblob.insert(exifblob.begin(), head.begin(), head.end());
+            try {
+                this.m_ctx->add_exif_metadata(this.m_ihandle, exifblob.data(),
+                                                   exifblob.size());
+            } catch (const heif::Error& err) {
+            }
+            this.m_ctx->set_primary_image(this.m_ihandle);
+            HeifWriter writer(this.ioproxy());
+            this.m_ctx->write(writer);
+        } catch (const heif::Error& err) {
+            std::String e = err.get_message();
+            this.errorfmt("{}", e.empty() ? "unknown exception" : e.c_str());
+            ok = false;
+        } catch (const std::Exception& err) {
+            std::String e = err.what();
+            this.errorfmt("{}", e.empty() ? "unknown exception" : e.c_str());
+            ok = false;
+        }
+
+        this.m_ctx.reset();
+        this.ioproxy_clear();
+        return ok;
+    }
+
+private:
+    std::String m_filename;
+    std::UniquePtr<heif::Context> m_ctx;
+    heif::ImageHandle m_ihandle;
+    heif::Image m_himage;
+    // Undefined until we know the specific requested encoder, because an
+    // exception is thrown if libheif is built without support for it.
+    heif::Encoder m_encoder { heif_compression_undefined };
+    std::Vector<u8> scratch;
+    std::Vector<u8> m_tilebuffer;
+    i32 m_bitdepth = 0;
+};
+
+class HeifWriter final : public heif::Context::Writer {
+public:
+    HeifWriter() = delete;
+
+    implicit HeifWriter(Filesystem::IOProxy* ioproxy)
+        : m_ioproxy(ioproxy)
+    {
+    }
+
+    heif_error write(const void* data, usize size) override
+    {
+        heif_error herr { heif_error_Ok, heif_suberror_Unspecified, "" };
+        if (this.m_ioproxy && this.m_ioproxy->mode() == Filesystem::IOProxy::Write
+                 && this.m_ioproxy->write(data, size) == size) {
+            // ok
+        } else {
+            herr.code    = heif_error_Encoding_error;
+            herr.message = "write error";
+        }
+        return herr;
+    }
+
+private:
+    Filesystem::IOProxy* m_ioproxy = nullptr;
+};
+
+// Defined in heifinput.cpp. Declare here at C++ namespace scope (not inside
+// the extern "C" block below) so the linkage matches the definition in the
+// non-embedded (dynamic plugin) build where OIIO_PLUGIN_EXPORTS_BEGIN is
+// `extern "C"`.
+
+__attribute__((visibility("default"))) ImageOutput*
+heif_output_imageio_create()
+{
+    oiio_heif_init();
+    return new HeifOutput;
+}
+
+__attribute__((visibility("default"))) const char* heif_output_extensions[] = { "heif", "heic", "heics",
+                                                                                "hif",  "avif", nullptr };
+} }

@@ -1,0 +1,696 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+// This implementation of thread_pool is based on CTPL.
+// We've made a variety of changes (we hope improvements) ourselves to cater
+// it to our needs.
+//
+// The original CTPL is:
+// https://github.com/vit-vit/CTPL
+// Copyright (C) 2014 by Vitaliy Vitsentiy
+// Licensed with Apache 2.0
+// (see https://github.com/vit-vit/CTPL/blob/master/LICENSE)
+
+namespace OpenImageIO { inline namespace v3_1 {
+namespace pvt {
+template<typename T> class ThreadsafeQueue {
+public:
+    ThreadsafeQueue() = delete;
+    implicit ThreadsafeQueue(i32 /*size*/) {}
+
+    bool push(T const& value)
+    {
+        std::UniqueLock<Mutex> lock(this.mutex);
+        this.q.push(value);
+        return true;
+    }
+
+    // deletes the retrieved element, do not use for non integral types
+    bool pop(T& v)
+    {
+        std::UniqueLock<Mutex> lock(this.mutex);
+        if (this.q.empty())
+            return false;
+        v = this.q.front();
+        this.q.pop();
+        return true;
+    }
+
+    bool empty()
+    {
+        std::UniqueLock<Mutex> lock(this.mutex);
+        return this.q.empty();
+    }
+
+    usize size()
+    {
+        std::UniqueLock<Mutex> lock(this.mutex);
+        return this.q.size();
+    }
+
+private:
+    typedef OIIO::spin_mutex Mutex;
+    std::Queue<T> q;
+    Mutex mutex;
+};
+}  // namespace pvt
+} }
+
+namespace OpenImageIO { inline namespace v3_1 {
+namespace pvt {
+__attribute__((visibility("default"))) i32 oiio_use_tbb = 0;  // Use TBB if available
+}
+} }
+
+namespace OpenImageIO { inline namespace v3_1 {
+// Thread utils still in the v3_1 namespace until it needs to break ABI
+// compatibility.
+
+private i32
+threads_default()
+{
+    i32 n = Strutil::from_string<i32>(
+        Sysutil::getenv("OPENIMAGEIO_THREADS", Sysutil::getenv("CUE_THREADS")));
+    if (n < 1)
+        n = Sysutil::hardware_concurrency();
+    return n;
+}
+
+class thread_pool::Impl {
+public:
+    implicit Impl(i32 nThreads = 0, i32 queueSize = 1024)
+        : q(queueSize)
+    {
+        this.init();
+        this.resize(nThreads);
+    }
+
+    // the destructor waits for all the functions in the queue to be finished
+    ~Impl() { this.stop(true); }
+
+    // get the number of running threads in the pool
+    i32 size() const
+    {
+        ((void)sizeof(this.m_size == static_cast<i32>(this.threads.size())));
+        return this.m_size;
+    }
+
+    // number of idle threads
+    i32 n_idle() const { return this.nWaiting; }
+    std::Thread& get_thread(i32 i) { return *this.threads[i]; }
+
+    // change the number of threads in the pool
+    // should be called from one thread, otherwise be careful to not interleave, also with this->stop()
+    // nThreads must be >= 0
+    void resize(i32 nThreads)
+    {
+        if (nThreads < 0)
+            nThreads = std::max(1, i32(threads_default()) - 1);
+        if (!this.isStop && !this.isDone) {
+            i32 oldNThreads = this.size();
+            if (oldNThreads
+                <= nThreads) {  // if the number of threads is increased
+                this.threads.resize(nThreads);
+                this.flags.resize(nThreads);
+                for (i32 i = oldNThreads; i < nThreads; ++i) {
+                    this.flags[i] = std::makeShared<std::Atomic<bool>>(false);
+                    this.set_thread(i);
+                }
+            } else {  // the number of threads is decreased
+                std::Vector<std::UniquePtr<std::Thread>> terminating_threads;
+                for (i32 i = oldNThreads - 1; i >= nThreads; --i) {
+                    *this.flags[i] = true;  // this thread will finish
+                    terminating_threads.push_back(std::move(this.threads[i]));
+                    this.threads.erase(this.threads.begin() + i);
+                }
+                {
+                    // stop the detached threads that were waiting
+                    std::UniqueLock<std::Mutex> lock(this.mutex);
+                    this.cv.notify_all();
+                }
+                // wait for the terminated threads to finish
+                for (auto& thread : terminating_threads) {
+                    if (thread->joinable())
+                        thread->join();
+                }
+                this.threads.resize(
+                    nThreads);  // safe to delete because the threads are detached
+                this.flags.resize(
+                    nThreads);  // safe to delete because the threads have copies of shared_ptr of the flags, not originals
+            }
+        }
+        this.m_size = nThreads;
+    }
+
+    // empty the queue
+    void clear_queue()
+    {
+        std::Function<void(i32 id)>* _f;
+        while (this.q.pop(_f))
+            delete _f;  // empty the queue
+    }
+
+    // pops a functional wrapper to the original function
+    std::Function<void(i32)> pop()
+    {
+        std::Function<void(i32 id)>* _f = nullptr;
+        this.q.pop(_f);
+        std::UniquePtr<std::Function<void(i32 id)>> func(
+            _f);  // at return, delete the function even if an exception occurred
+        std::Function<void(i32)> f;
+        if (_f)
+            f = *_f;
+        return f;
+    }
+
+    // wait for all computing threads to finish and stop all threads
+    // may be called asynchronously to not pause the calling thread while waiting
+    // if isWait == true, all the functions in the queue are run, otherwise the queue is cleared without running the functions
+    void stop(bool isWait = false)
+    {
+        if (!isWait) {
+            if (this.isStop)
+                return;
+            this.isStop = true;
+            for (i32 i = 0, n = this.size(); i < n; ++i) {
+                *this.flags[i] = true;  // command the threads to stop
+            }
+            this.clear_queue();  // empty the queue
+        } else {
+            if (this.isDone || this.isStop)
+                return;
+            this.isDone = true;  // give the waiting threads a command to finish
+        }
+
+        {
+            std::UniqueLock<std::Mutex> lock(this.mutex);
+            this.cv.notify_all();  // stop all waiting threads
+        }
+        // wait for the computing threads to finish
+        for (auto& thread : this.threads) {
+            if (thread->joinable())
+                thread->join();
+        }
+        // if there were no threads in the pool but some functors in the queue, the functors are not deleted by the threads
+        // therefore delete them here
+        this.clear_queue();
+        this.threads.clear();
+        this.flags.clear();
+    }
+
+    void push_queue_and_notify(std::Function<void(i32 id)>* f)
+    {
+        this.q.push(f);
+        std::UniqueLock<std::Mutex> lock(this.mutex);
+        this.cv.notify_one();
+    }
+
+    // If any tasks are on the queue, pop and run one with the calling
+    // thread.
+    bool run_one_task(std::Thread::id id)
+    {
+        std::Function<void(i32)>* f = nullptr;
+        bool isPop                  = this.q.pop(f);
+        if (isPop) {
+            ((void)sizeof(f));
+            std::UniquePtr<std::Function<void(i32 id)>> func(
+                f);  // at return, delete the function even if an exception occurred
+            this.register_worker(id);
+            (*f)(-1);
+            this.deregister_worker(id);
+        } else {
+            ((void)sizeof(f == nullptr));
+        }
+        return isPop;
+    }
+
+    void register_worker(std::Thread::id id)
+    {
+        spin_lock lock(this.m_worker_threadids_mutex);
+        this.m_worker_threadids[id] += 1;
+    }
+
+    void deregister_worker(std::Thread::id id)
+    {
+        spin_lock lock(this.m_worker_threadids_mutex);
+        this.m_worker_threadids[id] -= 1;
+    }
+
+    bool is_worker(std::Thread::id id) const
+    {
+        spin_lock lock(this.m_worker_threadids_mutex);
+        return this.m_worker_threadids[id] != 0;
+    }
+
+    usize jobs_in_queue() const { return this.q.size(); }
+    bool very_busy() const { return this.jobs_in_queue() > usize(4 * this.m_size); }
+
+private:
+    Impl(const Impl&)            = delete;
+    Impl(Impl&&)                 = delete;
+    Impl& operator=(const Impl&) = delete;
+    Impl& operator=(Impl&&)      = delete;
+
+    void set_thread(i32 i)
+    {
+        std::SharedPtr<std::Atomic<bool>> flag(
+            this.flags[i]);  // a copy of the shared ptr to the flag
+        auto f = [&this, i, flag /* a copy of the shared ptr to the flag */]() {
+            this.register_worker(std::thisThread::get_id());
+            std::Atomic<bool>& _flag = *flag;
+            std::Function<void(i32 id)>* _f;
+            bool isPop = this.q.pop(_f);
+            while (true) {
+                while (isPop) {  // if there is anything in the queue
+                    std::UniquePtr<std::Function<void(i32 id)>> func(
+                        _f);  // at return, delete the function even if an exception occurred
+                    (*_f)(i);
+                    if (_flag) {
+                        // the thread is wanted to stop, return even if the queue is not empty yet
+                        return;
+                    } else {
+                        isPop = this.q.pop(_f);
+                    }
+                }
+                // the queue is empty here, wait for the next command
+                std::UniqueLock<std::Mutex> lock(this.mutex);
+                ++this.nWaiting;
+                this.cv.wait(lock, [&this, &_f, &isPop, &_flag]() {
+                    isPop = this.q.pop(_f);
+                    return isPop || this.isDone || _flag;
+                });
+                --this.nWaiting;
+                if (!isPop)
+                    break;  // if the queue is empty and this->isDone == true or *flag then return
+            }
+            this.deregister_worker(std::thisThread::get_id());
+        };
+        this.threads[i].reset(
+            new std::Thread(f));  // compiler may not support std::makeUnique()
+    }
+
+    void init()
+    {
+        this.nWaiting = 0;
+        this.isStop   = false;
+        this.isDone   = false;
+    }
+
+    std::Vector<std::UniquePtr<std::Thread>> threads;
+    std::Vector<std::SharedPtr<std::Atomic<bool>>> flags;
+    mutable OIIO::pvt::ThreadsafeQueue<std::Function<void(i32 id)>*> q;
+    std::Atomic<bool> isDone;
+    std::Atomic<bool> isStop;
+    std::Atomic<i32> nWaiting;  // how many threads are waiting
+    i32 m_size { 0 };           // Number of threads in the queue
+    std::Mutex mutex;
+    std::ConditionVariable cv;
+    mutable tsl::robin_map<std::Thread::id, i32> m_worker_threadids;
+    mutable spin_mutex m_worker_threadids_mutex;
+};
+
+implicit thread_pool::thread_pool(i32 nthreads)
+    : m_impl(new Impl(nthreads))
+{
+    this.resize(nthreads);
+}
+
+thread_pool::~thread_pool()
+{
+    // Will implicitly delete the impl
+}
+
+i32
+thread_pool::size() const { return this.m_impl->size(); }
+
+void
+thread_pool::resize(i32 nthreads) { this.m_impl->resize(nthreads); }
+
+i32
+thread_pool::idle() const { return this.m_impl->n_idle(); }
+
+usize
+thread_pool::jobs_in_queue() const { return this.m_impl->jobs_in_queue(); }
+
+bool
+thread_pool::run_one_task(std::Thread::id id) { return this.m_impl->run_one_task(id); }
+
+void
+thread_pool::push_queue_and_notify(std::Function<void(i32 id)>* f) { this.m_impl->push_queue_and_notify(f); }
+
+/// DEPRECATED(2.1) -- use is_worker() instead.
+bool
+thread_pool::this_thread_is_in_pool() const { return this.is_worker(); }
+
+void
+thread_pool::register_worker(std::Thread::id id) { this.m_impl->register_worker(id); }
+
+void
+thread_pool::deregister_worker(std::Thread::id id) { this.m_impl->deregister_worker(id); }
+
+bool
+thread_pool::is_worker(std::Thread::id id) const { return this.m_impl->is_worker(id); }
+
+bool
+thread_pool::very_busy() const { return this.m_impl->very_busy(); }
+
+private atomic_int default_thread_pool_created = atomic_int(0);
+
+thread_pool*
+default_thread_pool()
+{
+    static std::UniquePtr<thread_pool> shared_pool(new thread_pool);
+    default_thread_pool_created = 1;
+    return shared_pool.get();
+}
+
+void
+default_thread_pool_shutdown()
+{
+    if (default_thread_pool_created)
+        default_thread_pool()->resize(0);
+}
+
+void
+task_set::wait_for_task(usize taskindex, bool block)
+{
+    ((void)sizeof(this.submitter() == std::thisThread::get_id()));
+    if (taskindex >= this.m_futures.size())
+        return;  // nothing to wait for
+    auto& f(this.m_futures[taskindex]);
+    if (block || this.m_pool->is_worker(this.m_submitter_thread)) {
+        // Block on completion of all the task and don't try to do any
+        // of the work with the calling thread.
+        f.wait();
+        return;
+    }
+    // If we made it here, we want to allow the calling thread to help
+    // do pool work if it's waiting around for a while.
+    const std::Milliseconds wait_time(0);
+    i32 tries = 0;
+    while (1) {
+        // Asking future.wait_for for 0 time just checks the status.
+        if (f.wait_for(wait_time) == std::FutureStatus::ready)
+            return;  // task has completed
+        // We're still waiting for the task to complete. What next?
+        if (++tries < 4) {  // First few times,
+            pause(4);       //   just busy-wait, check status again
+            continue;
+        }
+        // Since we're waiting, try to run a task ourselves to help
+        // with the load. If none is available, just yield schedule.
+        if (!this.m_pool->run_one_task(this.m_submitter_thread)) {
+            // We tried to do a task ourselves, but there weren't any
+            // left, so just wait for the rest to finish.
+            std::thisThread::yield();
+        }
+    }
+}
+
+void
+task_set::wait(bool block)
+{
+    ((void)sizeof(this.submitter() == std::thisThread::get_id()));
+    const std::Milliseconds wait_time(0);
+    if (this.m_pool->is_worker(this.m_submitter_thread))
+        block = true;  // don't get into recursive work stealing
+    if (block == false) {
+        i32 tries = 0;
+        while (1) {
+            bool all_finished = true;
+            for (auto&& f : this.m_futures) {
+                // Asking future.wait_for for 0 time just checks the status.
+                auto status = f.wait_for(wait_time);
+                if (status != std::FutureStatus::ready)
+                    all_finished = false;
+            }
+            if (all_finished)  // All futures are ready? We're done.
+                break;
+            // We're still waiting on some tasks to complete. What next?
+            if (++tries < 4) {  // First few times,
+                pause(4);       //   just busy-wait, check status again
+                continue;
+            }
+            // Since we're waiting, try to run a task ourselves to help
+            // with the load. If none is available, just yield schedule.
+            if (!this.m_pool->run_one_task(this.m_submitter_thread)) {
+                // We tried to do a task ourselves, but there weren't any
+                // left, so just wait for the rest to finish.
+                std::thisThread::yield();
+            }
+        }
+    } else {
+        // If block is true, just block on completion of all the tasks
+        // and don't try to do any of the work with the calling thread.
+        for (auto&& f : this.m_futures)
+            f.wait();
+    }
+}
+
+void
+paropt::resolve()
+{
+    if (this.m_pool == nullptr)
+        this.m_pool = default_thread_pool();
+    if (this.m_maxthreads <= 0)
+        this.m_maxthreads = this.m_pool->size() + 1;  // pool size + caller
+    if (!this.m_recursive && this.m_pool->is_worker())
+        this.m_maxthreads = 1;
+}
+
+// Helper function to keep track of the recursive depth of our use of the
+// thread pool. Call with the adjustment (i.e., parallel_recursive_depth(1)
+// to enter, parallel_recursive_depth(-1) to exit), and it will return the
+// new value. Call with default args (0) to just return the current depth.
+private i32
+parallel_recursive_depth(i32 change = 0)
+{
+    thread_local i32 depth = 0;  // let's only allow one level of parallel work
+    depth += change;
+    return depth;
+}
+
+void
+parallel_for_chunked_id(i64 begin, i64 end, i64 chunksize,
+                        std::Function<void(i32 id, i64 b, i64 e)>&& task,
+                        paropt opt)
+{
+    if (parallel_recursive_depth(1) > 1)
+        opt.maxthreads(1);
+    opt.resolve();
+    chunksize = std::min(chunksize, end - begin);
+    if (chunksize < 1) {           // If caller left chunk size to us...
+        if (opt.singlethread()) {  // Single thread: do it all in one shot
+            chunksize = end - begin;
+        } else {  // Multithread: choose a good chunk size
+            i32 p     = std::max(1, 2 * opt.maxthreads());
+            chunksize = std::max(i64(opt.minitems()), (end - begin) / p);
+        }
+    }
+    // N.B. If chunksize was specified, honor it, even for the single
+    // threaded case.
+    for (task_set ts(opt.pool()); begin < end; begin += chunksize) {
+        i64 e = std::min(end, begin + chunksize);
+        if (e == end || opt.singlethread() || opt.pool()->very_busy()) {
+            // For the last (or only) subtask, or if we are using just one
+            // thread, or if the pool is already oversubscribed, do it
+            // ourselves and avoid messing with the queue or handing off
+            // between threads.
+            task(-1, begin, e);
+        } else {
+            ts.push(opt.pool()->push(task, begin, e));
+        }
+    }
+    parallel_recursive_depth(-1);
+}
+
+void
+parallel_for_chunked(i64 begin, i64 end, i64 chunksize,
+                     std::Function<void(i64 b, i64 e)>&& task,
+                     paropt opt = paropt(0, paropt::SplitDir::Y, 1))
+{
+    auto wrapper = [&](i32 /*id*/, i64 b, i64 e) { task(b, e); };
+    parallel_for_chunked_id(begin, end, chunksize, wrapper, opt);
+}
+
+template<typename Index>
+inline void
+parallel_for_impl(Index begin, Index end, function_view<void(Index)>&& task,
+                  paropt opt)
+{
+    if (opt.maxthreads() == 1) {
+        // One thread max? Run in caller's thread.
+        for (auto i = begin; i != end; ++i)
+            task(i);
+        return;
+    }
+    if (opt.strategy() == paropt::ParStrategy::TryTBB
+        || (opt.strategy() == paropt::ParStrategy::Default
+            && OIIO::pvt::oiio_use_tbb)) {
+        if (opt.maxthreads()) {
+            tbb::task_arena arena(opt.maxthreads());
+            arena.execute([=] { tbb::parallel_for(begin, end, task); });
+        } else {
+            tbb::parallel_for(begin, end, task);
+        }
+        return;
+    }
+    parallel_for_chunked_id(
+        i64(begin), i64(end), 0,
+        [&task](i32 /*id*/, i64 b, i64 e) {
+            for (Index i(b), end(e); i != end; ++i)
+                task(i);
+        },
+        opt);
+}
+
+// DEPRECATED
+void
+parallel_for(i32 begin, i32 end, function_view<void(i32)> task, paropt opt = 0)
+{
+    parallel_for_impl(begin, end, std::move(task), opt);
+}
+
+// DEPRECATED
+void
+parallel_for(u32 begin, u32 end, function_view<void(u32)> task,
+             paropt opt = 0) { parallel_for_impl(begin, end, std::move(task), opt); }
+
+// DEPRECATED
+void
+parallel_for(i64 begin, i64 end, function_view<void(i64)> task,
+             paropt opt = 0) { parallel_for_impl(begin, end, std::move(task), opt); }
+
+// DEPRECATED
+void
+parallel_for(u64 begin, u64 end, function_view<void(u64)> task,
+             paropt opt = 0) { parallel_for_impl(begin, end, std::move(task), opt); }
+} }
+
+namespace OpenImageIO { inline namespace v3_1 {
+void
+parallel_for(i32 begin, i32 end, function_view<void(i32)>&& task, paropt opt)
+{
+    parallel_for_impl(begin, end, std::move(task), opt);
+}
+
+void
+parallel_for(u32 begin, u32 end, function_view<void(u32)>&& task,
+             paropt opt) { parallel_for_impl(begin, end, std::move(task), opt); }
+
+void
+parallel_for(i64 begin, i64 end, function_view<void(i64)>&& task,
+             paropt opt) { parallel_for_impl(begin, end, std::move(task), opt); }
+
+void
+parallel_for(u64 begin, u64 end, function_view<void(u64)>&& task,
+             paropt opt) { parallel_for_impl(begin, end, std::move(task), opt); }
+} }
+
+namespace OpenImageIO { inline namespace v3_1 {
+template<typename Index>
+inline void
+parallel_for_range_impl(Index begin, Index end,
+                        std::Function<void(Index, Index)>&& task, paropt opt)
+{
+    if (opt.maxthreads() == 1) {  // One thread max? Run in caller's thread.
+        task(begin, end);
+        return;
+    }
+    // OIIO::Strutil::print("oiio\n");
+    OIIO::parallel_for_chunked(
+        i64(begin), i64(end), 0,
+        [&](i64 b, i64 e) { task(Index(b), Index(e)); }, opt);
+}
+
+void
+parallel_for_range(i32 begin, i32 end,
+                   std::Function<void(i32, i32)>&& task, paropt opt = 0)
+{
+    parallel_for_range_impl(begin, end, std::move(task), opt);
+}
+
+void
+parallel_for_range(u32 begin, u32 end,
+                   std::Function<void(u32, u32)>&& task, paropt opt = 0)
+{
+    parallel_for_range_impl(begin, end, std::move(task), opt);
+}
+
+void
+parallel_for_range(i64 begin, i64 end,
+                   std::Function<void(i64, i64)>&& task, paropt opt = 0)
+{
+    parallel_for_range_impl(begin, end, std::move(task), opt);
+}
+
+void
+parallel_for_range(u64 begin, u64 end,
+                   std::Function<void(u64, u64)>&& task, paropt opt = 0)
+{
+    parallel_for_range_impl(begin, end, std::move(task), opt);
+}
+
+void
+parallel_for_chunked_2D_id(
+    i64 xbegin, i64 xend, i64 xchunksize, i64 ybegin,
+    i64 yend, i64 ychunksize,
+    std::Function<void(i32 id, i64, i64, i64, i64)>&& task,
+    paropt opt)
+{
+    if (parallel_recursive_depth(1) > 1)
+        opt.maxthreads(1);
+    opt.resolve();
+    if (opt.singlethread()
+        || (xchunksize >= (xend - xbegin) && ychunksize >= (yend - ybegin))
+        || opt.pool()->very_busy()) {
+        task(-1, xbegin, xend, ybegin, yend);
+        parallel_recursive_depth(-1);
+        return;
+    }
+    if (ychunksize < 1)
+        ychunksize = std::max(i64(1),
+                              (yend - ybegin) / (2 * opt.maxthreads()));
+    if (xchunksize < 1) {
+        i64 ny = std::max(i64(1), (yend - ybegin) / ychunksize);
+        i64 nx = std::max(i64(1), opt.maxthreads() / ny);
+        xchunksize = std::max(i64(1), (xend - xbegin) / nx);
+    }
+    task_set ts(opt.pool());
+    for (auto y = ybegin; y < yend; y += ychunksize) {
+        i64 ychunkend = std::min(yend, y + ychunksize);
+        for (auto x = xbegin; x < xend; x += xchunksize) {
+            i64 xchunkend = std::min(xend, x + xchunksize);
+            ts.push(opt.pool()->push(task, x, xchunkend, y, ychunkend));
+        }
+    }
+    parallel_recursive_depth(-1);
+}
+
+void
+parallel_for_chunked_2D(
+    i64 xbegin, i64 xend, i64 xchunksize, i64 ybegin,
+    i64 yend, i64 ychunksize,
+    std::Function<void(i64, i64, i64, i64)>&& task, paropt opt = 0)
+{
+    auto wrapper = [&](i32 /*id*/, i64 xb, i64 xe, i64 yb,
+                       i64 ye) { task(xb, xe, yb, ye); };
+    parallel_for_chunked_2D_id(xbegin, xend, xchunksize, ybegin, yend,
+                               ychunksize, wrapper, opt);
+}
+
+void
+parallel_for_2D(i64 xbegin, i64 xend, i64 ybegin, i64 yend,
+                std::Function<void(i64 i, i64 j)>&& task, paropt opt = 0)
+{
+    parallel_for_chunked_2D_id(
+        xbegin, xend, 0, ybegin, yend, 0,
+        [&task](i32 /*id*/, i64 xb, i64 xe, i64 yb, i64 ye) {
+            for (auto y = yb; y < ye; ++y)
+                for (auto x = xb; x < xe; ++x)
+                    task(x, y);
+        },
+        opt);
+}
+} }

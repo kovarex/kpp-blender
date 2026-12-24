@@ -1,0 +1,583 @@
+/* SPDX-FileCopyrightText: 2022 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup draw
+ *
+ * View description and states.
+ *
+ * A `draw::View` object is required for drawing geometry using the DRW API and its internal
+ * culling system.
+ *
+ * One `View` object can actually contain multiple view matrices if the template parameter
+ * `view_len` is greater than 1. This is called multi-view rendering and the vertex shader must
+ * setting `drw_view_id` accordingly.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::draw {
+/* TODO: de-duplicate. */
+using ObjectBoundsBuf = StorageArrayBuffer<ObjectBounds, 128>;
+using ObjectInfosBuf = StorageArrayBuffer<ObjectInfos, 128>;
+using VisibilityBuf = StorageArrayBuffer<uint, 4, true>;
+
+class View {
+  friend Manager;
+
+  /** Number of sync done by views. Used for fingerprint. */
+  static std::Atomic<u32> global_sync_counter_;
+
+  /* Local sync counter. Used for fingerprint. */
+  u32 sync_counter_ = 0;
+
+ protected:
+  /** TODO(fclem): Maybe try to reduce the minimum cost if the number of view is lower. */
+
+  UniformArrayBuffer<ViewMatrices, DRW_VIEW_MAX> data_;
+  UniformArrayBuffer<ViewCullingData, DRW_VIEW_MAX> culling_;
+  /** Frozen version of data_ used for debugging culling. */
+  UniformArrayBuffer<ViewMatrices, DRW_VIEW_MAX> data_freeze_;
+  UniformArrayBuffer<ViewCullingData, DRW_VIEW_MAX> culling_freeze_;
+  /** Result of the visibility computation. 1 bit or 1 or 2 word per resource ID per view. */
+  VisibilityBuf visibility_buf_;
+  /* Fingerprint of the manager state when visibility was computed. */
+  u64 manager_fingerprint_ = 0;
+
+  const char *debug_name_;
+
+  i32 view_len_ = 0;
+
+  bool is_inverted_ = false;
+  bool do_visibility_ = true;
+  bool dirty_ = true;
+  bool frozen_ = false;
+  bool procedural_ = false;
+
+ public:
+  View() = delete;
+
+  implicit View(const char *name, i32 view_len = 1, bool procedural = false)
+      : visibility_buf_(name), debug_name_(name), view_len_(view_len), procedural_(procedural)
+  {
+    assert(view_len <= DRW_VIEW_MAX);
+  }
+
+  virtual ~View() = default;
+
+  void sync(const float4x4 &view_mat, const float4x4 &win_mat, i32 view_id = 0)
+  {
+    this.data_[view_id].viewmat = view_mat;
+    this.data_[view_id].viewinv = math::invert(view_mat);
+    this.data_[view_id].winmat = win_mat;
+    this.data_[view_id].wininv = math::invert(win_mat);
+
+    this.is_inverted_ = (is_negative_m4(view_mat.ptr()) == is_negative_m4(win_mat.ptr()));
+
+    this.frustum_boundbox_calc(view_id);
+    this.frustum_culling_planes_calc(view_id);
+    this.frustum_culling_sphere_calc(view_id);
+
+    this.dirty_ = true;
+    this.manager_fingerprint_ = 0;
+    /* Add 2 to always have a non-null number even in case of overflow. */
+    this.sync_counter_ = (This::global_sync_counter_ += 2);
+  }
+
+  /** Enable or disable every visibility test (frustum culling, HiZ culling). */
+  void visibility_test(bool enable) { this.do_visibility_ = enable; }
+
+  /**
+   * Update culling data using a compute shader.
+   * This is to be used if the matrices were updated externally
+   * on the GPU (not using the `sync()` method).
+   */
+  void compute_procedural_bounds()
+  {
+    /* Sync happens on the GPU. This is called after each sync. */
+    this.manager_fingerprint_ = 0;
+    /* Add 2 to always have a non-null number even in case of overflow. */
+    this.sync_counter_ = (This::global_sync_counter_ += 2);
+
+    GPU_debug_group_begin("View.compute_procedural_bounds");
+
+    gpu::Shader *shader = DRW_shader_draw_view_finalize_get();
+    GPU_shader_bind(shader);
+    GPU_uniformbuf_bind_as_ssbo(this.culling_, GPU_shader_get_ssbo_binding(shader, "view_culling_buf"));
+    GPU_uniformbuf_bind(this.data_, DRW_VIEW_UBO_SLOT);
+    GPU_compute_dispatch(shader, 1, 1, 1);
+    GPU_memory_barrier(GPU_BARRIER_UNIFORM);
+
+    GPU_debug_group_end();
+  }
+
+  bool is_persp(i32 view_id = 0) const
+  {
+    assert(view_id < this.view_len_);
+    return this.data_[view_id].winmat[3][3] == 0.0f;
+  }
+
+  bool is_inverted(i32 view_id = 0) const
+  {
+    assert(view_id < this.view_len_);
+    ((void)(view_id));
+    return this.is_inverted_;
+  }
+
+  f32 far_clip(i32 view_id = 0) const
+  {
+    assert(view_id < this.view_len_);
+    if (this.is_persp(view_id)) {
+      return -this.data_[view_id].winmat[3][2] / (this.data_[view_id].winmat[2][2] + 1.0f);
+    }
+    return -(this.data_[view_id].winmat[3][2] - 1.0f) / this.data_[view_id].winmat[2][2];
+  }
+
+  f32 near_clip(i32 view_id = 0) const
+  {
+    assert(view_id < this.view_len_);
+    if (this.is_persp(view_id)) {
+      return -this.data_[view_id].winmat[3][2] / (this.data_[view_id].winmat[2][2] - 1.0f);
+    }
+    return -(this.data_[view_id].winmat[3][2] + 1.0f) / this.data_[view_id].winmat[2][2];
+  }
+
+  const float3 &location(i32 view_id = 0) const
+  {
+    assert(view_id < this.view_len_);
+    return this.data_[view_id].viewinv.location();
+  }
+
+  const float3 &forward(i32 view_id = 0) const
+  {
+    assert(view_id < this.view_len_);
+    return this.data_[view_id].viewinv.z_axis();
+  }
+
+  const float4x4 &viewmat(i32 view_id = 0) const
+  {
+    assert(view_id < this.view_len_);
+    return this.data_[view_id].viewmat;
+  }
+
+  const float4x4 &viewinv(i32 view_id = 0) const
+  {
+    assert(view_id < this.view_len_);
+    return this.data_[view_id].viewinv;
+  }
+
+  const float4x4 &winmat(i32 view_id = 0) const
+  {
+    assert(view_id < this.view_len_);
+    return this.data_[view_id].winmat;
+  }
+
+  const float4x4 &wininv(i32 view_id = 0) const
+  {
+    assert(view_id < this.view_len_);
+    return this.data_[view_id].wininv;
+  }
+
+  /* Compute and return the perspective matrix. */
+  const float4x4 persmat(i32 view_id = 0) const
+  {
+    assert(view_id < this.view_len_);
+    return this.data_[view_id].winmat * this.data_[view_id].viewmat;
+  }
+
+  /** Compute the approximate world space radius of 1 pixel at 1 unit from the view origin. */
+  static f32 screen_pixel_radius(const float4x4 &wininv,
+                                 bool is_perspective,
+                                 const int2 &extent)
+  {
+    f32 min_dim = f32(min_ii(extent.x, extent.y));
+    float3 p0 = float3(-1.0f, -1.0f, 0.0f);
+    float3 p1 = float3(float2(min_dim / extent) * 2.0f - 1.0f, 0.0f);
+    p0 = math::project_point(wininv, p0);
+    p1 = math::project_point(wininv, p1);
+    /* Compute radius at unit plane from the camera. This is NOT the perspective division. */
+    if (is_perspective) {
+      p0 = p0 / p0.z;
+      p1 = p1 / p1.z;
+    }
+    return math::distance(p0, p1) / min_dim;
+  }
+
+  /** The approximate world space radius of 1 pixel at 1 unit from the view origin. */
+  f32 screen_pixel_radius(const int2 &extent, i32 view_id = 0) const
+  {
+    return this.screen_pixel_radius(this.wininv(view_id), this.is_persp(view_id), extent);
+  }
+
+  i32 visibility_word_per_draw() const { return (this.view_len_ == 1) ? 0 : divide_ceil_u(this.view_len_, 32); }
+  UniformArrayBuffer<ViewMatrices, DRW_VIEW_MAX> &matrices_ubo_get() { return this.data_; }
+
+  /* TODO(fclem): Remove. Global DST access. */
+  static View &default_get() { return *drw_get().data->default_view; }
+
+  static void default_set(const float4x4 &view_mat, const float4x4 &win_mat)
+  {
+    drw_get().data->default_view->sync(view_mat, win_mat);
+  }
+
+  /* Data to save per overlay to not rely on rv3d for rendering.
+   * TODO(fclem): Compute offset directly from the view. */
+  struct OffsetData {
+    /* Copy of rv3d->dist. */
+    f32 dist = 0.0f;
+    /* Copy of rv3d->persp. */
+    char persp = 0;
+    /* Copy of rv3d->is_persp. */
+    bool is_persp = false;
+
+    OffsetData() = default;
+
+    implicit OffsetData(const RegionView3D &rv3d)
+        : dist(rv3d.dist), persp(rv3d.persp), is_persp(rv3d.is_persp != 0)
+    {
+    }
+
+    float4x4 winmat_polygon_offset(const float4x4 &winmat, f32 offset)
+    {
+      f32 view_dist = this.dist;
+      /* Special exception for orthographic camera:
+       * `view_dist` isn't used as the depth range isn't the same. */
+      if (this.persp == RV3D_CAMOB && this.is_persp == false) {
+        view_dist = 1.0f / max_ff(fabsf(winmat[0][0]), fabsf(winmat[1][1]));
+      }
+
+      float4x4 result = winmat;
+      result[3][2] -= GPU_polygon_offset_calc(winmat.ptr(), view_dist, offset);
+      return result;
+    }
+
+    /* Return unit offset to apply to `gl_Position.z`. To be scaled depending on purpose. */
+    f32 polygon_offset_factor(const float4x4 &winmat)
+    {
+      f32 view_dist = this.dist;
+      /* Special exception for orthographic camera:
+       * `view_dist` isn't used as the depth range isn't the same. */
+      if (this.persp == RV3D_CAMOB && this.is_persp == false) {
+        view_dist = 1.0f / max_ff(fabsf(winmat[0][0]), fabsf(winmat[1][1]));
+      }
+
+      return GPU_polygon_offset_calc(winmat.ptr(), view_dist, 1.0);
+    }
+  };
+
+  /* Returns frustum planes equations. Available only after sync. */
+  std::Array<float4, 6> frustum_planes_get(i32 view_id = 0) const
+  {
+    return {this.culling_[view_id].frustum_planes.planes[0],
+            this.culling_[view_id].frustum_planes.planes[1],
+            this.culling_[view_id].frustum_planes.planes[2],
+            this.culling_[view_id].frustum_planes.planes[3],
+            this.culling_[view_id].frustum_planes.planes[4],
+            this.culling_[view_id].frustum_planes.planes[5]};
+  }
+
+  /* Returns frustum corners positions in world space. Available only after sync.
+   * Follow bounding box corner order. */
+  std::Array<float3, 8> frustum_corners_get(i32 view_id = 0) const
+  {
+    return {this.culling_[view_id].frustum_corners.corners[0].xyz(),
+            this.culling_[view_id].frustum_corners.corners[1].xyz(),
+            this.culling_[view_id].frustum_corners.corners[2].xyz(),
+            this.culling_[view_id].frustum_corners.corners[3].xyz(),
+            this.culling_[view_id].frustum_corners.corners[4].xyz(),
+            this.culling_[view_id].frustum_corners.corners[5].xyz(),
+            this.culling_[view_id].frustum_corners.corners[6].xyz(),
+            this.culling_[view_id].frustum_corners.corners[7].xyz()};
+  }
+
+ protected:
+  /** Called from draw manager. */
+  void bind()
+  {
+    if (this.dirty_ && !this.procedural_) {
+      this.dirty_ = false;
+      this.data_.push_update();
+      this.culling_.push_update();
+    }
+
+    GPU_uniformbuf_bind(this.data_, DRW_VIEW_UBO_SLOT);
+    GPU_uniformbuf_bind(this.culling_, DRW_VIEW_CULLING_UBO_SLOT);
+  }
+
+  virtual void compute_visibility(ObjectBoundsBuf &bounds,
+                                  ObjectInfosBuf &,
+                                  uint resource_len,
+                                  bool debug_freeze)
+  {
+    if (debug_freeze && this.frozen_ == false) {
+      this.data_freeze_[0] = static_cast<ViewMatrices>(this.data_[0]);
+      this.data_freeze_.push_update();
+      this.culling_freeze_[0] = static_cast<ViewCullingData>(this.culling_[0]);
+      this.culling_freeze_.push_update();
+    }
+    if (debug_freeze) {
+      float4x4 persmat = this.data_freeze_[0].winmat * this.data_freeze_[0].viewmat;
+      drw_debug_matrix_as_bbox(math::invert(persmat), float4(0, 1, 0, 1));
+    }
+    this.frozen_ = debug_freeze;
+
+    GPU_debug_group_begin("View.compute_visibility");
+
+    /* TODO(fclem): Early out if visibility hasn't changed. */
+
+    uint word_per_draw = this.visibility_word_per_draw();
+    /* Switch between tightly packed and set of whole word per instance. */
+    uint words_len = (this.view_len_ == 1) ? divide_ceil_u(resource_len, 32) :
+                                        resource_len * word_per_draw;
+    words_len = ceil_to_multiple_u(max_ii(1, words_len), 4);
+    /* TODO(fclem): Resize to nearest pow2 to reduce fragmentation. */
+    this.visibility_buf_.resize(words_len);
+
+    const u32 data = 0xFFFFFFFFu;
+    GPU_storagebuf_clear(this.visibility_buf_, data);
+
+    if (this.do_visibility_) {
+      gpu::Shader *shader = DRW_shader_draw_visibility_compute_get();
+      GPU_shader_bind(shader);
+      GPU_shader_uniform_1i(shader, "resource_len", resource_len);
+      GPU_shader_uniform_1i(shader, "view_len", this.view_len_);
+      GPU_shader_uniform_1i(shader, "visibility_word_per_draw", word_per_draw);
+      GPU_storagebuf_bind(bounds, GPU_shader_get_ssbo_binding(shader, "bounds_buf"));
+      GPU_storagebuf_bind(this.visibility_buf_, GPU_shader_get_ssbo_binding(shader, "visibility_buf"));
+      GPU_uniformbuf_bind(this.frozen_ ? this.data_freeze_ : this.data_, DRW_VIEW_UBO_SLOT);
+      GPU_uniformbuf_bind(this.frozen_ ? this.culling_freeze_ : this.culling_, DRW_VIEW_CULLING_UBO_SLOT);
+      GPU_compute_dispatch(shader, divide_ceil_u(resource_len, DRW_VISIBILITY_GROUP_SIZE), 1, 1);
+      GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE);
+    }
+
+    if (this.frozen_) {
+      /* Bind back the non frozen data. */
+      GPU_uniformbuf_bind(this.data_, DRW_VIEW_UBO_SLOT);
+      GPU_uniformbuf_bind(this.culling_, DRW_VIEW_CULLING_UBO_SLOT);
+    }
+
+    GPU_debug_group_end();
+  }
+
+  virtual VisibilityBuf &get_visibility_buffer() { return this.visibility_buf_; }
+
+  bool has_computed_visibility() const
+  {
+    /* NOTE: Even though manager fingerprint is not enough to check for update, it is still
+     * guaranteed to not be 0. So we can check weather or not this view has computed visibility
+     * after sync. Asserts will catch invalid usage . */
+    return this.manager_fingerprint_ != 0;
+  }
+
+  /* Fingerprint of the view for the current state.
+   * Not reliable enough for general update detection. Only to be used for debugging assertion. */
+  u64 fingerprint_get() const
+  {
+    assert(this.sync_counter_ != 0, "View should be synced at least once before use");
+    return this.sync_counter_;
+  }
+
+  void update_viewport_size();
+
+  /* WARNING: These 3 functions must be called in order */
+  void frustum_boundbox_calc(i32 view_id)
+  {
+    /* Extract the 8 corners from a Projection Matrix. */
+
+    MutableSpan<float4> corners = {this.culling_[view_id].frustum_corners.corners,
+                                        i64(ARRAY_SIZE(this.culling_[view_id].frustum_corners.corners))};
+
+    f32 left, right, bottom, top, near, far;
+    bool is_persp = this.data_[view_id].winmat[3][3] == 0.0f;
+
+    projmat_dimensions(this.data_[view_id].winmat.ptr(), &left, &right, &bottom, &top, &near, &far);
+
+    corners[0][2] = corners[3][2] = corners[7][2] = corners[4][2] = -near;
+    corners[0][0] = corners[3][0] = left;
+    corners[4][0] = corners[7][0] = right;
+    corners[0][1] = corners[4][1] = bottom;
+    corners[7][1] = corners[3][1] = top;
+
+    /* Get the coordinates of the far plane. */
+    if (is_persp) {
+      f32 sca_far = far / near;
+      left *= sca_far;
+      right *= sca_far;
+      bottom *= sca_far;
+      top *= sca_far;
+    }
+
+    corners[1][2] = corners[2][2] = corners[6][2] = corners[5][2] = -far;
+    corners[1][0] = corners[2][0] = left;
+    corners[6][0] = corners[5][0] = right;
+    corners[1][1] = corners[5][1] = bottom;
+    corners[2][1] = corners[6][1] = top;
+
+    const float4x4 &view_inv = this.data_[view_id].viewinv;
+    /* Transform into world space. */
+    for (float4 &corner : corners) {
+      corner = float4(math::transform_point(view_inv, float3(corner)), 1.0);
+    }
+  }
+
+  void frustum_culling_planes_calc(i32 view_id)
+  {
+    float4x4 persmat = this.data_[view_id].winmat * this.data_[view_id].viewmat;
+    planes_from_projmat(persmat.ptr(),
+                        this.culling_[view_id].frustum_planes.planes[0],
+                        this.culling_[view_id].frustum_planes.planes[5],
+                        this.culling_[view_id].frustum_planes.planes[1],
+                        this.culling_[view_id].frustum_planes.planes[3],
+                        this.culling_[view_id].frustum_planes.planes[4],
+                        this.culling_[view_id].frustum_planes.planes[2]);
+    /* Normalize. */
+    for (float4 &plane : this.culling_[view_id].frustum_planes.planes) {
+      f32 len = math::length(plane.xyz());
+      if (len != 0.0f) {
+        plane /= len;
+      }
+    }
+  }
+
+  void frustum_culling_sphere_calc(i32 view_id)
+  {
+    BoundSphere &bsphere = *reinterpret_cast<BoundSphere *>(&this.culling_[view_id].bound_sphere);
+    Span<float4> corners = {this.culling_[view_id].frustum_corners.corners,
+                                 i64(ARRAY_SIZE(this.culling_[view_id].frustum_corners.corners))};
+
+    /* Extract Bounding Sphere */
+    if (this.data_[view_id].winmat[3][3] != 0.0f) {
+      /* Orthographic */
+      /* The most extreme points on the near and far plane. (normalized device coords). */
+      const f32 *nearpoint = corners[0];
+      const f32 *farpoint = corners[6];
+
+      /* just use median point */
+      mid_v3_v3v3(bsphere.center, farpoint, nearpoint);
+      bsphere.radius = len_v3v3(bsphere.center, farpoint);
+    }
+    else if (this.data_[view_id].winmat[2][0] == 0.0f && this.data_[view_id].winmat[2][1] == 0.0f) {
+      /* Perspective with symmetrical frustum. */
+
+      /* We obtain the center and radius of the circumscribed circle of the
+       * isosceles trapezoid composed by the diagonals of the near and far clipping plane */
+
+      /* center of each clipping plane */
+      f32 mid_min[3], mid_max[3];
+      mid_v3_v3v3(mid_min, corners[3], corners[4]);
+      mid_v3_v3v3(mid_max, corners[2], corners[5]);
+
+      /* square length of the diagonals of each clipping plane */
+      f32 a_sq = len_squared_v3v3(corners[3], corners[4]);
+      f32 b_sq = len_squared_v3v3(corners[2], corners[5]);
+
+      /* distance squared between clipping planes */
+      f32 h_sq = len_squared_v3v3(mid_min, mid_max);
+
+      f32 fac = (4 * h_sq + b_sq - a_sq) / (8 * h_sq);
+
+      /* The goal is to get the smallest sphere,
+       * not the sphere that passes through each corner */
+      { if ((fac) < (0.0f)) { (fac) = (0.0f); } else if ((fac) > (1.0f)) { (fac) = (1.0f); } } (void)0;
+
+      interp_v3_v3v3(bsphere.center, mid_min, mid_max, fac);
+
+      /* distance from the center to one of the points of the far plane (1, 2, 5, 6) */
+      bsphere.radius = len_v3v3(bsphere.center, corners[1]);
+    }
+    else {
+      /* Perspective with asymmetrical frustum. */
+
+      /* We put the sphere center on the line that goes from origin
+       * to the center of the far clipping plane. */
+
+      /* Detect which of the corner of the far clipping plane is the farthest to the origin */
+      f32 nfar[4];               /* most extreme far point in NDC space */
+      f32 farxy[2];              /* far-point projection onto the near plane */
+      f32 farpoint[3] = {0.0f};  /* most extreme far point in camera coordinate */
+      f32 nearpoint[3];          /* most extreme near point in camera coordinate */
+      f32 farcenter[3] = {0.0f}; /* center of far clipping plane in camera coordinate */
+      f32 F = -1.0f, N;          /* square distance of far and near point to origin */
+      f32 f, n; /* distance of far and near point to z axis. f is always > 0 but n can be < 0 */
+      f32 e, s; /* far and near clipping distance (<0) */
+      f32 c;    /* slope of center line = distance of far clipping center
+                   * to z axis / far clipping distance. */
+      f32 z;    /* projection of sphere center on z axis (<0) */
+
+      /* Find farthest corner and center of far clip plane. */
+      f32 corner[3] = {1.0f, 1.0f, 1.0f}; /* in clip space */
+      for (i32 i = 0; i < 4; i++) {
+        f32 point[3];
+        mul_v3_project_m4_v3(point, this.data_[view_id].wininv.ptr(), corner);
+        f32 len = len_squared_v3(point);
+        if (len > F) {
+          copy_v3_v3(nfar, corner);
+          copy_v3_v3(farpoint, point);
+          F = len;
+        }
+        add_v3_v3(farcenter, point);
+        /* rotate by 90 degree to walk through the 4 points of the far clip plane */
+        f32 tmp = corner[0];
+        corner[0] = -corner[1];
+        corner[1] = tmp;
+      }
+
+      /* the far center is the average of the far clipping points */
+      mul_v3_fl(farcenter, 0.25f);
+      /* the extreme near point is the opposite point on the near clipping plane */
+      copy_v3_fl3(nfar, -nfar[0], -nfar[1], -1.0f);
+      mul_v3_project_m4_v3(nearpoint, this.data_[view_id].wininv.ptr(), nfar);
+      /* this is a frustum projection */
+      N = len_squared_v3(nearpoint);
+      e = farpoint[2];
+      s = nearpoint[2];
+      /* distance to view Z axis */
+      f = len_v2(farpoint);
+      /* get corresponding point on the near plane */
+      mul_v2_v2fl(farxy, farpoint, s / e);
+      /* this formula preserve the sign of n */
+      sub_v2_v2(nearpoint, farxy);
+      n = f * s / e - len_v2(nearpoint);
+      c = len_v2(farcenter) / e;
+      /* the big formula, it simplifies to (F-N)/(2(e-s)) for the symmetric case */
+      z = (F - N) / (2.0f * (e - s + c * (f - n)));
+
+      bsphere.center[0] = farcenter[0] * z / e;
+      bsphere.center[1] = farcenter[1] * z / e;
+      bsphere.center[2] = z;
+
+      /* For XR, the view matrix may contain a scale factor. Then, transforming only the center
+       * into world space after calculating the radius will result in incorrect behavior. */
+      mul_m4_v3(this.data_[view_id].viewinv.ptr(), bsphere.center); /* Transform to world space. */
+      mul_m4_v3(this.data_[view_id].viewinv.ptr(), farpoint);
+      bsphere.radius = len_v3v3(bsphere.center, farpoint);
+    }
+  }
+};
+}  // namespace blender::draw
+
+/* SPDX-FileCopyrightText: 2022 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup draw
+ */
+
+namespace blender::draw {
+std::Atomic<u32> View::global_sync_counter_ = 1;
+}  // namespace blender::draw

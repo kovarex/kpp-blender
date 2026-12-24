@@ -1,0 +1,687 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bke
+ */
+
+namespace blender::bke::pbvh::pixels {
+}  // namespace blender::bke::pbvh::pixels
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bke
+ */
+
+namespace blender::bke::pbvh::pixels {
+const i32 THREADING_GRAIN_SIZE = 128;
+
+/** Coordinate space of a coordinate. */
+enum class CoordSpace {
+  /**
+   * Coordinate is in UV coordinate space. As in unmodified from mesh data.
+   */
+  UV,
+
+  /**
+   * Coordinate is in Tile coordinate space.
+   *
+   * With tile coordinate space each unit is a single pixel of the tile.
+   * Range is [0..buffer width].
+   */
+  Tile,
+};
+
+template<CoordSpace Space> struct Vertex {
+  float2 coordinate;
+};
+
+template<CoordSpace Space> struct Edge {
+  Vertex<Space> vertex_1;
+  Vertex<Space> vertex_2;
+};
+
+/** Calculate the bounds of the given edge. */
+private rcti get_bounds(const Edge<CoordSpace::Tile> &tile_edge)
+{
+  rcti bounds;
+  BLI_rcti_init_minmax(&bounds);
+  BLI_rcti_do_minmax_v(&bounds, int2(tile_edge.vertex_1.coordinate));
+  BLI_rcti_do_minmax_v(&bounds, int2(tile_edge.vertex_2.coordinate));
+  return bounds;
+}
+
+/** Add a margin to the given bounds. */
+private void add_margin(rcti &bounds, i32 margin)
+{
+  bounds.xmin -= margin;
+  bounds.xmax += margin;
+  bounds.ymin -= margin;
+  bounds.ymax += margin;
+}
+
+/** Clamp bounds to be between 0,0 and the given resolution. */
+private void clamp(rcti &bounds, int2 resolution)
+{
+  rcti clamping_bounds;
+  BLI_rcti_init(&clamping_bounds, 0, resolution.x - 1, 0, resolution.y - 1);
+  BLI_rcti_isect(&bounds, &clamping_bounds, &bounds);
+}
+
+private Vertex<CoordSpace::Tile> convert_coord_space(const Vertex<CoordSpace::UV> &uv_vertex,
+                                                     const image::ImageTileWrapper image_tile,
+                                                     const int2 tile_resolution)
+{
+  return Vertex<CoordSpace::Tile>{(uv_vertex.coordinate - float2(image_tile.get_tile_offset())) *
+                                  float2(tile_resolution)};
+}
+
+private Edge<CoordSpace::Tile> convert_coord_space(const Edge<CoordSpace::UV> &uv_edge,
+                                                   const image::ImageTileWrapper image_tile,
+                                                   const int2 tile_resolution)
+{
+  return Edge<CoordSpace::Tile>{
+      convert_coord_space(uv_edge.vertex_1, image_tile, tile_resolution),
+      convert_coord_space(uv_edge.vertex_2, image_tile, tile_resolution),
+  };
+}
+
+class NonManifoldTileEdges : public Vector<Edge<CoordSpace::Tile>> {};
+
+class NonManifoldUVEdges : public Vector<Edge<CoordSpace::UV>> {
+ public:
+  NonManifoldUVEdges() = delete;
+
+  implicit NonManifoldUVEdges(const uv_islands::MeshData &mesh_data)
+  {
+    i32 num_non_manifold_edges = This::count_non_manifold_edges(mesh_data);
+    this.reserve(num_non_manifold_edges);
+    for (const i32 primitive_id : mesh_data.corner_tris.index_range()) {
+      const int3 tri = mesh_data.corner_tris[primitive_id];
+      const int3 real_edges = mesh::corner_tri_get_real_edges(
+          mesh_data.mesh_edges, mesh_data.corner_verts, mesh_data.corner_edges, tri);
+      for (i32 j = 0; j < 3; j++) {
+        const i32 edge_id = real_edges[j];
+        /* -1 means internal edge in face, which is always manifold. */
+        if (edge_id == -1 || mesh_data.is_edge_manifold(edge_id)) {
+          continue;
+        }
+        Edge<CoordSpace::UV> edge;
+        edge.vertex_1.coordinate = mesh_data.uv_map[tri[j]];
+        edge.vertex_2.coordinate = mesh_data.uv_map[tri[(j + 1) % 3]];
+        this.append(edge);
+      }
+    }
+    assert(this.size() == num_non_manifold_edges, "Incorrect number of non manifold edges added. ");
+  }
+
+  NonManifoldTileEdges extract_tile_edges(const image::ImageTileWrapper image_tile,
+                                          const int2 tile_resolution) const
+  {
+    NonManifoldTileEdges result;
+    for (const Edge<CoordSpace::UV> &uv_edge : this) {
+      const Edge<CoordSpace::Tile> tile_edge = convert_coord_space(
+          uv_edge, image_tile, tile_resolution);
+      result.append(tile_edge);
+    }
+    return result;
+  }
+
+ private:
+  static i64 count_non_manifold_edges(const uv_islands::MeshData &mesh_data)
+  {
+    i64 result = 0;
+    for (const i32 primitive_id : mesh_data.corner_tris.index_range()) {
+      const int3 real_edges = mesh::corner_tri_get_real_edges(mesh_data.mesh_edges,
+                                                              mesh_data.corner_verts,
+                                                              mesh_data.corner_edges,
+                                                              mesh_data.corner_tris[primitive_id]);
+      for (i32 j = 0; j < 3; j++) {
+        const i32 edge_id = real_edges[j];
+        /* -1 means internal edge in face, which is always manifold. */
+        if (!(edge_id == -1 || mesh_data.is_edge_manifold(edge_id))) {
+          result += 1;
+        }
+      }
+    }
+    return result;
+  }
+};
+
+class PixelNodesTileData : public Vector<std::ReferenceWrapper<UDIMTilePixels>> {
+ public:
+  PixelNodesTileData() = delete;
+
+  PixelNodesTileData(bke::pbvh::Tree &pbvh, const image::ImageTileWrapper &image_tile)
+  {
+    IndexMaskMemory memory;
+    const IndexMask nodes = This::affected_nodes(pbvh, image_tile, memory);
+    this.reserve(nodes.size());
+
+    PixelData &pixel_data = *pbvh.pixels_;
+    MutableSpan<PixelNode> pixel_nodes = pixel_data.nodes;
+
+    nodes.foreach_index([&](const i32 i) { this.append(*pixel_nodes[i].find_tile_data(image_tile)); });
+  }
+
+ private:
+  static bool should_add_node(PixelNode &node, const image::ImageTileWrapper &image_tile)
+  {
+    if (node.find_tile_data(image_tile) == nullptr) {
+      return false;
+    }
+    return true;
+  }
+
+  static IndexMask affected_nodes(bke::pbvh::Tree &pbvh,
+                                  const image::ImageTileWrapper &image_tile,
+                                  IndexMaskMemory &memory)
+  {
+    IndexMask leaf_nodes = all_leaf_nodes(pbvh, memory);
+    PixelData &pixel_data = *pbvh.pixels_;
+    MutableSpan<PixelNode> pixel_nodes = pixel_data.nodes;
+
+    return IndexMask::from_predicate(leaf_nodes, memory, [&](const i32 i) {
+      return This::should_add_node(pixel_nodes[i], image_tile);
+    });
+  }
+};
+
+/** Pixel copy command to mix 2 source pixels and write to a destination pixel. */
+struct CopyPixelCommand {
+  /** Pixel coordinate to write to. */
+  int2 destination;
+  /** Pixel coordinate to read first source from. */
+  int2 source_1;
+  /** Pixel coordinate to read second source from. */
+  int2 source_2;
+  /** Factor to mix between first and second source. */
+  f32 mix_factor;
+};
+
+private DeltaCopyPixelCommand encode_delta(const CopyPixelCommand &previous,
+                                           const CopyPixelCommand &next)
+{
+  return DeltaCopyPixelCommand(char2(next.source_1 - previous.source_1),
+                               char2(next.source_2 - next.source_1),
+                               u8(next.mix_factor * 255));
+}
+
+/** Can `next` be appended to a group whose most recent command is `previous`? */
+private bool can_be_extended(const CopyPixelCommand &previous, const CopyPixelCommand &next)
+{
+  /* Can only extend sequential pixels. */
+  if (previous.destination.x != next.destination.x - 1 ||
+      previous.destination.y != next.destination.y) { return false; }
+
+  /* Can only extend when the delta between with the previous source fits in a single byte. */
+  const int2 delta_source_1 = previous.source_1 - next.source_1;
+  return math::reduce_max(math::abs(delta_source_1)) <= 127;
+}
+
+/**
+ * Row contains intermediate data per pixel for a single image row. It is used during updating to
+ * encode pixels.
+ */
+
+struct Rows {
+  enum class PixelType : u8 {
+    Undecided,
+    /** This pixel is directly affected by a brush and doesn't need to be solved. */
+    Brush,
+    SelectedForCloserExamination,
+    /** This pixel will be copied from another pixel to solve non-manifold edge bleeding. */
+    CopyFromClosestEdge,
+  };
+
+  struct Pixel {
+    f32 distance = std::Limits<f32>::max();
+    /**
+     * Index of the edge in the list of non-manifold edges.
+     *
+     * The edge is kept to calculate the mix factor between the two pixels that have chosen to
+     * be mixed.
+     */
+    i32 edge_index = -1;
+    PixelType type = PixelType::Undecided;
+  };
+
+  int2 resolution;
+  i32 margin;
+  Array<Pixel> pixels;
+
+  Rows() = delete;
+
+  Rows(int2 resolution, i32 margin)
+      : resolution(resolution), margin(margin), pixels(resolution.x * resolution.y)
+  {
+  }
+
+  int2 coordinate_of(const i64 index) const { return int2(i32(index % this.resolution.x), i32(index / this.resolution.x)); }
+
+  /**
+   * Mark pixels that are painted on by the brush. Those pixels don't need to be updated, but will
+   * act as a source for other pixels.
+   */
+  void mark_pixels_effected_by_brush(const PixelNodesTileData &nodes_tile_pixels)
+  {
+    for (const UDIMTilePixels &tile_pixels : nodes_tile_pixels) {
+      const i32 num_runs = tile_pixels.pixel_row_run_starts.size() - 1;
+      threading::parallel_for(IndexRange(num_runs), 64, [&](const IndexRange range) {
+        for (const i32 run_i : range) {
+          i32 x = tile_pixels.pixel_row_run_start_coords[run_i].x;
+          const i32 y = tile_pixels.pixel_row_run_start_coords[run_i].y;
+          const i32 run_begin = tile_pixels.pixel_row_run_starts[run_i];
+          const i32 run_end = tile_pixels.pixel_row_run_starts[run_i + 1];
+          for (i32 k = run_begin; k < run_end; k++) {
+            const i32 num_pixels = tile_pixels.pixel_rows[k].num_pixels;
+            for (i32 px = 0; px < num_pixels; px++, x++) {
+              i64 index = i64(y) * this.resolution.x + x;
+              this.pixels[index].type = PixelType::Brush;
+              this.pixels[index].distance = 0.0f;
+            }
+          }
+        }
+      });
+    }
+  }
+
+  /**
+   * Look for a second source pixel that will be blended with the first source pixel to improve
+   * the quality of the fix.
+   *
+   * - The second source pixel must be a neighbor pixel of the first source, or the same as the
+   *   first source when no second pixel could be found.
+   * - The second source pixel must be a pixel that is painted on by the brush.
+   * - The second source pixel must be the second closest pixel, or the first source
+   *   when no second pixel could be found.
+   */
+  int2 find_second_source(int2 destination, int2 first_source)
+  {
+    rcti search_bounds;
+    BLI_rcti_init(&search_bounds,
+                  max_ii(first_source.x - 1, 0),
+                  min_ii(first_source.x + 1, this.resolution.x - 1),
+                  max_ii(first_source.y - 1, 0),
+                  min_ii(first_source.y + 1, this.resolution.y - 1));
+    /* Initialize to the first source, so when no other source could be found it will use the
+     * first_source. */
+    int2 found_source = first_source;
+    f32 found_distance = std::Limits<f32>::max();
+    for (i32 sy : IndexRange(search_bounds.ymin, BLI_rcti_size_y(&search_bounds) + 1)) {
+      for (i32 sx : IndexRange(search_bounds.xmin, BLI_rcti_size_x(&search_bounds) + 1)) {
+        int2 source(sx, sy);
+        /* Skip first source as it should be the closest and already selected. */
+        if (source == first_source) {
+          continue;
+        }
+        i32 pixel_index = sy * this.resolution.x + sx;
+        if (this.pixels[pixel_index].type != PixelType::Brush) {
+          continue;
+        }
+
+        f32 new_distance = math::distance(float2(destination), float2(source));
+        if (new_distance < found_distance) {
+          found_distance = new_distance;
+          found_source = source;
+        }
+      }
+    }
+    return found_source;
+  }
+
+  f32 determine_mix_factor(const int2 destination,
+                           const int2 source_1,
+                           const int2 source_2,
+                           const Edge<CoordSpace::Tile> &edge)
+  {
+    /* Use stable result when both sources are the same. */
+    if (source_1 == source_2) {
+      return 0.0f;
+    }
+
+    float2 clamped_to_edge;
+    f32 destination_lambda = closest_to_line_v2(
+        clamped_to_edge, float2(destination), edge.vertex_1.coordinate, edge.vertex_2.coordinate);
+    f32 source_1_lambda = closest_to_line_v2(
+        clamped_to_edge, float2(source_1), edge.vertex_1.coordinate, edge.vertex_2.coordinate);
+    f32 source_2_lambda = closest_to_line_v2(
+        clamped_to_edge, float2(source_2), edge.vertex_1.coordinate, edge.vertex_2.coordinate);
+
+    return clamp_f(
+        (destination_lambda - source_1_lambda) / (source_2_lambda - source_1_lambda), 0.0f, 1.0f);
+  }
+
+  void find_copy_source(const i64 index,
+                        CopyPixelCommand &r_command,
+                        const NonManifoldTileEdges &tile_edges)
+  {
+    Pixel &pixel = this.pixels[index];
+    assert(pixel.type == PixelType::SelectedForCloserExamination);
+    const int2 destination = this.coordinate_of(index);
+
+    rcti bounds;
+    BLI_rcti_init(&bounds, destination.x, destination.x, destination.y, destination.y);
+    add_margin(bounds, this.margin);
+    clamp(bounds, this.resolution);
+
+    f32 found_distance = std::Limits<f32>::max();
+    int2 found_source(0);
+
+    for (i32 sy : IndexRange(bounds.ymin, BLI_rcti_size_y(&bounds))) {
+      i32 pixel_index = sy * this.resolution.x;
+      for (i32 sx : IndexRange(bounds.xmin, BLI_rcti_size_x(&bounds))) {
+        Pixel &source = this.pixels[pixel_index + sx];
+        if (source.type != PixelType::Brush) {
+          continue;
+        }
+        f32 new_distance = math::distance(float2(sx, sy), float2(destination));
+        if (new_distance < found_distance) {
+          found_source = int2(sx, sy);
+          found_distance = new_distance;
+        }
+      }
+    }
+
+    if (found_distance == std::Limits<f32>::max()) {
+      return;
+    }
+    pixel.type = PixelType::CopyFromClosestEdge;
+    pixel.distance = found_distance;
+    r_command.destination = destination;
+    r_command.source_1 = found_source;
+    r_command.source_2 = this.find_second_source(destination, found_source);
+    r_command.mix_factor = this.determine_mix_factor(
+        destination, found_source, r_command.source_2, tile_edges[pixel.edge_index]);
+  }
+
+  void find_copy_source(const Span<i64> selected_pixels,
+                        MutableSpan<CopyPixelCommand> r_commands,
+                        const NonManifoldTileEdges &tile_edges)
+  {
+    threading::parallel_for(
+        selected_pixels.index_range(), THREADING_GRAIN_SIZE, [&](IndexRange range) {
+          for (const i64 i : range) {
+            this.find_copy_source(selected_pixels[i], r_commands[i], tile_edges);
+          }
+        });
+  }
+
+  Vector<i64> filter_pixels_for_closer_examination(const NonManifoldTileEdges &tile_edges)
+  {
+    Vector<i64> selected_pixels;
+    selected_pixels.reserve(10000);
+
+    for (i32 tile_edge_index : tile_edges.index_range()) {
+      const Edge<CoordSpace::Tile> &tile_edge = tile_edges[tile_edge_index];
+      rcti edge_bounds = get_bounds(tile_edge);
+      add_margin(edge_bounds, this.margin);
+      clamp(edge_bounds, this.resolution);
+
+      for (const i64 sy : IndexRange(edge_bounds.ymin, BLI_rcti_size_y(&edge_bounds))) {
+        for (const i64 sx : IndexRange(edge_bounds.xmin, BLI_rcti_size_x(&edge_bounds))) {
+          const i64 index = sy * this.resolution.x + sx;
+          Pixel &pixel = this.pixels[index];
+          if (pixel.type == PixelType::Brush) {
+            continue;
+          }
+          assert(pixel.type != PixelType::CopyFromClosestEdge, "PixelType::CopyFromClosestEdge isn't allowed to be set as it is set "
+                         "when finding the pixels to copy.");
+
+          const float2 point(sx, sy);
+          float2 closest_edge_point;
+          closest_to_line_segment_v2(closest_edge_point,
+                                     point,
+                                     tile_edge.vertex_1.coordinate,
+                                     tile_edge.vertex_2.coordinate);
+          f32 distance_to_edge = math::distance(closest_edge_point, point);
+          if (distance_to_edge < this.margin && distance_to_edge < pixel.distance) {
+            if (pixel.type != PixelType::SelectedForCloserExamination) {
+              selected_pixels.append(index);
+            }
+            pixel.type = PixelType::SelectedForCloserExamination;
+            pixel.distance = distance_to_edge;
+            pixel.edge_index = tile_edge_index;
+          }
+        }
+      }
+    }
+    return selected_pixels;
+  }
+
+  void pack_into(const Span<i64> selected_pixels,
+                 const Span<CopyPixelCommand> commands,
+                 CopyPixelTile &copy_tile) const
+  {
+    std::Optional<std::ReferenceWrapper<CopyPixelGroup>> last_group = std::nullopt;
+    std::Optional<CopyPixelCommand> last_command = std::nullopt;
+    const i32 seam_tilex_x = (this.resolution.x + SEAM_TILE_SIZE - 1) >> SEAM_TILE_BITS;
+    i32 last_seam_tile = -1;
+
+    for (const i64 i : selected_pixels.index_range()) {
+      if (this.pixels[selected_pixels[i]].type == PixelType::CopyFromClosestEdge) {
+        const CopyPixelCommand &command = commands[i];
+
+        /* Split group when it cross into another seam tile, so we can cleanly
+         * sort each group into a seam tile later. */
+        const i32 seam_tile = CopyPixelTile::seam_tile_index(command.source_1, seam_tilex_x);
+        if (!last_command.has_value() || !can_be_extended(*last_command, command) ||
+            seam_tile != last_seam_tile)
+        {
+          CopyPixelGroup new_group = {command.destination - int2(1, 0),
+                                      command.source_1,
+                                      copy_tile.command_deltas.size(),
+                                      0};
+          last_seam_tile = seam_tile;
+          copy_tile.groups.append(new_group);
+          last_group = copy_tile.groups.last();
+          last_command = CopyPixelCommand{.destination = new_group.start_destination,
+                                          .source_1 = new_group.start_source_1,
+                                          .source_2 = int2(0),
+                                          .mix_factor = 0.0f};
+        }
+
+        DeltaCopyPixelCommand delta_command = encode_delta(*last_command, command);
+        copy_tile.command_deltas.append(delta_command);
+        last_group->get().num_deltas++;
+        last_command = command;
+      }
+    }
+  }
+};
+
+void CopyPixelTile::build_seam_tile_map(const int2 resolution)
+{
+  /* Sort the groups by the seam tile their source pixels fall in and
+   * store the index range into the group array for each seam tile. */
+  const i32 tiles_x = (resolution.x + SEAM_TILE_SIZE - 1) >> SEAM_TILE_BITS;
+  std::ranges::stableSort(this.groups, std::Less<>{}, [tiles_x](const CopyPixelGroup &group) {
+    return This::seam_tile_index(group.start_source_1, tiles_x);
+  });
+
+  this.seam_tile_to_groups.clear();
+  i64 start = 0;
+  while (start < this.groups.size()) {
+    const i32 tile = This::seam_tile_index(this.groups[start].start_source_1, tiles_x);
+    i64 end = start + 1;
+    while (end < this.groups.size() && This::seam_tile_index(this.groups[end].start_source_1, tiles_x) == tile) {
+      end++;
+    }
+    this.seam_tile_to_groups.add(tile, IndexRange(start, end - start));
+    start = end;
+  }
+}
+
+private i64 pixel_offset(const i32 width, const int2 coordinate) { return (i64(coordinate.y) * width + coordinate.x) * 4; }
+
+private float4 read_pixel(const f32 *buffer, const i32 width, const int2 coordinate)
+{
+  return float4(&buffer[pixel_offset(width, coordinate)]);
+}
+
+private void write_pixel(f32 *buffer, const i32 width, const int2 coordinate, const float4 &value)
+{
+  std::copyN(&value.x, 4, &buffer[pixel_offset(width, coordinate)]);
+}
+
+private float4 read_pixel(const u8 *buffer, const i32 width, const int2 coordinate)
+{
+  float4 result;
+  rgba_uchar_to_float(result, &buffer[pixel_offset(width, coordinate)]);
+  return result;
+}
+
+private void write_pixel(u8 *buffer,
+                         const i32 width,
+                         const int2 coordinate,
+                         const float4 &value) { rgba_float_to_uchar(&buffer[pixel_offset(width, coordinate)], value); }
+
+private template<typename T>
+void copy_pixels(T *buffer,
+                 const i32 width,
+                 const Span<CopyPixelGroup> groups,
+                 const Span<DeltaCopyPixelCommand> command_deltas)
+{
+  for (const CopyPixelGroup &group : groups) {
+    CopyPixelCommand command{.destination = group.start_destination,
+                             .source_1 = group.start_source_1,
+                             .source_2 = group.start_source_1,
+                             .mix_factor = 0.0f};
+
+    for (const DeltaCopyPixelCommand &delta :
+         Span(&command_deltas[group.start_delta_index], group.num_deltas))
+    {
+      command.destination.x += 1;
+      command.source_1 += int2(delta.delta_source_1);
+      command.source_2 = command.source_1 + int2(delta.delta_source_2);
+      command.mix_factor = f32(delta.mix_factor) / 255.0f;
+
+      const float4 src_color_1 = read_pixel(buffer, width, command.source_1);
+      const float4 src_color_2 = read_pixel(buffer, width, command.source_2);
+      const float4 dst_color = math::interpolate(src_color_1, src_color_2, command.mix_factor);
+      write_pixel(buffer, width, command.destination, dst_color);
+    }
+  }
+}
+
+void CopyPixelTile::copy_pixels(ImBuf &tile_buffer, const IndexRange group_range) const
+{
+  assert(tile_buffer.channels == 4);
+  if (tile_buffer.float_data()) {
+    pixels::copy_pixels(tile_buffer.float_data_for_write(),
+                        tile_buffer.x,
+                        this.groups.as_span().slice(group_range),
+                        this.command_deltas);
+  }
+  else {
+    pixels::copy_pixels(tile_buffer.byte_data_for_write(),
+                        tile_buffer.x,
+                        this.groups.as_span().slice(group_range),
+                        this.command_deltas);
+  }
+}
+
+void CopyPixelTile::print_compression_rate() const
+{
+  const i32 decoded_size = this.command_deltas.size() * i32(sizeof(CopyPixelCommand));
+  const i32 encoded_size = this.groups.size() * i32(sizeof(CopyPixelGroup)) +
+                           this.command_deltas.size() * i32(sizeof(DeltaCopyPixelCommand));
+  printf("Tile %d compression rate: %d->%d = %d%%\n",
+         this.tile_number,
+         decoded_size,
+         encoded_size,
+         i32(100.0 * f32(encoded_size) / f32(decoded_size)));
+}
+
+void copy_update(bke::pbvh::Tree &pbvh,
+                 Image &image,
+                 const ImageUser &image_user,
+                 const uv_islands::MeshData &mesh_data)
+{
+  PixelData &pbvh_data = data_get(pbvh);
+  pbvh_data.tiles_copy_pixels.clear();
+  const NonManifoldUVEdges non_manifold_edges(mesh_data);
+  if (non_manifold_edges.is_empty()) {
+    /* Early exit: No non manifold edges detected. */
+    return;
+  }
+
+  ImageUser tile_user = image_user;
+  for (ImageTile &tile : image.tiles) {
+    const image::ImageTileWrapper image_tile = image::ImageTileWrapper(&tile);
+    tile_user.tile = image_tile.get_tile_number();
+
+    ImBuf *tile_buffer = BKE_image_acquire_ibuf(&image, &tile_user, nullptr);
+    if (tile_buffer == nullptr) {
+      continue;
+    }
+    const PixelNodesTileData nodes_tile_pixels(pbvh, image_tile);
+
+    int2 tile_resolution(tile_buffer->x, tile_buffer->y);
+    BKE_image_release_ibuf(&image, tile_buffer, nullptr);
+
+    NonManifoldTileEdges tile_edges = non_manifold_edges.extract_tile_edges(image_tile,
+                                                                            tile_resolution);
+    CopyPixelTile copy_tile(image_tile.get_tile_number());
+
+    Rows rows(tile_resolution, image.seam_margin);
+    rows.mark_pixels_effected_by_brush(nodes_tile_pixels);
+
+    Vector<i64> selected_pixels = rows.filter_pixels_for_closer_examination(tile_edges);
+    Array<CopyPixelCommand> selected_commands(selected_pixels.size());
+    rows.find_copy_source(selected_pixels, selected_commands, tile_edges);
+    rows.pack_into(selected_pixels, selected_commands, copy_tile);
+    copy_tile.build_seam_tile_map(tile_resolution);
+
+    // copy_tile.print_compression_rate();
+    pbvh_data.tiles_copy_pixels.tiles.append(copy_tile);
+  }
+}
+
+/* TODO: Allow passing `ImageData` here, but this requires pulling this entire class out of the
+ * bke namespace. */
+void copy_pixels(bke::pbvh::Tree &pbvh,
+                 Map<image::TileNumber, ImBuf *> &buffers,
+                 image::TileNumber tile_number,
+                 const Span<bool> seam_tiles_modified,
+                 const FunctionRef<void(i32 x_start, i32 x_end, i32 y)> push_undo_tiles)
+{
+  PixelData &pbvh_data = data_get(pbvh);
+  std::Optional<std::ReferenceWrapper<CopyPixelTile>> pixel_tile =
+      pbvh_data.tiles_copy_pixels.find_tile(tile_number);
+  if (!pixel_tile.has_value()) {
+    /* No pixels need to be copied. */
+    return;
+  }
+
+  ImBuf *tile_buffer = buffers.lookup_default(tile_number, nullptr);
+  if (tile_buffer == nullptr) {
+    /* No tile buffer found to copy. */
+    return;
+  }
+
+  CopyPixelTile &tile = pixel_tile->get();
+
+  /* Apply the pixel copies for groups whose seam tile was modified. */
+  for (const auto item : tile.seam_tile_to_groups.items()) {
+    assert(item.key < seam_tiles_modified.size());
+    if (!seam_tiles_modified[item.key]) {
+      continue;
+    }
+    const IndexRange group_range = item.value;
+
+    /* Push undo tiles affected by these groups before editing, just like painting. */
+    for (const CopyPixelGroup &group : tile.groups.as_span().slice(group_range)) {
+      push_undo_tiles(group.start_destination.x + 1,
+                      group.start_destination.x + group.num_deltas,
+                      group.start_destination.y);
+    }
+
+    tile.copy_pixels(*tile_buffer, group_range);
+  }
+}
+}  // namespace blender::bke::pbvh::pixels

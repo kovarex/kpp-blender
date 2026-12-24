@@ -1,0 +1,661 @@
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from NVIDIA Corporation. */
+
+const auto BVH_NODE_SIZE = 4;
+const auto BVH_NODE_LEAF_SIZE = 1;
+const auto BVH_UNALIGNED_NODE_SIZE = 7;
+
+namespace ccl {
+// NOLINTBEGIN
+// NOLINTEND
+
+/* Pack Utility */
+struct BVHStackEntry {
+  const BVHNode *node;
+  i32 idx;
+
+  implicit BVHStackEntry(const BVHNode *n = nullptr, const i32 i = 0) : node(n), idx(i) {}
+  i32 encodeIdx() const { return (this.node->is_leaf()) ? ~this.idx : this.idx; }
+};
+
+/* BVH2
+ *
+ * Typical BVH with each node having two children.
+ */
+class BVH2 : public BVH {
+ public:
+  BVH2() = delete;
+
+  BVH2(const BVHParams &params_,
+       const vector<Geometry *> &geometry_,
+       const vector<Object *> &objects_)
+      : BVH(params_, geometry_, objects_)
+  {
+  }
+
+  void build(Progress &progress, Stats *)
+  {
+    progress.set_substatus("Building BVH");
+
+    /* build nodes */
+    BVHBuild bvh_build(this.objects,
+                       this.pack.prim_type,
+                       this.pack.prim_index,
+                       this.pack.prim_object,
+                       this.pack.prim_time,
+                       this.params,
+                       progress);
+    std::UniquePtr<BVHNode> bvh2_root = bvh_build.run();
+
+    if (progress.get_cancel()) {
+      return;
+    }
+
+    /* BVH builder returns tree in a binary mode (with two children per inner
+     * node. Need to adopt that for a wider BVH implementations. */
+    const std::UniquePtr<BVHNode> root = this.widen_children_nodes(std::move(bvh2_root));
+
+    if (progress.get_cancel()) {
+      return;
+    }
+
+    /* pack triangles */
+    progress.set_substatus("Packing BVH triangles and strands");
+    this.pack_primitives();
+
+    if (progress.get_cancel()) {
+      return;
+    }
+
+    /* pack nodes */
+    progress.set_substatus("Packing BVH nodes");
+    this.pack_nodes(root.get());
+  }
+
+  void refit(Progress &progress)
+  {
+    progress.set_substatus("Packing BVH primitives");
+    this.pack_primitives();
+
+    if (progress.get_cancel()) {
+      return;
+    }
+
+    progress.set_substatus("Refitting BVH nodes");
+    this.refit_nodes();
+  }
+
+  PackedBVH pack;
+
+ protected:
+  /* Building process. */
+  virtual std::UniquePtr<BVHNode> widen_children_nodes(std::UniquePtr<BVHNode> &&root) { return std::move(root); }
+
+  /* pack */
+  void pack_nodes(const BVHNode *root)
+  {
+    const usize num_nodes = root->getSubtreeSize(BVH_STAT_NODE_COUNT);
+    const usize num_leaf_nodes = root->getSubtreeSize(BVH_STAT_LEAF_COUNT);
+    assert(num_leaf_nodes <= num_nodes);
+    const usize num_inner_nodes = num_nodes - num_leaf_nodes;
+    usize node_size;
+    if (this.params.use_unaligned_nodes) {
+      const usize num_unaligned_nodes = root->getSubtreeSize(BVH_STAT_UNALIGNED_INNER_COUNT);
+      node_size = (num_unaligned_nodes * BVH_UNALIGNED_NODE_SIZE) +
+                  (num_inner_nodes - num_unaligned_nodes) * BVH_NODE_SIZE;
+    }
+    else {
+      node_size = num_inner_nodes * BVH_NODE_SIZE;
+    }
+    /* Resize arrays */
+    this.pack.nodes.clear();
+    this.pack.leaf_nodes.clear();
+    /* For top level BVH, first merge existing BVH's so we know the offsets. */
+    if (this.params.top_level) {
+      this.pack_instances(node_size, num_leaf_nodes * BVH_NODE_LEAF_SIZE);
+    }
+    else {
+      this.pack.nodes.resize(node_size);
+      this.pack.leaf_nodes.resize(num_leaf_nodes * BVH_NODE_LEAF_SIZE);
+    }
+
+    i32 nextNodeIdx = 0;
+    i32 nextLeafNodeIdx = 0;
+
+    vector<BVHStackEntry> stack;
+    stack.reserve(BVHParams::MAX_DEPTH * 2);
+    if (root->is_leaf()) {
+      stack.push_back(BVHStackEntry(root, nextLeafNodeIdx++));
+    }
+    else {
+      stack.push_back(BVHStackEntry(root, nextNodeIdx));
+      nextNodeIdx += root->has_unaligned() ? BVH_UNALIGNED_NODE_SIZE : BVH_NODE_SIZE;
+    }
+
+    while (!stack.empty()) {
+      const BVHStackEntry e = stack.back();
+      stack.pop_back();
+
+      if (e.node->is_leaf()) {
+        /* leaf node */
+        const LeafNode *leaf = reinterpret_cast<const LeafNode *>(e.node);
+        this.pack_leaf(e, leaf);
+      }
+      else {
+        /* inner node */
+        i32 idx[2];
+        for (i32 i = 0; i < 2; ++i) {
+          if (e.node->get_child(i)->is_leaf()) {
+            idx[i] = nextLeafNodeIdx++;
+          }
+          else {
+            idx[i] = nextNodeIdx;
+            nextNodeIdx += e.node->get_child(i)->has_unaligned() ? BVH_UNALIGNED_NODE_SIZE :
+                                                                   BVH_NODE_SIZE;
+          }
+        }
+
+        stack.push_back(BVHStackEntry(e.node->get_child(0), idx[0]));
+        stack.push_back(BVHStackEntry(e.node->get_child(1), idx[1]));
+
+        this.pack_inner(e, stack[stack.size() - 2], stack[stack.size() - 1]);
+      }
+    }
+    assert(node_size == nextNodeIdx);
+    /* root index to start traversal at, to handle case of single leaf node */
+    this.pack.root_index = (root->is_leaf()) ? -1 : 0;
+  }
+
+  void pack_leaf(const BVHStackEntry &e, const LeafNode *leaf)
+  {
+    assert(e.idx + BVH_NODE_LEAF_SIZE <= this.pack.leaf_nodes.size());
+    int4 data[BVH_NODE_LEAF_SIZE];
+    std::fillN(data, BVH_NODE_LEAF_SIZE, zero_int4());
+    if (leaf->num_triangles() == 1 && this.pack.prim_index[leaf->lo] == -1) {
+      /* object */
+      data[0].x = ~(leaf->lo);
+      data[0].y = 0;
+    }
+    else {
+      /* triangle */
+      data[0].x = leaf->lo;
+      data[0].y = leaf->hi;
+    }
+    data[0].z = leaf->visibility;
+    if (leaf->num_triangles() != 0) {
+      data[0].w = this.pack.prim_type[leaf->lo];
+    }
+
+    std::copyN(data, BVH_NODE_LEAF_SIZE, &this.pack.leaf_nodes[e.idx]);
+  }
+
+  void pack_inner(const BVHStackEntry &e, const BVHStackEntry &e0, const BVHStackEntry &e1)
+  {
+    if (e0.node->is_unaligned || e1.node->is_unaligned) {
+      this.pack_unaligned_inner(e, e0, e1);
+    }
+    else {
+      this.pack_aligned_inner(e, e0, e1);
+    }
+  }
+
+  void pack_aligned_inner(const BVHStackEntry &e,
+                          const BVHStackEntry &e0,
+                          const BVHStackEntry &e1)
+  {
+    this.pack_aligned_node(e.idx,
+                           e0.node->bounds,
+                           e1.node->bounds,
+                           e0.encodeIdx(),
+                           e1.encodeIdx(),
+                           e0.node->visibility,
+                           e1.node->visibility);
+  }
+
+  void pack_aligned_node(const i32 idx,
+                         const BoundBox &b0,
+                         const BoundBox &b1,
+                         i32 c0,
+                         i32 c1,
+                         uint visibility0,
+                         uint visibility1)
+  {
+    assert(idx + BVH_NODE_SIZE <= this.pack.nodes.size());
+    assert(c0 < 0 || c0 < this.pack.nodes.size());
+    assert(c1 < 0 || c1 < this.pack.nodes.size());
+
+    int4 data[BVH_NODE_SIZE] = {
+        make_int4(visibility0 & ~PATH_RAY_VISIBILITY_NODE_UNALIGNED,
+                  visibility1 & ~PATH_RAY_VISIBILITY_NODE_UNALIGNED,
+                  c0,
+                  c1),
+        make_int4(__float_as_int(b0.min.x),
+                  __float_as_int(b1.min.x),
+                  __float_as_int(b0.max.x),
+                  __float_as_int(b1.max.x)),
+        make_int4(__float_as_int(b0.min.y),
+                  __float_as_int(b1.min.y),
+                  __float_as_int(b0.max.y),
+                  __float_as_int(b1.max.y)),
+        make_int4(__float_as_int(b0.min.z),
+                  __float_as_int(b1.min.z),
+                  __float_as_int(b0.max.z),
+                  __float_as_int(b1.max.z)),
+    };
+
+    std::copyN(data, BVH_NODE_SIZE, &this.pack.nodes[idx]);
+  }
+
+  void pack_unaligned_inner(const BVHStackEntry &e,
+                            const BVHStackEntry &e0,
+                            const BVHStackEntry &e1)
+  {
+    this.pack_unaligned_node(e.idx,
+                             e0.node->get_aligned_space(),
+                             e1.node->get_aligned_space(),
+                             e0.node->bounds,
+                             e1.node->bounds,
+                             e0.encodeIdx(),
+                             e1.encodeIdx(),
+                             e0.node->visibility,
+                             e1.node->visibility);
+  }
+
+  void pack_unaligned_node(const i32 idx,
+                           const Transform &aligned_space0,
+                           const Transform &aligned_space1,
+                           const BoundBox &b0,
+                           const BoundBox &b1,
+                           i32 c0,
+                           i32 c1,
+                           uint visibility0,
+                           uint visibility1)
+  {
+    assert(idx + BVH_UNALIGNED_NODE_SIZE <= this.pack.nodes.size());
+    assert(c0 < 0 || c0 < this.pack.nodes.size());
+    assert(c1 < 0 || c1 < this.pack.nodes.size());
+
+    int4 data[BVH_UNALIGNED_NODE_SIZE];
+    const Transform space0 = BVHUnaligned::compute_node_transform(b0, aligned_space0);
+    const Transform space1 = BVHUnaligned::compute_node_transform(b1, aligned_space1);
+    data[0] = make_int4(visibility0 | PATH_RAY_VISIBILITY_NODE_UNALIGNED,
+                        visibility1 | PATH_RAY_VISIBILITY_NODE_UNALIGNED,
+                        c0,
+                        c1);
+
+    data[1] = __float4_as_int4(space0.x);
+    data[2] = __float4_as_int4(space0.y);
+    data[3] = __float4_as_int4(space0.z);
+    data[4] = __float4_as_int4(space1.x);
+    data[5] = __float4_as_int4(space1.y);
+    data[6] = __float4_as_int4(space1.z);
+
+    std::copyN(data, BVH_UNALIGNED_NODE_SIZE, &this.pack.nodes[idx]);
+  }
+
+  /* refit */
+  void refit_nodes()
+  {
+    assert(!this.params.top_level);
+
+    BoundBox bbox = BoundBox::empty;
+    uint visibility = 0;
+    this.refit_node(0, (this.pack.root_index == -1) ? true : false, bbox, visibility);
+  }
+
+  void refit_node(const i32 idx, bool leaf, BoundBox &bbox, uint &visibility)
+  {
+    if (leaf) {
+      /* refit leaf node */
+      assert(idx + BVH_NODE_LEAF_SIZE <= this.pack.leaf_nodes.size());
+      const int4 *data = &this.pack.leaf_nodes[idx];
+      const i32 c0 = data[0].x;
+      const i32 c1 = data[0].y;
+
+      this.refit_primitives(c0, c1, bbox, visibility);
+
+      /* TODO(sergey): De-duplicate with pack_leaf(). */
+      int4 leaf_data[BVH_NODE_LEAF_SIZE];
+      leaf_data[0].x = c0;
+      leaf_data[0].y = c1;
+      leaf_data[0].z = visibility;
+      leaf_data[0].w = data[0].w;
+      std::copyN(leaf_data, BVH_NODE_LEAF_SIZE, &this.pack.leaf_nodes[idx]);
+    }
+    else {
+      assert(idx + BVH_NODE_SIZE <= this.pack.nodes.size());
+
+      const int4 *data = &this.pack.nodes[idx];
+      const bool is_unaligned = (data[0].x & PATH_RAY_VISIBILITY_NODE_UNALIGNED) != 0;
+      const i32 c0 = data[0].z;
+      const i32 c1 = data[0].w;
+      /* refit inner node, set bbox from children */
+      BoundBox bbox0 = BoundBox::empty;
+      BoundBox bbox1 = BoundBox::empty;
+      uint visibility0 = 0;
+      uint visibility1 = 0;
+
+      this.refit_node((c0 < 0) ? -c0 - 1 : c0, (c0 < 0), bbox0, visibility0);
+      this.refit_node((c1 < 0) ? -c1 - 1 : c1, (c1 < 0), bbox1, visibility1);
+
+      if (is_unaligned) {
+        const Transform aligned_space = transform_identity();
+        this.pack_unaligned_node(
+            idx, aligned_space, aligned_space, bbox0, bbox1, c0, c1, visibility0, visibility1);
+      }
+      else {
+        this.pack_aligned_node(idx, bbox0, bbox1, c0, c1, visibility0, visibility1);
+      }
+
+      bbox.grow(bbox0);
+      bbox.grow(bbox1);
+      visibility = visibility0 | visibility1;
+    }
+  }
+
+  /* Refit range of primitives. */
+  void refit_primitives(const i32 start, const i32 end, BoundBox &bbox, uint &visibility)
+  {
+    /* Refit range of primitives. */
+    for (i32 prim = start; prim < end; prim++) {
+      const i32 pidx = this.pack.prim_index[prim];
+      const i32 tob = this.pack.prim_object[prim];
+      Object *ob = this.objects[tob];
+
+      if (pidx == -1) {
+        /* Object instance. */
+        bbox.grow(ob->bounds);
+      }
+      else {
+        /* Primitives. */
+        if (this.pack.prim_type[prim] & PRIMITIVE_CURVE) {
+          /* Curves. */
+          const Hair *hair = static_cast<const Hair *>(ob->get_geometry());
+          const i32 prim_offset = (this.params.top_level) ? hair->prim_offset : 0;
+          const Hair::Curve curve = hair->get_curve(pidx - prim_offset);
+          const i32 k = (this.pack.prim_type[prim] >> PRIMITIVE_NUM_BITS);
+
+          curve.bounds_grow(k, hair->get_position(), hair->get_radius(), bbox);
+
+          /* Motion curves. */
+          if (hair->get_use_motion_blur()) {
+            const Attribute *attr_P = hair->attributes.find(ATTR_STD_POSITION);
+            const Attribute *attr_R = hair->attributes.find(ATTR_STD_RADIUS);
+
+            if (attr_P->has_motion()) {
+              for (i32 attr_step = 1; attr_step < attr_P->num_motion_steps(); attr_step++) {
+                curve.bounds_grow(
+                    k, attr_P->data<packed_float3>(attr_step), attr_R->data<f32>(attr_step), bbox);
+              }
+            }
+          }
+        }
+        else if (this.pack.prim_type[prim] & PRIMITIVE_ANY_POINT) {
+          /* Points. */
+          const PointCloud *pointcloud = static_cast<const PointCloud *>(ob->get_geometry());
+          const i32 prim_offset = (this.params.top_level) ? pointcloud->prim_offset : 0;
+          const packed_float3 *points = pointcloud->get_position();
+          const f32 *radius = pointcloud->get_radius();
+          const PointCloud::Point point = pointcloud->get_point(pidx - prim_offset);
+
+          point.bounds_grow(points, radius, bbox);
+
+          /* Motion points. */
+          if (pointcloud->get_use_motion_blur()) {
+            const Attribute *attr_P = pointcloud->attributes.find(ATTR_STD_POSITION);
+
+            if (attr_P->has_motion()) {
+              const Attribute *attr_R = pointcloud->attributes.find(ATTR_STD_RADIUS);
+              for (i32 attr_step = 1; attr_step < attr_P->num_motion_steps(); attr_step++) {
+                const float3 P = attr_P->data<packed_float3>(attr_step)[point.index];
+                const f32 r = attr_R->data<f32>(attr_step)[point.index];
+                bbox.grow(P, r);
+              }
+            }
+          }
+        }
+        else {
+          assert(this.pack.prim_type[prim] & PRIMITIVE_TRIANGLE);
+
+          /* Triangles. */
+          const Mesh *mesh = static_cast<const Mesh *>(ob->get_geometry());
+          const i32 prim_offset = (this.params.top_level) ? mesh->prim_offset : 0;
+          const Mesh::Triangle triangle = mesh->get_triangle(pidx - prim_offset);
+          const packed_float3 *vpos = mesh->get_position();
+
+          triangle.bounds_grow(vpos, bbox);
+
+          /* Motion triangles. */
+          if (mesh->use_motion_blur) {
+            const Attribute *attr_P = mesh->attributes.find(ATTR_STD_POSITION);
+
+            if (attr_P->has_motion()) {
+              for (i32 attr_step = 1; attr_step < attr_P->num_motion_steps(); attr_step++) {
+                triangle.bounds_grow(attr_P->data<packed_float3>(attr_step), bbox);
+              }
+            }
+          }
+        }
+      }
+      visibility |= ob->visibility_for_tracing();
+    }
+  }
+
+  /* triangles and strands */
+  void pack_primitives()
+  {
+    const usize tidx_size = this.pack.prim_index.size();
+    /* Reserve size for arrays. */
+    this.pack.prim_visibility.clear();
+    this.pack.prim_visibility.resize(tidx_size);
+    /* Fill in all the arrays. */
+    for (u32 i = 0; i < tidx_size; i++) {
+      if (this.pack.prim_index[i] != -1) {
+        const i32 tob = this.pack.prim_object[i];
+        Object *ob = this.objects[tob];
+        this.pack.prim_visibility[i] = ob->visibility_for_tracing();
+      }
+      else {
+        this.pack.prim_visibility[i] = 0;
+      }
+    }
+  }
+
+  /* merge instance BVH's */
+  void pack_instances(const usize nodes_size, const usize leaf_nodes_size);
+};
+}
+
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from NVIDIA Corporation. */
+
+namespace ccl {
+/* Refitting */
+
+/* Triangles */
+
+/* Pack Instances */
+
+void BVH2::pack_instances(usize nodes_size, usize leaf_nodes_size)
+{
+  /* Adjust primitive index to point to the triangle in the global array, for
+   * geometry with transform applied and already in the top level BVH.
+   */
+  for (usize i = 0; i < this.pack.prim_index.size(); i++) {
+    if (this.pack.prim_index[i] != -1) {
+      this.pack.prim_index[i] += this.objects[this.pack.prim_object[i]]->get_geometry()->prim_offset;
+    }
+  }
+
+  /* track offsets of instanced BVH data in global array */
+  usize prim_offset = this.pack.prim_index.size();
+  usize nodes_offset = nodes_size;
+  usize nodes_leaf_offset = leaf_nodes_size;
+
+  /* clear array that gives the node indexes for instanced objects */
+  this.pack.object_node.clear();
+
+  /* reserve */
+  usize prim_index_size = this.pack.prim_index.size();
+
+  usize pack_prim_index_offset = prim_index_size;
+  usize pack_nodes_offset = nodes_size;
+  usize pack_leaf_nodes_offset = leaf_nodes_size;
+  usize object_offset = 0;
+
+  for (Geometry *geom : this.geometry) {
+    BVH2 *bvh = static_cast<BVH2 *>(geom->bvh.get());
+
+    if (geom->need_build_bvh(this.params.bvh_layout)) {
+      prim_index_size += bvh->pack.prim_index.size();
+      nodes_size += bvh->pack.nodes.size();
+      leaf_nodes_size += bvh->pack.leaf_nodes.size();
+    }
+  }
+
+  this.pack.prim_index.resize(prim_index_size);
+  this.pack.prim_type.resize(prim_index_size);
+  this.pack.prim_object.resize(prim_index_size);
+  this.pack.prim_visibility.resize(prim_index_size);
+  this.pack.nodes.resize(nodes_size);
+  this.pack.leaf_nodes.resize(leaf_nodes_size);
+  this.pack.object_node.resize(this.objects.size());
+
+  if (this.params.num_motion_curve_steps > 0 || this.params.num_motion_triangle_steps > 0 ||
+      this.params.num_motion_point_steps > 0) { this.pack.prim_time.resize(prim_index_size); }
+
+  i32 *pack_prim_index = (this.pack.prim_index.size()) ? this.pack.prim_index.data() : nullptr;
+  i32 *pack_prim_type = (this.pack.prim_type.size()) ? this.pack.prim_type.data() : nullptr;
+  i32 *pack_prim_object = (this.pack.prim_object.size()) ? this.pack.prim_object.data() : nullptr;
+  uint *pack_prim_visibility = (this.pack.prim_visibility.size()) ? this.pack.prim_visibility.data() :
+                                                               nullptr;
+  int4 *pack_nodes = (this.pack.nodes.size()) ? this.pack.nodes.data() : nullptr;
+  int4 *pack_leaf_nodes = (this.pack.leaf_nodes.size()) ? this.pack.leaf_nodes.data() : nullptr;
+  float2 *pack_prim_time = (this.pack.prim_time.size()) ? this.pack.prim_time.data() : nullptr;
+
+  std::HashMap<Geometry *, i32> geometry_map;
+
+  /* merge */
+  for (Object *ob : this.objects) {
+    Geometry *geom = ob->get_geometry();
+
+    /* We assume that if mesh doesn't need own BVH it was already included
+     * into a top-level BVH and no packing here is needed.
+     */
+    if (!geom->need_build_bvh(this.params.bvh_layout)) {
+      this.pack.object_node[object_offset++] = 0;
+      continue;
+    }
+
+    /* if mesh already added once, don't add it again, but used set
+     * node offset for this object */
+    const std::HashMap<Geometry *, i32>::iterator it = geometry_map.find(geom);
+
+    if (geometry_map.contains(geom)) {
+      const i32 noffset = it->second;
+      this.pack.object_node[object_offset++] = noffset;
+      continue;
+    }
+
+    BVH2 *bvh = static_cast<BVH2 *>(geom->bvh.get());
+
+    const i32 noffset = nodes_offset;
+    const i32 noffset_leaf = nodes_leaf_offset;
+    const i32 geom_prim_offset = geom->prim_offset;
+
+    /* fill in node indexes for instances */
+    if (bvh->pack.root_index == -1) {
+      this.pack.object_node[object_offset++] = -noffset_leaf - 1;
+    }
+    else {
+      this.pack.object_node[object_offset++] = noffset;
+    }
+
+    geometry_map[geom] = this.pack.object_node[object_offset - 1];
+
+    /* merge primitive, object and triangle indexes */
+    if (bvh->pack.prim_index.size()) {
+      const usize bvh_prim_index_size = bvh->pack.prim_index.size();
+      i32 *bvh_prim_index = bvh->pack.prim_index.data();
+      i32 *bvh_prim_type = bvh->pack.prim_type.data();
+      uint *bvh_prim_visibility = bvh->pack.prim_visibility.data();
+      float2 *bvh_prim_time = bvh->pack.prim_time.size() ? bvh->pack.prim_time.data() : nullptr;
+
+      for (usize i = 0; i < bvh_prim_index_size; i++) {
+        pack_prim_index[pack_prim_index_offset] = bvh_prim_index[i] + geom_prim_offset;
+        pack_prim_type[pack_prim_index_offset] = bvh_prim_type[i];
+        pack_prim_visibility[pack_prim_index_offset] = bvh_prim_visibility[i];
+        pack_prim_object[pack_prim_index_offset] = 0;  // unused for instances
+        if (bvh_prim_time != nullptr) {
+          pack_prim_time[pack_prim_index_offset] = bvh_prim_time[i];
+        }
+        pack_prim_index_offset++;
+      }
+    }
+
+    /* merge nodes */
+    if (bvh->pack.leaf_nodes.size()) {
+      int4 *leaf_nodes_offset = bvh->pack.leaf_nodes.data();
+      const usize leaf_nodes_offset_size = bvh->pack.leaf_nodes.size();
+      for (usize i = 0; i < leaf_nodes_offset_size; i += BVH_NODE_LEAF_SIZE) {
+        int4 data = leaf_nodes_offset[i];
+        data.x += prim_offset;
+        data.y += prim_offset;
+        pack_leaf_nodes[pack_leaf_nodes_offset] = data;
+        for (i32 j = 1; j < BVH_NODE_LEAF_SIZE; ++j) {
+          pack_leaf_nodes[pack_leaf_nodes_offset + j] = leaf_nodes_offset[i + j];
+        }
+        pack_leaf_nodes_offset += BVH_NODE_LEAF_SIZE;
+      }
+    }
+
+    if (bvh->pack.nodes.size()) {
+      int4 *bvh_nodes = bvh->pack.nodes.data();
+      const usize bvh_nodes_size = bvh->pack.nodes.size();
+
+      for (usize i = 0; i < bvh_nodes_size;) {
+        usize nsize;
+        usize nsize_bbox;
+        if (bvh_nodes[i].x & PATH_RAY_VISIBILITY_NODE_UNALIGNED) {
+          nsize = BVH_UNALIGNED_NODE_SIZE;
+          nsize_bbox = 0;
+        }
+        else {
+          nsize = BVH_NODE_SIZE;
+          nsize_bbox = 0;
+        }
+
+        std::copyN(bvh_nodes + i, nsize_bbox, pack_nodes + pack_nodes_offset);
+
+        /* Modify offsets into arrays */
+        int4 data = bvh_nodes[i + nsize_bbox];
+        data.z += (data.z < 0) ? -noffset_leaf : noffset;
+        data.w += (data.w < 0) ? -noffset_leaf : noffset;
+        pack_nodes[pack_nodes_offset + nsize_bbox] = data;
+
+        /* Usually this copies nothing, but we better
+         * be prepared for possible node size extension.
+         */
+        std::copyN(&bvh_nodes[i + nsize_bbox + 1],
+                   (nsize - (nsize_bbox + 1)),
+                   &pack_nodes[pack_nodes_offset + nsize_bbox + 1]);
+
+        pack_nodes_offset += nsize;
+        i += nsize;
+      }
+    }
+
+    nodes_offset += bvh->pack.nodes.size();
+    nodes_leaf_offset += bvh->pack.leaf_nodes.size();
+    prim_offset += bvh->pack.prim_index.size();
+  }
+}
+}

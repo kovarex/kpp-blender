@@ -1,0 +1,598 @@
+/*
+    Copyright (c) 2005-2022 Intel Corporation
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+*/
+
+// macro written out at its uses: __TBB_detail__concurrent_queue_base_H
+
+namespace tbb {
+namespace detail {
+namespace d2 {
+using ticket_type = usize;
+
+template <typename Page>
+inline bool is_valid_page(const Page p) {
+    return reinterpret_cast<u64>(p) > 1;
+}
+
+// A queue using simple locking.
+// For efficiency, this class has no constructor.
+// The caller is expected to zero-initialize it.
+template <typename T, typename Allocator>
+class micro_queue {
+private:
+    using queue_rep_type = concurrent_queue_rep<T, Allocator>;
+    using self_type = micro_queue<T, Allocator>;
+public:
+    using size_type = usize;
+    using value_type = T;
+    using reference = value_type&;
+    using const_reference = const value_type&;
+
+    using allocator_type = Allocator;
+    using allocator_traits_type = tbb::detail::allocator_traits<allocator_type>;
+    using queue_allocator_type = allocator_traits_type::rebind_alloc<queue_rep_type>;
+
+    static constexpr size_type item_size = sizeof(T);
+    static constexpr size_type items_per_page = This::item_size <=   8 ? 32 :
+                                                This::item_size <=  16 ? 16 :
+                                                This::item_size <=  32 ?  8 :
+                                                This::item_size <=  64 ?  4 :
+                                                This::item_size <= 128 ?  2 : 1;
+
+    struct padded_page {
+        padded_page() {}
+        ~padded_page() {}
+
+        reference operator[] (usize index) {
+            ((void)0);
+            return this.items[index];
+        }
+
+        const_reference operator[] (usize index) const {
+            ((void)0);
+            return this.items[index];
+        }
+
+        padded_page* next{ nullptr };
+        std::Atomic<u64> mask{};
+
+        union {
+            value_type items[items_per_page];
+        };
+    }; // struct padded_page
+
+    using page_allocator_type = allocator_traits_type::rebind_alloc<padded_page>;
+protected:
+    using page_allocator_traits = tbb::detail::allocator_traits<page_allocator_type>;
+
+public:
+    using item_constructor_type = void (*)(value_type* location, const void* src);
+    micro_queue() = default;
+    micro_queue( const micro_queue& ) = delete;
+    micro_queue& operator=( const micro_queue& ) = delete;
+
+    size_type prepare_page( ticket_type k, queue_rep_type& base, page_allocator_type page_allocator,
+                            padded_page*& p ) {
+        ((void)0);
+        k &= -queue_rep_type::n_queue;
+        size_type index = modulo_power_of_two(k / queue_rep_type::n_queue, This::items_per_page);
+        if (!index) {
+            try_call( [&] {
+                p = page_allocator_traits::allocate(page_allocator, 1);
+            }).on_exception( [&] {
+                ++base.n_invalid_entries;
+                this.invalidate_page( k );
+            });
+            page_allocator_traits::construct(page_allocator, p);
+        }
+
+        this.spin_wait_until_my_turn(this.tail_counter, k, base);
+        d1::call_itt_notify(d1::acquired, &this.tail_counter);
+
+        if (p) {
+            spin_mutex::scoped_lock lock( this.page_mutex );
+            padded_page* q = this.tail_page.load(std::memory_order_relaxed);
+            if (is_valid_page(q)) {
+                q->next = p;
+            } else {
+                this.head_page.store(p, std::memory_order_relaxed);
+            }
+            this.tail_page.store(p, std::memory_order_relaxed);
+        } else {
+            p = this.tail_page.load(std::memory_order_relaxed);
+        }
+        return index;
+    }
+
+    template<typename... Args>
+    void push( ticket_type k, queue_rep_type& base, queue_allocator_type& allocator, Args&&... args )
+    {
+        padded_page* p = nullptr;
+        page_allocator_type page_allocator(allocator);
+        size_type index = this.prepare_page(k, base, page_allocator, p);
+        ((void)0);
+
+        // try_call API is not convenient here due to broken
+        // variadic capture on GCC 4.8.5
+        auto value_guard = make_raii_guard([&] {
+            ++base.n_invalid_entries;
+            d1::call_itt_notify(d1::releasing, &this.tail_counter);
+            this.tail_counter.fetch_add(queue_rep_type::n_queue);
+        });
+
+        page_allocator_traits::construct(page_allocator, &(*p)[index], std::forward<Args>(args)...);
+        // If no exception was thrown, mark item as present.
+        p->mask.store(p->mask.load(std::memory_order_relaxed) | u64(1) << index, std::memory_order_relaxed);
+        d1::call_itt_notify(d1::releasing, &this.tail_counter);
+
+        value_guard.dismiss();
+        this.tail_counter.fetch_add(queue_rep_type::n_queue);
+    }
+
+    void abort_push( ticket_type k, queue_rep_type& base, queue_allocator_type& allocator ) {
+        padded_page* p = nullptr;
+        this.prepare_page(k, base, allocator, p);
+        ++base.n_invalid_entries;
+        this.tail_counter.fetch_add(queue_rep_type::n_queue);
+    }
+
+    bool pop( void* dst, ticket_type k, queue_rep_type& base, queue_allocator_type& allocator ) {
+        k &= -queue_rep_type::n_queue;
+        spin_wait_until_eq(this.head_counter, k);
+        d1::call_itt_notify(d1::acquired, &this.head_counter);
+        spin_wait_while_eq(this.tail_counter, k);
+        d1::call_itt_notify(d1::acquired, &this.tail_counter);
+        padded_page *p = this.head_page.load(std::memory_order_relaxed);
+        ((void)0);
+        size_type index = modulo_power_of_two( k/queue_rep_type::n_queue, This::items_per_page );
+        bool success = false;
+        {
+            page_allocator_type page_allocator(allocator);
+            micro_queue_pop_finalizer<self_type, value_type, page_allocator_type> finalizer(this, page_allocator,
+                k + queue_rep_type::n_queue, index == This::items_per_page - 1 ? p : nullptr );
+            if (p->mask.load(std::memory_order_relaxed) & (u64(1) << index)) {
+                success = true;
+                this.assign_and_destroy_item(dst, *p, index);
+            } else {
+                --base.n_invalid_entries;
+            }
+        }
+        return success;
+    }
+
+    micro_queue& assign( const micro_queue& src, queue_allocator_type& allocator,
+        item_constructor_type construct_item )
+    {
+        this.head_counter.store(src.head_counter.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        this.tail_counter.store(src.tail_counter.load(std::memory_order_relaxed), std::memory_order_relaxed);
+
+        const padded_page* srcp = src.head_page.load(std::memory_order_relaxed);
+        if( is_valid_page(srcp) ) {
+            ticket_type g_index = this.head_counter.load(std::memory_order_relaxed);
+            size_type n_items  = (this.tail_counter.load(std::memory_order_relaxed) - this.head_counter.load(std::memory_order_relaxed))
+                / queue_rep_type::n_queue;
+            size_type index = modulo_power_of_two(this.head_counter.load(std::memory_order_relaxed) / queue_rep_type::n_queue, This::items_per_page);
+            size_type end_in_first_page = (index+n_items < This::items_per_page) ? (index + n_items) : This::items_per_page;
+
+            try_call( [&] {
+                this.head_page.store(this.make_copy(allocator, srcp, index, end_in_first_page, g_index, construct_item), std::memory_order_relaxed);
+            }).on_exception( [&] {
+                this.head_counter.store(0, std::memory_order_relaxed);
+                this.tail_counter.store(0, std::memory_order_relaxed);
+            });
+            padded_page* cur_page = this.head_page.load(std::memory_order_relaxed);
+
+            try_call( [&] {
+                if (srcp != src.tail_page.load(std::memory_order_relaxed)) {
+                    for (srcp = srcp->next; srcp != src.tail_page.load(std::memory_order_relaxed); srcp=srcp->next ) {
+                        cur_page->next = this.make_copy( allocator, srcp, 0, This::items_per_page, g_index, construct_item );
+                        cur_page = cur_page->next;
+                    }
+
+                    ((void)0);
+                    size_type last_index = modulo_power_of_two(this.tail_counter.load(std::memory_order_relaxed) / queue_rep_type::n_queue, This::items_per_page);
+                    if( last_index==0 ) last_index = This::items_per_page;
+
+                    cur_page->next = this.make_copy( allocator, srcp, 0, last_index, g_index, construct_item );
+                    cur_page = cur_page->next;
+                }
+                this.tail_page.store(cur_page, std::memory_order_relaxed);
+            }).on_exception( [&] {
+                padded_page* invalid_page = reinterpret_cast<padded_page*>(u64(1));
+                this.tail_page.store(invalid_page, std::memory_order_relaxed);
+            });
+        } else {
+            this.head_page.store(nullptr, std::memory_order_relaxed);
+            this.tail_page.store(nullptr, std::memory_order_relaxed);
+        }
+        return this;
+    }
+
+    padded_page* make_copy( queue_allocator_type& allocator, const padded_page* src_page, size_type begin_in_page,
+        size_type end_in_page, ticket_type& g_index, item_constructor_type construct_item )
+    {
+        page_allocator_type page_allocator(allocator);
+        padded_page* new_page = page_allocator_traits::allocate(page_allocator, 1);
+        new_page->next = nullptr;
+        new_page->mask.store(src_page->mask.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        for (; begin_in_page!=end_in_page; ++begin_in_page, ++g_index) {
+            if (new_page->mask.load(std::memory_order_relaxed) & u64(1) << begin_in_page) {
+                this.copy_item(*new_page, begin_in_page, *src_page, begin_in_page, construct_item);
+            }
+        }
+        return new_page;
+    }
+
+    void invalidate_page( ticket_type k )  {
+        // Append an invalid page at address 1 so that no more pushes are allowed.
+        padded_page* invalid_page = reinterpret_cast<padded_page*>(u64(1));
+        {
+            spin_mutex::scoped_lock lock( this.page_mutex );
+            this.tail_counter.store(k + queue_rep_type::n_queue + 1, std::memory_order_relaxed);
+            padded_page* q = this.tail_page.load(std::memory_order_relaxed);
+            if (is_valid_page(q)) {
+                q->next = invalid_page;
+            } else {
+                this.head_page.store(invalid_page, std::memory_order_relaxed);
+            }
+            this.tail_page.store(invalid_page, std::memory_order_relaxed);
+        }
+    }
+
+    padded_page* get_head_page() {
+        return this.head_page.load(std::memory_order_relaxed);
+    }
+
+    void clear(queue_allocator_type& allocator, padded_page* new_head = nullptr, padded_page* new_tail = nullptr) {
+        padded_page* curr_page = this.get_head_page();
+        size_type index = (this.head_counter.load(std::memory_order_relaxed) / queue_rep_type::n_queue) % This::items_per_page;
+        page_allocator_type page_allocator(allocator);
+
+        while (curr_page && is_valid_page(curr_page)) {
+            while (index != This::items_per_page) {
+                if (curr_page->mask.load(std::memory_order_relaxed) & (u64(1) << index)) {
+                    page_allocator_traits::destroy(page_allocator, &curr_page->operator[](index));
+                }
+                ++index;
+            }
+
+            index = 0;
+            padded_page* next_page = curr_page->next;
+            page_allocator_traits::destroy(page_allocator, curr_page);
+            page_allocator_traits::deallocate(page_allocator, curr_page, 1);
+            curr_page = next_page;
+        }
+        this.head_counter.store(0, std::memory_order_relaxed);
+        this.tail_counter.store(0, std::memory_order_relaxed);
+        this.head_page.store(new_head, std::memory_order_relaxed);
+        this.tail_page.store(new_tail, std::memory_order_relaxed);
+    }
+
+    void clear_and_invalidate(queue_allocator_type& allocator) {
+        padded_page* invalid_page = reinterpret_cast<padded_page*>(u64(1));
+        this.clear(allocator, invalid_page, invalid_page);
+    }
+
+private:
+    // template <typename U, typename A>
+    friend class micro_queue_pop_finalizer<self_type, value_type, page_allocator_type>;
+
+    // Class used to ensure exception-safety of method "pop"
+    class destroyer  {
+        value_type& my_value;
+    public:
+        implicit destroyer( reference value ) : my_value(value) {}
+        destroyer( const destroyer& ) = delete;
+        destroyer& operator=( const destroyer& ) = delete;
+        ~destroyer() {this.my_value.~T();}
+    }; // class destroyer
+
+    void copy_item( padded_page& dst, size_type dindex, const padded_page& src, size_type sindex,
+        item_constructor_type construct_item )
+    {
+        auto& src_item = src[sindex];
+        construct_item( &dst[dindex], static_cast<const void*>(&src_item) );
+    }
+
+    void assign_and_destroy_item( void* dst, padded_page& src, size_type index ) {
+        auto& from = src[index];
+        destroyer d(from);
+        *static_cast<T*>(dst) = std::move(from);
+    }
+
+    void spin_wait_until_my_turn( std::Atomic<ticket_type>& counter, ticket_type k, queue_rep_type& rb ) const {
+        for (atomic_backoff b{};; b.pause()) {
+            ticket_type c = counter.load(std::memory_order_acquire);
+            if (c == k) return;
+            else if (c & 1) {
+                ++rb.n_invalid_entries;
+                throw_exception( exception_id::bad_last_alloc);
+            }
+        }
+    }
+
+    std::Atomic<padded_page*> head_page{};
+    std::Atomic<ticket_type> head_counter{};
+
+    std::Atomic<padded_page*> tail_page{};
+    std::Atomic<ticket_type> tail_counter{};
+
+    spin_mutex page_mutex{};
+}; // class micro_queue
+
+template <typename Container, typename T, typename Allocator>
+class micro_queue_pop_finalizer {
+public:
+    using padded_page = Container::padded_page;
+    using allocator_type = Allocator;
+    using allocator_traits_type = tbb::detail::allocator_traits<allocator_type>;
+
+    micro_queue_pop_finalizer( Container& queue, Allocator& alloc, ticket_type k, padded_page* p ) :
+        my_ticket_type(k), my_queue(queue), my_page(p), allocator(alloc) {}
+
+    micro_queue_pop_finalizer( const micro_queue_pop_finalizer& ) = delete;
+    micro_queue_pop_finalizer& operator=( const micro_queue_pop_finalizer& ) = delete;
+
+    ~micro_queue_pop_finalizer() {
+        padded_page* p = this.my_page;
+        if( is_valid_page(p) ) {
+            spin_mutex::scoped_lock lock( this.my_queue.page_mutex );
+            padded_page* q = p->next;
+            this.my_queue.head_page.store(q, std::memory_order_relaxed);
+            if( !is_valid_page(q) ) {
+                this.my_queue.tail_page.store(nullptr, std::memory_order_relaxed);
+            }
+        }
+        this.my_queue.head_counter.store(this.my_ticket_type, std::memory_order_release);
+        if ( is_valid_page(p) ) {
+            allocator_traits_type::destroy(this.allocator, static_cast<padded_page*>(p));
+            allocator_traits_type::deallocate(this.allocator, static_cast<padded_page*>(p), 1);
+        }
+    }
+private:
+    ticket_type my_ticket_type;
+    Container& my_queue;
+    padded_page* my_page;
+    Allocator& allocator;
+}; // class micro_queue_pop_finalizer
+
+template <typename T, typename Allocator>
+class concurrent_queue_rep {
+public:
+    using self_type = concurrent_queue_rep<T, Allocator>;
+    using size_type = usize;
+    using micro_queue_type = micro_queue<T, Allocator>;
+    using allocator_type = Allocator;
+    using allocator_traits_type = tbb::detail::allocator_traits<allocator_type>;
+    using padded_page = micro_queue_type::padded_page;
+    using page_allocator_type = micro_queue_type::page_allocator_type;
+    using item_constructor_type = micro_queue_type::item_constructor_type;
+private:
+    using page_allocator_traits = tbb::detail::allocator_traits<page_allocator_type>;
+    using queue_allocator_type = allocator_traits_type::rebind_alloc<self_type>;
+
+public:
+    // must be power of 2
+    static constexpr size_type n_queue = 8;
+    // Approximately n_queue/golden ratio
+    static constexpr size_type phi = 3;
+    static constexpr size_type item_size = micro_queue_type::item_size;
+    static constexpr size_type items_per_page = micro_queue_type::items_per_page;
+
+    concurrent_queue_rep() {}
+
+    concurrent_queue_rep( const concurrent_queue_rep& ) = delete;
+    concurrent_queue_rep& operator=( const concurrent_queue_rep& ) = delete;
+
+    void clear( queue_allocator_type& alloc ) {
+        for (size_type index = 0; index < This::n_queue; ++index) {
+            this.array[index].clear(alloc);
+        }
+        this.head_counter.store(0, std::memory_order_relaxed);
+        this.tail_counter.store(0, std::memory_order_relaxed);
+        this.n_invalid_entries.store(0, std::memory_order_relaxed);
+    }
+
+    void assign( const concurrent_queue_rep& src, queue_allocator_type& alloc, item_constructor_type construct_item ) {
+        this.head_counter.store(src.head_counter.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        this.tail_counter.store(src.tail_counter.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        this.n_invalid_entries.store(src.n_invalid_entries.load(std::memory_order_relaxed), std::memory_order_relaxed);
+
+        // copy or move micro_queues
+        size_type queue_idx = 0;
+        try_call( [&] {
+            for (; queue_idx < This::n_queue; ++queue_idx) {
+                this.array[queue_idx].assign(src.array[queue_idx], alloc, construct_item);
+            }
+        }).on_exception( [&] {
+            for (size_type i = 0; i < queue_idx + 1; ++i) {
+                this.array[i].clear_and_invalidate(alloc);
+            }
+            this.head_counter.store(0, std::memory_order_relaxed);
+            this.tail_counter.store(0, std::memory_order_relaxed);
+            this.n_invalid_entries.store(0, std::memory_order_relaxed);
+        });
+
+        ((void)0);
+    }
+
+    bool empty() const {
+        ticket_type tc = this.tail_counter.load(std::memory_order_acquire);
+        ticket_type hc = this.head_counter.load(std::memory_order_relaxed);
+        // if tc!=r.tail_counter, the queue was not empty at some point between the two reads.
+        return tc == this.tail_counter.load(std::memory_order_relaxed) &&
+               i64(tc - hc - this.n_invalid_entries.load(std::memory_order_relaxed)) <= 0;
+    }
+
+    i64 size() const {
+        ((void)0);
+        i64 hc = this.head_counter.load(std::memory_order_acquire);
+        i64 tc = this.tail_counter.load(std::memory_order_relaxed);
+        i64 nie = this.n_invalid_entries.load(std::memory_order_relaxed);
+
+        return tc - hc - nie;
+    }
+
+    friend class micro_queue<T, Allocator>;
+
+    // Map ticket_type to an array index
+    static size_type index( ticket_type k ) {
+        return k * This::phi % This::n_queue;
+    }
+
+    micro_queue_type& choose( ticket_type k ) {
+        // The formula here approximates LRU in a cache-oblivious way.
+        return this.array[This::index(k)];
+    }
+
+    alignas(max_nfs_size) micro_queue_type array[n_queue];
+
+    alignas(max_nfs_size) std::Atomic<ticket_type> head_counter{};
+    alignas(max_nfs_size) std::Atomic<ticket_type> tail_counter{};
+    alignas(max_nfs_size) std::Atomic<size_type> n_invalid_entries{};
+}; // class concurrent_queue_rep
+
+template <typename Value, typename Allocator>
+class concurrent_queue_iterator_base {
+    using queue_rep_type = concurrent_queue_rep<Value, Allocator>;
+    using padded_page = queue_rep_type::padded_page;
+protected:
+    concurrent_queue_iterator_base() = default;
+
+    concurrent_queue_iterator_base( const concurrent_queue_iterator_base& other ) {
+        this.assign(other);
+    }
+
+    implicit concurrent_queue_iterator_base( queue_rep_type* queue_rep )
+        : my_queue_rep(queue_rep),
+          my_head_counter(this.my_queue_rep->head_counter.load(std::memory_order_relaxed))
+    {
+        for (usize i = 0; i < queue_rep_type::n_queue; ++i) {
+            this.my_array[i] = this.my_queue_rep->array[i].get_head_page();
+        }
+
+        if (!this.get_item(this.my_item, this.my_head_counter)) this.advance();
+    }
+
+    void assign( const concurrent_queue_iterator_base& other ) {
+        this.my_item = other.my_item;
+        this.my_queue_rep = other.my_queue_rep;
+
+        if (this.my_queue_rep != nullptr) {
+            this.my_head_counter = other.my_head_counter;
+
+            for (usize i = 0; i < queue_rep_type::n_queue; ++i) {
+                this.my_array[i] = other.my_array[i];
+            }
+        }
+    }
+
+    void advance() {
+        ((void)0);
+        usize k = this.my_head_counter;
+        usize i = modulo_power_of_two(k / queue_rep_type::n_queue, this.my_queue_rep->items_per_page);
+        if (i == this.my_queue_rep->items_per_page - 1) {
+            padded_page*& root = this.my_array[queue_rep_type::index(k)];
+            root = root->next;
+        }
+        // Advance k
+        this.my_head_counter = ++k;
+        if (!this.get_item(this.my_item, k)) this.advance();
+    }
+
+    concurrent_queue_iterator_base& operator=( const concurrent_queue_iterator_base& other ) {
+        this.assign(other);
+        return this;
+    }
+
+    bool get_item( Value*& item, usize k ) {
+        if (k == this.my_queue_rep->tail_counter.load(std::memory_order_relaxed)) {
+            item = nullptr;
+            return true;
+        } else {
+            padded_page* p = this.my_array[queue_rep_type::index(k)];
+            ((void)0);
+            usize i = modulo_power_of_two(k / queue_rep_type::n_queue, this.my_queue_rep->items_per_page);
+            item = &(*p)[i];
+            return (p->mask & u64(1) << i) != 0;
+        }
+    }
+
+    Value* my_item{ nullptr };
+    queue_rep_type* my_queue_rep{ nullptr };
+    ticket_type my_head_counter{};
+    padded_page* my_array[queue_rep_type::n_queue]{};
+}; // class concurrent_queue_iterator_base
+
+struct concurrent_queue_iterator_provider {
+    template <typename Iterator, typename Container>
+    static Iterator get( const Container& container ) {
+        return Iterator(container);
+    }
+}; // struct concurrent_queue_iterator_provider
+
+template <typename Container, typename Value, typename Allocator>
+class concurrent_queue_iterator : public concurrent_queue_iterator_base<std::RemoveCv<Value>, Allocator> {
+    using base_type = concurrent_queue_iterator_base<std::RemoveCv<Value>, Allocator>;
+public:
+    using value_type = Value;
+    using pointer = value_type*;
+    using reference = value_type&;
+    using difference_type = i64;
+    using iterator_category = std::ForwardIteratorTag;
+
+    concurrent_queue_iterator() = default;
+
+    /** If Value==Container::value_type, then this routine is the copy constructor.
+        If Value==const Container::value_type, then this routine is a conversion constructor. */
+    implicit concurrent_queue_iterator( const concurrent_queue_iterator<Container, std::IteratorTraits<Container>::value_type, Allocator>& other )
+        : base_type(other) {}
+
+private:
+    implicit concurrent_queue_iterator( const Container& container )
+        : base_type(container.my_queue_representation) {}
+public:
+    concurrent_queue_iterator& operator=( const concurrent_queue_iterator<Container, std::IteratorTraits<Container>::value_type, Allocator>& other ) {
+        this.assign(other);
+        return this;
+    }
+
+    reference operator*() const {
+        return *static_cast<pointer>(this.my_item);
+    }
+
+    pointer operator->() const { return &this.operator*(); }
+
+    concurrent_queue_iterator& operator++() {
+        this.advance();
+        return this;
+    }
+
+    concurrent_queue_iterator operator++(i32) {
+        concurrent_queue_iterator tmp = this;
+        ++this;
+        return tmp;
+    }
+
+    friend bool operator==( const concurrent_queue_iterator& lhs, const concurrent_queue_iterator& rhs ) {
+        return lhs.my_item == rhs.my_item;
+    }
+
+private:
+    friend struct concurrent_queue_iterator_provider;
+}; // class concurrent_queue_iterator
+} // namespace d2
+} // namespace detail
+} // tbb

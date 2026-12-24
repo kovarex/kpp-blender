@@ -1,0 +1,1303 @@
+/* SPDX-FileCopyrightText: 2020 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender::gpu {
+class GLTexture : public Texture {
+  friend class GLStateManager;
+  friend class GLFrameBuffer;
+  friend class GLTexturePool;
+
+ private:
+  /**
+   * A cache of all possible sampler configurations stored along each of the three axis of
+   * variation. The first and second variation axis are the wrap mode along x and y axis
+   * respectively, and the third variation axis is the filtering type. See the samplers_init()
+   * method for more information.
+   */
+  static GLuint samplers_state_cache_[GPU_SAMPLER_EXTEND_MODES_COUNT]
+                                     [GPU_SAMPLER_EXTEND_MODES_COUNT]
+                                     [GPU_SAMPLER_FILTERING_TYPES_COUNT];
+  static const i32 samplers_state_cache_count_ = GPU_SAMPLER_EXTEND_MODES_COUNT *
+                                                 GPU_SAMPLER_EXTEND_MODES_COUNT *
+                                                 GPU_SAMPLER_FILTERING_TYPES_COUNT;
+  /**
+   * A cache of all custom sampler configurations described in GPUSamplerCustomType. See the
+   * samplers_init() method for more information.
+   */
+  static GLuint custom_samplers_state_cache_[GPU_SAMPLER_CUSTOM_TYPES_COUNT];
+
+  /** Target to bind the texture to (#GL_TEXTURE_1D, #GL_TEXTURE_2D, etc...). */
+  GLenum target_ = -1;
+  /** opengl identifier for texture. */
+  GLuint tex_id_ = 0;
+  /** Legacy workaround for texture copy. Created when using framebuffer_get(). */
+  FrameBuffer *framebuffer_ = nullptr;
+  /* Mip level currently bound to the framebuffer. */
+  i32 framebuffer_mip_ = -1;
+  /** True if this texture is bound to at least one texture unit. */
+  /* TODO(fclem): How do we ensure thread safety here? */
+  bool is_bound_ = false;
+  /** Same as is_bound_ but for image slots. */
+  bool is_bound_image_ = false;
+  /** True if pixels in the texture have been initialized. */
+  bool has_pixels_ = false;
+
+ public:
+  implicit GLTexture(const char *name) : Texture(name)
+  {
+    assert(GLContext::get() != nullptr);
+
+    glGenTextures(1, &this.tex_id_);
+  }
+
+  ~GLTexture()
+  {
+    if (this.framebuffer_) {
+      GPU_framebuffer_free(this.framebuffer_);
+    }
+    GLContext *ctx = GLContext::get();
+    if (ctx != nullptr && (this.is_bound_ || this.is_bound_image_)) {
+      /* This avoid errors when the texture is still inside the bound texture/image array. */
+      ctx->state_manager->texture_unbind(&this);
+      ctx->state_manager->image_unbind(&this);
+    }
+    GLContext::texture_free(this.tex_id_);
+  }
+
+  void update_sub(i32 mip,
+                  i32 offset[3],
+                  i32 extent[3],
+                  eGPUDataFormat type,
+                  const void *data,
+                  const uint unpack_row_length = 0) override
+  {
+    assert(validate_data_format(this.format_, type));
+    assert(data != nullptr);
+
+    if (mip >= this.mipmaps_) {
+      debug::raise_gl_error("Updating a miplvl on a texture too small to have this many levels.");
+      return;
+    }
+
+    /* If `unpack_row_length` is 0, rows are sequentially stored. Otherwise we unpack data
+     * into a staging block, so the half conversion below doesn't happen on the full input. */
+    const bool do_texture_unpack = !(((unpack_row_length) == (0)) || ((unpack_row_length) == (extent[0])));
+
+    /* Unpack `data` if `unpack_row_length` is set. */
+    std::UniquePtr<u8, MEM_smart_ptr_deleter<u8>> unpack_buffer = nullptr;
+    if (do_texture_unpack) {
+      assert(!(this.format_flag_ & GPU_FORMAT_COMPRESSED), "Compressed data with unpack_row_length != 0 is not supported.");
+      assert(extent[2] <= 1, "3D texture data with unpack_row_length != 0 is not supported.");
+
+      usize src_row_stride = unpack_row_length * to_bytesize(this.format_, type);
+      usize dst_row_stride = max_ii(extent[0], 1) * to_bytesize(this.format_, type);
+      usize dst_total_count = dst_row_stride * max_ii(extent[1], 1) * max_ii(extent[2], 1);
+
+      /* Allocate buffer to size necessary for gather */
+      unpack_buffer.reset(
+          static_cast<u8 *>(MEM_new_uninitialized_aligned(dst_total_count, 128, "update_sub")));
+
+      /* Strided loop; we advance source and destination pointers separately during a gather. */
+      const u8 *src_ptr = static_cast<const u8 *>(data);
+      u8 *dst_ptr = unpack_buffer.get();
+      for (i32 y = 0; y < max_ii(extent[1], 1); ++y) {
+        std::memcpy(dst_ptr, src_ptr, dst_row_stride);
+        src_ptr += src_row_stride;
+        dst_ptr += dst_row_stride;
+      }
+
+      /* Replace the 'data' ptr with `unpack_buffer`,
+       * which has lifetime in the function scope. */
+      data = unpack_buffer.get();
+    }
+
+    GLenum gl_type = to_gl(type);
+
+    /* If `data` is float and target storage is half, convert to half */
+    std::UniquePtr<u16, MEM_smart_ptr_deleter<u16>> clamped_half_buffer = nullptr;
+    if (type == GPU_DATA_FLOAT && is_half_float(this.format_)) {
+      usize dst_pixel_count = max_ii(extent[0], 1) * max_ii(extent[1], 1) * max_ii(extent[2], 1);
+      usize dst_total_count = to_component_len(this.format_) * dst_pixel_count;
+
+      /* Allocate buffer to size necessary for conversion.. */
+      clamped_half_buffer.reset(static_cast<u16 *>(
+          MEM_new_uninitialized_aligned(sizeof(u16) * dst_total_count, 128, "update_sub")));
+
+      Span<f32> src(static_cast<const f32 *>(data), dst_total_count);
+      MutableSpan<u16> dst(static_cast<u16 *>(clamped_half_buffer.get()), dst_total_count);
+
+      constexpr i64 chunk_size = 4 * 1024 * 1024;
+      threading::parallel_for(IndexRange(dst_total_count), chunk_size, [&](const IndexRange range) {
+        /* Doing float to half conversion manually to avoid implementation specific behavior
+         * regarding Inf and NaNs. Use make finite version to avoid unexpected black pixels on
+         * certain implementation. For platform parity we clamp these infinite values to finite
+         * values. */
+        math::float_to_half_make_finite_array(
+            src.slice(range).data(), dst.slice(range).data(), range.size());
+      });
+
+      /* Replace the 'data' ptr with `clamped_half_buffer`,
+       * which has lifetime in the function scope. */
+      data = clamped_half_buffer.get();
+      gl_type = to_gl(GPU_DATA_HALF_FLOAT);
+
+      /* If the `data` ptr was previously replaced by `unpack_buffer`,
+       * clear `unpack_buffer` as it is no longer necessary. */
+      if (do_texture_unpack) {
+        unpack_buffer.reset(nullptr);
+      }
+    }
+
+    /* 16-bit integer formats with integer data does not seem to work correctly in all GPU drivers,
+     * so convert to short and use GL_SHORT. */
+    std::UniquePtr<i16, MEM_smart_ptr_deleter<i16>> short_buffer = nullptr;
+    if (type == GPU_DATA_INT && is_half_integer(this.format_)) {
+      usize dst_pixel_count = max_ii(extent[0], 1) * max_ii(extent[1], 1) * max_ii(extent[2], 1);
+      usize dst_total_count = to_component_len(this.format_) * dst_pixel_count;
+
+      short_buffer.reset(static_cast<i16 *>(
+          MEM_new_uninitialized_aligned(sizeof(i16) * dst_total_count, 128, "update_sub")));
+
+      Span<i32> src(static_cast<const i32 *>(data), dst_total_count);
+      MutableSpan<i16> dst(static_cast<i16 *>(short_buffer.get()), dst_total_count);
+
+      constexpr i64 chunk_size = 4 * 1024 * 1024;
+      threading::parallel_for(IndexRange(dst_total_count), chunk_size, [&](const IndexRange range) {
+        for (const i64 i : range) {
+          dst[i] = i16(src[i]);
+        }
+      });
+
+      /* Replace the 'data' ptr with `short_buffer`, which has lifetime in the function scope. */
+      data = short_buffer.get();
+      gl_type = GL_SHORT;
+
+      /* If the `data` ptr was previously replaced by `unpack_buffer`,
+       * clear `unpack_buffer` as it is no longer necessary. */
+      if (do_texture_unpack) {
+        unpack_buffer.reset(nullptr);
+      }
+    }
+
+    const i32 dimensions = this.dimensions_count();
+    GLenum gl_format = to_gl_data_format(this.format_);
+
+    /* Some drivers have issues with cubemap & glTextureSubImage3D even if it is correct. */
+    if (GLContext::direct_state_access_support && (this.type_ != GPU_TEXTURE_CUBE)) {
+      this.update_sub_direct_state_access(mip, offset, extent, gl_format, gl_type, data);
+      return;
+    }
+
+    GLContext::state_manager_active_get()->texture_bind_temp(&this);
+    if (this.type_ == GPU_TEXTURE_CUBE) {
+      for (i32 i = 0; i < extent[2]; i++) {
+        GLenum target = GL_TEXTURE_CUBE_MAP_POSITIVE_X + offset[2] + i;
+        glTexSubImage2D(target, mip, ((offset)[0]), ((offset)[1]), ((extent)[0]), ((extent)[1]), gl_format, gl_type, data);
+      }
+    }
+    else if (this.format_flag_ & GPU_FORMAT_COMPRESSED) {
+      usize size = ((extent[0] + 3) / 4) * ((extent[1] + 3) / 4) * to_block_size(this.format_);
+      switch (dimensions) {
+        default:
+          fallthrough;
+        case 1:
+          glCompressedTexSubImage1D(this.target_, mip, offset[0], extent[0], gl_format, size, data);
+        case 2:
+          glCompressedTexSubImage2D(
+              this.target_, mip, ((offset)[0]), ((offset)[1]), ((extent)[0]), ((extent)[1]), gl_format, size, data);
+        case 3:
+          glCompressedTexSubImage3D(
+              this.target_, mip, ((offset)[0]), ((offset)[1]), ((offset)[2]), ((extent)[0]), ((extent)[1]), ((extent)[2]), gl_format, size, data);
+      }
+    }
+    else {
+      switch (dimensions) {
+        default:
+          fallthrough;
+        case 1:
+          glTexSubImage1D(this.target_, mip, offset[0], extent[0], gl_format, gl_type, data);
+        case 2:
+          glTexSubImage2D(this.target_, mip, ((offset)[0]), ((offset)[1]), ((extent)[0]), ((extent)[1]), gl_format, gl_type, data);
+        case 3:
+          glTexSubImage3D(this.target_, mip, ((offset)[0]), ((offset)[1]), ((offset)[2]), ((extent)[0]), ((extent)[1]), ((extent)[2]), gl_format, gl_type, data);
+      }
+    }
+
+    this.has_pixels_ = true;
+  }
+
+  void update_sub(i32 offset[3],
+                  i32 extent[3],
+                  eGPUDataFormat format,
+                  GPUPixelBuffer *pixbuf) override
+  {
+    /* Update texture from pixel buffer. */
+    assert(validate_data_format(this.format_, format));
+    assert(pixbuf != nullptr);
+
+    const i32 dimensions = this.dimensions_count();
+    GLenum gl_format = to_gl_data_format(this.format_);
+    GLenum gl_type = to_gl(format);
+
+    /* Temporarily Bind texture. */
+    GLContext::state_manager_active_get()->texture_bind_temp(&this);
+
+    /* Bind pixel buffer for source data. */
+    GLint pix_buf_handle = GLint(GPU_pixel_buffer_get_native_handle(pixbuf).handle);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pix_buf_handle);
+
+    switch (dimensions) {
+      default:
+        fallthrough;
+      case 1:
+        glTexSubImage1D(this.target_, 0, offset[0], extent[0], gl_format, gl_type, nullptr);
+      case 2:
+        glTexSubImage2D(this.target_, 0, ((offset)[0]), ((offset)[1]), ((extent)[0]), ((extent)[1]), gl_format, gl_type, nullptr);
+      case 3:
+        glTexSubImage3D(this.target_, 0, ((offset)[0]), ((offset)[1]), ((offset)[2]), ((extent)[0]), ((extent)[1]), ((extent)[2]), gl_format, gl_type, nullptr);
+    }
+
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+  }
+
+  /**
+   * This will create the mipmap images and populate them with filtered data from base level.
+   *
+   * \warning Depth textures are not populated but they have their mips correctly defined.
+   * \warning This resets the mipmap range.
+   */
+  void generate_mipmap() override
+  {
+    /* Allow users to provide mipmaps stored in compressed textures.
+     * Skip generating mipmaps to avoid overriding the existing ones. */
+    if (this.format_flag_ & GPU_FORMAT_COMPRESSED) {
+      return;
+    }
+
+    /* Some drivers have bugs when using #glGenerateMipmap with depth textures (see #56789).
+     * In this case we just create a complete texture with mipmaps manually without
+     * down-sampling. You must initialize the texture levels using other methods. */
+    if (this.format_flag_ & GPU_FORMAT_DEPTH) {
+      return;
+    }
+
+    /* Down-sample from mip 0 using implementation. */
+    if (GLContext::direct_state_access_support) {
+      glGenerateTextureMipmap(this.tex_id_);
+    }
+    else {
+      GLContext::state_manager_active_get()->texture_bind_temp(&this);
+      glGenerateMipmap(this.target_);
+    }
+  }
+
+  void copy_to(Texture *dst_, IndexRange mip_levels) override
+  {
+    GLTexture *dst = static_cast<GLTexture *>(dst_);
+    GLTexture *src = &this;
+
+    assert(src->w_ == dst->w_ && std::max(src->h_, 1) == std::max(dst->h_, 1) &&
+               std::max(src->d_, 1) == std::max(dst->d_, 1));
+    assert((src->format_ == dst->format_) ||
+               (src->format_ == TextureFormat::SRGBA_8_8_8_8 &&
+                dst->format_ == TextureFormat::UNORM_8_8_8_8) ||
+               (src->format_ == TextureFormat::UNORM_8_8_8_8 &&
+                dst->format_ == TextureFormat::SRGBA_8_8_8_8));
+    assert((dst->type_ & ~GPU_TEXTURE_ARRAY) & (src->type_ & ~GPU_TEXTURE_ARRAY));
+
+    /* Some drivers have issues with texture views, always make the copy using parent textures. */
+    GLTexture *dst_parent = dst->source_texture_ ? static_cast<GLTexture *>(dst->source_texture_) :
+                                                   dst;
+    GLTexture *src_parent = src->source_texture_ ? static_cast<GLTexture *>(src->source_texture_) :
+                                                   src;
+
+    for (i32 mip : mip_levels) {
+      /* NOTE: mip_size_get() won't override any dimension that is equal to 0. */
+      i32 extent[3] = {1, 1, 1};
+      this.mip_size_get(mip, extent);
+      glCopyImageSubData(src_parent->tex_id_,
+                         src_parent->target_,
+                         mip + src->mip_min_,
+                         0,
+                         (src->type_ & GPU_TEXTURE_1D) ? src->view_layer_start_ : 0,
+                         (src->type_ & GPU_TEXTURE_1D) ? 0 : src->view_layer_start_,
+                         dst_parent->tex_id_,
+                         dst_parent->target_,
+                         mip + dst->mip_min_,
+                         0,
+                         (dst->type_ & GPU_TEXTURE_1D) ? dst->view_layer_start_ : 0,
+                         (dst->type_ & GPU_TEXTURE_1D) ? 0 : dst->view_layer_start_,
+                         ((extent)[0]), ((extent)[1]), ((extent)[2]));
+    }
+
+    this.has_pixels_ = true;
+  }
+
+  void clear(const double4 data) override
+  {
+    /* Note: do not use glClearTexImage, even if it is available (via
+     * extension or GL 4.4). It causes GL framebuffer binding to be
+     * way slower at least on some drivers (e.g. Win10 / NV RTX 3080,
+     * but also reportedly others), as if glClearTexImage causes
+     * "pixel data" to exist which is then uploaded CPU -> GPU at bind
+     * time. */
+
+    gpu::FrameBuffer *prev_fb = GPU_framebuffer_active_get();
+
+    /* fb->clear_attachment only affects one mip level. Iterate in reverse order so at the end, mip
+     * level 0 is bound to the framebuffer. */
+    for (i32 mip = this.mipmaps_ - 1; mip >= 0; mip--) {
+      FrameBuffer *fb = this.framebuffer_get(mip);
+      fb->bind(true);
+      fb->clear_attachment(this.attachment_type(0), data);
+    }
+
+    GPU_framebuffer_bind(prev_fb);
+  }
+
+  void swizzle_set(const char swizzle_mask[4]) override;
+
+  void read(i32 mip, eGPUDataFormat type, void *data) override
+  {
+    assert(!(this.format_flag_ & GPU_FORMAT_COMPRESSED));
+    assert(mip <= this.mipmaps_ || mip == 0);
+    assert(validate_data_format(this.format_, type));
+
+    usize texture_size = this.read_size_get(mip, type);
+    GLenum gl_format = to_gl_data_format(
+        this.format_ == TextureFormat::SFLOAT_32_DEPTH_UINT_8 ? TextureFormat::SFLOAT_32_DEPTH : this.format_);
+    GLenum gl_type = to_gl(type);
+
+    const int3 extent = this.mip_size_get(mip);
+
+    if (this.is_texture_view() && this.format_get() == this.source_texture_->format_get()) {
+      /* Read from the source texture, since OpenGL drivers don't seem to handle dimensions well,
+       * but this only works if the view and the texture formats match. */
+      glGetTextureSubImage(static_cast<GLTexture *>(this.source_texture_)->tex_id_,
+                           mip + this.mip_min_,
+                           0,
+                           (this.type_ & GPU_TEXTURE_1D) ? this.view_layer_start_ : 0,
+                           (this.type_ & GPU_TEXTURE_1D) ? 0 : this.view_layer_start_,
+                           extent.x,
+                           extent.y,
+                           extent.z,
+                           gl_format,
+                           gl_type,
+                           texture_size,
+                           data);
+    }
+    else {
+      glGetTextureSubImage(this.tex_id_,
+                                mip,
+                                0,
+                                0,
+                                0,
+                                extent.x,
+                                extent.y,
+                                extent.z,
+                                gl_format,
+                                gl_type,
+                                texture_size,
+                                data);
+    }
+  }
+
+  void check_feedback_loop()
+  {
+    /* Do not check if using compute shader. */
+    GLShader *sh = dynamic_cast<GLShader *>(Context::get()->shader);
+    if (sh && sh->is_compute()) {
+      return;
+    }
+    GLFrameBuffer *fb = static_cast<GLFrameBuffer *>(GLContext::get()->active_fb);
+    std::Optional<GPUAttachmentType> type = this.fb_attachments_.lookup_try(fb);
+    if (type.has_value()) {
+      GPUAttachment attachment = fb->attachments_[*type];
+      /* Check for when texture is used with texture barrier. */
+      GPUAttachment attachment_read = fb->tmp_detached_[*type];
+      if (attachment.mip <= this.mip_max_ && attachment.mip >= this.mip_min_ && attachment_read.tex == nullptr)
+      {
+        char msg[256];
+        BLI_snprintf(SPAN_OR_ARRAY_DATA(msg), SPAN_OR_ARRAY_SIZE(msg), "Feedback loop: Trying to bind a texture (%s) with mip range %d-%d but mip %d is "
+                 "attached to the active framebuffer (%s)", this.name_.c_str(), this.mip_min_, this.mip_max_, attachment.mip, fb->name_);
+        debug::raise_gl_error(msg);
+      }
+    }
+  }
+
+  /**
+   * Pre-generate, setup all possible samplers and cache them in the samplers_state_cache_ and
+   * custom_samplers_state_cache_ arrays. This is done to avoid the runtime cost associated with
+   * setting up a sampler at draw time.
+   */
+  static void samplers_init()
+  {
+    glGenSamplers(This::samplers_state_cache_count_, &This::samplers_state_cache_[0][0][0]);
+
+    f32 max_anisotropy = 1.0f;
+    if (GLContext::texture_filter_anisotropic_support) {
+      glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &max_anisotropy);
+    }
+
+    for (i32 extend_yz_i = 0; extend_yz_i < GPU_SAMPLER_EXTEND_MODES_COUNT; extend_yz_i++) {
+      const GPUSamplerExtendMode extend_yz = static_cast<GPUSamplerExtendMode>(extend_yz_i);
+      const GLenum extend_t = to_gl(extend_yz);
+
+      for (i32 extend_x_i = 0; extend_x_i < GPU_SAMPLER_EXTEND_MODES_COUNT; extend_x_i++) {
+        const GPUSamplerExtendMode extend_x = static_cast<GPUSamplerExtendMode>(extend_x_i);
+        const GLenum extend_s = to_gl(extend_x);
+
+        for (i32 filtering_i = 0; filtering_i < GPU_SAMPLER_FILTERING_TYPES_COUNT; filtering_i++) {
+          const GPUSamplerFiltering filtering = GPUSamplerFiltering(filtering_i);
+
+          const GLenum mag_filter = (filtering & GPU_SAMPLER_FILTERING_LINEAR) ? GL_LINEAR :
+                                                                                 GL_NEAREST;
+          const GLenum linear_min_filter = (filtering & GPU_SAMPLER_FILTERING_MIPMAP) ?
+                                               GL_LINEAR_MIPMAP_LINEAR :
+                                               GL_LINEAR;
+          const GLenum nearest_min_filter = (filtering & GPU_SAMPLER_FILTERING_MIPMAP) ?
+                                                GL_NEAREST_MIPMAP_LINEAR :
+                                                GL_NEAREST;
+          const GLenum min_filter = (filtering & GPU_SAMPLER_FILTERING_LINEAR) ? linear_min_filter :
+                                                                                 nearest_min_filter;
+
+          GLuint sampler = This::samplers_state_cache_[extend_yz_i][extend_x_i][filtering_i];
+          glSamplerParameteri(sampler, GL_TEXTURE_WRAP_S, extend_s);
+          glSamplerParameteri(sampler, GL_TEXTURE_WRAP_T, extend_t);
+          glSamplerParameteri(sampler, GL_TEXTURE_WRAP_R, extend_t);
+          glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, min_filter);
+          glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, mag_filter);
+
+          if (GLContext::texture_filter_anisotropic_support &&
+              (filtering & GPU_SAMPLER_FILTERING_MIPMAP) &&
+              (filtering & GPU_SAMPLER_FILTERING_ANISOTROPIC_MASK))
+          {
+            glSamplerParameterf(
+                sampler,
+                GL_TEXTURE_MAX_ANISOTROPY_EXT,
+                min_ff(f32(GPU_anisotropic_samples_get(filtering)), max_anisotropy));
+          }
+
+          /* Other states are left to default:
+           * - GL_TEXTURE_BORDER_COLOR is {0, 0, 0, 0}.
+           * - GL_TEXTURE_MIN_LOD is -1000.
+           * - GL_TEXTURE_MAX_LOD is 1000.
+           * - GL_TEXTURE_LOD_BIAS is 0.0f.
+           */
+
+          const GPUSamplerState sampler_state = {filtering, extend_x, extend_yz};
+          const std::String sampler_name = sampler_state.to_string();
+          debug::object_label(GL_SAMPLER, sampler, sampler_name.c_str());
+        }
+      }
+    }
+
+    glGenSamplers(GPU_SAMPLER_CUSTOM_TYPES_COUNT, This::custom_samplers_state_cache_);
+
+    /* Compare sampler for depth textures. */
+    GLuint compare_sampler = This::custom_samplers_state_cache_[GPU_SAMPLER_CUSTOM_COMPARE];
+    glSamplerParameteri(compare_sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glSamplerParameteri(compare_sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glSamplerParameteri(compare_sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glSamplerParameteri(compare_sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glSamplerParameteri(compare_sampler, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    glSamplerParameteri(compare_sampler, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+    glSamplerParameteri(compare_sampler, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+
+    debug::object_label(GL_SAMPLER, compare_sampler, "compare");
+
+    /* Custom sampler for icons. The icon texture is sampled within the shader using a -0.5f LOD
+     * bias. */
+    GLuint icon_sampler = This::custom_samplers_state_cache_[GPU_SAMPLER_CUSTOM_ICON];
+    glSamplerParameteri(icon_sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+    glSamplerParameteri(icon_sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    debug::object_label(GL_SAMPLER, icon_sampler, "icons");
+  }
+
+  /**
+   * Free the samplers cache generated in samplers_init() method.
+   */
+  static void samplers_free()
+  {
+    glDeleteSamplers(This::samplers_state_cache_count_, &This::samplers_state_cache_[0][0][0]);
+    glDeleteSamplers(GPU_SAMPLER_CUSTOM_TYPES_COUNT, This::custom_samplers_state_cache_);
+  }
+
+  /**
+   * Get the handle of the OpenGL sampler that corresponds to the given sampler state.
+   * The sampler is retrieved from the cached samplers computed in the samplers_init() method.
+   */
+  static GLuint get_sampler(const GPUSamplerState &sampler_state)
+  {
+    /* Internal sampler states are signal values and do not correspond to actual samplers. */
+    assert(sampler_state.type != GPU_SAMPLER_STATE_TYPE_INTERNAL);
+
+    if (sampler_state.type == GPU_SAMPLER_STATE_TYPE_CUSTOM) {
+      return This::custom_samplers_state_cache_[sampler_state.custom_type];
+    }
+
+    return This::samplers_state_cache_[sampler_state.extend_yz][sampler_state.extend_x]
+                                [sampler_state.filtering];
+  }
+
+ protected:
+  /** Return true on success. */
+  bool init_internal() override
+  {
+    this.target_ = to_gl_target(this.type_);
+
+    /* We need to bind once to define the texture type. */
+    GLContext::state_manager_active_get()->texture_bind_temp(&this);
+
+    if (!this.proxy_check(0)) {
+      return false;
+    }
+
+    GLenum internal_format = to_gl_internal_format(this.format_);
+    const bool is_cubemap = bool(this.type_ == GPU_TEXTURE_CUBE);
+    const i32 dimensions = (is_cubemap) ? 2 : this.dimensions_count();
+
+    switch (dimensions) {
+      default:
+        fallthrough;
+      case 1:
+        glTexStorage1D(this.target_, this.mipmaps_, internal_format, this.w_);
+      case 2:
+        glTexStorage2D(this.target_, this.mipmaps_, internal_format, this.w_, this.h_);
+      case 3:
+        glTexStorage3D(this.target_, this.mipmaps_, internal_format, this.w_, this.h_, this.d_);
+    }
+    this.mip_range_set(0, this.mipmaps_ - 1);
+
+    /* Avoid issue with formats not supporting filtering. Nearest by default. */
+    if (GLContext::direct_state_access_support) {
+      glTextureParameteri(this.tex_id_, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    }
+    else {
+      glTexParameteri(this.target_, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    }
+
+    debug::object_label(GL_TEXTURE, this.tex_id_, this.name_.c_str());
+    return true;
+  }
+
+  /** Return true on success. */
+  bool init_internal(VertBuf *vbo) override
+  {
+    GLVertBuf *gl_vbo = static_cast<GLVertBuf *>(vbo);
+    this.target_ = to_gl_target(this.type_);
+
+    /* We need to bind once to define the texture type. */
+    GLContext::state_manager_active_get()->texture_bind_temp(&this);
+
+    GLenum internal_format = to_gl_internal_format(this.format_);
+
+    if (GLContext::direct_state_access_support) {
+      glTextureBuffer(this.tex_id_, internal_format, gl_vbo->vbo_id_);
+    }
+    else {
+      glTexBuffer(this.target_, internal_format, gl_vbo->vbo_id_);
+    }
+
+    debug::object_label(GL_TEXTURE, this.tex_id_, this.name_.c_str());
+
+    return true;
+  }
+
+  /** Return true on success. */
+  bool init_internal(gpu::Texture *src, bool use_stencil) override
+  {
+    const GLTexture *gl_src = static_cast<const GLTexture *>(src);
+    GLenum internal_format = to_gl_internal_format(this.format_);
+    this.target_ = to_gl_target(this.type_);
+
+    glTextureView(this.tex_id_,
+                  this.target_,
+                  gl_src->tex_id_,
+                  internal_format,
+                  this.mip_min_,
+                  this.mipmaps_,
+                  this.view_layer_start_,
+                  this.layer_count());
+
+    debug::object_label(GL_TEXTURE, this.tex_id_, this.name_.c_str());
+
+    /* Stencil view support. */
+    if (((this.format_) == (TextureFormat::SFLOAT_32_DEPTH_UINT_8))) {
+      this.stencil_texture_mode_set(use_stencil);
+    }
+
+    return true;
+  }
+
+ private:
+  bool proxy_check(i32 mip)
+  {
+    /* NOTE: This only checks if this mipmap is valid / supported.
+     * TODO(fclem): make the check cover the whole mipmap chain. */
+
+    /* Manual validation first, since some implementation have issues with proxy creation. */
+    i32 max_size = GPU_max_texture_size();
+    i32 max_3d_size = GPU_max_texture_3d_size();
+    i32 max_cube_size = GLContext::max_cubemap_size;
+    i32 size[3] = {1, 1, 1};
+    this.mip_size_get(mip, size);
+
+    if (this.type_ & GPU_TEXTURE_ARRAY) {
+      if (this.layer_count() > GPU_max_texture_layers()) {
+        return false;
+      }
+    }
+
+    if (this.type_ == GPU_TEXTURE_3D) {
+      if (size[0] > max_3d_size || size[1] > max_3d_size || size[2] > max_3d_size) {
+        return false;
+      }
+    }
+    else if ((this.type_ & ~GPU_TEXTURE_ARRAY) == GPU_TEXTURE_2D) {
+      if (size[0] > max_size || size[1] > max_size) {
+        return false;
+      }
+    }
+    else if ((this.type_ & ~GPU_TEXTURE_ARRAY) == GPU_TEXTURE_1D) {
+      if (size[0] > max_size) {
+        return false;
+      }
+    }
+    else if ((this.type_ & ~GPU_TEXTURE_ARRAY) == GPU_TEXTURE_CUBE) {
+      if (size[0] > max_cube_size) {
+        return false;
+      }
+    }
+
+    if (GPU_type_matches(GPU_DEVICE_ATI, GPU_OS_WIN, GPU_DRIVER_ANY) ||
+        GPU_type_matches(GPU_DEVICE_ATI, GPU_OS_UNIX, GPU_DRIVER_OFFICIAL))
+    {
+      /* Some AMD drivers have a faulty `GL_PROXY_TEXTURE_..` check.
+       * (see #55888, #56185, #59351).
+       * Checking with `GL_PROXY_TEXTURE_..` doesn't prevent `Out Of Memory` issue,
+       * it just states that the OGL implementation can support the texture.
+       * So we already manually check the maximum size and maximum number of layers.
+       * Same thing happens on Nvidia/macOS 10.15 (#78175). */
+      return true;
+    }
+
+    GLenum gl_proxy = to_gl_proxy(this.type_);
+    GLenum internal_format = to_gl_internal_format(this.format_);
+    GLenum gl_format = to_gl_data_format(this.format_);
+    GLenum gl_type = to_gl(to_texture_data_format(this.format_));
+    /* Small exception. */
+    i32 dimensions = (this.type_ == GPU_TEXTURE_CUBE) ? 2 : this.dimensions_count();
+
+    if (this.format_flag_ & GPU_FORMAT_COMPRESSED) {
+      usize img_size = ((size[0] + 3) / 4) * ((size[1] + 3) / 4) * to_block_size(this.format_);
+      switch (dimensions) {
+        default:
+          fallthrough;
+        case 1:
+          glCompressedTexImage1D(gl_proxy, mip, size[0], 0, gl_format, img_size, nullptr);
+        case 2:
+          glCompressedTexImage2D(gl_proxy, mip, ((size)[0]), ((size)[1]), 0, gl_format, img_size, nullptr);
+        case 3:
+          glCompressedTexImage3D(gl_proxy, mip, ((size)[0]), ((size)[1]), ((size)[2]), 0, gl_format, img_size, nullptr);
+      }
+    }
+    else {
+      switch (dimensions) {
+        default:
+          fallthrough;
+        case 1:
+          glTexImage1D(gl_proxy, mip, internal_format, size[0], 0, gl_format, gl_type, nullptr);
+        case 2:
+          glTexImage2D(
+              gl_proxy, mip, internal_format, ((size)[0]), ((size)[1]), 0, gl_format, gl_type, nullptr);
+        case 3:
+          glTexImage3D(
+              gl_proxy, mip, internal_format, ((size)[0]), ((size)[1]), ((size)[2]), 0, gl_format, gl_type, nullptr);
+      }
+    }
+
+    i32 width = 0;
+    glGetTexLevelParameteriv(gl_proxy, 0, GL_TEXTURE_WIDTH, &width);
+    return (width > 0);
+  }
+
+  void mip_range_set(i32 min, i32 max)
+  {
+    assert(min <= max && min >= 0 && max <= this.mipmaps_);
+    this.mip_min_ = min;
+    this.mip_max_ = max;
+    if (GLContext::direct_state_access_support) {
+      glTextureParameteri(this.tex_id_, GL_TEXTURE_BASE_LEVEL, min);
+      glTextureParameteri(this.tex_id_, GL_TEXTURE_MAX_LEVEL, max);
+    }
+    else {
+      GLContext::state_manager_active_get()->texture_bind_temp(&this);
+      glTexParameteri(this.target_, GL_TEXTURE_BASE_LEVEL, min);
+      glTexParameteri(this.target_, GL_TEXTURE_MAX_LEVEL, max);
+    }
+  }
+
+  void stencil_texture_mode_set(bool use_stencil)
+  {
+    assert(GLContext::stencil_texturing_support);
+    GLint value = use_stencil ? GL_STENCIL_INDEX : GL_DEPTH_COMPONENT;
+    if (GLContext::direct_state_access_support) {
+      glTextureParameteri(this.tex_id_, GL_DEPTH_STENCIL_TEXTURE_MODE, value);
+    }
+    else {
+      GLContext::state_manager_active_get()->texture_bind_temp(&this);
+      glTexParameteri(this.target_, GL_DEPTH_STENCIL_TEXTURE_MODE, value);
+    }
+  }
+
+  void update_sub_direct_state_access(
+      i32 mip, i32 offset[3], i32 extent[3], GLenum format, GLenum type, const void *data)
+  {
+    if (this.format_flag_ & GPU_FORMAT_COMPRESSED) {
+      usize size = ((extent[0] + 3) / 4) * ((extent[1] + 3) / 4) * to_block_size(this.format_);
+      switch (this.dimensions_count()) {
+        default:
+          fallthrough;
+        case 1:
+          glCompressedTextureSubImage1D(this.tex_id_, mip, offset[0], extent[0], format, size, data);
+        case 2:
+          glCompressedTextureSubImage2D(
+              this.tex_id_, mip, ((offset)[0]), ((offset)[1]), ((extent)[0]), ((extent)[1]), format, size, data);
+        case 3:
+          glCompressedTextureSubImage3D(
+              this.tex_id_, mip, ((offset)[0]), ((offset)[1]), ((offset)[2]), ((extent)[0]), ((extent)[1]), ((extent)[2]), format, size, data);
+      }
+    }
+    else {
+      switch (this.dimensions_count()) {
+        default:
+          fallthrough;
+        case 1:
+          glTextureSubImage1D(this.tex_id_, mip, offset[0], extent[0], format, type, data);
+        case 2:
+          glTextureSubImage2D(this.tex_id_, mip, ((offset)[0]), ((offset)[1]), ((extent)[0]), ((extent)[1]), format, type, data);
+        case 3:
+          glTextureSubImage3D(this.tex_id_, mip, ((offset)[0]), ((offset)[1]), ((offset)[2]), ((extent)[0]), ((extent)[1]), ((extent)[2]), format, type, data);
+      }
+    }
+
+    this.has_pixels_ = true;
+  }
+
+  FrameBuffer *framebuffer_get(i32 mip)
+  {
+    if (this.framebuffer_) {
+      GLFrameBuffer *gl_framebuffer = static_cast<GLFrameBuffer *>(this.framebuffer_);
+      if (gl_framebuffer->context_get() == GLContext::get()) {
+        if (this.framebuffer_mip_ != mip) {
+          this.framebuffer_->attachment_set(this.attachment_type(0),
+                                       GPUAttachment { &this, -1, mip, });
+          this.framebuffer_mip_ = mip;
+        }
+        return this.framebuffer_;
+      }
+
+      /* Textures can be shared between contexts but this helper framebuffer cannot. */
+      GPU_framebuffer_free(this.framebuffer_);
+      this.framebuffer_ = nullptr;
+    }
+    assert(!(this.type_ & GPU_TEXTURE_1D));
+    this.framebuffer_ = GPU_framebuffer_create(this.name_.c_str());
+    this.framebuffer_->attachment_set(this.attachment_type(0), GPUAttachment { &this, -1, mip, });
+    this.framebuffer_mip_ = mip;
+    this.has_pixels_ = true;
+    return this.framebuffer_;
+  }
+
+  public: void *operator new(usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "GLTexture", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new(usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "GLTexture", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete(void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new[](usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "GLTexture" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new[](usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "GLTexture" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete[](void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new(usize , void *ptr) { return ptr; }
+  void operator delete(void * , void * ) {}
+};
+
+class GLPixelBuffer : public PixelBuffer {
+ private:
+  GLuint gl_id_ = 0;
+
+ public:
+  implicit GLPixelBuffer(usize size) : PixelBuffer(size)
+  {
+    glGenBuffers(1, &this.gl_id_);
+    assert(this.gl_id_);
+
+    if (!this.gl_id_) {
+      return;
+    }
+
+    /* Ensure size is non-zero for pixel buffer backing storage creation. */
+    size = max_ii(size, 32);
+
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, this.gl_id_);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, size, nullptr, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+  }
+
+  ~GLPixelBuffer()
+  {
+    if (!this.gl_id_) {
+      return;
+    }
+    glDeleteBuffers(1, &this.gl_id_);
+  }
+
+  void *map() override
+  {
+    if (!this.gl_id_) {
+      assert(false);
+      return nullptr;
+    }
+
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, this.gl_id_);
+    void *ptr = glMapBuffer(GL_PIXEL_UNPACK_BUFFER, GL_WRITE_ONLY);
+    assert(ptr);
+    return ptr;
+  }
+
+  void unmap() override
+  {
+    glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+  }
+
+  GPUPixelBufferNativeHandle get_native_handle() override
+  {
+    GPUPixelBufferNativeHandle native_handle;
+    native_handle.handle = i64(this.gl_id_);
+    native_handle.size = this.size_;
+    return native_handle;
+  }
+
+  usize get_size() override { return this.size_; }
+
+  public: void *operator new(usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "GLPixelBuffer", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new(usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "GLPixelBuffer", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete(void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new[](usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "GLPixelBuffer" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new[](usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "GLPixelBuffer" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete[](void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new(usize , void *ptr) { return ptr; }
+  void operator delete(void * , void * ) {}
+};
+
+inline GLenum to_gl_internal_format(TextureFormat format)
+{
+  switch (format) {
+    case TextureFormat::SNORM_8: return GL_R8_SNORM;
+    case TextureFormat::SNORM_8_8: return GL_RG8_SNORM;
+    case TextureFormat::SNORM_8_8_8: return GL_RGB8_SNORM;
+    case TextureFormat::SNORM_8_8_8_8: return GL_RGBA8_SNORM;
+    case TextureFormat::SNORM_16: return GL_R16_SNORM;
+    case TextureFormat::SNORM_16_16: return GL_RG16_SNORM;
+    case TextureFormat::SNORM_16_16_16: return GL_RGB16_SNORM;
+    case TextureFormat::SNORM_16_16_16_16: return GL_RGBA16_SNORM;
+    case TextureFormat::UNORM_8: return GL_R8;
+    case TextureFormat::UNORM_8_8: return GL_RG8;
+    case TextureFormat::UNORM_8_8_8: return GL_RGB8;
+    case TextureFormat::UNORM_8_8_8_8: return GL_RGBA8;
+    case TextureFormat::UNORM_16: return GL_R16;
+    case TextureFormat::UNORM_16_16: return GL_RG16;
+    case TextureFormat::UNORM_16_16_16: return GL_RGB16;
+    case TextureFormat::UNORM_16_16_16_16: return GL_RGBA16;
+    case TextureFormat::SINT_8: return GL_R8I;
+    case TextureFormat::SINT_8_8: return GL_RG8I;
+    case TextureFormat::SINT_8_8_8: return GL_RGB8I;
+    case TextureFormat::SINT_8_8_8_8: return GL_RGBA8I;
+    case TextureFormat::SINT_16: return GL_R16I;
+    case TextureFormat::SINT_16_16: return GL_RG16I;
+    case TextureFormat::SINT_16_16_16: return GL_RGB16I;
+    case TextureFormat::SINT_16_16_16_16: return GL_RGBA16I;
+    case TextureFormat::SINT_32: return GL_R32I;
+    case TextureFormat::SINT_32_32: return GL_RG32I;
+    case TextureFormat::SINT_32_32_32: return GL_RGB32I;
+    case TextureFormat::SINT_32_32_32_32: return GL_RGBA32I;
+    case TextureFormat::UINT_8: return GL_R8UI;
+    case TextureFormat::UINT_8_8: return GL_RG8UI;
+    case TextureFormat::UINT_8_8_8: return GL_RGB8UI;
+    case TextureFormat::UINT_8_8_8_8: return GL_RGBA8UI;
+    case TextureFormat::UINT_16: return GL_R16UI;
+    case TextureFormat::UINT_16_16: return GL_RG16UI;
+    case TextureFormat::UINT_16_16_16: return GL_RGB16UI;
+    case TextureFormat::UINT_16_16_16_16: return GL_RGBA16UI;
+    case TextureFormat::UINT_32: return GL_R32UI;
+    case TextureFormat::UINT_32_32: return GL_RG32UI;
+    case TextureFormat::UINT_32_32_32: return GL_RGB32UI;
+    case TextureFormat::UINT_32_32_32_32: return GL_RGBA32UI;
+    case TextureFormat::SFLOAT_16: return GL_R16F;
+    case TextureFormat::SFLOAT_16_16: return GL_RG16F;
+    case TextureFormat::SFLOAT_16_16_16: return GL_RGB16F;
+    case TextureFormat::SFLOAT_16_16_16_16: return GL_RGBA16F;
+    case TextureFormat::SFLOAT_32: return GL_R32F;
+    case TextureFormat::SFLOAT_32_32: return GL_RG32F;
+    case TextureFormat::SFLOAT_32_32_32: return GL_RGB32F;
+    case TextureFormat::SFLOAT_32_32_32_32: return GL_RGBA32F;
+    case TextureFormat::UNORM_10_10_10_2: return GL_RGB10_A2;
+    case TextureFormat::UINT_10_10_10_2: return GL_RGB10_A2UI;
+    case TextureFormat::UFLOAT_11_11_10: return GL_R11F_G11F_B10F;
+    case TextureFormat::UFLOAT_9_9_9_EXP_5: return GL_RGB9_E5;
+    case TextureFormat::UNORM_16_DEPTH: return GL_DEPTH_COMPONENT16;
+    case TextureFormat::SFLOAT_32_DEPTH: return GL_DEPTH_COMPONENT32F;
+    case TextureFormat::SFLOAT_32_DEPTH_UINT_8: return GL_DEPTH32F_STENCIL8;
+    case TextureFormat::SRGBA_8_8_8: return GL_SRGB8;
+    case TextureFormat::SRGBA_8_8_8_8: return GL_SRGB8_ALPHA8;
+    case TextureFormat::SNORM_DXT1: return GL_COMPRESSED_RGBA_S3TC_DXT1_EXT;
+    case TextureFormat::SNORM_DXT3: return GL_COMPRESSED_RGBA_S3TC_DXT3_EXT;
+    case TextureFormat::SNORM_DXT5: return GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+    case TextureFormat::SRGB_DXT1: return GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT;
+    case TextureFormat::SRGB_DXT3: return GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT;
+    case TextureFormat::SRGB_DXT5: return GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT;
+    case TextureFormat::Invalid:
+  }
+  assert(0, "Texture format incorrect or unsupported");
+  return 0;
+}
+
+inline GLenum to_gl_target(GPUTextureType type)
+{
+  switch (type) {
+    case GPU_TEXTURE_1D:
+      return GL_TEXTURE_1D;
+    case GPU_TEXTURE_1D_ARRAY:
+      return GL_TEXTURE_1D_ARRAY;
+    case GPU_TEXTURE_2D:
+      return GL_TEXTURE_2D;
+    case GPU_TEXTURE_2D_ARRAY:
+      return GL_TEXTURE_2D_ARRAY;
+    case GPU_TEXTURE_3D:
+      return GL_TEXTURE_3D;
+    case GPU_TEXTURE_CUBE:
+      return GL_TEXTURE_CUBE_MAP;
+    case GPU_TEXTURE_CUBE_ARRAY:
+      return GL_TEXTURE_CUBE_MAP_ARRAY_ARB;
+    case GPU_TEXTURE_BUFFER:
+      return GL_TEXTURE_BUFFER;
+    default:
+      assert(0);
+      return GL_TEXTURE_1D;
+  }
+}
+
+inline GLenum to_gl_proxy(GPUTextureType type)
+{
+  switch (type) {
+    case GPU_TEXTURE_1D:
+      return GL_PROXY_TEXTURE_1D;
+    case GPU_TEXTURE_1D_ARRAY:
+      return GL_PROXY_TEXTURE_1D_ARRAY;
+    case GPU_TEXTURE_2D:
+      return GL_PROXY_TEXTURE_2D;
+    case GPU_TEXTURE_2D_ARRAY:
+      return GL_PROXY_TEXTURE_2D_ARRAY;
+    case GPU_TEXTURE_3D:
+      return GL_PROXY_TEXTURE_3D;
+    case GPU_TEXTURE_CUBE:
+      return GL_PROXY_TEXTURE_CUBE_MAP;
+    case GPU_TEXTURE_CUBE_ARRAY:
+      return GL_PROXY_TEXTURE_CUBE_MAP_ARRAY_ARB;
+    case GPU_TEXTURE_BUFFER:
+      fallthrough;
+    default:
+      assert(0);
+      return GL_TEXTURE_1D;
+  }
+}
+
+inline GLenum swizzle_to_gl(const char swizzle)
+{
+  switch (swizzle) {
+    default:
+      fallthrough;
+    case 'x', 'r':
+      return GL_RED;
+    case 'y', 'g':
+      return GL_GREEN;
+    case 'z', 'b':
+      return GL_BLUE;
+    case 'w', 'a':
+      return GL_ALPHA;
+    case '0':
+      return GL_ZERO;
+    case '1':
+      return GL_ONE;
+  }
+}
+
+inline GLenum to_gl(eGPUDataFormat format)
+{
+  switch (format) {
+    case GPU_DATA_FLOAT:
+      return GL_FLOAT;
+    case GPU_DATA_INT:
+      return GL_INT;
+    case GPU_DATA_UINT:
+      return GL_UNSIGNED_INT;
+    case GPU_DATA_UBYTE:
+      return GL_UNSIGNED_BYTE;
+    case GPU_DATA_UINT_24_8_DEPRECATED:
+      return GL_UNSIGNED_INT_24_8;
+    case GPU_DATA_2_10_10_10_REV:
+      return GL_UNSIGNED_INT_2_10_10_10_REV;
+    case GPU_DATA_10_11_11_REV:
+      return GL_UNSIGNED_INT_10F_11F_11F_REV;
+    case GPU_DATA_HALF_FLOAT:
+      return GL_HALF_FLOAT;
+    default:
+      assert(0, "Unhandled data format");
+      return GL_FLOAT;
+  }
+}
+
+inline GLenum to_gl_data_format(TextureFormat format)
+{
+  switch (format) {
+    /* Texture & Render-Buffer Formats. */
+    case TextureFormat::UNORM_8_8_8_8, TextureFormat::SFLOAT_32_32_32_32, TextureFormat::SFLOAT_16_16_16_16,
+         TextureFormat::UNORM_16_16_16_16:
+      return GL_RGBA;
+    case TextureFormat::UINT_8_8_8_8, TextureFormat::SINT_8_8_8_8, TextureFormat::SINT_32_32_32_32,
+         TextureFormat::UINT_32_32_32_32, TextureFormat::UINT_16_16_16_16, TextureFormat::SINT_16_16_16_16:
+      return GL_RGBA_INTEGER;
+    case TextureFormat::UNORM_8_8, TextureFormat::SFLOAT_32_32, TextureFormat::SFLOAT_16_16, TextureFormat::UNORM_16_16:
+      return GL_RG;
+    case TextureFormat::UINT_8_8, TextureFormat::SINT_8_8, TextureFormat::UINT_32_32, TextureFormat::SINT_32_32,
+         TextureFormat::SINT_16_16, TextureFormat::UINT_16_16:
+      return GL_RG_INTEGER;
+    case TextureFormat::UNORM_8, TextureFormat::SFLOAT_32, TextureFormat::SFLOAT_16, TextureFormat::UNORM_16:
+      return GL_RED;
+    case TextureFormat::UINT_8, TextureFormat::SINT_8, TextureFormat::UINT_32, TextureFormat::SINT_32, TextureFormat::UINT_16,
+         TextureFormat::SINT_16:
+      return GL_RED_INTEGER;
+    /* Special formats texture & render-buffer. */
+    case TextureFormat::UINT_10_10_10_2, TextureFormat::UNORM_10_10_10_2, TextureFormat::SRGBA_8_8_8_8:
+      return GL_RGBA;
+    case TextureFormat::UFLOAT_11_11_10:
+      return GL_RGB;
+    case TextureFormat::SFLOAT_32_DEPTH_UINT_8:
+      return GL_DEPTH_STENCIL;
+    /* Texture only formats. */
+    case TextureFormat::SNORM_16_16_16_16, TextureFormat::SNORM_8_8_8_8:
+      return GL_RGBA;
+    case TextureFormat::SFLOAT_16_16_16, TextureFormat::SFLOAT_32_32_32, TextureFormat::SINT_32_32_32,
+         TextureFormat::UINT_32_32_32, TextureFormat::SNORM_16_16_16, TextureFormat::SINT_16_16_16, TextureFormat::UINT_16_16_16,
+         TextureFormat::UNORM_16_16_16, TextureFormat::SNORM_8_8_8, TextureFormat::UNORM_8_8_8, TextureFormat::SINT_8_8_8,
+         TextureFormat::UINT_8_8_8:
+      return GL_RGB;
+    case TextureFormat::SNORM_16_16, TextureFormat::SNORM_8_8:
+      return GL_RG;
+    case TextureFormat::SNORM_16, TextureFormat::SNORM_8:
+      return GL_RED;
+      /* Special formats, texture only. */
+    case TextureFormat::SRGB_DXT1:
+      return GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT;
+    case TextureFormat::SRGB_DXT3:
+      return GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT;
+    case TextureFormat::SRGB_DXT5:
+      return GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT;
+    case TextureFormat::SNORM_DXT1:
+      return GL_COMPRESSED_RGBA_S3TC_DXT1_EXT;
+    case TextureFormat::SNORM_DXT3:
+      return GL_COMPRESSED_RGBA_S3TC_DXT3_EXT;
+    case TextureFormat::SNORM_DXT5:
+      return GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+    case TextureFormat::SRGBA_8_8_8, TextureFormat::UFLOAT_9_9_9_EXP_5:
+      return GL_RGB;
+    /* Depth Formats. */
+    case TextureFormat::SFLOAT_32_DEPTH, TextureFormat::UNORM_16_DEPTH:
+      return GL_DEPTH_COMPONENT;
+    case TextureFormat::Invalid:
+  }
+  assert(0, "Texture format incorrect or unsupported\n");
+  return 0;
+}
+
+/**
+ * Assume UNORM/Float target. Used with #glReadPixels.
+ */
+inline GLenum channel_len_to_gl(i32 channel_len)
+{
+  switch (channel_len) {
+    case 1:
+      return GL_RED;
+    case 2:
+      return GL_RG;
+    case 3:
+      return GL_RGB;
+    case 4:
+      return GL_RGBA;
+    default:
+      assert(0, "Wrong number of texture channels");
+      return GL_RED;
+  }
+}
+
+inline __attribute__((always_inline)) __attribute__((__unused__)) GLTexture *unwrap_gl(Texture *tex)
+{
+  return static_cast<GLTexture *>(tex);
+}
+
+inline __attribute__((always_inline)) __attribute__((__unused__)) Texture *wrap(GLTexture *texture)
+{
+  return static_cast<Texture *>(texture);
+}
+}  // namespace blender::gpu
+
+/* SPDX-FileCopyrightText: 2020 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender::gpu {
+/* -------------------------------------------------------------------- */
+/** \name Creation & Deletion
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Operations
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Getters & setters
+ * \{ */
+
+void GLTexture::swizzle_set(const char swizzle[4])
+{
+  GLint gl_swizzle[4] = {GLint(swizzle_to_gl(swizzle[0])),
+                         GLint(swizzle_to_gl(swizzle[1])),
+                         GLint(swizzle_to_gl(swizzle[2])),
+                         GLint(swizzle_to_gl(swizzle[3]))};
+  if (GLContext::direct_state_access_support) {
+    glTextureParameteriv(this.tex_id_, GL_TEXTURE_SWIZZLE_RGBA, gl_swizzle);
+  }
+  else {
+    GLContext::state_manager_active_get()->texture_bind_temp(&this);
+    glTexParameteriv(this.target_, GL_TEXTURE_SWIZZLE_RGBA, gl_swizzle);
+  }
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Sampler objects
+ * \{ */
+
+/** A function that maps GPUSamplerExtendMode values to their OpenGL enum counterparts. */
+private inline GLenum to_gl(GPUSamplerExtendMode extend_mode)
+{
+  switch (extend_mode) {
+    case GPU_SAMPLER_EXTEND_MODE_EXTEND:
+      return GL_CLAMP_TO_EDGE;
+    case GPU_SAMPLER_EXTEND_MODE_REPEAT:
+      return GL_REPEAT;
+    case GPU_SAMPLER_EXTEND_MODE_MIRRORED_REPEAT:
+      return GL_MIRRORED_REPEAT;
+    case GPU_SAMPLER_EXTEND_MODE_CLAMP_TO_BORDER:
+      return GL_CLAMP_TO_BORDER;
+    default:
+      { _BLI_assert_unreachable_print("gl_texture.cc", 622, "to_gl"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+      return GL_CLAMP_TO_EDGE;
+  }
+}
+
+GLuint GLTexture::samplers_state_cache_[GPU_SAMPLER_EXTEND_MODES_COUNT]
+                                       [GPU_SAMPLER_EXTEND_MODES_COUNT]
+                                       [GPU_SAMPLER_FILTERING_TYPES_COUNT] = {};
+GLuint GLTexture::custom_samplers_state_cache_[GPU_SAMPLER_CUSTOM_TYPES_COUNT] = {};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Proxy texture
+ *
+ * Dummy texture to see if the implementation supports the requested size.
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Pixel Buffer
+ * \{ */
+
+/** \} */
+}  // namespace blender::gpu

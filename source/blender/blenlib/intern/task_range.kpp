@@ -1,0 +1,447 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bli
+ *
+ * Task parallel range functions.
+ */
+
+namespace blender {
+/* Functor for running TBB parallel_for and parallel_reduce. */
+struct RangeTask {
+  TaskParallelRangeFunc func;
+  void *userdata;
+  const TaskParallelSettings *settings;
+
+  void *userdata_chunk;
+
+  /* Root constructor. */
+  RangeTask() = delete;
+
+  RangeTask(TaskParallelRangeFunc func, void *userdata, const TaskParallelSettings *settings)
+      : func(func), userdata(userdata), settings(settings)
+  {
+    this.init_chunk(settings->userdata_chunk);
+  }
+
+  /* Copy constructor. */
+  RangeTask(const RangeTask &other)
+      : func(other.func), userdata(other.userdata), settings(other.settings)
+  {
+    this.init_chunk(this.settings->userdata_chunk);
+  }
+
+  /* Splitting constructor for parallel reduce. */
+  RangeTask(RangeTask &other, tbb::split /*unused*/)
+      : func(other.func), userdata(other.userdata), settings(other.settings)
+  {
+    this.init_chunk(this.settings->userdata_chunk);
+  }
+
+  ~RangeTask()
+  {
+    if (this.settings->func_free != nullptr && this.userdata_chunk != nullptr) {
+      this.settings->func_free(this.userdata, this.userdata_chunk);
+    }
+    if (this.userdata_chunk) { MEM_delete_void(this.userdata_chunk); (this.userdata_chunk) = nullptr; }
+  }
+
+  void init_chunk(void *from_chunk)
+  {
+    if (from_chunk) {
+      this.userdata_chunk = MEM_new_uninitialized(this.settings->userdata_chunk_size, "RangeTask");
+      memcpy(this.userdata_chunk, from_chunk, this.settings->userdata_chunk_size);
+    }
+    else {
+      this.userdata_chunk = nullptr;
+    }
+  }
+
+  void operator()(const tbb::blocked_range<i32> &r) const
+  {
+    TaskParallelTLS tls;
+    tls.userdata_chunk = this.userdata_chunk;
+    for (i32 i = r.begin(); i != r.end(); ++i) {
+      this.func(this.userdata, i, &tls);
+    }
+  }
+
+  void join(const RangeTask &other) { this.settings->func_reduce(this.userdata, this.userdata_chunk, other.userdata_chunk); }
+};
+
+void BLI_task_parallel_range(const i32 start,
+                             const i32 stop,
+                             void *userdata,
+                             TaskParallelRangeFunc func,
+                             const TaskParallelSettings *settings)
+{
+  /* Multithreading. */
+  if (settings->use_threading && BLI_task_scheduler_num_threads() > 1) {
+    RangeTask task(func, userdata, settings);
+    const usize grainsize = std::max(settings->min_iter_per_thread, 1);
+    const tbb::blocked_range<i32> range(start, stop, grainsize);
+
+    lazy_threading::send_hint();
+
+    if (settings->func_reduce) {
+      parallel_reduce(range, task);
+      if (settings->userdata_chunk) {
+        memcpy(settings->userdata_chunk, task.userdata_chunk, settings->userdata_chunk_size);
+      }
+    }
+    else {
+      parallel_for(range, task);
+    }
+    return;
+  }
+
+  /* Single threaded. Nothing to reduce as everything is accumulated into the
+   * main userdata chunk directly. */
+  TaskParallelTLS tls;
+  tls.userdata_chunk = settings->userdata_chunk;
+  for (i32 i = start; i < stop; i++) {
+    func(userdata, i, &tls);
+  }
+  if (settings->func_free != nullptr && settings->userdata_chunk != nullptr) {
+    settings->func_free(userdata, settings->userdata_chunk);
+  }
+}
+
+i32 BLI_task_parallel_thread_id(const TaskParallelTLS * /*tls*/)
+{
+  /* Get a unique thread ID for texture nodes. In the future we should get rid
+   * of the thread ID and change texture evaluation to not require per-thread
+   * storage that can't be efficiently allocated on the stack. */
+  static tbb::enumerable_thread_specific<i32> tbb_thread_id(-1);
+  static std::Atomic<i32> tbb_thread_id_counter = 0;
+
+  i32 &thread_id = tbb_thread_id.local();
+  if (thread_id == -1) {
+    thread_id = tbb_thread_id_counter.fetch_add(1);
+    if (thread_id >= BLENDER_MAX_THREADS) {
+      assert(0, "Maximum number of threads exceeded for sculpting");
+      thread_id = thread_id % BLENDER_MAX_THREADS;
+    }
+  }
+  return thread_id;
+}
+
+namespace threading::detail {
+private void parallel_for_impl_static_size(const IndexRange range,
+                                           const i64 grain_size,
+                                           const FunctionRef<void(IndexRange)> function)
+{
+  tbb::parallel_for(tbb::blocked_range<i64>(range.first(), range.one_after_last(), grain_size),
+                    [function](const tbb::blocked_range<i64> &subrange) {
+                      function(IndexRange(subrange.begin(), subrange.size()));
+                    });
+}
+
+private void parallel_for_impl_individual_size_lookup(
+    const IndexRange range,
+    const i64 grain_size,
+    const FunctionRef<void(IndexRange)> function,
+    const TaskSizeHints_IndividualLookup &size_hints)
+{
+  /* Shouldn't be too small, because then there is more overhead when the individual tasks are
+   * small. Also shouldn't be too large because then the serial code to split up tasks causes extra
+   * overhead. */
+  const i64 outer_grain_size = std::min<i64>(grain_size, 512);
+  threading::parallel_for(range, outer_grain_size, [&](const IndexRange sub_range) {
+    /* Compute the size of every task in the current range. */
+    Array<i64, 1024> task_sizes(sub_range.size());
+    size_hints.lookup_individual_sizes(sub_range, task_sizes);
+
+    /* Split range into multiple segments that have a size that approximates the grain size. */
+    Vector<i64, 256> offsets_vec;
+    offsets_vec.append(0);
+    i64 counter = 0;
+    for (const i64 i : sub_range.index_range()) {
+      counter += task_sizes[i];
+      if (counter >= grain_size) {
+        offsets_vec.append(i + 1);
+        counter = 0;
+      }
+    }
+    if (offsets_vec.last() < sub_range.size()) {
+      offsets_vec.append(sub_range.size());
+    }
+    const OffsetIndices<i64> offsets = offsets_vec.as_span();
+
+    /* Run the dynamically split tasks in parallel. */
+    threading::parallel_for(offsets.index_range(), 1, [&](const IndexRange offsets_range) {
+      for (const i64 i : offsets_range) {
+        const IndexRange actual_range = offsets[i].shift(sub_range.start());
+        function(actual_range);
+      }
+    });
+  });
+}
+
+private void parallel_for_impl_accumulated_size_lookup(
+    const IndexRange range,
+    const i64 grain_size,
+    const FunctionRef<void(IndexRange)> function,
+    const TaskSizeHints_AccumulatedLookup &size_hints)
+{
+  assert(!range.is_empty());
+  if (range.size() == 1) {
+    /* Can't subdivide further. */
+    function(range);
+    return;
+  }
+  const i64 total_size = size_hints.lookup_accumulated_size(range);
+  if (total_size <= grain_size) {
+    function(range);
+    return;
+  }
+  const i64 middle = range.size() / 2;
+  const IndexRange left_range = range.take_front(middle);
+  const IndexRange right_range = range.drop_front(middle);
+  threading::parallel_invoke(
+      [&]() {
+        parallel_for_impl_accumulated_size_lookup(left_range, grain_size, function, size_hints);
+      },
+      [&]() {
+        parallel_for_impl_accumulated_size_lookup(right_range, grain_size, function, size_hints);
+      });
+}
+
+private void parallel_for_impl(const IndexRange range,
+                               const i64 grain_size,
+                               const FunctionRef<void(IndexRange)> function,
+                               const TaskSizeHints &size_hints)
+{
+  lazy_threading::send_hint();
+  switch (size_hints.type) {
+    case TaskSizeHints::Type::Static: {
+      const i64 task_size = static_cast<const detail::TaskSizeHints_Static &>(size_hints).size;
+      const i64 final_grain_size = task_size == 1 ?
+                                           grain_size :
+                                           std::max<i64>(1, grain_size / task_size);
+      parallel_for_impl_static_size(range, final_grain_size, function);
+    }
+    case TaskSizeHints::Type::IndividualLookup: {
+      parallel_for_impl_individual_size_lookup(
+          range,
+          grain_size,
+          function,
+          static_cast<const detail::TaskSizeHints_IndividualLookup &>(size_hints));
+    }
+    case TaskSizeHints::Type::AccumulatedLookup: {
+      parallel_for_impl_accumulated_size_lookup(
+          range,
+          grain_size,
+          function,
+          static_cast<const detail::TaskSizeHints_AccumulatedLookup &>(size_hints));
+    }
+  }
+}
+
+void parallel_for_each_index_impl(const i64 size, const FunctionRef<void(i64)> function)
+{
+  if (size <= 0) {
+    return;
+  }
+  if (size == 1) {
+    function(0);
+    return;
+  }
+  tbb::parallel_for_each(IndexRange(size), function);
+}
+
+struct ReduceBody {
+  const ReduceValue &identity;
+  ReduceValue value;
+  FunctionRef<void(IndexRange, void *)> eval;
+  FunctionRef<void(void *, const void *)> join_fn;
+
+  ReduceBody(const ReduceValue &identity,
+             const FunctionRef<void(IndexRange, void *)> eval,
+             const FunctionRef<void(void *, const void *)> join_fn)
+      : identity(identity), value(identity), eval(eval), join_fn(join_fn)
+  {
+  }
+
+  ReduceBody(ReduceBody &other, tbb::split /*unused*/)
+      : identity(other.identity), value(other.identity), eval(other.eval), join_fn(other.join_fn)
+  {
+  }
+
+  void operator()(const tbb::blocked_range<i64> &subrange)
+  {
+    this.eval(IndexRange(subrange.begin(), subrange.size()), this.value.get());
+  }
+
+  void join(const ReduceBody &other) { this.join_fn(this.value.get(), other.value.get()); }
+};
+
+ReduceValue parallel_reduce_impl(const IndexRange range,
+                                 const i64 grain_size,
+                                 const ReduceValue &identity,
+                                 const FunctionRef<void(IndexRange, void *)> eval,
+                                 const FunctionRef<void(void *, const void *)> join,
+                                 const bool deterministic)
+{
+  if (range.size() >= grain_size && !range.is_empty()) {
+    lazy_threading::send_hint();
+    ReduceBody body(identity, eval, join);
+    const tbb::blocked_range<i64> tbb_range(range.first(), range.one_after_last(), grain_size);
+    if (deterministic) {
+      tbb::parallel_deterministic_reduce(tbb_range, body);
+    }
+    else {
+      tbb::parallel_reduce(tbb_range, body);
+    }
+    return std::move(body.value);
+  }
+  ReduceValue result = identity;
+  eval(range, result.get());
+  return result;
+}
+
+void parallel_invoke_impl(const Span<FunctionRef<void()>> functions)
+{
+  const i64 size = functions.size();
+  if (size == 0) {
+    return;
+  }
+  if (size == 1) {
+    functions[0]();
+    return;
+  }
+  if (size == 2) {
+    tbb::parallel_invoke(functions[0], functions[1]);
+    return;
+  }
+  const i64 middle = size / 2;
+  const Span<FunctionRef<void()>> left = functions.take_front(middle);
+  const Span<FunctionRef<void()>> right = functions.drop_front(middle);
+  tbb::parallel_invoke([&]() { parallel_invoke_impl(left); },
+                       [&]() { parallel_invoke_impl(right); });
+}
+
+void parallel_invoke_impl(const bool use_threading, const Span<FunctionRef<void()>> functions)
+{
+  if (use_threading) {
+    lazy_threading::send_hint();
+    parallel_invoke_impl(functions);
+  }
+  else {
+    for (const FunctionRef<void()> &fn : functions) {
+      fn();
+    }
+  }
+}
+
+void isolate_task_impl(const FunctionRef<void()> function)
+{
+  lazy_threading::ReceiverIsolation isolation;
+  tbb::this_task_arena::isolate(function);
+}
+}  // namespace threading::detail
+
+namespace threading {
+void parallel_for(const IndexRange range,
+                  const i64 grain_size,
+                  const FunctionRef<void(IndexRange)> function)
+{
+  if (range.is_empty()) {
+    return;
+  }
+  /* Invoking TBB for small workloads has a large overhead. */
+  if (range.size() <= grain_size) {
+    function(range);
+    return;
+  }
+  lazy_threading::send_hint();
+  detail::parallel_for_impl_static_size(range, grain_size, function);
+}
+
+void parallel_for(const IndexRange range,
+                  const i64 grain_size,
+                  const FunctionRef<void(IndexRange)> function,
+                  const TaskSizeHints &size_hints)
+{
+  if (range.is_empty()) {
+    return;
+  }
+  /* Invoking TBB for small workloads has a large overhead. */
+  if (use_single_thread(size_hints, range, grain_size)) {
+    function(range);
+    return;
+  }
+  detail::parallel_for_impl(range, grain_size, function, size_hints);
+}
+
+void parallel_for_aligned(const IndexRange range,
+                          const i64 grain_size,
+                          const i64 alignment,
+                          const FunctionRef<void(IndexRange)> function)
+{
+  if (range.is_empty()) {
+    return;
+  }
+  if (range.size() <= grain_size) {
+    function(range);
+    return;
+  }
+  parallel_for(range, grain_size, [&](const IndexRange unaligned_range) {
+    const IndexRange aligned_range = align_sub_range(unaligned_range, alignment, range);
+    function(aligned_range);
+  });
+}
+
+void memory_bandwidth_bound_task(const i64 approximate_bytes_touched,
+                                 const FunctionRef<void()> function)
+{
+  /* Don't limit threading when all touched memory can stay in the CPU cache, because there a much
+   * higher memory bandwidth is available compared to accessing RAM. This value is supposed to be
+   * on the order of the L3 cache size. Accessing that value is not quite straight forward and even
+   * if it was, it's not clear if using the exact cache size would be beneficial because there is
+   * often more stuff going on the CPU at the same time. */
+  if (approximate_bytes_touched <= 8 * 1024 * 1024) {
+    function();
+    return;
+  }
+  /* This is the maximum number of threads that may perform these memory bandwidth bound tasks at
+   * the same time. Often fewer threads are already enough to use up the full bandwidth capacity.
+   * Additional threads usually have a negligible benefit and can even make performance worse.
+   *
+   * It's better to use fewer threads here so that the CPU cores can do other tasks at the same
+   * time which may be more compute intensive. */
+  const i32 num_threads = 8;
+  if (num_threads >= BLI_task_scheduler_num_threads()) {
+    /* Avoid overhead of using a task arena when it would not have any effect anyway. */
+    function();
+    return;
+  }
+  static tbb::task_arena arena{num_threads};
+
+  /* Make sure the lazy threading hints are send now, because they shouldn't be send out of an
+   * isolated region. */
+  lazy_threading::send_hint();
+  lazy_threading::ReceiverIsolation isolation;
+
+  arena.execute(function);
+}
+
+void max_threads_task(const i32 max_threads, const FunctionRef<void()> function)
+{
+  assert(max_threads >= 1);
+
+  if (max_threads >= BLI_task_scheduler_num_threads()) {
+    function();
+    return;
+  }
+
+  tbb::task_arena arena{max_threads};
+  lazy_threading::send_hint();
+  lazy_threading::ReceiverIsolation isolation;
+
+  arena.execute(function);
+}
+}  // namespace threading
+}  // namespace blender

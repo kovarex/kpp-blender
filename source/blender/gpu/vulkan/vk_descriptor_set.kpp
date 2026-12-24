@@ -1,0 +1,778 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+private using namespace volk;
+
+namespace blender::gpu {
+/**
+ * In vulkan shader resources (images and buffers) are grouped in descriptor sets.
+ *
+ * The resources inside a descriptor set can be updated and bound per set.
+ *
+ * Currently Blender only supports a single descriptor set per shader, but it is planned to be able
+ * to use 2 descriptor sets per shader. One for each #gpu::shader::Frequency.
+ */
+class VKDescriptorSet : NonCopyable {
+ public:
+  /**
+   * Binding location of a resource in a descriptor set.
+   *
+   * Locations and bindings are used for different reasons. In the Vulkan backend we use
+   * ShaderInput.location to store the descriptor set + the resource binding inside the descriptor
+   * set. To ease the development the VKDescriptorSet::Location will be used to hide this
+   * confusion.
+   *
+   * NOTE: [future development] When supporting multiple descriptor sets the encoding/decoding can
+   * be centralized here. Location will then also contain the descriptor set index.
+   */
+  class Location {
+  public:
+    friend class VKDescriptorSetTracker;
+    friend class VKShaderInterface;
+    friend struct VKResourceBinding;
+    friend class VKPushConstants;
+
+   private:
+    /**
+     * References to a binding in the descriptor set.
+     */
+    u32 binding;
+
+    implicit Location(u32 binding) : binding(binding) {}
+
+   public:
+    Location() = default;
+
+    bool operator==(const Location &other) const { return this.binding == other.binding; }
+    implicit operator u32() const { return this.binding; }
+  };
+};
+
+class VKDescriptorSetUpdator {
+ public:
+  virtual ~VKDescriptorSetUpdator() {};
+
+  virtual void allocate_new_descriptor_set(VKDevice &device,
+                                           VKContext &context,
+                                           VKShader &shader,
+                                           VkDescriptorSetLayout vk_descriptor_set_layout,
+                                           render_graph::VKPipelineData &r_pipeline_data) = 0;
+
+  void bind_shader_resources(const VKDevice &device,
+                             const VKStateManager &state_manager,
+                             VKShader &shader,
+                             const VKBufferWithOffset &push_constants_buffer)
+  {
+    const VKShaderInterface &shader_interface = shader.interface_get();
+    for (const VKResourceBinding &resource_binding : shader_interface.resource_bindings_get()) {
+      if (resource_binding.binding == -1) {
+        continue;
+      }
+
+      switch (resource_binding.bind_type) {
+        case VKBindType::UNIFORM_BUFFER:
+          this.bind_uniform_buffer_resource(state_manager, resource_binding);
+
+        case VKBindType::STORAGE_BUFFER:
+          this.bind_storage_buffer_resource(state_manager, resource_binding);
+
+        case VKBindType::SAMPLER:
+          this.bind_texture_resource(device, state_manager, resource_binding);
+
+        case VKBindType::IMAGE:
+          this.bind_image_resource(state_manager, resource_binding);
+
+        case VKBindType::ACCELERATION_STRUCTURE:
+          this.bind_acceleration_structure_resource(state_manager, resource_binding);
+
+        case VKBindType::INPUT_ATTACHMENT:
+          this.bind_input_attachment_resource(device, state_manager, resource_binding);
+      }
+    }
+
+    /* Bind uniform push constants to descriptor set. */
+    this.bind_push_constants(shader.push_constants, push_constants_buffer);
+  }
+
+  virtual void upload_descriptor_sets() = 0;
+
+ private:
+  void bind_image_resource(const VKStateManager &state_manager,
+                           const VKResourceBinding &resource_binding)
+  {
+    VKTexture &texture = *state_manager.images_.get(resource_binding.binding);
+    const VKImageView &view = texture.image_view_get(resource_binding.arrayed,
+                                                     VKImageViewFlags::NO_SWIZZLING |
+                                                         VKImageViewFlags::FOR_STORAGE_IMAGE);
+    this.bind_image(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    VK_NULL_HANDLE,
+                    view.vk_handle(),
+                    VK_IMAGE_LAYOUT_GENERAL,
+                    resource_binding.location);
+  }
+
+  void bind_texture_resource(const VKDevice &device,
+                             const VKStateManager &state_manager,
+                             const VKResourceBinding &resource_binding)
+  {
+    const BindSpaceTextures::Elem *elem_ptr = state_manager.textures_.get(resource_binding.binding);
+    if (!elem_ptr || elem_ptr->resource == nullptr) {
+      /* Unbound resource. */
+      return;
+    }
+    const BindSpaceTextures::Elem &elem = *elem_ptr;
+    switch (elem.resource_type) {
+      case BindSpaceTextures::Type::VertexBuffer: {
+        VKVertexBuffer &vertex_buffer = *static_cast<VKVertexBuffer *>(elem.resource);
+        this.bind_texel_buffer(vertex_buffer, resource_binding.location);
+      }
+      case BindSpaceTextures::Type::Texture: {
+        VKTexture *texture = static_cast<VKTexture *>(elem.resource);
+        if (texture->type_ == GPU_TEXTURE_BUFFER) {
+          /* Texture buffers are no textures, but wrap around vertex buffers and need to be
+           * bound as texel buffers. */
+          /* TODO: Investigate if this can be improved in the API. */
+          VKVertexBuffer &vertex_buffer = *texture->source_buffer_;
+          this.bind_texel_buffer(vertex_buffer, resource_binding.location);
+        }
+        else {
+          const VKSampler &sampler = device.samplers().get(elem.sampler);
+          this.bind_image(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                          sampler.vk_handle(),
+                          texture->image_view_get(resource_binding.arrayed, VKImageViewFlags::DEFAULT)
+                         .vk_handle(),
+                          VK_IMAGE_LAYOUT_GENERAL,
+                          resource_binding.location);
+        }
+      }
+      case BindSpaceTextures::Type::Unused: {
+        { _BLI_assert_unreachable_print("vk_descriptor_set.cc", 378, "bind_texture_resource"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+      }
+    }
+  }
+
+  void bind_storage_buffer_resource(const VKStateManager &state_manager,
+                                    const VKResourceBinding &resource_binding)
+  {
+    const BindSpaceStorageBuffers::Elem &elem = state_manager.storage_buffers_.get(
+        resource_binding.binding);
+    VkBuffer vk_buffer = VK_NULL_HANDLE;
+    VkDeviceSize vk_device_size = 0;
+    switch (elem.resource_type) {
+      case BindSpaceStorageBuffers::Type::IndexBuffer: {
+        VKIndexBuffer *index_buffer = static_cast<VKIndexBuffer *>(elem.resource);
+        vk_buffer = index_buffer->vk_handle();
+        /* Using the allocated size of the buffer as conservative depth shader can read additional
+         * bytes when there are an uneven number of indices. */
+        vk_device_size = index_buffer->allocated_size_get() - elem.offset;
+      }
+      case BindSpaceStorageBuffers::Type::VertexBuffer: {
+        VKVertexBuffer *vertex_buffer = static_cast<VKVertexBuffer *>(elem.resource);
+        vk_buffer = vertex_buffer->vk_handle();
+        vk_device_size = vertex_buffer->size_used_get() - elem.offset;
+      }
+      case BindSpaceStorageBuffers::Type::UniformBuffer: {
+        VKUniformBuffer *uniform_buffer = static_cast<VKUniformBuffer *>(elem.resource);
+        vk_buffer = uniform_buffer->vk_handle();
+        vk_device_size = uniform_buffer->size_in_bytes() - elem.offset;
+      }
+      case BindSpaceStorageBuffers::Type::StorageBuffer: {
+        VKStorageBuffer *storage_buffer = static_cast<VKStorageBuffer *>(elem.resource);
+        vk_buffer = storage_buffer->vk_handle();
+        vk_device_size = storage_buffer->usage_size_get();
+      }
+      case BindSpaceStorageBuffers::Type::Buffer: {
+        VKBuffer *buffer = static_cast<VKBuffer *>(elem.resource);
+        vk_buffer = buffer->vk_handle();
+        vk_device_size = buffer->size_in_bytes() - elem.offset;
+      }
+      case BindSpaceStorageBuffers::Type::Unused: {
+        { _BLI_assert_unreachable_print("vk_descriptor_set.cc", 463, "bind_storage_buffer_resource"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+      }
+    }
+
+    this.bind_buffer(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                     vk_buffer,
+                     elem.offset,
+                     vk_device_size,
+                     resource_binding.location);
+  }
+
+  void bind_uniform_buffer_resource(const VKStateManager &state_manager,
+                                    const VKResourceBinding &resource_binding)
+  {
+    VKUniformBuffer &uniform_buffer = *state_manager.uniform_buffers_.get(resource_binding.binding);
+    this.bind_buffer(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                     uniform_buffer.vk_handle(),
+                     0,
+                     uniform_buffer.size_in_bytes(),
+                     resource_binding.location);
+  }
+
+  void bind_acceleration_structure_resource(const VKStateManager &state_manager,
+                                            const VKResourceBinding &resource_binding)
+  {
+    const VKTopLevelAS *tlas = state_manager.acceleration_structures_.get(resource_binding.binding);
+    this.bind_acceleration_structure(VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                                     tlas != nullptr ? tlas->vk_acceleration_structure() : VK_NULL_HANDLE,
+                                     resource_binding.location);
+  }
+
+  void bind_input_attachment_resource(const VKDevice &device,
+                                      const VKStateManager &state_manager,
+                                      const VKResourceBinding &resource_binding)
+  {
+    const bool supports_local_read = device.extensions_get().dynamic_rendering_local_read;
+    if (supports_local_read) {
+      /* Bound by #VKFrameBuffer::subpass_transition_impl. */
+      VKTexture *texture = state_manager.images_.get(resource_binding.binding);
+      assert(texture);
+      this.bind_image(VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+                      VK_NULL_HANDLE,
+                      texture->image_view_get(resource_binding.arrayed, VKImageViewFlags::NO_SWIZZLING)
+                     .vk_handle(),
+                      VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR,
+                      resource_binding.location);
+    }
+    else {
+      const BindSpaceTextures::Elem *elem_ptr = state_manager.textures_.get(
+          resource_binding.binding);
+      if (!elem_ptr) {
+        /* Unbound resource. */
+        { _BLI_assert_unreachable_print("vk_descriptor_set.cc", 405, "bind_input_attachment_resource"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+        return;
+      }
+      const BindSpaceTextures::Elem &elem = *elem_ptr;
+      VKTexture *texture = static_cast<VKTexture *>(elem.resource);
+      assert(texture);
+      assert(elem.resource_type == BindSpaceTextures::Type::Texture);
+      const VKSampler &sampler = device.samplers().get(elem.sampler);
+      this.bind_image(
+          VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          sampler.vk_handle(),
+          texture->image_view_get(resource_binding.arrayed, VKImageViewFlags::DEFAULT).vk_handle(),
+          VK_IMAGE_LAYOUT_GENERAL,
+          resource_binding.location);
+    }
+  }
+
+  void bind_push_constants(VKPushConstants &push_constants,
+                           const VKBufferWithOffset &push_constants_buffer)
+  {
+    const VKPushConstants::Layout &push_constants_layout = push_constants.layout_get();
+    if (!push_constants_layout.has_buffer()) {
+      return;
+    }
+    this.bind_buffer(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                     push_constants_buffer.buffer,
+                     push_constants_buffer.offset,
+                     push_constants_layout.size_in_bytes_buffer(),
+                     push_constants_layout.descriptor_set_location_get());
+  }
+
+ protected:
+  virtual void bind_texel_buffer(VKVertexBuffer &vertex_buffer,
+                                 VKDescriptorSet::Location location) = 0;
+  virtual void bind_buffer(VkDescriptorType vk_descriptor_type,
+                           VkBuffer vk_buffer,
+                           VkDeviceSize buffer_offset,
+                           VkDeviceSize size_in_bytes,
+                           VKDescriptorSet::Location location) = 0;
+  virtual void bind_image(VkDescriptorType vk_descriptor_type,
+                          VkSampler vk_sampler,
+                          VkImageView vk_image_view,
+                          VkImageLayout vk_image_layout,
+                          VKDescriptorSet::Location location) = 0;
+  virtual void bind_acceleration_structure(VkDescriptorType vk_descriptor_type,
+                                           VkAccelerationStructureKHR vk_acceleration_structure,
+                                           VKDescriptorSet::Location location) = 0;
+};
+
+class VKDescriptorSetPoolUpdator : public VKDescriptorSetUpdator {
+ public:
+  VkDescriptorSet vk_descriptor_set = VK_NULL_HANDLE;
+
+  void allocate_new_descriptor_set(VKDevice &device,
+                                   VKContext &context,
+                                   VKShader &shader,
+                                   VkDescriptorSetLayout vk_descriptor_set_layout,
+                                   render_graph::VKPipelineData &r_pipeline_data) override
+  {
+    /* Use descriptor pools/sets. */
+    this.vk_descriptor_set = device.descriptor_pools.allocate(context, vk_descriptor_set_layout);
+    assert(this.vk_descriptor_set != VK_NULL_HANDLE);
+    debug::object_label(this.vk_descriptor_set, shader.name_get());
+    r_pipeline_data.vk_descriptor_set = this.vk_descriptor_set;
+  }
+
+  void upload_descriptor_sets() override
+  {
+    if (this.vk_write_descriptor_sets_.is_empty()) {
+      return;
+    }
+
+    /* Finalize pointers that could have changed due to reallocations. */
+    i32 buffer_index = 0;
+    i32 buffer_view_index = 0;
+    i32 image_index = 0;
+    i32 acceleration_structure_index = 0;
+    for (VkWriteDescriptorSet &vk_write_descriptor_set : this.vk_write_descriptor_sets_) {
+      switch (vk_write_descriptor_set.descriptorType) {
+        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+          vk_write_descriptor_set.pImageInfo = &this.vk_descriptor_image_infos_[image_index++];
+
+        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+          vk_write_descriptor_set.pTexelBufferView = &this.vk_buffer_views_[buffer_view_index++];
+
+        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+          vk_write_descriptor_set.pBufferInfo = &this.vk_descriptor_buffer_infos_[buffer_index++];
+
+        case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+          this.vk_write_descriptor_sets_acceleration_structures_[acceleration_structure_index]
+              .pAccelerationStructures = &this.vk_acceleration_structures_[acceleration_structure_index];
+          vk_write_descriptor_set.pNext =
+              &this.vk_write_descriptor_sets_acceleration_structures_[acceleration_structure_index++];
+
+        default:
+          { _BLI_assert_unreachable_print("vk_descriptor_set.cc", 687, "upload_descriptor_sets"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+      }
+    }
+
+    /* Update the descriptor set on the device. */
+    const VKDevice &device = VKBackend::get().device;
+    device.functions.vkUpdateDescriptorSets(device.vk_handle(),
+                                            this.vk_write_descriptor_sets_.size(),
+                                            this.vk_write_descriptor_sets_.data(),
+                                            0,
+                                            nullptr);
+
+    this.vk_descriptor_image_infos_.clear();
+    this.vk_descriptor_buffer_infos_.clear();
+    this.vk_buffer_views_.clear();
+    this.vk_acceleration_structures_.clear();
+    this.vk_write_descriptor_sets_acceleration_structures_.clear();
+    this.vk_write_descriptor_sets_.clear();
+  }
+
+ protected:
+  void bind_texel_buffer(VKVertexBuffer &vertex_buffer,
+                         VKDescriptorSet::Location location) override
+  {
+    vertex_buffer.ensure_buffer_view();
+    this.vk_buffer_views_.append(vertex_buffer.vk_buffer_view_get());
+    this.vk_write_descriptor_sets_.append(VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                                               nullptr,
+                                      this.vk_descriptor_set,
+                                      location,
+                                      0,
+                                      1,
+                                      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                                      nullptr,
+                                      nullptr,
+                                      nullptr});
+  }
+
+  void bind_buffer(VkDescriptorType vk_descriptor_type,
+                   VkBuffer vk_buffer,
+                   VkDeviceSize buffer_offset,
+                   VkDeviceSize size_in_bytes,
+                   VKDescriptorSet::Location location) override
+  {
+    if (vk_buffer == VK_NULL_HANDLE) {
+      this.vk_descriptor_buffer_infos_.append(VkDescriptorBufferInfo{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE});
+    }
+    else {
+      this.vk_descriptor_buffer_infos_.append(VkDescriptorBufferInfo{vk_buffer, buffer_offset, size_in_bytes});
+    }
+    this.vk_write_descriptor_sets_.append(VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                                               nullptr,
+                                      this.vk_descriptor_set,
+                                      location,
+                                      0,
+                                      1,
+                                      vk_descriptor_type,
+                                      nullptr,
+                                      nullptr,
+                                      nullptr});
+  }
+
+  void bind_image(VkDescriptorType vk_descriptor_type,
+                  VkSampler vk_sampler,
+                  VkImageView vk_image_view,
+                  VkImageLayout vk_image_layout,
+                  VKDescriptorSet::Location location) override
+  {
+    this.vk_descriptor_image_infos_.append(VkDescriptorImageInfo{vk_sampler, vk_image_view, vk_image_layout});
+    this.vk_write_descriptor_sets_.append(VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                                               nullptr,
+                                      this.vk_descriptor_set,
+                                      location,
+                                      0,
+                                      1,
+                                      vk_descriptor_type,
+                                      nullptr,
+                                      nullptr,
+                                      nullptr});
+  }
+
+  void bind_acceleration_structure(VkDescriptorType vk_descriptor_type,
+                                   VkAccelerationStructureKHR vk_acceleration_structure,
+                                   VKDescriptorSet::Location location) override
+  {
+    /* NOTE: These structures will be bound during upload_descriptor_sets, to ensure they have
+     * correct device addresses. */
+    this.vk_write_descriptor_sets_.append(VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                                               nullptr,
+                                      this.vk_descriptor_set,
+                                      location,
+                                      0,
+                                      1,
+                                      vk_descriptor_type,
+                                      nullptr,
+                                      nullptr,
+                                      nullptr});
+    this.vk_write_descriptor_sets_acceleration_structures_.append(
+        VkWriteDescriptorSetAccelerationStructureKHR{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, nullptr});
+    this.vk_acceleration_structures_.append(vk_acceleration_structure);
+  }
+
+ private:
+  Vector<VkBufferView> vk_buffer_views_;
+  Vector<VkDescriptorBufferInfo> vk_descriptor_buffer_infos_;
+  Vector<VkDescriptorImageInfo> vk_descriptor_image_infos_;
+  Vector<VkWriteDescriptorSet> vk_write_descriptor_sets_;
+  Vector<VkWriteDescriptorSetAccelerationStructureKHR>
+      vk_write_descriptor_sets_acceleration_structures_;
+  Vector<VkAccelerationStructureKHR> vk_acceleration_structures_;
+};
+
+class VKDescriptorSetTracker {
+  friend class VKDescriptorSet;
+
+  /* Last used layout to identify changes. */
+  VkDescriptorSetLayout vk_descriptor_set_layout_ = VK_NULL_HANDLE;
+
+ public:
+  class VKDescriptorSetPoolUpdator descriptor_sets;
+
+  VKDescriptorSetTracker() {}
+
+  /**
+   * Update the descriptor set. Reuses previous descriptor set when no changes are detected. This
+   * improves performance when working with large grease pencil scenes.
+   */
+  void update_descriptor_set(VKContext &context,
+                             render_graph::VKResourceAccessInfo &access_info,
+                             render_graph::VKPipelineData &r_pipeline_data)
+  {
+    VKShader &shader = *unwrap(context.shader);
+    VKStateManager &state_manager = context.state_manager_get();
+
+    /* Need to know the exact buffer and offset when shader uses an uniform buffer to store push
+     * constants. */
+    VKBufferWithOffset push_constants_buffer = {};
+    /* Bind uniform push constants to descriptor set. */
+    if (shader.push_constants.layout_get().has_buffer()) {
+      push_constants_buffer = shader.push_constants.update_uniform_buffer(context);
+    }
+
+    This::update_resource_access_info(context, access_info, push_constants_buffer);
+
+    /* Can we reuse previous descriptor set. */
+    const VkDescriptorSetLayout shader_descriptor_set_layout = shader.vk_descriptor_set_layout_get();
+    if (!state_manager.is_dirty && this.vk_descriptor_set_layout_ == shader_descriptor_set_layout &&
+        !shader.push_constants.layout_get().has_buffer())
+    {
+      r_pipeline_data.vk_descriptor_set = this.descriptor_sets.vk_descriptor_set;
+      return;
+    }
+    this.vk_descriptor_set_layout_ = shader_descriptor_set_layout;
+    state_manager.is_dirty = false;
+
+    VKDevice &device = VKBackend::get().device;
+    VkDescriptorSetLayout vk_descriptor_set_layout = shader.vk_descriptor_set_layout_get();
+    this.descriptor_sets.allocate_new_descriptor_set(
+        device, context, shader, vk_descriptor_set_layout, r_pipeline_data);
+    this.descriptor_sets.bind_shader_resources(device, state_manager, shader, push_constants_buffer);
+  }
+
+  /**
+   * Upload all descriptor sets to the device.
+   */
+  void upload_descriptor_sets()
+  {
+    this.descriptor_sets.upload_descriptor_sets();
+    this.vk_descriptor_set_layout_ = VK_NULL_HANDLE;
+  }
+
+ private:
+  /**
+   * Add resources of the descriptor set to the resource access info.
+   */
+  static void update_resource_access_info(VKContext &context,
+                                          render_graph::VKResourceAccessInfo &access_info,
+                                          const VKBufferWithOffset &push_constants_buffer)
+  {
+    VKShader &shader = *unwrap(context.shader);
+    VKStateManager &state_manager = context.state_manager_get();
+    const VKShaderInterface &shader_interface = shader.interface_get();
+
+    for (const VKResourceBinding &resource_binding : shader_interface.resource_bindings_get()) {
+      if (resource_binding.binding == -1) {
+        continue;
+      }
+      This::update_resource_access_info_binding(state_manager, resource_binding, access_info);
+    }
+
+    /* Bind uniform push constants to descriptor set. */
+    if (shader.push_constants.layout_get().has_buffer() &&
+        push_constants_buffer.buffer != VK_NULL_HANDLE)
+    {
+      access_info.buffers.append(blender::gpu::render_graph::VKBufferAccess{push_constants_buffer.buffer, VK_ACCESS_UNIFORM_READ_BIT});
+    }
+  }
+
+  static void update_resource_access_info_binding(const VKStateManager &state_manager,
+                                                  const VKResourceBinding &resource_binding,
+                                                  render_graph::VKResourceAccessInfo &access_info)
+  {
+    switch (resource_binding.bind_type) {
+      case VKBindType::UNIFORM_BUFFER: {
+        This::update_resource_access_info_binding_uniform_buffer(
+            state_manager, resource_binding, access_info);
+      }
+
+      case VKBindType::STORAGE_BUFFER: {
+        This::update_resource_access_info_binding_storage_buffer(
+            state_manager, resource_binding, access_info);
+      }
+
+      case VKBindType::SAMPLER: {
+        This::update_resource_access_info_binding_sampler(state_manager, resource_binding, access_info);
+      }
+
+      case VKBindType::IMAGE: {
+        This::update_resource_access_info_binding_image(state_manager, resource_binding, access_info);
+      }
+
+      case VKBindType::ACCELERATION_STRUCTURE: {
+        This::update_resource_access_info_binding_acceleration_structure(
+            state_manager, resource_binding, access_info);
+      }
+
+      case VKBindType::INPUT_ATTACHMENT: {
+        This::update_resource_access_info_binding_input_attachment(
+            state_manager, resource_binding, access_info);
+      }
+    }
+  }
+
+  static void update_resource_access_info_binding_uniform_buffer(
+      const VKStateManager &state_manager,
+      const VKResourceBinding &resource_binding,
+      render_graph::VKResourceAccessInfo &access_info)
+  {
+    VKUniformBuffer &uniform_buffer = *state_manager.uniform_buffers_.get(resource_binding.binding);
+    uniform_buffer.ensure_updated();
+    access_info.buffers.append(blender::gpu::render_graph::VKBufferAccess{uniform_buffer.resource(), resource_binding.access_mask});
+  }
+
+  static void update_resource_access_info_binding_image(
+      const VKStateManager &state_manager,
+      const VKResourceBinding &resource_binding,
+      render_graph::VKResourceAccessInfo &access_info)
+  {
+    VKTexture &texture = *state_manager.images_.get(resource_binding.binding);
+    VKSubImageRange subimage = {};
+    if (texture.is_texture_view()) {
+      IndexRange layer_range = texture.layer_range();
+      IndexRange mipmap_range = texture.mip_map_range();
+      subimage = {u32(mipmap_range.start()),
+                  u32(mipmap_range.size()),
+                  u32(layer_range.start()),
+                  u32(layer_range.size())};
+    }
+    access_info.images.append(blender::gpu::render_graph::VKImageAccess{texture.vk_image_handle(),
+                                                                        resource_binding.access_mask,
+                                                                        to_vk_image_aspect_flag_bits(texture.device_format_get()),
+                                                                        subimage});
+  }
+
+  static void update_resource_access_info_binding_sampler(
+      const VKStateManager &state_manager,
+      const VKResourceBinding &resource_binding,
+      render_graph::VKResourceAccessInfo &access_info)
+  {
+    const BindSpaceTextures::Elem *elem_ptr = state_manager.textures_.get(resource_binding.binding);
+    if (!elem_ptr || elem_ptr->resource == nullptr) {
+      /* Unbound resource. */
+      if (bool(G.debug & G_DEBUG_GPU)) {
+        VKContext &context = *VKContext::get();
+        const VKShader &shader = *static_cast<const VKShader *>(context.shader);
+        const VKShaderInterface &interface = shader.interface_get();
+        const ShaderInput &shader_input = *interface.texture_get(resource_binding.binding);
+        { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "vk_descriptor_set.cc" ":" "" "" "135", "update_resource_access_info_binding_sampler", "Missing Texture bind at slot %d : %s > %s", shader_input.binding, shader.name_get().c_str(), interface.input_name_get(&shader_input)); } } ((void)0);
+      }
+      return;
+    }
+    const BindSpaceTextures::Elem &elem = *elem_ptr;
+    switch (elem.resource_type) {
+      case BindSpaceTextures::Type::VertexBuffer: {
+        VKVertexBuffer &vertex_buffer = *static_cast<VKVertexBuffer *>(elem.resource);
+        vertex_buffer.ensure_updated();
+        access_info.buffers.append(blender::gpu::render_graph::VKBufferAccess{vertex_buffer.resource(), resource_binding.access_mask});
+      }
+      case BindSpaceTextures::Type::Texture: {
+        VKTexture *texture = static_cast<VKTexture *>(elem.resource);
+        if (texture->type_ == GPU_TEXTURE_BUFFER) {
+          VKVertexBuffer &vertex_buffer = *texture->source_buffer_;
+          vertex_buffer.ensure_updated();
+          access_info.buffers.append(blender::gpu::render_graph::VKBufferAccess{vertex_buffer.resource(), resource_binding.access_mask});
+        }
+        else {
+          VKSubImageRange subimage = {};
+          if (texture->is_texture_view()) {
+            IndexRange layer_range = texture->layer_range();
+            IndexRange mipmap_range = texture->mip_map_range();
+            subimage = {u32(mipmap_range.start()),
+                        u32(mipmap_range.size()),
+                        u32(layer_range.start()),
+                        u32(layer_range.size())};
+          }
+          access_info.images.append(blender::gpu::render_graph::VKImageAccess{texture->vk_image_handle(),
+                                                                              resource_binding.access_mask,
+                                                                              to_vk_image_aspect_flag_bits(texture->device_format_get()),
+                                                                              subimage});
+        }
+      }
+      case BindSpaceTextures::Type::Unused: {
+        { _BLI_assert_unreachable_print("vk_descriptor_set.cc", 176, "update_resource_access_info_binding_sampler"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+      }
+    }
+  }
+
+  static void update_resource_access_info_binding_storage_buffer(
+      const VKStateManager &state_manager,
+      const VKResourceBinding &resource_binding,
+      render_graph::VKResourceAccessInfo &access_info)
+  {
+    const BindSpaceStorageBuffers::Elem &elem = state_manager.storage_buffers_.get(
+        resource_binding.binding);
+    VKResourceWithHandle<VkBuffer> resource = {0};
+    switch (elem.resource_type) {
+      case BindSpaceStorageBuffers::Type::IndexBuffer: {
+        VKIndexBuffer *index_buffer = static_cast<VKIndexBuffer *>(elem.resource);
+        index_buffer->ensure_updated();
+        resource = index_buffer->resource();
+      }
+      case BindSpaceStorageBuffers::Type::VertexBuffer: {
+        VKVertexBuffer *vertex_buffer = static_cast<VKVertexBuffer *>(elem.resource);
+        vertex_buffer->ensure_updated();
+        resource = vertex_buffer->resource();
+      }
+      case BindSpaceStorageBuffers::Type::UniformBuffer: {
+        VKUniformBuffer *uniform_buffer = static_cast<VKUniformBuffer *>(elem.resource);
+        uniform_buffer->ensure_updated();
+        resource = uniform_buffer->resource();
+      }
+      case BindSpaceStorageBuffers::Type::StorageBuffer: {
+        VKStorageBuffer *storage_buffer = static_cast<VKStorageBuffer *>(elem.resource);
+        storage_buffer->ensure_allocated();
+        resource = storage_buffer->resource();
+      }
+      case BindSpaceStorageBuffers::Type::Buffer: {
+        VKBuffer *buffer = static_cast<VKBuffer *>(elem.resource);
+        resource = buffer->resource();
+      }
+      case BindSpaceStorageBuffers::Type::Unused: {
+        { _BLI_assert_unreachable_print("vk_descriptor_set.cc", 114, "update_resource_access_info_binding_storage_buffer"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+      }
+    }
+    if (resource.vk_handle != VK_NULL_HANDLE) {
+      access_info.buffers.append(blender::gpu::render_graph::VKBufferAccess{resource.resource_handle, resource_binding.access_mask});
+    }
+  }
+
+  static void update_resource_access_info_binding_input_attachment(
+      const VKStateManager &state_manager,
+      const VKResourceBinding &resource_binding,
+      render_graph::VKResourceAccessInfo &access_info)
+  {
+    const VKDevice &device = VKBackend::get().device;
+    VKTexture *texture = nullptr;
+    if (device.extensions_get().dynamic_rendering_local_read) {
+      /* Bound by #VKFrameBuffer::subpass_transition_impl, so it is in #images_. */
+      texture = state_manager.images_.get(resource_binding.binding);
+    }
+    else {
+      texture = static_cast<VKTexture *>(
+          state_manager.textures_.get(resource_binding.binding)->resource);
+    }
+
+    assert(texture);
+    VkImage vk_image = texture->vk_image_handle();
+    if (vk_image != VK_NULL_HANDLE) {
+      VKSubImageRange subimage = {};
+      if (texture->is_texture_view()) {
+        IndexRange layer_range = texture->layer_range();
+        IndexRange mipmap_range = texture->mip_map_range();
+        subimage = {u32(mipmap_range.start()),
+                    u32(mipmap_range.size()),
+                    u32(layer_range.start()),
+                    u32(layer_range.size())};
+      }
+
+      access_info.images.append(blender::gpu::render_graph::VKImageAccess{texture->vk_image_handle(),
+                                                                          resource_binding.access_mask,
+                                                                          to_vk_image_aspect_flag_bits(texture->device_format_get()),
+                                                                          subimage});
+    }
+  }
+
+  static void update_resource_access_info_binding_acceleration_structure(
+      const VKStateManager &state_manager,
+      const VKResourceBinding &resource_binding,
+      render_graph::VKResourceAccessInfo &access_info)
+  {
+    const VKTopLevelAS *tlas = state_manager.acceleration_structures_.get(resource_binding.binding);
+    if (tlas != nullptr) {
+      access_info.buffers.append(blender::gpu::render_graph::VKBufferAccess{tlas->vk_buffer(), resource_binding.access_mask});
+    }
+  }
+};
+}  // namespace blender::gpu
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender::gpu {
+private CLG_LogRef LOG = {"gpu.vulkan"};
+
+/* -------------------------------------------------------------------- */
+/** \name Update resource access info
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name VKDescriptorSetUpdator
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name VKDescriptorSetPoolUpdator
+ * \{ */
+
+/** \} */
+}  // namespace blender::gpu

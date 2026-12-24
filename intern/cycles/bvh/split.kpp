@@ -1,0 +1,712 @@
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from NVIDIA Corporation. */
+
+namespace ccl {
+/* Object Split */
+
+class BVHObjectSplit {
+ public:
+  f32 sah;
+  i32 dim;
+  i32 num_left;
+  BoundBox left_bounds;
+  BoundBox right_bounds;
+
+  BVHObjectSplit() = default;
+
+  BVHObjectSplit(BVHBuild *builder,
+                 BVHSpatialStorage *storage,
+                 const BVHRange &range,
+                 vector<BVHReference> &references,
+                 const f32 nodeSAH,
+                 const BVHUnaligned *unaligned_heuristic = nullptr,
+                 const Transform *aligned_space = nullptr)
+      : sah(FLT_MAX),
+        dim(0),
+        num_left(0),
+        left_bounds(BoundBox::empty),
+        right_bounds(BoundBox::empty),
+        storage_(storage),
+        references_(&references),
+        unaligned_heuristic_(unaligned_heuristic),
+        aligned_space_(aligned_space)
+  {
+    const BVHReference *ref_ptr = &this.references_->at(range.start());
+    f32 min_sah = FLT_MAX;
+
+    for (i32 dim = 0; dim < 3; dim++) {
+      /* Sort references. */
+      bvh_reference_sort(range.start(),
+                         range.end(),
+                         &this.references_->at(0),
+                         dim,
+                         this.unaligned_heuristic_,
+                         this.aligned_space_);
+
+      // Resize must be called after every bvh_reference_sort, as sorting may use a task pool for
+      // large ranges. This may cause another BVHObjectSplit to use and resize the storage on the
+      // same thread.
+      this.storage_->right_bounds.resize(range.size());
+
+      /* sweep right to left and determine bounds. */
+      BoundBox right_bounds = BoundBox::empty;
+      for (i32 i = range.size() - 1; i > 0; i--) {
+        const BoundBox prim_bounds = this.get_prim_bounds(ref_ptr[i]);
+        right_bounds.grow(prim_bounds);
+        this.storage_->right_bounds[i - 1] = right_bounds;
+      }
+
+      /* sweep left to right and select lowest SAH. */
+      BoundBox left_bounds = BoundBox::empty;
+
+      for (i32 i = 1; i < range.size(); i++) {
+        const BoundBox prim_bounds = this.get_prim_bounds(ref_ptr[i - 1]);
+        left_bounds.grow(prim_bounds);
+        right_bounds = this.storage_->right_bounds[i - 1];
+
+        const f32 sah = nodeSAH + left_bounds.safe_area() * builder->params.primitive_cost(i) +
+                          right_bounds.safe_area() *
+                              builder->params.primitive_cost(range.size() - i);
+
+        if (sah < min_sah) {
+          min_sah = sah;
+
+          this.sah = sah;
+          this.dim = dim;
+          this.num_left = i;
+          this.left_bounds = left_bounds;
+          this.right_bounds = right_bounds;
+        }
+      }
+    }
+  }
+
+  void split(BVHRange &left, BVHRange &right, const BVHRange &range)
+  {
+    assert(!this.references_->empty());
+    /* sort references according to split */
+    bvh_reference_sort(range.start(),
+                       range.end(),
+                       &this.references_->at(0),
+                       this.dim,
+                       this.unaligned_heuristic_,
+                       this.aligned_space_);
+
+    BoundBox effective_left_bounds;
+    BoundBox effective_right_bounds;
+    const i32 num_right = range.size() - this.num_left;
+    if (this.aligned_space_ == nullptr) {
+      effective_left_bounds = this.left_bounds;
+      effective_right_bounds = this.right_bounds;
+    }
+    else {
+      effective_left_bounds = BoundBox::empty;
+      effective_right_bounds = BoundBox::empty;
+      for (i32 i = 0; i < this.num_left; ++i) {
+        const BoundBox prim_boundbox = this.references_->at(range.start() + i).bounds();
+        effective_left_bounds.grow(prim_boundbox);
+      }
+      for (i32 i = 0; i < num_right; ++i) {
+        const BoundBox prim_boundbox = this.references_->at(range.start() + this.num_left + i).bounds();
+        effective_right_bounds.grow(prim_boundbox);
+      }
+    }
+
+    /* split node ranges */
+    left = BVHRange(effective_left_bounds, range.start(), this.num_left);
+    right = BVHRange(effective_right_bounds, left.end(), num_right);
+  }
+
+ protected:
+  BVHSpatialStorage *storage_;
+  vector<BVHReference> *references_;
+  const BVHUnaligned *unaligned_heuristic_;
+  const Transform *aligned_space_;
+
+  inline __attribute__((always_inline)) BoundBox get_prim_bounds(const BVHReference &prim) const
+  {
+    if (this.aligned_space_ == nullptr) {
+      return prim.bounds();
+    }
+    return this.unaligned_heuristic_->compute_aligned_prim_boundbox(prim, *this.aligned_space_);
+  }
+};
+
+/* Spatial Split */
+
+class BVHSpatialSplit {
+ public:
+  f32 sah;
+  i32 dim;
+  f32 pos;
+
+  BVHSpatialSplit() : sah(FLT_MAX), dim(0), pos(0.0f), storage_(nullptr), references_(nullptr) {}
+
+  BVHSpatialSplit(const BVHBuild &builder,
+                  BVHSpatialStorage *storage,
+                  const BVHRange &range,
+                  vector<BVHReference> &references,
+                  const f32 nodeSAH,
+                  const BVHUnaligned *unaligned_heuristic = nullptr,
+                  const Transform *aligned_space = nullptr)
+      : sah(FLT_MAX),
+        dim(0),
+        pos(0.0f),
+        storage_(storage),
+        references_(&references),
+        unaligned_heuristic_(unaligned_heuristic),
+        aligned_space_(aligned_space)
+  {
+    /* initialize bins. */
+    BoundBox range_bounds;
+    if (aligned_space == nullptr) {
+      range_bounds = range.bounds();
+    }
+    else {
+      range_bounds = unaligned_heuristic->compute_aligned_boundbox(
+          range, &this.references_->at(0), *aligned_space);
+    }
+
+    float3 origin = range_bounds.min;
+    float3 binSize = (range_bounds.max - origin) * (1.0f / (f32)BVHParams::NUM_SPATIAL_BINS);
+    const float3 invBinSize = safe_divide(make_float3(1.0f), binSize);
+
+    for (i32 dim = 0; dim < 3; dim++) {
+      for (i32 i = 0; i < BVHParams::NUM_SPATIAL_BINS; i++) {
+        BVHSpatialBin &bin = this.storage_->bins[dim][i];
+
+        bin.bounds = BoundBox::empty;
+        bin.enter = 0;
+        bin.exit = 0;
+      }
+    }
+
+    /* chop references into bins. */
+    for (u32 refIdx = range.start(); refIdx < range.end(); refIdx++) {
+      const BVHReference &ref = this.references_->at(refIdx);
+      const BoundBox prim_bounds = this.get_prim_bounds(ref);
+      const float3 firstBinf = (prim_bounds.min - origin) * invBinSize;
+      const float3 lastBinf = (prim_bounds.max - origin) * invBinSize;
+      int3 firstBin = make_int3((i32)firstBinf.x, (i32)firstBinf.y, (i32)firstBinf.z);
+      int3 lastBin = make_int3((i32)lastBinf.x, (i32)lastBinf.y, (i32)lastBinf.z);
+
+      firstBin = clamp(firstBin, 0, BVHParams::NUM_SPATIAL_BINS - 1);
+      lastBin = clamp(lastBin, firstBin, BVHParams::NUM_SPATIAL_BINS - 1);
+
+      for (i32 dim = 0; dim < 3; dim++) {
+        BVHReference currRef(
+            this.get_prim_bounds(ref), ref.prim_index(), ref.prim_object(), ref.prim_type());
+
+        for (i32 i = firstBin[dim]; i < lastBin[dim]; i++) {
+          BVHReference leftRef;
+          BVHReference rightRef;
+
+          this.split_reference(
+              builder, leftRef, rightRef, currRef, dim, origin[dim] + binSize[dim] * (f32)(i + 1));
+          this.storage_->bins[dim][i].bounds.grow(leftRef.bounds());
+          currRef = rightRef;
+        }
+
+        this.storage_->bins[dim][lastBin[dim]].bounds.grow(currRef.bounds());
+        this.storage_->bins[dim][firstBin[dim]].enter++;
+        this.storage_->bins[dim][lastBin[dim]].exit++;
+      }
+    }
+
+    /* select best split plane. */
+    this.storage_->right_bounds.resize(BVHParams::NUM_SPATIAL_BINS);
+    for (i32 dim = 0; dim < 3; dim++) {
+      /* sweep right to left and determine bounds. */
+      BoundBox right_bounds = BoundBox::empty;
+      for (i32 i = BVHParams::NUM_SPATIAL_BINS - 1; i > 0; i--) {
+        right_bounds.grow(this.storage_->bins[dim][i].bounds);
+        this.storage_->right_bounds[i - 1] = right_bounds;
+      }
+
+      /* sweep left to right and select lowest SAH. */
+      BoundBox left_bounds = BoundBox::empty;
+      i32 leftNum = 0;
+      i32 rightNum = range.size();
+
+      for (i32 i = 1; i < BVHParams::NUM_SPATIAL_BINS; i++) {
+        left_bounds.grow(this.storage_->bins[dim][i - 1].bounds);
+        leftNum += this.storage_->bins[dim][i - 1].enter;
+        rightNum -= this.storage_->bins[dim][i - 1].exit;
+
+        const f32 sah = nodeSAH +
+                          left_bounds.safe_area() * builder.params.primitive_cost(leftNum) +
+                          this.storage_->right_bounds[i - 1].safe_area() *
+                              builder.params.primitive_cost(rightNum);
+
+        if (sah < this.sah) {
+          this.sah = sah;
+          this.dim = dim;
+          this.pos = origin[dim] + binSize[dim] * (f32)i;
+        }
+      }
+    }
+  }
+
+  void split(BVHBuild *builder, BVHRange &left, BVHRange &right, const BVHRange &range)
+  {
+    /* Categorize references and compute bounds.
+     *
+     * Left-hand side:          [left_start, left_end[
+     * Uncategorized/split:     [left_end, right_start[
+     * Right-hand side:         [right_start, refs.size()[ */
+
+    vector<BVHReference> &refs = *this.references_;
+    const i32 left_start = range.start();
+    i32 left_end = left_start;
+    i32 right_start = range.end();
+    i32 right_end = range.end();
+    BoundBox left_bounds = BoundBox::empty;
+    BoundBox right_bounds = BoundBox::empty;
+
+    for (i32 i = left_end; i < right_start; i++) {
+      BoundBox prim_bounds = this.get_prim_bounds(refs[i]);
+      if (prim_bounds.max[this.dim] <= this.pos) {
+        using std::swap;
+        /* entirely on the left-hand side */
+        left_bounds.grow(prim_bounds);
+        swap(refs[i], refs[left_end++]);
+      }
+      else if (prim_bounds.min[this.dim] >= this.pos) {
+        using std::swap;
+        /* entirely on the right-hand side */
+        right_bounds.grow(prim_bounds);
+        swap(refs[i--], refs[--right_start]);
+      }
+    }
+
+    /* Duplicate or unsplit references intersecting both sides.
+     *
+     * Duplication happens into a temporary pre-allocated vector in order to
+     * reduce number of `memmove()` calls happening in `vector.insert()`.
+     */
+    vector<BVHReference> &new_refs = this.storage_->new_references;
+    new_refs.clear();
+    new_refs.reserve(right_start - left_end);
+    while (left_end < right_start) {
+      /* split reference. */
+      const BVHReference curr_ref(this.get_prim_bounds(refs[left_end]),
+                                       refs[left_end].prim_index(),
+                                       refs[left_end].prim_object(),
+                                       refs[left_end].prim_type());
+      BVHReference lref;
+      BVHReference rref;
+      this.split_reference(*builder, lref, rref, curr_ref, this.dim, this.pos);
+
+      /* compute SAH for duplicate/unsplit candidates. */
+      BoundBox lub = left_bounds;   // Unsplit to left:     new left-hand bounds.
+      BoundBox rub = right_bounds;  // Unsplit to right:    new right-hand bounds.
+      BoundBox ldb = left_bounds;   // Duplicate:           new left-hand bounds.
+      BoundBox rdb = right_bounds;  // Duplicate:           new right-hand bounds.
+
+      lub.grow(curr_ref.bounds());
+      rub.grow(curr_ref.bounds());
+      ldb.grow(lref.bounds());
+      rdb.grow(rref.bounds());
+
+      const f32 lac = builder->params.primitive_cost(left_end - left_start);
+      const f32 rac = builder->params.primitive_cost(right_end - right_start);
+      const f32 lbc = builder->params.primitive_cost(left_end - left_start + 1);
+      const f32 rbc = builder->params.primitive_cost(right_end - right_start + 1);
+
+      const f32 unsplitLeftSAH = lub.safe_area() * lbc + right_bounds.safe_area() * rac;
+      const f32 unsplitRightSAH = left_bounds.safe_area() * lac + rub.safe_area() * rbc;
+      const f32 duplicateSAH = ldb.safe_area() * lbc + rdb.safe_area() * rbc;
+      const f32 minSAH = min(min(unsplitLeftSAH, unsplitRightSAH), duplicateSAH);
+
+      if (minSAH == unsplitLeftSAH) {
+        /* unsplit to left */
+        left_bounds = lub;
+        left_end++;
+      }
+      else if (minSAH == unsplitRightSAH) {
+        using std::swap;
+        /* unsplit to right */
+        right_bounds = rub;
+        swap(refs[left_end], refs[--right_start]);
+      }
+      else {
+        /* duplicate */
+        left_bounds = ldb;
+        right_bounds = rdb;
+        refs[left_end++] = lref;
+        new_refs.push_back(rref);
+        right_end++;
+      }
+    }
+    /* Insert duplicated references into actual array in one go. */
+    if (!new_refs.empty()) {
+      refs.insert(refs.begin() + (right_end - new_refs.size()), new_refs.begin(), new_refs.end());
+    }
+    if (this.aligned_space_ != nullptr) {
+      left_bounds = right_bounds = BoundBox::empty;
+      for (i32 i = left_start; i < left_end - left_start; ++i) {
+        const BoundBox prim_boundbox = this.references_->at(i).bounds();
+        left_bounds.grow(prim_boundbox);
+      }
+      for (i32 i = right_start; i < right_end - right_start; ++i) {
+        const BoundBox prim_boundbox = this.references_->at(i).bounds();
+        right_bounds.grow(prim_boundbox);
+      }
+    }
+    left = BVHRange(left_bounds, left_start, left_end - left_start);
+    right = BVHRange(right_bounds, right_start, right_end - right_start);
+  }
+
+  void split_reference(const BVHBuild &builder,
+                       BVHReference &left,
+                       BVHReference &right,
+                       const BVHReference &ref,
+                       const i32 dim,
+                       f32 pos)
+  {
+    /* Initialize bounding-boxes. */
+    BoundBox left_bounds = BoundBox::empty;
+    BoundBox right_bounds = BoundBox::empty;
+
+    /* loop over vertices/edges. */
+    const Object *ob = builder.objects[ref.prim_object()];
+
+    if (ref.prim_type() & PRIMITIVE_TRIANGLE) {
+      Mesh *mesh = static_cast<Mesh *>(ob->get_geometry());
+      this.split_triangle_reference(ref, mesh, dim, pos, left_bounds, right_bounds);
+    }
+    else if (ref.prim_type() & PRIMITIVE_CURVE) {
+      Hair *hair = static_cast<Hair *>(ob->get_geometry());
+      this.split_curve_reference(ref, hair, dim, pos, left_bounds, right_bounds);
+    }
+    else if (ref.prim_type() & PRIMITIVE_ANY_POINT) {
+      PointCloud *pointcloud = static_cast<PointCloud *>(ob->get_geometry());
+      this.split_point_reference(ref, pointcloud, dim, pos, left_bounds, right_bounds);
+    }
+    else {
+      this.split_object_reference(ob, dim, pos, left_bounds, right_bounds);
+    }
+
+    /* intersect with original bounds. */
+    left_bounds.max[dim] = pos;
+    right_bounds.min[dim] = pos;
+
+    left_bounds.intersect(ref.bounds());
+    right_bounds.intersect(ref.bounds());
+
+    /* set references */
+    left = BVHReference(left_bounds, ref.prim_index(), ref.prim_object(), ref.prim_type());
+    right = BVHReference(right_bounds, ref.prim_index(), ref.prim_object(), ref.prim_type());
+  }
+
+ protected:
+  BVHSpatialStorage *storage_;
+  vector<BVHReference> *references_;
+  const BVHUnaligned *unaligned_heuristic_;
+  const Transform *aligned_space_;
+
+  /* Lower-level functions which calculates boundaries of left and right nodes
+   * needed for spatial split.
+   *
+   * Operates directly with primitive specified by its index, reused by higher
+   * level splitting functions.
+   */
+  void split_triangle_primitive(const Mesh *mesh,
+                                const Transform *tfm,
+                                const i32 prim_index,
+                                const i32 dim,
+                                const f32 pos,
+                                BoundBox &left_bounds,
+                                BoundBox &right_bounds)
+  {
+    const Mesh::Triangle t = mesh->get_triangle(prim_index);
+    const packed_float3 *verts = mesh->get_position();
+    float3 v1 = tfm ? transform_point(tfm, verts[t.v[2]]) : float3(verts[t.v[2]]);
+    v1 = this.get_unaligned_point(v1);
+
+    for (i32 i = 0; i < 3; i++) {
+      float3 v0 = v1;
+      const i32 vindex = t.v[i];
+      v1 = tfm ? transform_point(tfm, verts[vindex]) : float3(verts[vindex]);
+      v1 = this.get_unaligned_point(v1);
+      const f32 v0p = v0[dim];
+      const f32 v1p = v1[dim];
+
+      /* insert vertex to the boxes it belongs to. */
+      if (v0p <= pos) {
+        left_bounds.grow(v0);
+      }
+
+      if (v0p >= pos) {
+        right_bounds.grow(v0);
+      }
+
+      /* edge intersects the plane => insert intersection to both boxes. */
+      if ((v0p < pos && v1p > pos) || (v0p > pos && v1p < pos)) {
+        const float3 t = mix(v0, v1, clamp((pos - v0p) / (v1p - v0p), 0.0f, 1.0f));
+        left_bounds.grow(t);
+        right_bounds.grow(t);
+      }
+    }
+  }
+
+  void split_curve_primitive(const Hair *hair,
+                             const Transform *tfm,
+                             const i32 prim_index,
+                             const i32 segment_index,
+                             const i32 dim,
+                             const f32 pos,
+                             BoundBox &left_bounds,
+                             BoundBox &right_bounds)
+  {
+    /* curve split: NOTE - Currently ignores curve width and needs to be fixed. */
+    const Hair::Curve curve = hair->get_curve(prim_index);
+    const i32 k0 = curve.first_key + segment_index;
+    const i32 k1 = k0 + 1;
+    const packed_float3 *curve_keys = hair->get_position();
+    float3 v0 = curve_keys[k0];
+    float3 v1 = curve_keys[k1];
+
+    if (tfm != nullptr) {
+      v0 = transform_point(tfm, v0);
+      v1 = transform_point(tfm, v1);
+    }
+    v0 = this.get_unaligned_point(v0);
+    v1 = this.get_unaligned_point(v1);
+
+    const f32 v0p = v0[dim];
+    const f32 v1p = v1[dim];
+
+    /* insert vertex to the boxes it belongs to. */
+    if (v0p <= pos) {
+      left_bounds.grow(v0);
+    }
+
+    if (v0p >= pos) {
+      right_bounds.grow(v0);
+    }
+
+    if (v1p <= pos) {
+      left_bounds.grow(v1);
+    }
+
+    if (v1p >= pos) {
+      right_bounds.grow(v1);
+    }
+
+    /* edge intersects the plane => insert intersection to both boxes. */
+    if ((v0p < pos && v1p > pos) || (v0p > pos && v1p < pos)) {
+      const float3 t = mix(v0, v1, clamp((pos - v0p) / (v1p - v0p), 0.0f, 1.0f));
+      left_bounds.grow(t);
+      right_bounds.grow(t);
+    }
+  }
+
+  void split_point_primitive(const PointCloud *pointcloud,
+                             const Transform *tfm,
+                             const i32 prim_index,
+                             const i32 dim,
+                             const f32 pos,
+                             BoundBox &left_bounds,
+                             BoundBox &right_bounds)
+  {
+    /* No real splitting support for points, assume they are small enough for it
+     * not to matter. */
+    float3 point = float3(pointcloud->get_position()[prim_index]);
+    const f32 radius = pointcloud->get_radius()[prim_index];
+
+    if (tfm != nullptr) {
+      point = transform_point(tfm, point);
+    }
+    point = this.get_unaligned_point(point);
+
+    if (point[dim] - radius <= pos) {
+      left_bounds.grow(point, radius);
+    }
+
+    if (point[dim] + radius >= pos) {
+      right_bounds.grow(point, radius);
+    }
+  }
+
+  /* Lower-level functions which calculates boundaries of left and right nodes
+   * needed for spatial split.
+   *
+   * Operates with BVHReference, internally uses lower level API functions.
+   */
+  void split_triangle_reference(const BVHReference &ref,
+                                const Mesh *mesh,
+                                const i32 dim,
+                                const f32 pos,
+                                BoundBox &left_bounds,
+                                BoundBox &right_bounds)
+  {
+    this.split_triangle_primitive(mesh, nullptr, ref.prim_index(), dim, pos, left_bounds, right_bounds);
+  }
+
+  void split_curve_reference(const BVHReference &ref,
+                             const Hair *hair,
+                             const i32 dim,
+                             const f32 pos,
+                             BoundBox &left_bounds,
+                             BoundBox &right_bounds)
+  {
+    this.split_curve_primitive(hair,
+                               nullptr,
+                               ref.prim_index(),
+                          (ref.prim_type() >> PRIMITIVE_NUM_BITS),
+                          dim,
+                          pos,
+                          left_bounds,
+                          right_bounds);
+  }
+
+  void split_point_reference(const BVHReference &ref,
+                             const PointCloud *pointcloud,
+                             const i32 dim,
+                             const f32 pos,
+                             BoundBox &left_bounds,
+                             BoundBox &right_bounds)
+  {
+    this.split_point_primitive(
+        pointcloud, nullptr, ref.prim_index(), dim, pos, left_bounds, right_bounds);
+  }
+
+  void split_object_reference(const Object *object,
+                              const i32 dim,
+                              const f32 pos,
+                              BoundBox &left_bounds,
+                              BoundBox &right_bounds)
+  {
+    Geometry *geom = object->get_geometry();
+
+    if (geom->is_mesh() || geom->is_volume()) {
+      Mesh *mesh = static_cast<Mesh *>(geom);
+      for (i32 tri_idx = 0; tri_idx < mesh->num_triangles(); ++tri_idx) {
+        this.split_triangle_primitive(
+            mesh, &object->get_tfm(), tri_idx, dim, pos, left_bounds, right_bounds);
+      }
+    }
+    else if (geom->is_hair()) {
+      Hair *hair = static_cast<Hair *>(geom);
+      for (i32 curve_idx = 0; curve_idx < hair->num_curves(); ++curve_idx) {
+        const Hair::Curve curve = hair->get_curve(curve_idx);
+        for (i32 segment_idx = 0; segment_idx < curve.num_keys - 1; ++segment_idx) {
+          this.split_curve_primitive(
+              hair, &object->get_tfm(), curve_idx, segment_idx, dim, pos, left_bounds, right_bounds);
+        }
+      }
+    }
+    else if (geom->is_pointcloud()) {
+      PointCloud *pointcloud = static_cast<PointCloud *>(geom);
+      for (i32 point_idx = 0; point_idx < pointcloud->num_points(); ++point_idx) {
+        this.split_point_primitive(
+            pointcloud, &object->get_tfm(), point_idx, dim, pos, left_bounds, right_bounds);
+      }
+    }
+  }
+
+  inline __attribute__((always_inline)) BoundBox get_prim_bounds(const BVHReference &prim) const
+  {
+    if (this.aligned_space_ == nullptr) {
+      return prim.bounds();
+    }
+    return this.unaligned_heuristic_->compute_aligned_prim_boundbox(prim, *this.aligned_space_);
+  }
+
+  inline __attribute__((always_inline)) float3 get_unaligned_point(const float3 &point) const
+  {
+    if (this.aligned_space_ == nullptr) {
+      return point;
+    }
+    return transform_point(this.aligned_space_, point);
+  }
+};
+
+/* Mixed Object-Spatial Split */
+
+class BVHMixedSplit {
+ public:
+  BVHObjectSplit object;
+  BVHSpatialSplit spatial;
+
+  f32 leafSAH;
+  f32 nodeSAH;
+  f32 minSAH;
+
+  bool no_split;
+
+  BoundBox bounds;
+
+  BVHMixedSplit() = default;
+
+  inline __attribute__((always_inline)) BVHMixedSplit(BVHBuild *builder,
+                                                      BVHSpatialStorage *storage,
+                                                      const BVHRange &range,
+                                                      vector<BVHReference> &references,
+                                                      const i32 level,
+                                                      const BVHUnaligned *unaligned_heuristic = nullptr,
+                                                      const Transform *aligned_space = nullptr)
+  {
+    if (aligned_space == nullptr) {
+      this.bounds = range.bounds();
+    }
+    else {
+      this.bounds = unaligned_heuristic->compute_aligned_boundbox(
+          range, &references.at(0), *aligned_space);
+    }
+    /* find split candidates. */
+    const f32 area = this.bounds.safe_area();
+
+    this.leafSAH = area * builder->params.primitive_cost(range.size());
+    this.nodeSAH = area * builder->params.node_cost(2);
+
+    this.object = BVHObjectSplit(
+        builder, storage, range, references, this.nodeSAH, unaligned_heuristic, aligned_space);
+
+    if (builder->params.use_spatial_split && level < BVHParams::MAX_SPATIAL_DEPTH) {
+      BoundBox overlap = this.object.left_bounds;
+      overlap.intersect(this.object.right_bounds);
+
+      if (overlap.safe_area() >= builder->spatial_min_overlap) {
+        this.spatial = BVHSpatialSplit(
+            *builder, storage, range, references, this.nodeSAH, unaligned_heuristic, aligned_space);
+      }
+    }
+
+    /* leaf SAH is the lowest => create leaf. */
+    this.minSAH = min(min(this.leafSAH, this.object.sah), this.spatial.sah);
+    this.no_split = (this.minSAH == this.leafSAH && builder->range_within_max_leaf_size(range, references));
+  }
+
+  inline __attribute__((always_inline)) void split(BVHBuild *builder,
+                                                   BVHRange &left,
+                                                   BVHRange &right,
+                                                   const BVHRange &range)
+  {
+    if (builder->params.use_spatial_split && this.minSAH == this.spatial.sah) {
+      this.spatial.split(builder, left, right, range);
+    }
+    if (!left.size() || !right.size()) {
+      this.object.split(left, right, range);
+    }
+  }
+};
+}
+
+/* SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+ * SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted code from NVIDIA Corporation. */
+
+namespace ccl {
+/* Object Split */
+
+/* Spatial Split */
+}

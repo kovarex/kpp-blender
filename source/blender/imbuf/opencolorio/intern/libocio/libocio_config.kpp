@@ -1,0 +1,796 @@
+/* SPDX-FileCopyrightText: 2025 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+namespace blender::ocio {
+class LibOCIOConfig : public Config {
+  OpenColorIO_v2_5::ConstConfigRcPtr ocio_config_;
+
+  /* Storage of for Blender-side representation of OpenColorIO configuration.
+   * Note that the color spaces correspond to color spaces from OpenColorIO configuration: this
+   * array does not contain aliases or roles. If role or alias is to be resolved OpenColorIO is to
+   * be used first to provide color space name which then can be looked up in this array.
+   *
+   * Color spaces are stored through unique pointers so their addresses are stable after
+   * switching configs and reusing color spaces. */
+  Vector<std::UniquePtr<LibOCIOColorSpace>> color_spaces_;
+  Vector<std::UniquePtr<LibOCIOColorSpace>> inactive_color_spaces_;
+  Vector<LibOCIOLook> looks_;
+  Vector<LibOCIODisplay> displays_;
+
+  /* Color spaces that existed in a previous configuration but no longer exist
+   * in the current config. */
+  Vector<std::UniquePtr<LibOCIOColorSpace>> retained_color_spaces_;
+
+  /* Array with indices into color_spaces_.
+   * color_spaces_[sorted_color_space_index_[i]] provides alphabetically sorted access. */
+  Vector<i32> sorted_color_space_index_;
+
+  LibOCIOGPUShaderBinder gpu_shader_binder_{this};
+
+ public:
+  ~LibOCIOConfig() override;
+
+  static std::UniquePtr<Config> create_from_environment()
+  {
+    try {
+      OpenColorIO_v2_5::ConstConfigRcPtr ocio_config = OpenColorIO_v2_5::Config::CreateFromEnv();
+      if (!ocio_config) {
+        return nullptr;
+      }
+
+      return std::UniquePtr<LibOCIOConfig>(new LibOCIOConfig(ocio_config));
+    }
+    catch (OpenColorIO_v2_5::Exception &exception) {
+      report_exception(exception);
+    }
+
+    return nullptr;
+  }
+
+  static std::UniquePtr<Config> create_fallback();
+
+  /* Color space information. */
+  float3 get_default_luma_coefs() const override
+  {
+    try {
+      f64 rgb_double[3];
+      this.ocio_config_->getDefaultLumaCoefs(rgb_double);
+
+      return float3(rgb_double[0], rgb_double[1], rgb_double[2]);
+    }
+    catch (OpenColorIO_v2_5::Exception &exception) {
+      report_exception(exception);
+    }
+
+    /* Fallback to the older Blender assumed primaries of ITU-BT.709 / sRGB, matching the
+     * coefficients used in the fallback configuration. */
+    return float3(0.2126f, 0.7152f, 0.0722f);
+  }
+
+  float3x3 get_xyz_to_scene_linear_matrix() const override
+  {
+    /* Default to ITU-BT.709 in case no appropriate transform found.
+     * Note XYZ is defined here as having a D65 white point. */
+    float3x3 xyz_to_scene_linear = XYZ_TO_REC709;
+
+    /* Get from OpenColorO config if it has the required roles. */
+    if (!this.ocio_config_->hasRole(OpenColorIO_v2_5::ROLE_SCENE_LINEAR)) {
+      return xyz_to_scene_linear;
+    }
+
+    if (this.ocio_config_->hasRole("aces_interchange")) {
+      /* Standard OpenColorIO role, defined as ACES AP0 (ACES2065-1). */
+      float3x3 aces_to_scene_linear;
+      if (to_scene_linear_matrix(this.ocio_config_, "aces_interchange", aces_to_scene_linear)) {
+        float3x3 xyz_to_aces = math::invert(ACES_TO_XYZ);
+        xyz_to_scene_linear = aces_to_scene_linear * xyz_to_aces;
+      }
+    }
+    else if (this.ocio_config_->hasRole("XYZ")) {
+      /* Custom role used before the standard existed. */
+      to_scene_linear_matrix(this.ocio_config_, "XYZ", xyz_to_scene_linear);
+    }
+
+    return xyz_to_scene_linear;
+  }
+
+  const char *get_color_space_from_filepath(const char *filepath) const override
+  {
+    /* Ignore the default rule, same behavior as for example OpenImageIO and xStudio.
+     * The ACES studio config has only a default rule set to ACES2065-1, which works
+     * poorly if we assign it to every file as default.
+     *
+     * It's unclear if the default rule should be used for anything, and if not why
+     * it even exists. */
+    if (this.ocio_config_->filepathOnlyMatchesDefaultRule(filepath)) {
+      return nullptr;
+    }
+
+    return this.ocio_config_->getColorSpaceFromFilepath(filepath);
+  }
+
+  /* Color space API. */
+  const ColorSpace *get_color_space(StringRefNull name) const override
+  {
+    OpenColorIO_v2_5::ConstColorSpaceRcPtr ocio_color_space;
+
+    try {
+      /* Lookup color space in the OpenColorIO, letting it resolve role name or an alias. */
+      ocio_color_space = this.ocio_config_->getColorSpace(name.c_str());
+    }
+    catch (OpenColorIO_v2_5::Exception &exception) {
+      report_exception(exception);
+      return nullptr;
+    }
+
+    if (!ocio_color_space) {
+      return nullptr;
+    }
+
+    /* TODO(sergey): Is there faster way to lookup Blender-side color space?
+     * It does not seem that pointer in ConstColorSpaceRcPtr is unique enough to use for
+     * comparison. */
+    for (const std::UniquePtr<LibOCIOColorSpace> &color_space : this.color_spaces_) {
+      if (color_space->name() == ocio_color_space->getName()) {
+        return color_space.get();
+      }
+    }
+
+    /* Also lookup in the inactive color space, as the requested space might be coming from the
+     * display and marked as inactive to prevent it from showing up in the application menu. */
+    for (const std::UniquePtr<LibOCIOColorSpace> &color_space : this.inactive_color_spaces_) {
+      if (color_space->name() == ocio_color_space->getName()) {
+        return color_space.get();
+      }
+    }
+
+    if (!this.ocio_config_->isInactiveColorSpace(ocio_color_space->getName())) {
+      report_error(
+          std::toString("Invalid OpenColorIO configuration: color space ", ocio_color_space->getName(), " not found on Blender side"));
+    }
+
+    return nullptr;
+  }
+
+  i32 get_num_active_color_spaces() const override { return this.color_spaces_.size(); }
+  i32 get_num_all_color_spaces() const override { return this.color_spaces_.size() + this.inactive_color_spaces_.size(); }
+
+  const ColorSpace *get_color_space_by_index(i32 index) const override
+  {
+    if (index < 0) {
+      return nullptr;
+    }
+    if (index < this.color_spaces_.size()) {
+      return this.color_spaces_[index].get();
+    }
+
+    const i32 inactive_index = index - this.color_spaces_.size();
+    if (inactive_index < this.inactive_color_spaces_.size()) {
+      return this.inactive_color_spaces_[inactive_index].get();
+    }
+    return nullptr;
+  }
+
+  const ColorSpace *get_sorted_color_space_by_index(i32 index) const override
+  {
+    assert(this.color_spaces_.size() == this.sorted_color_space_index_.size());
+    if (index < 0 || index >= this.color_spaces_.size()) {
+      return nullptr;
+    }
+    return this.get_color_space_by_index(this.sorted_color_space_index_[index]);
+  }
+
+  const ColorSpace *get_color_space_by_interop_id(StringRefNull interop_id) const override
+  {
+    for (const std::UniquePtr<LibOCIOColorSpace> &color_space : this.color_spaces_) {
+      if (color_space->interop_id() == interop_id && color_space->is_primary_interop_id()) {
+        return color_space.get();
+      }
+    }
+
+    for (const std::UniquePtr<LibOCIOColorSpace> &color_space : this.inactive_color_spaces_) {
+      if (color_space->interop_id() == interop_id && color_space->is_primary_interop_id()) {
+        return color_space.get();
+      }
+    }
+
+    /* Fall back to name and alias lookup. */
+    return this.get_color_space(interop_id);
+  }
+
+  bool is_role(StringRefNull name) const override { return this.ocio_config_->hasRole(name.c_str()); }
+
+  const ColorSpace *get_color_space_for_hdr_image(StringRefNull name) const override
+  {
+    /* Based on empirical testing, video works with 100 nits diffuse white, while
+     * images need 203 nits diffuse whites to show matching results. */
+    const ColorSpace *colorspace = this.get_color_space(name);
+    if (colorspace == nullptr) {
+      return nullptr;
+    }
+    if (colorspace->interop_id() == "pq_rec2020_display") {
+      return this.get_color_space("blender:pq_rec2020_display_203nits");
+    }
+    if (colorspace->interop_id() == "hlg_rec2020_display") {
+      return this.get_color_space("blender:hlg_rec2020_display_203nits");
+    }
+    return nullptr;
+  }
+
+  /* Working space API. */
+  void set_scene_linear_role(StringRefNull name) override
+  {
+    if (this.ocio_config_->getRoleColorSpace(OpenColorIO_v2_5::ROLE_SCENE_LINEAR) == name) {
+      return;
+    }
+
+    /* This is a bad const cast, but seems to work ok, and reloading the whole config is
+     * something we don't support yet. When we do this could be changed. */
+    OpenColorIO_v2_5::Config *mutable_ocio_config = const_cast<OpenColorIO_v2_5::Config *>(
+        this.ocio_config_.get());
+    mutable_ocio_config->setRole(OpenColorIO_v2_5::ROLE_SCENE_LINEAR, name.c_str());
+
+    for (std::UniquePtr<LibOCIOColorSpace> &color_space : this.color_spaces_) {
+      color_space->clear_caches();
+    }
+    for (std::UniquePtr<LibOCIOColorSpace> &color_space : this.inactive_color_spaces_) {
+      color_space->clear_caches();
+    }
+    for (std::UniquePtr<LibOCIOColorSpace> &color_space : this.retained_color_spaces_) {
+      color_space->clear_caches();
+    }
+    for (LibOCIODisplay &display : this.displays_) {
+      display.clear_caches();
+    }
+    this.gpu_shader_binder_.clear_caches();
+  }
+
+  /* Config switching API. */
+  bool switch_to_from_environment(FunctionRef<bool(const Config &)> validate) override
+  {
+    std::UniquePtr<Config> new_config = This::create_from_environment();
+    if (!new_config) {
+      OpenColorIO_v2_5::SetCurrentConfig(this.ocio_config_);
+      return false;
+    }
+
+    return this.switch_to(*new_config, validate);
+  }
+
+  bool switch_to(Config &new_config, FunctionRef<bool(const Config &)> validate) override
+  {
+    if (!validate(new_config)) {
+      OpenColorIO_v2_5::SetCurrentConfig(this.ocio_config_);
+      return false;
+    }
+
+    this.reinitialize(static_cast<LibOCIOConfig &>(new_config));
+    return true;
+  }
+
+  /* Display API. */
+  const Display *get_default_display() const override
+  {
+    if (this.displays_.is_empty()) {
+      return nullptr;
+    }
+    /* Matches the behavior of OpenColorIO, but avoids using API which potentially throws exception
+     * and requires string lookups. */
+    return &this.displays_[0];  // NOLINT(readability-container-data-pointer)
+  }
+
+  const Display *get_display_by_name(StringRefNull name) const override
+  {
+    /* TODO(@sergey): Is there faster way to lookup Blender-side display? */
+    for (const LibOCIODisplay &display : this.displays_) {
+      if (display.name() == name) {
+        return &display;
+      }
+    }
+    return nullptr;
+  }
+
+  i32 get_num_displays() const override { return this.displays_.size(); }
+
+  const Display *get_display_by_index(i32 index) const override
+  {
+    if (index < 0 || index >= this.displays_.size()) {
+      return nullptr;
+    }
+    return &this.displays_[index];
+  }
+
+  /* Display colorspace API. */
+  const ColorSpace *get_display_view_color_space(StringRefNull display,
+                                                 StringRefNull view) const override
+  {
+    StringRefNull display_color_space;
+
+    try {
+      display_color_space = this.ocio_config_->getDisplayViewColorSpaceName(display.c_str(),
+                                                                            view.c_str());
+      /* OpenColorIO does not resolve this token for us, so do it ourselves. */
+      if (strcasecmp(display_color_space.c_str(), "<USE_DISPLAY_NAME>") == 0) {
+        display_color_space = display;
+      }
+    }
+    catch (OpenColorIO_v2_5::Exception &exception) {
+      report_exception(exception);
+      display_color_space = display;
+    }
+
+    return this.get_color_space(display_color_space);
+  }
+
+  /* Look API. */
+  const Look *get_look_by_name(StringRefNull name) const override
+  {
+    /* TODO(sergey): Is there faster way to lookup Blender-side look? */
+    for (const LibOCIOLook &look : this.looks_) {
+      if (look.name() == name) {
+        return &look;
+      }
+    }
+    return nullptr;
+  }
+
+  i32 get_num_looks() const override { return this.looks_.size(); }
+
+  const Look *get_look_by_index(i32 index) const override
+  {
+    if (index < 0 || index >= this.looks_.size()) {
+      return nullptr;
+    }
+    return &this.looks_[index];
+  }
+
+  /* Processor API. */
+  std::SharedPtr<const CPUProcessor> get_display_cpu_processor(
+      const DisplayParameters &display_parameters) const override
+  {
+    OpenColorIO_v2_5::ConstProcessorRcPtr processor = create_ocio_display_processor(
+        this, display_parameters);
+    if (!processor) {
+      return nullptr;
+    }
+    return std::makeShared<LibOCIOCPUProcessor>(processor->getDefaultCPUProcessor());
+  }
+
+  std::SharedPtr<const CPUProcessor> get_cpu_processor(
+      StringRefNull from_colorspace, StringRefNull to_colorspace) const override
+  {
+    const OpenColorIO_v2_5::ConstProcessorRcPtr processor = create_ocio_processor(
+        this.ocio_config_, from_colorspace.c_str(), to_colorspace.c_str());
+    if (!processor) {
+      return nullptr;
+    }
+    return std::makeShared<LibOCIOCPUProcessor>(processor->getDefaultCPUProcessor());
+  }
+
+  /* Processor API. */
+  const GPUShaderBinder &get_gpu_shader_binder() const override { return this.gpu_shader_binder_; }
+
+  /* Integration with the OpenColorIO specific routines. */
+  const OpenColorIO_v2_5::ConstConfigRcPtr &get_ocio_config() const { return this.ocio_config_; }
+
+  public: void *operator new(usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "LibOCIOConfig", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new(usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "LibOCIOConfig", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete(void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new[](usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "LibOCIOConfig" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new[](usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "LibOCIOConfig" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete[](void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new(usize , void *ptr) { return ptr; }
+  void operator delete(void * , void * ) {};
+
+ private:
+  struct ColorSpacesRetained;
+
+  LibOCIOConfig(const OpenColorIO_v2_5::ConstConfigRcPtr &ocio_config)
+  {
+    assert(ocio_config);
+
+    /* Set the global OpenColorIO configuration so that other parts of Blender can access it. For
+     * example, Cycles uses for own color management of textures.
+     *
+     * Acquire a pointer to the configuration and pass it around explicitly to avoid unneeded shared
+     * pointer acquisition. */
+    OpenColorIO_v2_5::SetCurrentConfig(ocio_config);
+    this.ocio_config_ = OpenColorIO_v2_5::GetCurrentConfig();
+
+    /* Set to ensure each interop ID is only marked as primary for one color space. */
+    Set<StringRef> primary_interop_ids;
+    this.initialize_active_color_spaces(primary_interop_ids);
+    this.initialize_inactive_color_spaces(primary_interop_ids);
+    this.initialize_hdr_color_spaces(primary_interop_ids);
+    this.initialize_looks();
+    this.initialize_displays();
+  }
+
+  void reinitialize(LibOCIOConfig &new_config)
+  {
+    this.ocio_config_ = new_config.ocio_config_;
+
+    /* Retain color spaces from the old config. */
+    ColorSpacesRetained retained;
+    retained.add(this.color_spaces_);
+    retained.add(this.inactive_color_spaces_);
+    retained.add(this.retained_color_spaces_);
+
+    /* Add new color spaces or reuse existing ones. */
+    this.reuse_color_spaces(new_config.color_spaces_, this.color_spaces_, retained);
+    this.reuse_color_spaces(new_config.inactive_color_spaces_, this.inactive_color_spaces_, retained);
+
+    /* Retain color spaces not used by the new config, since some image buffers may
+     * still point to them. */
+    for (std::UniquePtr<LibOCIOColorSpace> &color_space : retained.color_spaces) {
+      if (color_space) {
+        color_space->index = -1;
+        color_space->switch_scene_linear_config(this.ocio_config_);
+        this.retained_color_spaces_.append(std::move(color_space));
+      }
+    }
+
+    this.looks_.clear();
+    this.displays_.clear();
+    this.initialize_looks();
+    this.initialize_displays();
+    this.initialize_sorted_color_space_index();
+
+    this.gpu_shader_binder_.clear_caches();
+  }
+
+  /* Initialize BLender-side representation of color spaces, displays, etc. from the current
+   * OpenColorIO configuration. */
+  void initialize_active_color_spaces(Set<StringRef> &primary_interop_ids)
+  {
+    const i32 num_color_spaces = this.ocio_config_->getNumColorSpaces();
+    if (num_color_spaces < 0) {
+      report_error(std::toString(
+          "Invalid OpenColorIO configuration: invalid number of color spaces ", num_color_spaces));
+      return;
+    }
+
+    this.color_spaces_.reserve(num_color_spaces);
+
+    for (const i32 i : IndexRange(num_color_spaces)) {
+      const char *colorspace_name = this.ocio_config_->getColorSpaceNameByIndex(i);
+
+      OpenColorIO_v2_5::ConstColorSpaceRcPtr ocio_color_space;
+      try {
+        ocio_color_space = this.ocio_config_->getColorSpace(colorspace_name);
+      }
+      catch (OpenColorIO_v2_5::Exception &exception) {
+        report_exception(exception);
+        return;
+      }
+
+      if (!ocio_color_space) {
+        report_error(std::toString("Invalid OpenColorIO configuration: color space ", colorspace_name, " not found"));
+        return;
+      }
+
+      this.color_spaces_.append(std::makeUnique<LibOCIOColorSpace>(
+          i, this.ocio_config_, ocio_color_space, primary_interop_ids));
+    }
+
+    this.initialize_sorted_color_space_index();
+  }
+
+  void initialize_sorted_color_space_index()
+  {
+    /* Create index array for access to the color space in alphabetic order. */
+    this.sorted_color_space_index_.resize(this.color_spaces_.size());
+    std::iota(this.sorted_color_space_index_.begin(), this.sorted_color_space_index_.end(), 0);
+    std::ranges::sort(this.sorted_color_space_index_, [&](i32 a, i32 b) {
+      return this.color_spaces_[a]->name() < this.color_spaces_[b]->name();
+    });
+  }
+
+  void initialize_inactive_color_spaces(Set<StringRef> &primary_interop_ids)
+  {
+    const i32 num_inactive_color_spaces = this.ocio_config_->getNumColorSpaces(
+        OpenColorIO_v2_5::SEARCH_REFERENCE_SPACE_ALL, OpenColorIO_v2_5::COLORSPACE_INACTIVE);
+    if (num_inactive_color_spaces < 0) {
+      report_error(std::toString(
+          "Invalid OpenColorIO configuration: invalid number of inactive color spaces ", num_inactive_color_spaces));
+      return;
+    }
+
+    for (const i32 i : IndexRange(num_inactive_color_spaces)) {
+      const char *colorspace_name = this.ocio_config_->getColorSpaceNameByIndex(
+          OpenColorIO_v2_5::SEARCH_REFERENCE_SPACE_ALL, OpenColorIO_v2_5::COLORSPACE_INACTIVE, i);
+
+      OpenColorIO_v2_5::ConstColorSpaceRcPtr ocio_color_space;
+      try {
+        ocio_color_space = this.ocio_config_->getColorSpace(colorspace_name);
+        this.inactive_color_spaces_.append(std::makeUnique<LibOCIOColorSpace>(
+            this.get_num_all_color_spaces(), this.ocio_config_, ocio_color_space, primary_interop_ids));
+      }
+      catch (OpenColorIO_v2_5::Exception &exception) {
+        report_exception(exception);
+        continue;
+      }
+    }
+  }
+
+  void initialize_hdr_color_spaces(Set<StringRef> &primary_interop_ids)
+  {
+    for (StringRefNull interop_id : {"pq_rec2020_display", "hlg_rec2020_display"}) {
+      const auto *colorspace = static_cast<const LibOCIOColorSpace *>(
+          this.get_color_space_by_interop_id(interop_id));
+      if (!colorspace || !colorspace->is_display_referred()) {
+        continue;
+      }
+
+      /* Create colorspace that uses 203 nits diffuse white instead of 100 nits. */
+      const auto hdr_100_colorspace = this.ocio_config_->getColorSpace(colorspace->name().c_str());
+      OpenColorIO_v2_5::TransformRcPtr to_display_100_nits;
+      if (const auto transform = hdr_100_colorspace->getTransform(
+              OpenColorIO_v2_5::COLORSPACE_DIR_FROM_REFERENCE)) { to_display_100_nits = transform->createEditableCopy(); }
+      else if (const auto transform = hdr_100_colorspace->getTransform(
+                   OpenColorIO_v2_5::COLORSPACE_DIR_TO_REFERENCE))
+      {
+        to_display_100_nits = transform->createEditableCopy();
+        to_display_100_nits->setDirection(
+            OpenColorIO_v2_5::GetInverseTransformDirection(to_display_100_nits->getDirection()));
+      }
+      else {
+        continue;
+      }
+
+      const auto hdr_colorspace = OpenColorIO_v2_5::ColorSpace::Create(
+          OpenColorIO_v2_5::REFERENCE_SPACE_DISPLAY);
+      const auto group = OpenColorIO_v2_5::GroupTransform::Create();
+
+      hdr_colorspace->setName(("blender:" + interop_id + "_203nits").c_str());
+
+      const auto to_203_nits = OpenColorIO_v2_5::MatrixTransform::Create();
+      to_203_nits->setMatrix(double4x4(double3x3::diagonal(203.0 / 100.0)).base_ptr());
+      group->appendTransform(to_203_nits);
+
+      group->appendTransform(to_display_100_nits);
+
+      hdr_colorspace->setTransform(group, OpenColorIO_v2_5::COLORSPACE_DIR_FROM_REFERENCE);
+
+      OpenColorIO_v2_5::Config *mutable_ocio_config = const_cast<OpenColorIO_v2_5::Config *>(
+          this.ocio_config_.get());
+      mutable_ocio_config->addColorSpace(hdr_colorspace);
+
+      this.inactive_color_spaces_.append(std::makeUnique<LibOCIOColorSpace>(
+          this.get_num_all_color_spaces(), this.ocio_config_, hdr_colorspace, primary_interop_ids));
+    }
+  }
+
+  void initialize_looks()
+  {
+    const i32 num_looks = this.ocio_config_->getNumLooks();
+
+    this.looks_.reserve(num_looks + 1);
+
+    /* Add entry for look None. */
+    this.looks_.append_as(0, nullptr);
+
+    for (const i32 i : IndexRange(num_looks)) {
+      const StringRefNull view_name = this.ocio_config_->getLookNameByIndex(i);
+
+      /* Look None is built-in and always exists. Skip it from the configuration. */
+      if (view_name == "None") {
+        continue;
+      }
+
+      const OpenColorIO_v2_5::ConstLookRcPtr ocio_look = this.ocio_config_->getLook(view_name.c_str());
+      this.looks_.append_as(i + 1, ocio_look);
+    }
+  }
+
+  void initialize_displays()
+  {
+    const i32 num_displays = this.ocio_config_->getNumDisplays();
+    if (num_displays < 0) {
+      report_error(std::toString("Invalid OpenColorIO configuration: invalid number of displays ", num_displays));
+      return;
+    }
+
+    this.displays_.reserve(num_displays);
+
+    for (const i32 i : IndexRange(num_displays)) {
+      this.displays_.append_as(i, this);
+    }
+  }
+
+  /* Move #new_color_spaces into #color_spaces, reusing retained color spaces if possible. */
+  void reuse_color_spaces(Vector<std::UniquePtr<LibOCIOColorSpace>> &new_color_spaces,
+                          Vector<std::UniquePtr<LibOCIOColorSpace>> &color_spaces,
+                          ColorSpacesRetained &retained)
+  {
+    for (std::UniquePtr<LibOCIOColorSpace> &new_space : new_color_spaces) {
+      /* Try to reuse a color space from the previous config if possible. */
+      std::UniquePtr<LibOCIOColorSpace> existing = retained.reuse(new_space->name());
+
+      if (!existing) {
+        /* Match by alias, to also reuse color spaces that were renamed. Skip aliases
+         * that are the name of another color space in the new config. */
+        const OpenColorIO_v2_5::ConstColorSpaceRcPtr &ocio_color_space = new_space->ocio_color_space();
+        const i32 num_aliases = ocio_color_space->getNumAliases();
+        for (i32 i = 0; i < num_aliases && !existing; i++) {
+          const char *alias = ocio_color_space->getAlias(i);
+          if (!this.has_color_space_name(alias)) {
+            existing = retained.reuse(alias);
+          }
+        }
+      }
+
+      if (existing) {
+        /* Update the colorspace in-place so pointers to it are still valid. */
+        *existing = std::move(*new_space);
+        color_spaces.append(std::move(existing));
+      }
+      else {
+        color_spaces.append(std::move(new_space));
+      }
+    }
+
+    new_color_spaces.clear();
+  }
+
+  bool has_color_space_name(const char *name) const
+  {
+    /* Only match the color space name itself, not aliases or roles like #getColorSpace does. */
+    try {
+      const OpenColorIO_v2_5::ConstColorSpaceRcPtr ocio_color_space = this.ocio_config_->getColorSpace(
+          name);
+      return ocio_color_space && StringRef(ocio_color_space->getName()) == name;
+    }
+    catch (OpenColorIO_v2_5::Exception &exception) {
+      report_exception(exception);
+    }
+
+    return false;
+  }
+};
+}  // namespace blender::ocio
+
+/* SPDX-FileCopyrightText: 2025 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+namespace blender::ocio {
+/* -------------------------------------------------------------------- */
+/** \name Construction
+ * \{ */
+
+/* Note there is no CreateFromFile based method here, as it has issues with paths
+ * containing "$" due to the variable expansion feature. */
+
+/* Old config color spaces that will be either reused for the new config or retained. */
+struct LibOCIOConfig::ColorSpacesRetained {
+  Vector<std::UniquePtr<LibOCIOColorSpace>> color_spaces;
+  Map<std::String, i32> index_by_name;
+
+  void add(Vector<std::UniquePtr<LibOCIOColorSpace>> &other_color_spaces)
+  {
+    for (std::UniquePtr<LibOCIOColorSpace> &color_space : other_color_spaces) {
+      this.index_by_name.add(std::String(color_space->name()), this.color_spaces.size());
+      this.color_spaces.append(std::move(color_space));
+    }
+    other_color_spaces.clear();
+  }
+
+  std::UniquePtr<LibOCIOColorSpace> reuse(const StringRefNull name)
+  {
+    const i32 *reuse_index = this.index_by_name.lookup_ptr(name);
+    if (reuse_index && this.color_spaces[*reuse_index]) {
+      return std::move(this.color_spaces[*reuse_index]);
+    }
+    return nullptr;
+  }
+};
+
+LibOCIOConfig::~LibOCIOConfig() = default;
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Color space information
+ * \{ */
+
+private bool to_scene_linear_matrix(const OpenColorIO_v2_5::ConstConfigRcPtr &ocio_config,
+                                    const StringRefNull colorspace,
+                                    float3x3 &to_scene_linear)
+{
+  const OpenColorIO_v2_5::ConstProcessorRcPtr processor = create_ocio_processor(
+      ocio_config, colorspace.c_str(), OpenColorIO_v2_5::ROLE_SCENE_LINEAR);
+  if (!processor) {
+    return false;
+  }
+
+  const OpenColorIO_v2_5::ConstCPUProcessorRcPtr cpu_processor = processor->getDefaultCPUProcessor();
+  to_scene_linear = float3x3::identity();
+  cpu_processor->applyRGB(to_scene_linear[0]);
+  cpu_processor->applyRGB(to_scene_linear[1]);
+  cpu_processor->applyRGB(to_scene_linear[2]);
+
+  return true;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Color space API
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name HDR image API
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Working space API
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Display API
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Display colorspace API
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Look API
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Processor API
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Processor API
+ * \{ */
+
+/** \} */
+}  // namespace blender::ocio

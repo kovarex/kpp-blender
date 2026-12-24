@@ -1,0 +1,2079 @@
+/* SPDX-FileCopyrightText: 2020 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender::gpu {
+/**
+ * Shaders that uses specialization constants must keep track of the sources in order to rebuild
+ * shader stages.
+ *
+ * Some sources are shared and won't be copied. For example for dependencies. In this case we
+ * would only store the source_ref.
+ *
+ * Other sources would be stored in the #source attribute. #source_ref
+ * would still be updated.
+ */
+struct GLSource {
+  std::String source;
+  std::Optional<StringRefNull> source_ref;
+
+  GLSource() = default;
+
+  implicit GLSource(StringRefNull other)
+  {
+    if (!blender::gpu::shader::gpu_shader_dependency_get_filename_from_source_string(other).is_empty()) {
+      this.source = "";
+      this.source_ref = other;
+    }
+    else {
+      this.source = other;
+      this.source_ref = std::nullopt;
+    }
+  }
+};
+
+class GLSources : public Vector<GLSource> {
+ public:
+  GLSources &operator=(Span<StringRefNull> other)
+  {
+    this.clear();
+    this.reserve(other.size());
+
+    for (StringRefNull other_source : other) {
+      /* Don't store empty string as compilers can optimize these away and result in pointing to a
+       * string that isn't c-str compliant anymore. */
+      if (other_source.is_empty()) {
+        continue;
+      }
+      this.append(blender::gpu::GLSource(other_source));
+    }
+
+    return this;
+  }
+
+  Vector<StringRefNull> sources_get() const
+  {
+    Vector<StringRefNull> result;
+    result.reserve(this.size());
+
+    for (const blender::gpu::GLSource &source : this) {
+      if (source.source_ref) {
+        result.append(*source.source_ref);
+      }
+      else {
+        result.append(source.source);
+      }
+    }
+    return result;
+  }
+
+  std::String to_string() const;
+};
+
+/**
+ * The full sources for each shader stage, baked into a single string from their respective
+ * GLSources. (Can be retrieved from GLShader::get_sources())
+ */
+struct GLSourcesBaked : NonCopyable {
+  std::String comp;
+  std::String vert;
+  std::String geom;
+  std::String frag;
+
+  /* Returns the size (in bytes) required to store the source of all the used stages. */
+  usize size()
+  {
+    usize result = 0;
+    result += this.comp.empty() ? 0 : this.comp.size() + sizeof('\0');
+    result += this.vert.empty() ? 0 : this.vert.size() + sizeof('\0');
+    result += this.geom.empty() ? 0 : this.geom.size() + sizeof('\0');
+    result += this.frag.empty() ? 0 : this.frag.size() + sizeof('\0');
+    return result;
+  }
+};
+
+/**
+ * Implementation of shader compilation and uniforms handling using OpenGL.
+ */
+class GLShader : public Shader {
+  friend shader::ShaderCreateInfo;
+  friend shader::StageInterfaceInfo;
+  friend class GLSubprocessShaderCompiler;
+  friend class GLShaderCompiler;
+
+ private:
+  struct GLProgram {
+    /** Handle for program. */
+    GLuint program_id = 0;
+    /** Handle for individual shader stages. */
+    GLuint vert_shader = 0;
+    GLuint geom_shader = 0;
+    GLuint frag_shader = 0;
+    GLuint compute_shader = 0;
+
+    std::Mutex compilation_mutex;
+
+    GLProgram() {}
+
+    ~GLProgram()
+    {
+      /* This can run from any thread even without a GLContext bound. */
+      /* Invalid handles are silently ignored. */
+      blender::gpu::GLContext::shader_free(this.vert_shader);
+      blender::gpu::GLContext::shader_free(this.geom_shader);
+      blender::gpu::GLContext::shader_free(this.frag_shader);
+      blender::gpu::GLContext::shader_free(this.compute_shader);
+      blender::gpu::GLContext::program_free(this.program_id);
+    }
+
+    void program_link(StringRefNull shader_name)
+    {
+      if (this.program_id == 0) {
+        this.program_id = glCreateProgram();
+        blender::gpu::debug::object_label(GL_PROGRAM, this.program_id, shader_name.c_str());
+      }
+
+      GLuint program_id = this.program_id;
+
+      if (this.vert_shader) {
+        glAttachShader(program_id, this.vert_shader);
+      }
+      if (this.geom_shader) {
+        glAttachShader(program_id, this.geom_shader);
+      }
+      if (this.frag_shader) {
+        glAttachShader(program_id, this.frag_shader);
+      }
+      if (this.compute_shader) {
+        glAttachShader(program_id, this.compute_shader);
+      }
+      glLinkProgram(program_id);
+    }
+  };
+
+  using GLProgramCacheKey = Vector<shader::SpecializationConstant::Value>;
+  /** Contains all specialized shader variants. */
+  Map<GLProgramCacheKey, std::UniquePtr<GLProgram>> program_cache_;
+
+  std::Mutex program_cache_mutex_;
+
+  /** Main program instance. This is the default specialized variant that is first compiled. */
+  GLProgram *main_program_ = nullptr;
+
+  /* When true, the shader generates its GLSources but it's not compiled.
+   * (Used for subprocess compilation) */
+  bool is_codegen_only_ = false;
+
+  /**
+   * When the shader uses Specialization Constants these attribute contains the sources to
+   * rebuild shader stages. When Specialization Constants aren't used they are empty to
+   * reduce memory needs.
+   */
+  GLSources vertex_sources_;
+  GLSources geometry_sources_;
+  GLSources fragment_sources_;
+  GLSources compute_sources_;
+
+  Vector<const char *> specialization_constant_names_;
+
+  void update_program_and_sources(GLSources &stage_sources, MutableSpan<StringRefNull> sources)
+  {
+    const bool store_sources = this.has_specialization_constants() || this.is_codegen_only_;
+    if (store_sources && stage_sources.is_empty()) {
+      stage_sources = sources;
+    }
+  }
+
+  /**
+   * Return a GLProgram that reflects the given `constants_state`.
+   * The returned program_id is in linked state, or an error happened during linking.
+   */
+  GLShader::GLProgram &program_get(const shader::SpecializationConstants *constants_state)
+  {
+    assert(constants_state == nullptr || this.has_specialization_constants() == true);
+
+    if (constants_state == nullptr) {
+      /* Early exit for shaders that doesn't use specialization constants. */
+      assert(this.main_program_);
+      return *this.main_program_;
+    }
+
+    this.program_cache_mutex_.lock();
+
+    GLProgram &program = *this.program_cache_.lookup_or_add_cb(
+        constants_state->values, []() { return std::makeUnique<GLProgram>(); });
+
+    this.program_cache_mutex_.unlock();
+
+    /* Avoid two threads trying to specialize the same shader at the same time. */
+    std::ScopedLock lock(program.compilation_mutex);
+
+    if (program.program_id != 0) {
+      /* Specialization is already compiled. */
+      return program;
+    }
+
+    if (!this.vertex_sources_.is_empty()) {
+      program.vert_shader = this.create_shader_stage(
+          GL_VERTEX_SHADER, blender::MutableSpan<blender::StringRefNull>{}, this.vertex_sources_, *constants_state);
+    }
+    if (!this.geometry_sources_.is_empty()) {
+      program.geom_shader = this.create_shader_stage(
+          GL_GEOMETRY_SHADER, blender::MutableSpan<blender::StringRefNull>{}, this.geometry_sources_, *constants_state);
+    }
+    if (!this.fragment_sources_.is_empty()) {
+      program.frag_shader = this.create_shader_stage(
+          GL_FRAGMENT_SHADER, blender::MutableSpan<blender::StringRefNull>{}, this.fragment_sources_, *constants_state);
+    }
+    if (!this.compute_sources_.is_empty()) {
+      program.compute_shader = this.create_shader_stage(
+          GL_COMPUTE_SHADER, blender::MutableSpan<blender::StringRefNull>{}, this.compute_sources_, *constants_state);
+    }
+
+    if (this.is_codegen_only_) {
+      program.program_id = glCreateProgram();
+      blender::gpu::debug::object_label(GL_PROGRAM, program.program_id, this.name);
+      return program;
+    }
+
+    GPU_debug_group_begin("Shader Specialization");
+    GPU_debug_group_begin(this.name);
+
+    program.program_link(this.name);
+
+    /* Ensure the specialization compiled correctly.
+     * Specialization compilation should never fail, but adding this check seems to bypass an
+     * internal Nvidia driver issue (See #142046). */
+    GLint status;
+    glGetProgramiv(program.program_id, GL_LINK_STATUS, &status);
+    assert(status);
+
+    GPU_debug_group_end();
+    GPU_debug_group_end();
+
+    return program;
+  }
+
+  /** True if any shader failed to compile. */
+  bool compilation_failed_ = false;
+
+  std::String debug_source;
+
+ public:
+  implicit GLShader(const char *name) : blender::gpu::Shader(name)
+  {
+  }
+
+  ~GLShader()
+  {
+  }
+
+  void init(const shader::ShaderCreateInfo &info, bool is_codegen_only) override
+  {
+    this.is_codegen_only_ = is_codegen_only;
+
+    /* Extract the constants names from info and store them locally. */
+    for (const blender::gpu::shader::SpecializationConstant &constant : info.specialization_constants_) {
+      this.specialization_constant_names_.append(constant.name.c_str());
+    }
+
+    /* NOTE: This is not threadsafe with regards to the specialization constants state access.
+     * The shader creation must be externally synchronized. */
+    this.main_program_ = this.program_cache_
+                        .lookup_or_add_cb(this.constants->values,
+                                               []() { return std::makeUnique<GLProgram>(); })
+                        .get();
+    if (!this.main_program_->program_id) {
+      this.main_program_->program_id = glCreateProgram();
+      blender::gpu::debug::object_label(GL_PROGRAM, this.main_program_->program_id, this.name);
+    }
+  }
+
+  const shader::ShaderCreateInfo &patch_create_info(
+      const shader::ShaderCreateInfo &original_info) override { return original_info; }
+
+  /** Return true on success. */
+  void vertex_shader_from_glsl(const shader::ShaderCreateInfo &,
+                               MutableSpan<StringRefNull> sources) override
+  {
+    this.update_program_and_sources(this.vertex_sources_, sources);
+    this.main_program_->vert_shader = this.create_shader_stage(
+        GL_VERTEX_SHADER, sources, this.vertex_sources_, *this.constants);
+  }
+
+  void geometry_shader_from_glsl(const shader::ShaderCreateInfo &,
+                                 MutableSpan<StringRefNull> sources) override
+  {
+    this.update_program_and_sources(this.geometry_sources_, sources);
+    this.main_program_->geom_shader = this.create_shader_stage(
+        GL_GEOMETRY_SHADER, sources, this.geometry_sources_, *this.constants);
+  }
+
+  void fragment_shader_from_glsl(const shader::ShaderCreateInfo &,
+                                 MutableSpan<StringRefNull> sources) override
+  {
+    this.update_program_and_sources(this.fragment_sources_, sources);
+    this.main_program_->frag_shader = this.create_shader_stage(
+        GL_FRAGMENT_SHADER, sources, this.fragment_sources_, *this.constants);
+  }
+
+  void compute_shader_from_glsl(const shader::ShaderCreateInfo &,
+                                MutableSpan<StringRefNull> sources) override
+  {
+    this.update_program_and_sources(this.compute_sources_, sources);
+    this.main_program_->compute_shader = this.create_shader_stage(
+        GL_COMPUTE_SHADER, sources, this.compute_sources_, *this.constants);
+  }
+
+  bool finalize(const shader::ShaderCreateInfo *info = nullptr) override
+  {
+    if (this.compilation_failed_) {
+      return false;
+    }
+
+    if (info && this.do_geometry_shader_injection(info)) {
+      std::String source = this.workaround_geometry_shader_source_create(*info);
+      Vector<StringRefNull> sources;
+      sources.append("version");
+      sources.append("");
+      sources.append(source);
+      this.geometry_shader_from_glsl(*info, sources);
+    }
+
+    if (this.is_codegen_only_) {
+      return true;
+    }
+
+    this.main_program_->program_link(this.name);
+    return this.post_finalize(info);
+  }
+
+  bool post_finalize(const shader::ShaderCreateInfo *info = nullptr)
+  {
+    GLuint program_id = this.main_program_->program_id;
+    GLint status;
+    glGetProgramiv(program_id, GL_LINK_STATUS, &status);
+    if (!status) {
+      char log[5000];
+      glGetProgramInfoLog(program_id, sizeof(log), nullptr, log);
+      blender::gpu::GLLogParser parser;
+      this.print_log({this.debug_source}, log, "Linking", true, &parser);
+      return false;
+    }
+
+    /* Reset for specialization constants variations. */
+    this.is_codegen_only_ = false;
+
+    if (info != nullptr) {
+      this.interface = new blender::gpu::GLShaderInterface(this.main_program_->program_id, *info);
+    }
+    else {
+      this.interface = new blender::gpu::GLShaderInterface(this.main_program_->program_id);
+    }
+
+    return true;
+  }
+
+  void warm_cache(i32 /*limit*/) override {};
+
+  std::String resources_declare(const shader::ShaderCreateInfo &info) const override;
+  std::String constants_declare(const shader::SpecializationConstants &constants_state) const;
+  std::String vertex_interface_declare(const shader::ShaderCreateInfo &info) const override;
+  std::String fragment_interface_declare(const shader::ShaderCreateInfo &info) const override;
+  std::String geometry_interface_declare(const shader::ShaderCreateInfo &info) const override;
+  std::String geometry_layout_declare(const shader::ShaderCreateInfo &info) const override;
+  std::String compute_layout_declare(const shader::ShaderCreateInfo &info) const override;
+
+  void bind(const shader::SpecializationConstants *constants_state) override
+  {
+    GLProgram &program = this.program_get(constants_state);
+    glUseProgram(program.program_id);
+  }
+
+  void unbind() override
+  {
+    if constexpr (config::debug)
+      glUseProgram(0);
+  }
+
+  void uniform_float(i32 location, i32 comp_len, i32 array_size, const f32 *data) override
+  {
+    switch (comp_len) {
+      case 1:
+        glUniform1fv(location, array_size, data);
+      case 2:
+        glUniform2fv(location, array_size, data);
+      case 3:
+        glUniform3fv(location, array_size, data);
+      case 4:
+        glUniform4fv(location, array_size, data);
+      case 9:
+        glUniformMatrix3fv(location, array_size, 0, data);
+      case 16:
+        glUniformMatrix4fv(location, array_size, 0, data);
+      default:
+        assert(0);
+    }
+  }
+
+  void uniform_int(i32 location, i32 comp_len, i32 array_size, const i32 *data) override
+  {
+    switch (comp_len) {
+      case 1:
+        glUniform1iv(location, array_size, data);
+      case 2:
+        glUniform2iv(location, array_size, data);
+      case 3:
+        glUniform3iv(location, array_size, data);
+      case 4:
+        glUniform4iv(location, array_size, data);
+      default:
+        assert(0);
+    }
+  }
+
+  bool is_compute() const
+  {
+    if (!this.vertex_sources_.is_empty()) {
+      return false;
+    }
+    if (!this.compute_sources_.is_empty()) {
+      return true;
+    }
+    return this.main_program_->compute_shader != 0;
+  }
+
+  GLSourcesBaked get_sources()
+  {
+    blender::gpu::GLSourcesBaked result;
+    result.comp = this.compute_sources_.to_string();
+    result.vert = this.vertex_sources_.to_string();
+    result.geom = this.geometry_sources_.to_string();
+    result.frag = this.fragment_sources_.to_string();
+    return result;
+  }
+
+ private:
+  StringRefNull glsl_patch_get(GLenum gl_stage)
+  {
+    if (gl_stage == GL_VERTEX_SHADER) {
+      return glsl_patch_vertex_get();
+    }
+    if (gl_stage == GL_GEOMETRY_SHADER) {
+      return glsl_patch_geometry_get();
+    }
+    if (gl_stage == GL_FRAGMENT_SHADER) {
+      return glsl_patch_fragment_get();
+    }
+    if (gl_stage == GL_COMPUTE_SHADER) {
+      return glsl_patch_compute_get();
+    }
+    { _BLI_assert_unreachable_print("gl_shader.cc", 1197, "glsl_patch_get"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+    return "";
+  }
+
+  bool has_specialization_constants() const { return this.constants->types.is_empty() == false; }
+
+  /** Create, compile and attach the shader stage to the shader program. */
+  GLuint create_shader_stage(GLenum gl_stage,
+                             MutableSpan<StringRefNull> sources,
+                             GLSources &gl_sources,
+                             const shader::SpecializationConstants &constants_state)
+  {
+    /* Patch the shader sources to include specialization constants. */
+    std::String constants_source;
+    Vector<StringRefNull> recreated_sources;
+    if (this.has_specialization_constants()) {
+      constants_source = this.constants_declare(constants_state);
+      if (sources.is_empty()) {
+        recreated_sources = gl_sources.sources_get();
+        sources = recreated_sources;
+      }
+    }
+
+    /* Patch the shader code using the first source slot. */
+    sources[SOURCES_INDEX_VERSION] = this.glsl_patch_get(gl_stage);
+    sources[SOURCES_INDEX_SPECIALIZATION_CONSTANTS] = constants_source;
+
+    if (this.is_codegen_only_) {
+      gl_sources[SOURCES_INDEX_VERSION].source = std::String(sources[SOURCES_INDEX_VERSION]);
+      gl_sources[SOURCES_INDEX_SPECIALIZATION_CONSTANTS].source = std::String(
+          sources[SOURCES_INDEX_SPECIALIZATION_CONSTANTS]);
+    }
+
+    if (DEBUG_LOG_SHADER_SRC_ON_ERROR) {
+      /* Store the generated source for printing in case the link fails. */
+      StringRefNull source_type = stage_name_get(gl_stage);
+
+      this.debug_source << "\n\n----------" + source_type + "----------\n\n";
+      for (StringRefNull source : sources) {
+        this.debug_source.append(source);
+      }
+    }
+
+    if (this.is_codegen_only_) {
+      /* Only build the sources. */
+      return 0;
+    }
+
+    GLuint shader = glCreateShader(gl_stage);
+    if (shader == 0) {
+      std::print(stderr, "GLShader: Error: Could not create shader object.\n");
+      return 0;
+    }
+
+    std::String concat_source = std::toString(std::join(sources, ""));
+
+    std::String full_name = this.name_get() + "_" + stage_name_get(gl_stage);
+
+    This::dump_source_to_disk(this.name_get(), full_name, ".glsl", concat_source);
+    if (!this.skip_preprocessor) {
+      concat_source = This::run_preprocessor(concat_source, G.debug & G_DEBUG_GPU_SHADER_NO_DCE);
+      This::dump_source_to_disk(this.name_get(), full_name + ".expanded", ".glsl", concat_source);
+    }
+
+    /* Patch line directives so that we can make error reporting consistent. */
+    usize start_pos = 0;
+    while ((start_pos = concat_source.find("#line ", start_pos)) != std::String::npos) {
+      concat_source[start_pos] = '/';
+      concat_source[start_pos + 1] = '/';
+    }
+
+    const char *str_ptr = concat_source.c_str();
+    glShaderSource(shader, 1, &str_ptr, nullptr);
+    glCompileShader(shader);
+
+    GLint status;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &status);
+    if (!status || (G.debug & G_DEBUG_GPU)) {
+      char log[5000] = "";
+      glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
+      if (log[0] != '\0') {
+        blender::gpu::GLLogParser parser;
+        switch (gl_stage) {
+          case GL_VERTEX_SHADER:
+            this.print_log(sources, log, "VertShader", !status, &parser);
+          case GL_GEOMETRY_SHADER:
+            this.print_log(sources, log, "GeomShader", !status, &parser);
+          case GL_FRAGMENT_SHADER:
+            this.print_log(sources, log, "FragShader", !status, &parser);
+          case GL_COMPUTE_SHADER:
+            this.print_log(sources, log, "ComputeShader", !status, &parser);
+        }
+      }
+    }
+    if (!status) {
+      glDeleteShader(shader);
+      this.compilation_failed_ = true;
+      return 0;
+    }
+
+    blender::gpu::debug::object_label(gl_stage, shader, this.name);
+    return shader;
+  }
+
+  /**
+   * \brief features available on newer implementation such as native barycentric coordinates
+   * and layered rendering, necessitate a geometry shader to work on older hardware.
+   */
+  std::String workaround_geometry_shader_source_create(const shader::ShaderCreateInfo &info);
+
+  bool do_geometry_shader_injection(const shader::ShaderCreateInfo *info) const
+  {
+    blender::gpu::shader::BuiltinBits builtins = info->builtins_combined();
+    if (!blender::gpu::GLContext::native_barycentric_support &&
+        flag_is_set(builtins, blender::gpu::shader::BuiltinBits::BARYCENTRIC_COORD)) { return true; }
+    if (!blender::gpu::GLContext::layered_rendering_support && !blender::gpu::GLContext::vertex_shader_layer_support &&
+        flag_is_set(builtins, blender::gpu::shader::BuiltinBits::LAYER)) { return true; }
+    if (!blender::gpu::GLContext::layered_rendering_support && !blender::gpu::GLContext::vertex_shader_viewport_index_support &&
+        flag_is_set(builtins, blender::gpu::shader::BuiltinBits::VIEWPORT_INDEX)) { return true; }
+    return false;
+  }
+
+  public: void *operator new(usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "GLShader", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new(usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "GLShader", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete(void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new[](usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "GLShader" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new[](usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "GLShader" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete[](void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new(usize , void *ptr) { return ptr; }
+  void operator delete(void * , void * ) {};
+};
+
+class GLShaderCompiler : public ShaderCompiler {
+ public:
+  GLShaderCompiler()
+      : ShaderCompiler(GPU_max_parallel_compilations(), GPUWorker::ContextType::PerThread, true) {
+        };
+
+  virtual void specialize_shader(const ShaderSpecialization &specialization) override
+  {
+    dynamic_cast<blender::gpu::GLShader *>(specialization.shader)->program_get(&specialization.constants);
+  }
+};
+
+class GLCompilerWorker {
+  friend class GLSubprocessShaderCompiler;
+
+ private:
+  BlenderSubprocess subprocess_;
+  std::UniquePtr<SharedMemory> shared_mem_;
+  std::UniquePtr<SharedSemaphore> start_semaphore_;
+  std::UniquePtr<SharedSemaphore> end_semaphore_;
+  std::UniquePtr<SharedSemaphore> close_semaphore_;
+
+  enum State {
+    /* The worker has been acquired and the compilation has been requested. */
+    COMPILATION_REQUESTED,
+    /* The shader binary result is ready to be read. */
+    COMPILATION_READY,
+    /* The binary result has been loaded into a program and the worker can be released. */
+    COMPILATION_FINISHED,
+    /* The worker is not currently in use and can be acquired. */
+    AVAILABLE
+  };
+
+  std::Atomic<State> state_ = AVAILABLE;
+  f64 compilation_start = 0;
+
+  GLCompilerWorker();
+  ~GLCompilerWorker();
+
+  void compile(const GLSourcesBaked &sources);
+  bool block_until_ready();
+  bool load_program_binary(GLint program);
+  void release();
+
+  /* Check if the process may have closed/crashed/hanged. */
+  bool is_lost();
+};
+
+class GLSubprocessShaderCompiler : public ShaderCompiler {
+ private:
+  Vector<GLCompilerWorker *> workers_;
+  std::Mutex workers_mutex_;
+
+  GLCompilerWorker *get_compiler_worker();
+
+  GLShader::GLProgram *specialization_program_get(ShaderSpecialization &specialization);
+
+ public:
+  GLSubprocessShaderCompiler()
+      : ShaderCompiler(GPU_max_parallel_compilations(), GPUWorker::ContextType::PerThread, true) {
+        };
+  virtual ~GLSubprocessShaderCompiler() override;
+
+  virtual Shader *compile_shader(const shader::ShaderCreateInfo &info) override;
+  virtual void specialize_shader(const ShaderSpecialization &specialization) override;
+};
+
+class GLLogParser : public GPULogParser {
+ public:
+  const char *parse_line(const char *source_combined,
+                         const char *log_line,
+                         GPULogItem &log_item) override;
+
+ protected:
+  const char *skip_severity_prefix(const char *log_line, GPULogItem &log_item);
+  const char *skip_severity_keyword(const char *log_line, GPULogItem &log_item);
+
+  public: void *operator new(usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "GLLogParser", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new(usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "GLLogParser", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete(void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new[](usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "GLLogParser" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new[](usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "GLLogParser" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete[](void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new(usize , void *ptr) { return ptr; }
+  void operator delete(void * , void * ) {};
+};
+}  // namespace blender::gpu
+
+/* SPDX-FileCopyrightText: 2020 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender {
+private using blender::gpu::shader::operator<<;
+
+/* -------------------------------------------------------------------- */
+/** \name Creation / Destruction
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Create Info
+ * \{ */
+
+private const char *to_string(const blender::gpu::shader::Interpolation &interp)
+{
+  switch (interp) {
+    case blender::gpu::shader::Interpolation::SMOOTH:
+      return "smooth";
+    case blender::gpu::shader::Interpolation::FLAT:
+      return "flat";
+    case blender::gpu::shader::Interpolation::NO_PERSPECTIVE:
+      return "noperspective";
+    default:
+      return "unknown";
+  }
+}
+
+private const char *to_string(const blender::gpu::shader::Type &type)
+{
+  switch (type) {
+    case blender::gpu::shader::Type::float_t:
+      return "float";
+    case blender::gpu::shader::Type::float2_t:
+      return "vec2";
+    case blender::gpu::shader::Type::float3_t:
+      return "vec3";
+    case blender::gpu::shader::Type::float4_t:
+      return "vec4";
+    case blender::gpu::shader::Type::float3x3_t:
+      return "mat3";
+    case blender::gpu::shader::Type::float4x4_t:
+      return "mat4";
+    case blender::gpu::shader::Type::uint_t:
+      return "uint";
+    case blender::gpu::shader::Type::uint2_t:
+      return "uvec2";
+    case blender::gpu::shader::Type::uint3_t:
+      return "uvec3";
+    case blender::gpu::shader::Type::uint4_t:
+      return "uvec4";
+    case blender::gpu::shader::Type::int_t:
+      return "int";
+    case blender::gpu::shader::Type::int2_t:
+      return "ivec2";
+    case blender::gpu::shader::Type::int3_t:
+      return "ivec3";
+    case blender::gpu::shader::Type::int4_t:
+      return "ivec4";
+    case blender::gpu::shader::Type::bool_t:
+      return "bool";
+    /* Alias special types. */
+    case blender::gpu::shader::Type::uchar_t, blender::gpu::shader::Type::ushort_t:
+      return "uint";
+    case blender::gpu::shader::Type::uchar2_t, blender::gpu::shader::Type::ushort2_t:
+      return "uvec2";
+    case blender::gpu::shader::Type::uchar3_t, blender::gpu::shader::Type::ushort3_t:
+      return "uvec3";
+    case blender::gpu::shader::Type::uchar4_t, blender::gpu::shader::Type::ushort4_t:
+      return "uvec4";
+    case blender::gpu::shader::Type::char_t, blender::gpu::shader::Type::short_t:
+      return "int";
+    case blender::gpu::shader::Type::char2_t, blender::gpu::shader::Type::short2_t:
+      return "ivec2";
+    case blender::gpu::shader::Type::char3_t, blender::gpu::shader::Type::short3_t:
+      return "ivec3";
+    case blender::gpu::shader::Type::char4_t, blender::gpu::shader::Type::short4_t:
+      return "ivec4";
+    case blender::gpu::shader::Type::float3_10_10_10_2_t:
+      return "vec3";
+  }
+  { _BLI_assert_unreachable_print("gl_shader.cc", 182, "to_string"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+  return "unknown";
+}
+
+private blender::gpu::shader::Type __attribute__((__unused__)) UNUSED_to_component_type(const blender::gpu::shader::Type &type)
+{
+  switch (type) {
+    case blender::gpu::shader::Type::float_t, blender::gpu::shader::Type::float2_t, blender::gpu::shader::Type::float3_t,
+         blender::gpu::shader::Type::float4_t, blender::gpu::shader::Type::float3x3_t, blender::gpu::shader::Type::float4x4_t:
+      return blender::gpu::shader::Type::float_t;
+    case blender::gpu::shader::Type::uint_t, blender::gpu::shader::Type::uint2_t, blender::gpu::shader::Type::uint3_t,
+         blender::gpu::shader::Type::uint4_t:
+      return blender::gpu::shader::Type::uint_t;
+    case blender::gpu::shader::Type::int_t, blender::gpu::shader::Type::int2_t, blender::gpu::shader::Type::int3_t,
+         blender::gpu::shader::Type::int4_t, blender::gpu::shader::Type::bool_t:
+      return blender::gpu::shader::Type::int_t;
+    /* Alias special types. */
+    case blender::gpu::shader::Type::uchar_t, blender::gpu::shader::Type::uchar2_t, blender::gpu::shader::Type::uchar3_t,
+         blender::gpu::shader::Type::uchar4_t, blender::gpu::shader::Type::ushort_t, blender::gpu::shader::Type::ushort2_t,
+         blender::gpu::shader::Type::ushort3_t, blender::gpu::shader::Type::ushort4_t:
+      return blender::gpu::shader::Type::uint_t;
+    case blender::gpu::shader::Type::char_t, blender::gpu::shader::Type::char2_t, blender::gpu::shader::Type::char3_t,
+         blender::gpu::shader::Type::char4_t, blender::gpu::shader::Type::short_t, blender::gpu::shader::Type::short2_t,
+         blender::gpu::shader::Type::short3_t, blender::gpu::shader::Type::short4_t:
+      return blender::gpu::shader::Type::int_t;
+    case blender::gpu::shader::Type::float3_10_10_10_2_t:
+      return blender::gpu::shader::Type::float_t;
+  }
+  { _BLI_assert_unreachable_print("gl_shader.cc", 229, "UNUSED_to_component_type"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+  return blender::gpu::shader::Type::float_t;
+}
+
+private const char *to_string(const blender::gpu::TextureFormat &type)
+{
+  switch (type) {
+    case blender::gpu::TextureFormat::UINT_8_8_8_8:
+      return "rgba8ui";
+    case blender::gpu::TextureFormat::SINT_8_8_8_8:
+      return "rgba8i";
+    case blender::gpu::TextureFormat::UNORM_8_8_8_8:
+      return "rgba8";
+    case blender::gpu::TextureFormat::UINT_32_32_32_32:
+      return "rgba32ui";
+    case blender::gpu::TextureFormat::SINT_32_32_32_32:
+      return "rgba32i";
+    case blender::gpu::TextureFormat::SFLOAT_32_32_32_32:
+      return "rgba32f";
+    case blender::gpu::TextureFormat::UINT_16_16_16_16:
+      return "rgba16ui";
+    case blender::gpu::TextureFormat::SINT_16_16_16_16:
+      return "rgba16i";
+    case blender::gpu::TextureFormat::SFLOAT_16_16_16_16:
+      return "rgba16f";
+    case blender::gpu::TextureFormat::UNORM_16_16_16_16:
+      return "rgba16";
+    case blender::gpu::TextureFormat::UINT_8_8:
+      return "rg8ui";
+    case blender::gpu::TextureFormat::SINT_8_8:
+      return "rg8i";
+    case blender::gpu::TextureFormat::UNORM_8_8:
+      return "rg8";
+    case blender::gpu::TextureFormat::UINT_32_32:
+      return "rg32ui";
+    case blender::gpu::TextureFormat::SINT_32_32:
+      return "rg32i";
+    case blender::gpu::TextureFormat::SFLOAT_32_32:
+      return "rg32f";
+    case blender::gpu::TextureFormat::UINT_16_16:
+      return "rg16ui";
+    case blender::gpu::TextureFormat::SINT_16_16:
+      return "rg16i";
+    case blender::gpu::TextureFormat::SFLOAT_16_16:
+      return "rg16f";
+    case blender::gpu::TextureFormat::UNORM_16_16:
+      return "rg16";
+    case blender::gpu::TextureFormat::UINT_8:
+      return "r8ui";
+    case blender::gpu::TextureFormat::SINT_8:
+      return "r8i";
+    case blender::gpu::TextureFormat::UNORM_8:
+      return "r8";
+    case blender::gpu::TextureFormat::UINT_32:
+      return "r32ui";
+    case blender::gpu::TextureFormat::SINT_32:
+      return "r32i";
+    case blender::gpu::TextureFormat::SFLOAT_32:
+      return "r32f";
+    case blender::gpu::TextureFormat::UINT_16:
+      return "r16ui";
+    case blender::gpu::TextureFormat::SINT_16:
+      return "r16i";
+    case blender::gpu::TextureFormat::SFLOAT_16:
+      return "r16f";
+    case blender::gpu::TextureFormat::UNORM_16:
+      return "r16";
+    case blender::gpu::TextureFormat::UFLOAT_11_11_10:
+      return "r11f_g11f_b10f";
+    case blender::gpu::TextureFormat::UNORM_10_10_10_2:
+      return "rgb10_a2";
+    default:
+      return "unknown";
+  }
+}
+
+private const char *to_string(const blender::gpu::shader::PrimitiveIn &layout)
+{
+  switch (layout) {
+    case blender::gpu::shader::PrimitiveIn::POINTS:
+      return "points";
+    case blender::gpu::shader::PrimitiveIn::LINES:
+      return "lines";
+    case blender::gpu::shader::PrimitiveIn::LINES_ADJACENCY:
+      return "lines_adjacency";
+    case blender::gpu::shader::PrimitiveIn::TRIANGLES:
+      return "triangles";
+    case blender::gpu::shader::PrimitiveIn::TRIANGLES_ADJACENCY:
+      return "triangles_adjacency";
+    default:
+      return "unknown";
+  }
+}
+
+private const char *to_string(const blender::gpu::shader::PrimitiveOut &layout)
+{
+  switch (layout) {
+    case blender::gpu::shader::PrimitiveOut::POINTS:
+      return "points";
+    case blender::gpu::shader::PrimitiveOut::LINE_STRIP:
+      return "line_strip";
+    case blender::gpu::shader::PrimitiveOut::TRIANGLE_STRIP:
+      return "triangle_strip";
+    default:
+      return "unknown";
+  }
+}
+
+private const char *to_string(const blender::gpu::shader::DepthWrite &value)
+{
+  switch (value) {
+    case blender::gpu::shader::DepthWrite::ANY:
+      return "depth_any";
+    case blender::gpu::shader::DepthWrite::GREATER:
+      return "depth_greater";
+    case blender::gpu::shader::DepthWrite::LESS:
+      return "depth_less";
+    default:
+      return "depth_unchanged";
+  }
+}
+
+private void print_image_type(std::OutStream &os,
+                              const blender::gpu::shader::ImageType &type,
+                              const blender::gpu::shader::ShaderCreateInfo::Resource::BindType bind_type)
+{
+  switch (type) {
+    case blender::gpu::shader::ImageType::IntBuffer, blender::gpu::shader::ImageType::Int1D,
+         blender::gpu::shader::ImageType::Int1DArray, blender::gpu::shader::ImageType::Int2D,
+         blender::gpu::shader::ImageType::Int2DArray, blender::gpu::shader::ImageType::Int3D,
+         blender::gpu::shader::ImageType::IntCube, blender::gpu::shader::ImageType::IntCubeArray,
+         blender::gpu::shader::ImageType::AtomicInt2D, blender::gpu::shader::ImageType::AtomicInt2DArray,
+         blender::gpu::shader::ImageType::AtomicInt3D:
+      os << "i";
+    case blender::gpu::shader::ImageType::UintBuffer, blender::gpu::shader::ImageType::Uint1D,
+         blender::gpu::shader::ImageType::Uint1DArray, blender::gpu::shader::ImageType::Uint2D,
+         blender::gpu::shader::ImageType::Uint2DArray, blender::gpu::shader::ImageType::Uint3D,
+         blender::gpu::shader::ImageType::UintCube, blender::gpu::shader::ImageType::UintCubeArray,
+         blender::gpu::shader::ImageType::AtomicUint2D, blender::gpu::shader::ImageType::AtomicUint2DArray,
+         blender::gpu::shader::ImageType::AtomicUint3D:
+      os << "u";
+    default:
+  }
+
+  if (bind_type == blender::gpu::shader::ShaderCreateInfo::Resource::BindType::IMAGE) {
+    os << "image";
+  }
+  else {
+    os << "sampler";
+  }
+
+  switch (type) {
+    case blender::gpu::shader::ImageType::FloatBuffer, blender::gpu::shader::ImageType::IntBuffer,
+         blender::gpu::shader::ImageType::UintBuffer:
+      os << "Buffer";
+    case blender::gpu::shader::ImageType::Float1D, blender::gpu::shader::ImageType::Float1DArray,
+         blender::gpu::shader::ImageType::Int1D, blender::gpu::shader::ImageType::Int1DArray,
+         blender::gpu::shader::ImageType::Uint1D, blender::gpu::shader::ImageType::Uint1DArray:
+      os << "1D";
+    case blender::gpu::shader::ImageType::Float2D, blender::gpu::shader::ImageType::Float2DArray,
+         blender::gpu::shader::ImageType::Int2D, blender::gpu::shader::ImageType::Int2DArray,
+         blender::gpu::shader::ImageType::AtomicInt2D, blender::gpu::shader::ImageType::AtomicInt2DArray,
+         blender::gpu::shader::ImageType::Uint2D, blender::gpu::shader::ImageType::Uint2DArray,
+         blender::gpu::shader::ImageType::AtomicUint2D, blender::gpu::shader::ImageType::AtomicUint2DArray,
+         blender::gpu::shader::ImageType::Shadow2D, blender::gpu::shader::ImageType::Shadow2DArray,
+         blender::gpu::shader::ImageType::Depth2D, blender::gpu::shader::ImageType::Depth2DArray:
+      os << "2D";
+    case blender::gpu::shader::ImageType::Float3D, blender::gpu::shader::ImageType::Int3D,
+         blender::gpu::shader::ImageType::Uint3D, blender::gpu::shader::ImageType::AtomicInt3D,
+         blender::gpu::shader::ImageType::AtomicUint3D:
+      os << "3D";
+    case blender::gpu::shader::ImageType::FloatCube, blender::gpu::shader::ImageType::FloatCubeArray,
+         blender::gpu::shader::ImageType::IntCube, blender::gpu::shader::ImageType::IntCubeArray,
+         blender::gpu::shader::ImageType::UintCube, blender::gpu::shader::ImageType::UintCubeArray,
+         blender::gpu::shader::ImageType::ShadowCube, blender::gpu::shader::ImageType::ShadowCubeArray,
+         blender::gpu::shader::ImageType::DepthCube, blender::gpu::shader::ImageType::DepthCubeArray:
+      os << "Cube";
+    default:
+  }
+
+  switch (type) {
+    case blender::gpu::shader::ImageType::Float1DArray, blender::gpu::shader::ImageType::Float2DArray,
+         blender::gpu::shader::ImageType::FloatCubeArray, blender::gpu::shader::ImageType::Int1DArray,
+         blender::gpu::shader::ImageType::Int2DArray, blender::gpu::shader::ImageType::IntCubeArray,
+         blender::gpu::shader::ImageType::Uint1DArray, blender::gpu::shader::ImageType::Uint2DArray,
+         blender::gpu::shader::ImageType::AtomicUint2DArray, blender::gpu::shader::ImageType::UintCubeArray,
+         blender::gpu::shader::ImageType::Shadow2DArray, blender::gpu::shader::ImageType::ShadowCubeArray,
+         blender::gpu::shader::ImageType::Depth2DArray, blender::gpu::shader::ImageType::DepthCubeArray:
+      os << "Array";
+    default:
+  }
+
+  switch (type) {
+    case blender::gpu::shader::ImageType::Shadow2D, blender::gpu::shader::ImageType::Shadow2DArray,
+         blender::gpu::shader::ImageType::ShadowCube, blender::gpu::shader::ImageType::ShadowCubeArray:
+      os << "Shadow";
+    default:
+  }
+  os << " ";
+}
+
+private std::OutStream &print_qualifier(std::OutStream &os, const blender::gpu::shader::Qualifier &qualifiers)
+{
+  if (!flag_is_set(qualifiers, blender::gpu::shader::Qualifier::no_restrict)) {
+    os << "restrict ";
+  }
+  if (!flag_is_set(qualifiers, blender::gpu::shader::Qualifier::read)) {
+    os << "writeonly ";
+  }
+  if (!flag_is_set(qualifiers, blender::gpu::shader::Qualifier::write)) {
+    os << "readonly ";
+  }
+  if (flag_is_set(qualifiers, blender::gpu::shader::Qualifier::coherent)) {
+    os << "coherent ";
+  }
+  return os;
+}
+
+private void print_resource(std::OutStream &os,
+                            const blender::gpu::shader::ShaderCreateInfo::Resource &res,
+                            const blender::gpu::shader::ShaderCreateInfo & /*info*/)
+{
+  {
+    os << "layout(binding = " << res.slot;
+    if (res.bind_type == blender::gpu::shader::ShaderCreateInfo::Resource::BindType::IMAGE) {
+      os << ", " << to_string(res.image.format);
+    }
+    else if (res.bind_type == blender::gpu::shader::ShaderCreateInfo::Resource::BindType::UNIFORM_BUFFER) {
+      os << ", std140";
+    }
+    else if (res.bind_type == blender::gpu::shader::ShaderCreateInfo::Resource::BindType::STORAGE_BUFFER) {
+      os << ", std430";
+    }
+    os << ") ";
+  }
+
+  switch (res.bind_type) {
+    case blender::gpu::shader::ShaderCreateInfo::Resource::BindType::SAMPLER:
+      os << "uniform ";
+      print_image_type(os, res.sampler.type, res.bind_type);
+      os << res.sampler.name << ";";
+    case blender::gpu::shader::ShaderCreateInfo::Resource::BindType::IMAGE:
+      os << "uniform ";
+      print_qualifier(os, res.image.qualifiers);
+      print_image_type(os, res.image.type, res.bind_type);
+      os << res.image.name << ";";
+    case blender::gpu::shader::ShaderCreateInfo::Resource::BindType::UNIFORM_BUFFER:
+      os << "uniform _" << res.uniformbuf.name.str_no_array() << " { ";
+      os << res.uniformbuf.type_name << " " << res.uniformbuf.name << "; };";
+    case blender::gpu::shader::ShaderCreateInfo::Resource::BindType::STORAGE_BUFFER:
+      print_qualifier(os, res.storagebuf.qualifiers);
+      os << "buffer _";
+      os << res.storagebuf.name.str_no_array() << " { ";
+      os << res.storagebuf.type_name << " " << res.storagebuf.name << "; };";
+    case blender::gpu::shader::ShaderCreateInfo::Resource::BindType::ACCELERATION_STRUCTURE:
+      { _BLI_assert_unreachable_print("gl_shader.cc", 538, "print_resource"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+  }
+}
+
+private void print_resource(std::OutStream &os,
+                            const blender::gpu::shader::ShaderCreateInfo::Resource &res,
+                            const blender::gpu::shader::ShaderCreateInfo &info,
+                            StringRefNull res_frequency,
+                            StringRefNull &active_info_name)
+{
+  if (assign_if_different(active_info_name, res.info_name)) {
+    os << "\n#define CREATE_INFO_RES_" << res_frequency << "_" << res.info_name << " \\\n";
+  }
+  print_resource(os, res, info);
+  os << " \\\n";
+}
+
+private void print_interface(std::OutStream &os,
+                             const StringRefNull &prefix,
+                             const blender::gpu::shader::StageInterfaceInfo &iface,
+                             const StringRefNull &suffix = "")
+{
+  os << prefix << " " << iface.name << "{" << std::endl;
+  for (const blender::gpu::shader::StageInterfaceInfo::InOut &inout : iface.inouts) {
+    os << "  " << to_string(inout.interp) << " " << to_string(inout.type) << " " << inout.name
+       << ";\n";
+  }
+  os << "}";
+  os << (iface.instance_name.is_empty() ? "" : "\n") << iface.instance_name << suffix << ";\n";
+}
+
+std::String blender::gpu::GLShader::resources_declare(const blender::gpu::shader::ShaderCreateInfo &info) const
+{
+  std::StringStream ss;
+
+  ss << "\n#line " << 574 << " \"" << "gl_shader.cc" << "\"\n";
+
+  /* Compilation Constants (pass-through). */
+  for (const blender::gpu::shader::CompilationConstant &sc : info.compilation_constants_) {
+    ss << "const ";
+    switch (sc.type) {
+      case blender::gpu::shader::Type::int_t:
+        ss << "int " << sc.name << "=" << toStringAsStd(sc.value.i) << ";\n";
+      case blender::gpu::shader::Type::uint_t:
+        ss << "uint " << sc.name << "=" << toStringAsStd(sc.value.u) << "u;\n";
+      case blender::gpu::shader::Type::bool_t:
+        ss << "bool " << sc.name << "=" << (sc.value.u ? "true" : "false") << ";\n";
+      default:
+        { _BLI_assert_unreachable_print("gl_shader.cc", 590, "resources_declare"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+    }
+  }
+  {
+    StringRefNull active_info = "";
+    for (const blender::gpu::shader::ShaderCreateInfo::SharedVariable &sv : info.shared_variables_) {
+      if (assign_if_different(active_info, sv.info_name)) {
+        ss << "\n#define CREATE_INFO_RES_SHARED_VARS_" << sv.info_name << " \\\n";
+      }
+      ss << "shared " << blender::to_string(sv.type) << " " << sv.name << ";";
+      ss << " \\\n";
+    }
+    ss << "\n";
+  }
+  {
+    StringRefNull active_info = "";
+    for (const blender::gpu::shader::ShaderCreateInfo::Resource &res : info.pass_resources_) {
+      print_resource(ss, res, info, "PASS", active_info);
+    }
+    ss << "\n";
+  }
+  {
+    StringRefNull active_info = "";
+    for (const blender::gpu::shader::ShaderCreateInfo::Resource &res : info.batch_resources_) {
+      print_resource(ss, res, info, "BATCH", active_info);
+    }
+    ss << "\n";
+  }
+  {
+    StringRefNull active_info = "";
+    for (const blender::gpu::shader::ShaderCreateInfo::Resource &res : info.geometry_resources_) {
+      print_resource(ss, res, info, "GEOMETRY", active_info);
+    }
+    ss << "\n";
+  }
+  /* Push Constants. */
+  i32 location = 0;
+  for (const blender::gpu::shader::ShaderCreateInfo::PushConst &uniform : info.push_constants_) {
+    /* See #131227: Work around legacy Intel bug when using layout locations. */
+    if (!info.specialization_constants_.is_empty()) {
+      ss << "layout(location = " << location << ") ";
+      location += std::max(1, uniform.array_size);
+    }
+    ss << "uniform " << blender::to_string(uniform.type) << " " << uniform.name;
+    if (uniform.array_size > 0) {
+      ss << "[" << uniform.array_size << "]";
+    }
+    ss << ";\n";
+  }
+  ss << "\n";
+  return ss.str();
+}
+
+std::String blender::gpu::GLShader::constants_declare(
+    const blender::gpu::shader::SpecializationConstants &constants_state) const
+{
+  std::StringStream ss;
+
+  for (i32 constant_index : IndexRange(constants_state.types.size())) {
+    const StringRefNull name = this.specialization_constant_names_[constant_index];
+    gpu::shader::Type constant_type = constants_state.types[constant_index];
+    const blender::gpu::shader::SpecializationConstant::Value &value = constants_state.values[constant_index];
+
+    switch (constant_type) {
+      case blender::gpu::shader::Type::int_t:
+        ss << "const int " << name << "=" << toStringAsStd(value.i) << ";\n";
+      case blender::gpu::shader::Type::uint_t:
+        ss << "const uint " << name << "=" << toStringAsStd(value.u) << "u;\n";
+      case blender::gpu::shader::Type::bool_t:
+        ss << "const bool " << name << "=" << (value.u ? "true" : "false") << ";\n";
+      case blender::gpu::shader::Type::float_t:
+        /* Use uint representation to allow exact same bit pattern even if NaN. */
+        ss << "const float " << name << "= uintBitsToFloat(" << toStringAsStd(value.u) << "u);\n";
+      default:
+        { _BLI_assert_unreachable_print("gl_shader.cc", 669, "constants_declare"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+    }
+  }
+  return ss.str();
+}
+
+private std::String main_function_wrapper(std::String &pre_main, std::String &post_main)
+{
+  std::StringStream ss;
+  /* Prototype for the original main. */
+  ss << "\n";
+  ss << "void main_function_();\n";
+  /* Wrapper to the main function in order to inject code processing on globals. */
+  ss << "void main() {\n";
+  ss << pre_main;
+  ss << "  main_function_();\n";
+  ss << post_main;
+  ss << "}\n";
+  /* Rename the original main. */
+  ss << "#define main main_function_\n";
+  ss << "\n";
+  return ss.str();
+}
+
+std::String blender::gpu::GLShader::vertex_interface_declare(const blender::gpu::shader::ShaderCreateInfo &info) const
+{
+  std::StringStream ss;
+  std::String post_main;
+
+  /* Inputs. */
+  for (const blender::gpu::shader::ShaderCreateInfo::VertIn &attr : info.vertex_inputs_) {
+    ss << "layout(location = " << attr.index << ") ";
+    ss << "in " << blender::to_string(attr.type) << " " << attr.name << ";\n";
+  }
+  /* Interfaces. */
+  for (const blender::gpu::shader::StageInterfaceInfo *iface : info.vertex_out_interfaces_) {
+    print_interface(ss, "out", *iface);
+  }
+  const bool has_geometry_stage = this.do_geometry_shader_injection(&info) ||
+                                  !info.geometry_source_.is_empty();
+  const bool do_layer_output = flag_is_set(info.builtins_combined(), blender::gpu::shader::BuiltinBits::LAYER);
+  const bool do_viewport_output = flag_is_set(info.builtins_combined(),
+                                              blender::gpu::shader::BuiltinBits::VIEWPORT_INDEX);
+  if (has_geometry_stage) {
+    if (do_layer_output) {
+      ss << "out int gpu_Layer;\n";
+    }
+    if (do_viewport_output) {
+      ss << "out int gpu_ViewportIndex;\n";
+    }
+  }
+  else {
+    if (do_layer_output) {
+      ss << "#define gpu_Layer gl_Layer\n";
+    }
+    if (do_viewport_output) {
+      ss << "#define gpu_ViewportIndex gl_ViewportIndex\n";
+    }
+  }
+  if (flag_is_set(info.builtins_combined(), blender::gpu::shader::BuiltinBits::CLIP_CONTROL)) {
+    if (!has_geometry_stage) {
+      /* Assume clip range is set to 0..1 and remap the range just like Vulkan and Metal.
+       * If geometry stage is needed, do that remapping inside the geometry shader stage. */
+      post_main << "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;\n";
+    }
+  }
+  if (flag_is_set(info.builtins_combined(), blender::gpu::shader::BuiltinBits::BARYCENTRIC_COORD)) {
+    if (!blender::gpu::GLContext::native_barycentric_support) {
+      /* Disabled or unsupported. */
+    }
+    else if (epoxy_has_gl_extension("GL_AMD_shader_explicit_vertex_parameter")) {
+      /* Need this for stable barycentric. */
+      ss << "flat out vec4 gpu_pos_flat;\n";
+      ss << "out vec4 gpu_pos;\n";
+
+      post_main << "  gpu_pos = gpu_pos_flat = gl_Position;\n";
+    }
+  }
+  ss << "\n";
+
+  if (post_main.empty() == false) {
+    std::String pre_main;
+    ss << main_function_wrapper(pre_main, post_main);
+  }
+  return ss.str();
+}
+
+std::String blender::gpu::GLShader::fragment_interface_declare(const blender::gpu::shader::ShaderCreateInfo &info) const
+{
+  std::StringStream ss;
+  std::String pre_main, post_main;
+
+  /* Interfaces. */
+  const Span<blender::gpu::shader::ShaderCreateInfo::StageInterfaceInfoHandle> in_interfaces =
+      info.geometry_source_.is_empty() ? info.vertex_out_interfaces_.as_span() :
+                                         info.geometry_out_interfaces_.as_span();
+
+  for (const blender::gpu::shader::StageInterfaceInfo *iface : in_interfaces) {
+    print_interface(ss, "in", *iface);
+  }
+  if (flag_is_set(info.builtins_combined(), blender::gpu::shader::BuiltinBits::LAYER)) {
+    ss << "#define gpu_Layer gl_Layer\n";
+  }
+  if (flag_is_set(info.builtins_combined(), blender::gpu::shader::BuiltinBits::VIEWPORT_INDEX)) {
+    ss << "#define gpu_ViewportIndex gl_ViewportIndex\n";
+  }
+  if (flag_is_set(info.builtins_combined(), blender::gpu::shader::BuiltinBits::BARYCENTRIC_COORD)) {
+    if (!blender::gpu::GLContext::native_barycentric_support) {
+      ss << "flat in vec4 gpu_pos[3];\n";
+      ss << "smooth in vec3 gpu_BaryCoord;\n";
+      ss << "noperspective in vec3 gpu_BaryCoordNoPersp;\n";
+    }
+    else if (epoxy_has_gl_extension("GL_AMD_shader_explicit_vertex_parameter")) {
+      /* NOTE(fclem): This won't work with geometry shader. Hopefully, we don't need geometry
+       * shader workaround if this extension/feature is detected. */
+      /* Stable Barycentric Coordinates. */
+      ss << "flat in vec4 gpu_pos_flat;\n";
+      ss << "__explicitInterpAMD in vec4 gpu_pos;\n";
+      /* Globals. */
+      ss << "vec3 gpu_BaryCoord;\n";
+      ss << "vec3 gpu_BaryCoordNoPersp;\n";
+      ss << "\n";
+      ss << "vec2 stable_bary_(vec2 in_bary) {\n";
+      ss << "  vec3 bary = vec3(in_bary, 1.0 - in_bary.x - in_bary.y);\n";
+      ss << "  if (interpolateAtVertexAMD(gpu_pos, 0) == gpu_pos_flat) { return bary.zxy; }\n";
+      ss << "  if (interpolateAtVertexAMD(gpu_pos, 2) == gpu_pos_flat) { return bary.yzx; }\n";
+      ss << "  return bary.xyz;\n";
+      ss << "}\n";
+      ss << "\n";
+
+      pre_main << "  gpu_BaryCoord = stable_bary_(gl_BaryCoordSmoothAMD);\n";
+      pre_main << "  gpu_BaryCoordNoPersp = stable_bary_(gl_BaryCoordNoPerspAMD);\n";
+    }
+  }
+  if (info.early_fragment_test_) {
+    ss << "layout(early_fragment_tests) in;\n";
+  }
+  ss << "layout(" << blender::to_string(info.depth_write_) << ") out float gl_FragDepth;\n";
+
+  /* Sub-pass Inputs. */
+  for (const blender::gpu::shader::ShaderCreateInfo::SubpassIn &input : info.subpass_inputs_) {
+    if (blender::gpu::GLContext::framebuffer_fetch_support) {
+      /* Declare as inout but do not write to it. */
+      ss << "layout(location = " << std::toString(input.index) << ") inout "
+         << blender::to_string(input.type) << " " << input.name << ";\n";
+    }
+    else {
+      std::String image_name = "gpu_subpass_img_";
+      image_name << std::toString(input.index);
+
+      /* Declare global for input. */
+      ss << blender::to_string(input.type) << " " << input.name << ";\n";
+
+      /* IMPORTANT: We assume that the frame-buffer will be layered or not based on the layer
+       * built-in flag. */
+      bool is_layered_fb = flag_is_set(info.builtins_combined(), blender::gpu::shader::BuiltinBits::LAYER);
+      bool is_layered_input = ((((input.img_type) == (blender::gpu::shader::ImageType::Uint2DArray)) || ((input.img_type) == (blender::gpu::shader::ImageType::Int2DArray))) || ((input.img_type) == (blender::gpu::shader::ImageType::Float2DArray)));
+
+      /* Declare image. */
+      using Resource = blender::gpu::shader::ShaderCreateInfo::Resource;
+      /* NOTE(fclem): Using the attachment index as resource index might be problematic as it might
+       * collide with other resources. */
+      Resource res(info, Resource::BindType::SAMPLER, input.index, nullptr);
+      res.sampler.type = input.img_type;
+      res.sampler.name = image_name;
+      print_resource(ss, res, info);
+
+      char swizzle[] = "xyzw";
+      swizzle[blender::gpu::shader::to_component_count(input.type)] = '\0';
+
+      std::String texel_co = (is_layered_input) ?
+                                 ((is_layered_fb)  ? "ivec3(gl_FragCoord.xy, gpu_Layer)" :
+                                                     /* This should fetch the attached layer.
+                                                      * But this is not simple to set. For now
+                                                      * assume it is always the first layer. */
+                                                     "ivec3(gl_FragCoord.xy, 0)") :
+                                 "ivec2(gl_FragCoord.xy)";
+
+      std::StringStream ss_pre;
+      /* Populate the global before main using imageLoad. */
+      ss_pre << "  " << input.name << " = texelFetch(" << image_name << ", " << texel_co << ", 0)."
+             << swizzle << ";\n";
+
+      pre_main << ss_pre.str();
+    }
+  }
+  /* Outputs. */
+  for (const blender::gpu::shader::ShaderCreateInfo::FragOut &output : info.fragment_outputs_) {
+    ss << "layout(location = " << output.index;
+    switch (output.blend) {
+      case blender::gpu::shader::DualBlend::SRC_0:
+        ss << ", index = 0";
+      case blender::gpu::shader::DualBlend::SRC_1:
+        ss << ", index = 1";
+      default:
+    }
+    ss << ") ";
+    ss << "out " << blender::to_string(output.type) << " " << output.name << ";\n";
+  }
+  ss << "\n";
+
+  if (!pre_main.empty() || !post_main.empty()) {
+    ss << main_function_wrapper(pre_main, post_main);
+  }
+  return ss.str();
+}
+
+std::String blender::gpu::GLShader::geometry_layout_declare(const blender::gpu::shader::ShaderCreateInfo &info) const
+{
+  i32 max_verts = info.geometry_layout_.max_vertices;
+  i32 invocations = info.geometry_layout_.invocations;
+
+  std::StringStream ss;
+  /* Geometry Layout. */
+  ss << "layout(" << blender::to_string(info.geometry_layout_.primitive_in);
+  if (invocations != -1) {
+    ss << ", invocations = " << invocations;
+  }
+  ss << ") in;\n";
+
+  ss << "layout(" << blender::to_string(info.geometry_layout_.primitive_out)
+     << ", max_vertices = " << max_verts << ") out;\n";
+  ss << "\n";
+  return ss.str();
+}
+
+std::String blender::gpu::GLShader::geometry_interface_declare(const blender::gpu::shader::ShaderCreateInfo &info) const
+{
+  std::StringStream ss;
+
+  /* Interfaces. */
+  for (const blender::gpu::shader::StageInterfaceInfo *iface : info.vertex_out_interfaces_) {
+    std::String suffix = "_in[]";
+    if (iface->instance_name.is_empty()) {
+      suffix = iface->name + suffix;
+    }
+    print_interface(ss, "in", *iface, suffix);
+  }
+  ss << "\n";
+  for (const blender::gpu::shader::StageInterfaceInfo *iface : info.geometry_out_interfaces_) {
+    std::String suffix = "_out";
+    if (iface->instance_name.is_empty()) {
+      suffix = iface->name + suffix;
+    }
+    print_interface(ss, "out", *iface, suffix);
+  }
+  ss << "\n";
+  return ss.str();
+}
+
+std::String blender::gpu::GLShader::compute_layout_declare(const blender::gpu::shader::ShaderCreateInfo &info) const
+{
+  std::StringStream ss;
+  /* Compute Layout. */
+  ss << "layout(";
+  ss << "  local_size_x = " << info.compute_layout_.local_size_x;
+  ss << ", local_size_y = " << info.compute_layout_.local_size_y;
+  ss << ", local_size_z = " << info.compute_layout_.local_size_z;
+  ss << ") in;\n";
+  ss << "\n";
+  return ss.str();
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Passthrough geometry shader emulation
+ *
+ * \{ */
+
+std::String blender::gpu::GLShader::workaround_geometry_shader_source_create(
+    const blender::gpu::shader::ShaderCreateInfo &info)
+{
+  std::StringStream ss;
+
+  const bool do_layer_output = flag_is_set(info.builtins_combined(), blender::gpu::shader::BuiltinBits::LAYER);
+  const bool do_viewport_output = flag_is_set(info.builtins_combined(),
+                                              blender::gpu::shader::BuiltinBits::VIEWPORT_INDEX);
+  const bool do_barycentric_workaround = !blender::gpu::GLContext::native_barycentric_support &&
+                                         flag_is_set(info.builtins_combined(),
+                                                     blender::gpu::shader::BuiltinBits::BARYCENTRIC_COORD);
+
+  blender::gpu::shader::ShaderCreateInfo info_modified = info;
+  info_modified.geometry_out_interfaces_ = info_modified.vertex_out_interfaces_;
+  /**
+   * NOTE(@fclem): Assuming we will render TRIANGLES. This will not work with other primitive
+   * types. In this case, it might not trigger an error on some implementations.
+   */
+  info_modified.geometry_layout(blender::gpu::shader::PrimitiveIn::TRIANGLES, blender::gpu::shader::PrimitiveOut::TRIANGLE_STRIP, 3);
+
+  ss << this.geometry_layout_declare(info_modified);
+  ss << this.geometry_interface_declare(info_modified);
+  if (do_layer_output) {
+    ss << "in int gpu_Layer[];\n";
+  }
+  if (do_viewport_output) {
+    ss << "in int gpu_ViewportIndex[];\n";
+  }
+
+  if (do_barycentric_workaround) {
+    ss << "flat out vec4 gpu_pos[3];\n";
+    ss << "smooth out vec3 gpu_BaryCoord;\n";
+    ss << "noperspective out vec3 gpu_BaryCoordNoPersp;\n";
+  }
+  ss << "\n";
+
+  ss << "void main()\n";
+  ss << "{\n";
+  if (do_barycentric_workaround) {
+    ss << "  gpu_pos[0] = gl_in[0].gl_Position;\n";
+    ss << "  gpu_pos[1] = gl_in[1].gl_Position;\n";
+    ss << "  gpu_pos[2] = gl_in[2].gl_Position;\n";
+  }
+  for (auto i : IndexRange(3)) {
+    for (const blender::gpu::shader::StageInterfaceInfo *iface : info_modified.vertex_out_interfaces_) {
+      std::String instance_in = (iface->instance_name.is_empty() ? iface->name :
+                                                                   iface->instance_name) +
+                                "_in";
+      std::String instance_out = (iface->instance_name.is_empty() ? iface->name :
+                                                                    iface->instance_name) +
+                                 "_out";
+      for (auto &inout : iface->inouts) {
+        ss << "  " << instance_out << "." << inout.name;
+        ss << " = " << instance_in << "[" << i << "]." << inout.name << ";\n";
+      }
+    }
+    if (do_barycentric_workaround) {
+      ss << "  gpu_BaryCoordNoPersp = gpu_BaryCoord =";
+      ss << " vec3(" << i32(i == 0) << ", " << i32(i == 1) << ", " << i32(i == 2) << ");\n";
+    }
+    ss << "  gl_Position = gl_in[" << i << "].gl_Position;\n";
+    if (flag_is_set(info.builtins_combined(), blender::gpu::shader::BuiltinBits::CLIP_CONTROL)) {
+      /* Assume clip range is set to 0..1 and remap the range just like Vulkan and Metal. */
+      ss << "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;\n";
+    }
+    if (do_layer_output) {
+      ss << "  gl_Layer = gpu_Layer[" << i << "];\n";
+    }
+    if (do_viewport_output) {
+      ss << "  gl_ViewportIndex = gpu_ViewportIndex[" << i << "];\n";
+    }
+    ss << "  EmitVertex();\n";
+  }
+  ss << "}\n";
+  return ss.str();
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Shader stage creation
+ * \{ */
+
+private StringRefNull glsl_patch_vertex_get()
+{
+  /** Used for shader patching. Init once. */
+  static std::String patch = []() {
+    std::StringStream ss;
+    /* Version need to go first. */
+    ss << "#version 430\n";
+
+    /* Enable extensions for features that are not part of our base GLSL version
+     * don't use an extension for something already available! */
+    {
+      /* Required extension. */
+      ss << "#extension GL_ARB_shader_draw_parameters : enable\n";
+      ss << "#define GPU_ARB_shader_draw_parameters\n";
+      ss << "#define gpu_BaseInstance gl_BaseInstanceARB\n";
+      ss << "#define GPU_ARB_clip_control\n";
+    }
+    if (blender::gpu::GLContext::layered_rendering_support) {
+      ss << "#extension GL_ARB_shader_viewport_layer_array: enable\n";
+    }
+    if (!blender::gpu::GLContext::layered_rendering_support && blender::gpu::GLContext::vertex_shader_layer_support) {
+      ss << "#extension GL_AMD_vertex_shader_layer: enable\n";
+    }
+    if (!blender::gpu::GLContext::layered_rendering_support && blender::gpu::GLContext::vertex_shader_viewport_index_support) {
+      ss << "#extension GL_AMD_vertex_shader_viewport_index: enable\n";
+    }
+    if (blender::gpu::GLContext::native_barycentric_support) {
+      ss << "#extension GL_AMD_shader_explicit_vertex_parameter: enable\n";
+    }
+
+    /* Vulkan GLSL compatibility. */
+    ss << "#define gpu_InstanceIndex (gl_InstanceID + gpu_BaseInstance)\n";
+
+    /* Array compatibility. */
+    ss << "#define gpu_Array(_type) _type[]\n";
+
+    /* Needs to have this defined upfront for configuring shader defines. */
+    ss << "#define GPU_VERTEX_SHADER\n";
+
+    blender::gpu::shader::GeneratedSource extensions{"gpu_shader_glsl_extension.glsl", {}, ss.str()};
+    blender::gpu::shader::GeneratedSourceList sources{extensions};
+    return std::toString(std::join(
+        blender::gpu::shader::gpu_shader_dependency_get_resolved_source("gpu_shader_compat_glsl.glsl", sources), ""));
+  }();
+  return patch;
+}
+
+private StringRefNull glsl_patch_geometry_get()
+{
+  /** Used for shader patching. Init once. */
+  static std::String patch = []() {
+    std::StringStream ss;
+    /* Version need to go first. */
+    ss << "#version 430\n";
+
+    if (blender::gpu::GLContext::native_barycentric_support) {
+      ss << "#extension GL_AMD_shader_explicit_vertex_parameter: enable\n";
+    }
+    ss << "#define GPU_ARB_clip_control\n";
+
+    /* Array compatibility. */
+    ss << "#define gpu_Array(_type) _type[]\n";
+
+    /* Needs to have this defined upfront for configuring shader defines. */
+    ss << "#define GPU_GEOMETRY_SHADER\n";
+
+    blender::gpu::shader::GeneratedSource extensions{"gpu_shader_glsl_extension.glsl", {}, ss.str()};
+    blender::gpu::shader::GeneratedSourceList sources{extensions};
+    return std::toString(std::join(
+        blender::gpu::shader::gpu_shader_dependency_get_resolved_source("gpu_shader_compat_glsl.glsl", sources), ""));
+  }();
+  return patch;
+}
+
+private StringRefNull glsl_patch_fragment_get()
+{
+  /** Used for shader patching. Init once. */
+  static std::String patch = []() {
+    std::StringStream ss;
+    /* Version need to go first. */
+    ss << "#version 430\n";
+
+    if (blender::gpu::GLContext::native_barycentric_support) {
+      ss << "#extension GL_AMD_shader_explicit_vertex_parameter: enable\n";
+    }
+    if (blender::gpu::GLContext::framebuffer_fetch_support) {
+      ss << "#extension GL_EXT_shader_framebuffer_fetch: enable\n";
+    }
+    if (blender::gpu::GLContext::derivative_control_support) {
+      ss << "#extension GL_ARB_derivative_control: enable\n";
+      ss << "#define GPU_ARB_derivative_control\n";
+    }
+    if (GPU_stencil_export_support()) {
+      ss << "#extension GL_ARB_shader_stencil_export: enable\n";
+      ss << "#define GPU_ARB_shader_stencil_export\n";
+    }
+    ss << "#define GPU_ARB_clip_control\n";
+
+    /* Array compatibility. */
+    ss << "#define gpu_Array(_type) _type[]\n";
+
+    /* Needs to have this defined upfront for configuring shader defines. */
+    ss << "#define GPU_FRAGMENT_SHADER\n";
+
+    blender::gpu::shader::GeneratedSource extensions{"gpu_shader_glsl_extension.glsl", {}, ss.str()};
+    blender::gpu::shader::GeneratedSourceList sources{extensions};
+    return std::toString(std::join(
+        blender::gpu::shader::gpu_shader_dependency_get_resolved_source("gpu_shader_compat_glsl.glsl", sources), ""));
+  }();
+  return patch;
+}
+
+private StringRefNull glsl_patch_compute_get()
+{
+  /** Used for shader patching. Init once. */
+  static std::String patch = []() {
+    std::StringStream ss;
+    /* Version need to go first. */
+    ss << "#version 430\n";
+
+    /* Array compatibility. */
+    ss << "#define gpu_Array(_type) _type[]\n";
+
+    /* Needs to have this defined upfront for configuring shader defines. */
+    ss << "#define GPU_COMPUTE_SHADER\n";
+
+    ss << "#define GPU_ARB_clip_control\n";
+
+    blender::gpu::shader::GeneratedSource extensions{"gpu_shader_glsl_extension.glsl", {}, ss.str()};
+    blender::gpu::shader::GeneratedSourceList sources{extensions};
+    return std::toString(std::join(
+        blender::gpu::shader::gpu_shader_dependency_get_resolved_source("gpu_shader_compat_glsl.glsl", sources), ""));
+  }();
+  return patch;
+}
+
+private StringRefNull stage_name_get(GLenum gl_stage)
+{
+  switch (gl_stage) {
+    case GL_VERTEX_SHADER:
+      return "vertex";
+    case GL_GEOMETRY_SHADER:
+      return "geometry";
+    case GL_FRAGMENT_SHADER:
+      return "fragment";
+    case GL_COMPUTE_SHADER:
+      return "compute";
+  }
+  return "";
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Binding
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Uniforms setters
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Sources
+ * \{ */
+
+std::String blender::gpu::GLSources::to_string() const
+{
+  std::String result;
+  for (const blender::gpu::GLSource &source : this) {
+    if (source.source_ref) {
+      result.append(*source.source_ref);
+    }
+    else {
+      result.append(source.source);
+    }
+  }
+  return result;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Specialization Constants
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name GLShaderCompiler
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Compiler workers
+ * \{ */
+
+blender::gpu::GLCompilerWorker::GLCompilerWorker()
+{
+  /* This function has to be thread-safe. */
+  static std::Atomic<usize> g_pipe_id = 0;
+  usize pipe_id = g_pipe_id++;
+
+  /* Use a timestamp on top of the PID.
+   * If a Blender session crashes without unlinking its shared memory, and the PID is reused, we
+   * may run into a name collision otherwise. */
+  static usize time_id =
+      std::durationCast<std::Milliseconds>(std::SystemClock::now().time_since_epoch()).count();
+
+  std::String name = "BLENDER_SHADER_COMPILER_" + toStringAsStd(getpid()) + "_" +
+                     toStringAsStd(time_id) + "_" + toStringAsStd(pipe_id);
+
+  this.shared_mem_ = std::makeUnique<SharedMemory>(
+      name, blender::gpu::compilation_subprocess_shared_memory_size, true);
+  this.start_semaphore_ = std::makeUnique<SharedSemaphore>(name + "_START", false);
+  this.end_semaphore_ = std::makeUnique<SharedSemaphore>(name + "_END", false);
+  this.close_semaphore_ = std::makeUnique<SharedSemaphore>(name + "_CLOSE", false);
+
+  this.subprocess_.create({"--compilation-subprocess", name.c_str()});
+}
+
+blender::gpu::GLCompilerWorker::~GLCompilerWorker()
+{
+  this.close_semaphore_->increment();
+  /* Flag start so the subprocess can reach the close semaphore. */
+  this.start_semaphore_->increment();
+}
+
+void blender::gpu::GLCompilerWorker::compile(const blender::gpu::GLSourcesBaked &sources)
+{
+  assert(this.state_ == AVAILABLE);
+
+  blender::gpu::ShaderSourceHeader *shared_src = reinterpret_cast<blender::gpu::ShaderSourceHeader *>(this.shared_mem_->get_data());
+  char *next_src = shared_src->sources;
+
+  auto add_src = [&](const std::String &src) {
+    if (!src.empty()) {
+      const usize src_size = src.size() + 1;
+      memcpy(next_src, src.c_str(), src_size);
+      next_src += src_size;
+    }
+  };
+
+  add_src(sources.comp);
+  add_src(sources.vert);
+  add_src(sources.geom);
+  add_src(sources.frag);
+
+  assert(usize(next_src) <= usize(shared_src) + blender::gpu::compilation_subprocess_shared_memory_size);
+
+  if (!sources.comp.empty()) {
+    assert(sources.vert.empty() && sources.geom.empty() && sources.frag.empty());
+    shared_src->type = blender::gpu::ShaderSourceHeader::Type::COMPUTE;
+  }
+  else {
+    assert(sources.comp.empty() && !sources.vert.empty() && !sources.frag.empty());
+    shared_src->type = sources.geom.empty() ?
+                           blender::gpu::ShaderSourceHeader::Type::GRAPHICS :
+                           blender::gpu::ShaderSourceHeader::Type::GRAPHICS_WITH_GEOMETRY_STAGE;
+  }
+
+  this.start_semaphore_->increment();
+
+  this.state_ = COMPILATION_REQUESTED;
+  this.compilation_start = BLI_time_now_seconds();
+}
+
+bool blender::gpu::GLCompilerWorker::block_until_ready()
+{
+  assert((((this.state_) == (COMPILATION_REQUESTED)) || ((this.state_) == (COMPILATION_READY))));
+  if (this.state_ == COMPILATION_READY) {
+    return true;
+  }
+
+  auto delete_cached_binary = [&]() {
+    /* If the subprocess crashed when loading the binary,
+     * its name should be stored in shared memory.
+     * Delete it to prevent more crashes in the future. */
+    char str_start[] = "SOURCE_HASH:";
+    char *shared_mem = reinterpret_cast<char *>(this.shared_mem_->get_data());
+    if (BLI_str_startswith(shared_mem, str_start)) {
+      std::String path = blender::gpu::GL_shader_cache_dir_get() + "/" +
+                         std::String(shared_mem + sizeof(str_start) - 1);
+      if (BLI_exists(path.c_str())) {
+        BLI_delete(path.c_str(), false, false);
+      }
+    }
+  };
+
+  while (!this.end_semaphore_->try_decrement(1000)) {
+    if (this.is_lost()) {
+      delete_cached_binary();
+      return false;
+    }
+  }
+
+  this.state_ = COMPILATION_READY;
+  return true;
+}
+
+bool blender::gpu::GLCompilerWorker::is_lost()
+{
+  /* Use a timeout for hanged processes. */
+  f32 max_timeout_seconds = 30.0f;
+  return !this.subprocess_.is_running() ||
+         (this.state_ == COMPILATION_REQUESTED &&
+               (BLI_time_now_seconds() - this.compilation_start) > max_timeout_seconds);
+}
+
+bool blender::gpu::GLCompilerWorker::load_program_binary(GLint program)
+{
+  if (!this.block_until_ready()) {
+    return false;
+  }
+
+  blender::gpu::ShaderBinaryHeader *binary = static_cast<blender::gpu::ShaderBinaryHeader *>(this.shared_mem_->get_data());
+
+  this.state_ = COMPILATION_FINISHED;
+
+  if (binary->size > 0) {
+    GPU_debug_group_begin("Load Binary");
+    glProgramBinary(program, binary->format, binary->data, binary->size);
+    GPU_debug_group_end();
+    return true;
+  }
+
+  return false;
+}
+
+void blender::gpu::GLCompilerWorker::release() { this.state_ = AVAILABLE; }
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name GLSubprocessShaderCompiler
+ * \{ */
+
+blender::gpu::GLSubprocessShaderCompiler::~GLSubprocessShaderCompiler()
+{
+  /* Must be called before we destruct the GLCompilerWorkers. */
+  this.destruct_compilation_worker();
+
+  for (blender::gpu::GLCompilerWorker *worker : this.workers_) {
+    delete worker;
+  }
+}
+
+blender::gpu::GLCompilerWorker *blender::gpu::GLSubprocessShaderCompiler::get_compiler_worker()
+{
+  auto new_worker = [&]() {
+    blender::gpu::GLCompilerWorker *result = new blender::gpu::GLCompilerWorker();
+    std::LockGuard lock(this.workers_mutex_);
+    this.workers_.append(result);
+    return result;
+  };
+
+  static thread_local blender::gpu::GLCompilerWorker *worker = new_worker();
+
+  if (worker->is_lost()) {
+    std::cerr << "ERROR: Compilation subprocess lost\n";
+    {
+      std::LockGuard lock(this.workers_mutex_);
+      this.workers_.remove_first_occurrence_and_reorder(worker);
+    }
+    delete worker;
+    worker = new_worker();
+  }
+
+  return worker;
+}
+
+blender::gpu::Shader *blender::gpu::GLSubprocessShaderCompiler::compile_shader(const blender::gpu::shader::ShaderCreateInfo &info)
+{
+  const_cast<blender::gpu::shader::ShaderCreateInfo *>(&info)->finalize();
+  blender::gpu::GLShader *shader = static_cast<blender::gpu::GLShader *>(this.compile(info, true));
+  blender::gpu::GLSourcesBaked sources = shader->get_sources();
+
+  usize required_size = sources.size();
+  bool do_async_compilation = required_size <= sizeof(blender::gpu::ShaderSourceHeader::sources);
+  if (!do_async_compilation) {
+    /* TODO: Can't reuse? */
+    delete shader;
+    return this.compile(info, false);
+  }
+
+  blender::gpu::GLCompilerWorker *worker = this.get_compiler_worker();
+  worker->compile(sources);
+
+  GPU_debug_group_begin("Subprocess Compilation");
+
+  /* This path is always called for the default shader compilation. Not for specialization.
+   * Use the default constant template. */
+  const blender::gpu::shader::SpecializationConstants &constants = GPU_shader_get_default_constant_state(shader);
+
+  if (!worker->load_program_binary(shader->program_cache_.lookup(constants.values)->program_id) ||
+      !shader->post_finalize(&info))
+  {
+    /* Compilation failed, try to compile it locally. */
+    delete shader;
+    shader = nullptr;
+  }
+
+  GPU_debug_group_end();
+
+  worker->release();
+
+  if (!shader) {
+    return this.compile(info, false);
+  }
+
+  return shader;
+}
+
+void blender::gpu::GLSubprocessShaderCompiler::specialize_shader(const ShaderSpecialization &specialization)
+{
+  static std::Mutex mutex;
+
+  blender::gpu::GLShader *shader = static_cast<blender::gpu::GLShader *>(specialization.shader);
+
+  auto program_get = [&]() -> blender::gpu::GLShader::GLProgram * {
+    if (shader->program_cache_.contains(specialization.constants.values)) {
+      return shader->program_cache_.lookup(specialization.constants.values).get();
+    }
+    return nullptr;
+  };
+
+  auto program_release = [&]() {
+    /* Compilation failed, local compilation will be tried later on shader bind. */
+    blender::gpu::GLShader::GLProgram *program = program_get();
+    glDeleteProgram(program->program_id);
+    program->program_id = 0;
+  };
+
+  blender::gpu::GLSourcesBaked sources;
+  {
+    std::LockGuard lock(mutex);
+
+    if (program_get()) {
+      /* Already compiled. */
+      return;
+    }
+
+    /** WORKAROUND: Set async_compilation to true, so only the sources are generated. */
+    shader->is_codegen_only_ = true;
+    shader->program_get(&specialization.constants);
+    shader->is_codegen_only_ = false;
+    sources = shader->get_sources();
+
+    usize required_size = sources.size();
+    bool do_async_compilation = required_size <= sizeof(blender::gpu::ShaderSourceHeader::sources);
+    if (!do_async_compilation) {
+      program_release();
+      return;
+    }
+  }
+
+  GPU_debug_group_begin("Subprocess Specialization");
+
+  blender::gpu::GLCompilerWorker *worker = this.get_compiler_worker();
+  worker->compile(sources);
+  worker->block_until_ready();
+
+  std::LockGuard lock(mutex);
+
+  if (!worker->load_program_binary(program_get()->program_id)) {
+    program_release();
+  }
+
+  GPU_debug_group_end();
+
+  worker->release();
+}
+
+/** \} */
+}  // namespace blender

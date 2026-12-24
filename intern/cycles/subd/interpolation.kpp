@@ -1,0 +1,390 @@
+/* SPDX-FileCopyrightText: 2011-2024 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Attribute Interpolation. */
+
+struct SubdAttribute {
+  std::Function<void(const i32, const i32, const i32, const i32 *, const float2 *, const i32)>
+      interp;
+  vector<char> refined_data;
+};
+
+class SubdAttributeInterpolation {
+ protected:
+  Mesh &mesh;
+
+ public:
+  vector<SubdAttribute> vertex_attributes;
+  vector<SubdAttribute> triangle_attributes;
+
+  implicit SubdAttributeInterpolation(Mesh &mesh);
+
+  void setup()
+  {
+    if (this.mesh.get_num_subd_faces() == 0) {
+      return;
+    }
+
+    for (const Attribute &subd_attr : this.mesh.subd_attributes.attributes) {
+      if (!this.support_interp_attribute(subd_attr)) {
+        continue;
+      }
+      Attribute &mesh_attr = this.mesh.attributes.copy(subd_attr);
+      this.setup_attribute(subd_attr, mesh_attr);
+    }
+  }
+
+ protected:
+  bool support_interp_attribute(const Attribute &attr) const
+  {
+    switch (attr.std) {
+      /* Smooth normals are computed from derivatives, for linear interpolate. */
+      case ATTR_STD_VERTEX_NORMAL, ATTR_STD_CORNER_NORMAL:
+        if (this.mesh.get_subdivision_type() == Mesh::SUBDIVISION_CATMULL_CLARK) {
+          return false;
+        }
+      /* Center step position is computed by patch evaluation during dicing.
+       * Only interpolate position when there are motion steps. */
+      case ATTR_STD_POSITION:
+        if (!attr.has_motion()) {
+          return false;
+        }
+      /* PTex coordinates will be computed by subdivision. */
+      case ATTR_STD_PTEX_FACE_ID, ATTR_STD_PTEX_UV:
+        return false;
+      default:
+    }
+
+    /* Skip element types that should not exist for subd attributes anyway. */
+    switch (attr.element) {
+      case ATTR_ELEMENT_OBJECT, ATTR_ELEMENT_MESH, ATTR_ELEMENT_VERTEX, ATTR_ELEMENT_VERTEX_NORMAL, ATTR_ELEMENT_CORNER,
+           ATTR_ELEMENT_CORNER_BYTE, ATTR_ELEMENT_CORNER_NORMAL, ATTR_ELEMENT_FACE:
+      default:
+        return false;
+    }
+
+    return true;
+  }
+
+  void setup_attribute(const Attribute &subd_attr, Attribute &mesh_attr)
+  {
+    if (subd_attr.element & ATTR_ELEMENT_IS_BYTE) {
+      this.setup_attribute_type<SubdByte>(subd_attr, mesh_attr);
+    }
+    else if (subd_attr.element & ATTR_ELEMENT_IS_NORMAL) {
+      this.setup_attribute_type<SubdNormal>(subd_attr, mesh_attr);
+    }
+    else if (Attribute::same_storage(subd_attr.type, TypeFloat)) {
+      this.setup_attribute_type<SubdFloat<f32>>(subd_attr, mesh_attr);
+    }
+    else if (Attribute::same_storage(subd_attr.type, TypeFloat2)) {
+      this.setup_attribute_type<SubdFloat<float2>>(subd_attr, mesh_attr);
+    }
+    else if (Attribute::same_storage(subd_attr.type, TypeVector)) {
+      this.setup_attribute_type<SubdPackedFloat3>(subd_attr, mesh_attr);
+    }
+    else if (Attribute::same_storage(subd_attr.type, TypeFloat4) ||
+             Attribute::same_storage(subd_attr.type, TypeRGBA))
+    {
+      this.setup_attribute_type<SubdFloat<float4>>(subd_attr, mesh_attr);
+    }
+    else if (Attribute::same_storage(subd_attr.type, TypeQuaternion)) {
+      this.setup_attribute_type<SubdQuaternion>(subd_attr, mesh_attr);
+    }
+  }
+
+  template<typename T>
+  void setup_attribute_vertex_linear(const Attribute &subd_attr,
+                                     Attribute &mesh_attr,
+                                     const i32 motion_step = -1);
+
+  template<typename T>
+  void setup_attribute_corner_linear(const Attribute &subd_attr,
+                                     Attribute &mesh_attr,
+                                     const i32 motion_step = -1);
+
+  template<typename T> void setup_attribute_face(const Attribute &subd_attr, Attribute &mesh_attr);
+
+  template<typename T> void setup_attribute_type(const Attribute &subd_attr, Attribute &mesh_attr);
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2024 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Classes for interpolation to use float math for byte value, for precision. */
+template<typename T> struct SubdFloat {
+  using Type = T;
+  using AccumType = T;
+
+  static Type read(const Type &value) { return value; }
+  static Type output(const Type &value) { return value; }
+};
+
+struct SubdByte {
+  using Type = uchar4;
+  using AccumType = float4;
+
+  static AccumType read(const Type &value) { return color_uchar4_to_float4(value); }
+  static Type output(const AccumType &value) { return color_float4_to_uchar4(value); }
+};
+
+struct SubdNormal {
+  using Type = packed_normal;
+  using AccumType = float3;
+
+  static AccumType read(const Type &value) { return value.decode(); }
+  static Type output(const AccumType &value) { return packed_normal(value); }
+};
+
+struct SubdPackedFloat3 {
+  using Type = packed_float3;
+  using AccumType = float3;
+
+  static AccumType read(const Type &value) { return float3(value); }
+  static Type output(const AccumType &value) { return packed_float3(value); }
+};
+
+struct SubdQuaternion {
+  using Type = Quaternion;
+  using AccumType = float4;
+
+  static AccumType read(const Type &value) { return make_float4(value); }
+  static Type output(const AccumType &value) { return make_quaternion(value.x, value.y, value.z, value.w); }
+};
+
+implicit SubdAttributeInterpolation::SubdAttributeInterpolation(Mesh &mesh)
+    : mesh(mesh)
+{
+}
+
+template<typename T>
+void SubdAttributeInterpolation::setup_attribute_vertex_linear(const Attribute &subd_attr,
+                                                               Attribute &mesh_attr,
+                                                               const i32 motion_step)
+{
+  SubdAttribute attr;
+
+  /* motion_step -1 selects the center step, other select motion steps. */
+  const i32 attr_step = motion_step + 1;
+  assert(attr_step == 0 || subd_attr.has_motion());
+  const T::Type *subd_data = subd_attr.data<T::Type>(attr_step);
+  T::Type *mesh_data = mesh_attr.data_for_write<T::Type>(attr_step);
+
+  assert(mesh_data != nullptr);
+
+  attr.interp = [&this, subd_data, mesh_data](const i32 /*patch_index*/,
+                                              const i32 face_index,
+                                              const i32 corner,
+                                              const i32 *vert_index,
+                                              const float2 *vert_uv,
+                                              const i32 vert_num) {
+    /* Interpolate values at vertices. */
+    const i32 *subd_face_corners = this.mesh.get_subd_face_corners().data();
+
+    Mesh::SubdFace face = this.mesh.get_subd_face(face_index);
+
+    if (face.is_quad()) {
+      /* Simple case for quads. */
+      const T::AccumType value0 = T::read(
+          subd_data[subd_face_corners[face.start_corner + 0]]);
+      const T::AccumType value1 = T::read(
+          subd_data[subd_face_corners[face.start_corner + 1]]);
+      const T::AccumType value2 = T::read(
+          subd_data[subd_face_corners[face.start_corner + 2]]);
+      const T::AccumType value3 = T::read(
+          subd_data[subd_face_corners[face.start_corner + 3]]);
+
+      for (i32 i = 0; i < vert_num; i++) {
+        const float2 uv = vert_uv[i];
+        const T::AccumType value = interp(
+            interp(value0, value1, uv.x), interp(value3, value2, uv.x), uv.y);
+        mesh_data[vert_index[i]] = T::output(value);
+      }
+    }
+    else {
+      /* Other n-gons are split into n quads. */
+
+      /* Compute value at center of polygon. */
+      T::AccumType value_center = T::read(
+          subd_data[subd_face_corners[face.start_corner]]);
+      for (i32 j = 1; j < face.num_corners; j++) {
+        value_center += T::read(subd_data[subd_face_corners[face.start_corner + j]]);
+      }
+      value_center /= (f32)face.num_corners;
+
+      /* Compute value at corner at adjacent vertices. */
+      const T::AccumType value_corner = T::read(
+          subd_data[subd_face_corners[face.start_corner + corner]]);
+      const T::AccumType value_prev =
+          0.5f * (value_corner +
+                  T::read(subd_data[subd_face_corners[face.start_corner +
+                                                      mod(corner - 1, face.num_corners)]]));
+      const T::AccumType value_next =
+          0.5f * (value_corner +
+                  T::read(subd_data[subd_face_corners[face.start_corner +
+                                                      mod(corner + 1, face.num_corners)]]));
+
+      for (i32 i = 0; i < vert_num; i++) {
+        const float2 uv = vert_uv[i];
+
+        /* Interpolate. */
+        const T::AccumType value = interp(
+            interp(value_corner, value_next, uv.x), interp(value_prev, value_center, uv.x), uv.y);
+
+        mesh_data[vert_index[i]] = T::output(value);
+      }
+    }
+  };
+
+  this.vertex_attributes.push_back(std::move(attr));
+}
+
+template<typename T>
+void SubdAttributeInterpolation::setup_attribute_corner_linear(const Attribute &subd_attr,
+                                                               Attribute &mesh_attr,
+                                                               const i32 motion_step)
+{
+  SubdAttribute attr;
+
+  /* Interpolate values at corners. */
+  const i32 attr_step = motion_step + 1;
+  assert(attr_step == 0 || subd_attr.has_motion());
+  const T::Type *subd_data = subd_attr.data<T::Type>(attr_step);
+  T::Type *mesh_data = mesh_attr.data_for_write<T::Type>(attr_step);
+
+  assert(mesh_data != nullptr);
+
+  attr.interp = [&this, subd_data, mesh_data](const i32 /*patch_index*/,
+                                              const i32 face_index,
+                                              const i32 corner,
+                                              const i32 *triangle_index,
+                                              const float2 *triangle_uv,
+                                              const i32 triangle_num) {
+    Mesh::SubdFace face = this.mesh.get_subd_face(face_index);
+
+    if (face.is_quad()) {
+      /* Simple case for quads. */
+      const T::AccumType value0 = T::read(subd_data[face.start_corner + 0]);
+      const T::AccumType value1 = T::read(subd_data[face.start_corner + 1]);
+      const T::AccumType value2 = T::read(subd_data[face.start_corner + 2]);
+      const T::AccumType value3 = T::read(subd_data[face.start_corner + 3]);
+
+      for (usize i = 0; i < triangle_num; i++) {
+        for (i32 j = 0; j < 3; j++) {
+          const float2 uv = triangle_uv[(i * 3) + j];
+          const T::AccumType value = interp(
+              interp(value0, value1, uv.x), interp(value3, value2, uv.x), uv.y);
+          mesh_data[triangle_index[i] * 3 + j] = T::output(value);
+        }
+      }
+    }
+    else {
+      /* Other n-gons are split into n quads. */
+
+      /* Compute value at center of polygon. */
+      T::AccumType value_center = T::read(subd_data[face.start_corner]);
+      for (i32 j = 1; j < face.num_corners; j++) {
+        value_center += T::read(subd_data[face.start_corner + j]);
+      }
+      value_center /= (f32)face.num_corners;
+
+      /* Compute value at corner at adjacent vertices. */
+      const T::AccumType value_corner = T::read(subd_data[face.start_corner + corner]);
+      const T::AccumType value_prev =
+          0.5f * (value_corner +
+                  T::read(subd_data[face.start_corner + mod(corner - 1, face.num_corners)]));
+      const T::AccumType value_next =
+          0.5f * (value_corner +
+                  T::read(subd_data[face.start_corner + mod(corner + 1, face.num_corners)]));
+
+      for (usize i = 0; i < triangle_num; i++) {
+        for (i32 j = 0; j < 3; j++) {
+          const float2 uv = triangle_uv[(i * 3) + j];
+
+          /* Interpolate. */
+          const T::AccumType value = interp(interp(value_corner, value_next, uv.x),
+                                            interp(value_prev, value_center, uv.x),
+                                            uv.y);
+
+          mesh_data[triangle_index[i] * 3 + j] = T::output(value);
+        }
+      }
+    }
+  };
+
+  this.triangle_attributes.push_back(std::move(attr));
+}
+
+template<typename T>
+void SubdAttributeInterpolation::setup_attribute_face(const Attribute &subd_attr,
+                                                      Attribute &mesh_attr)
+{
+  /* Copy value from face to triangle. */
+  SubdAttribute attr;
+  const T::Type *subd_data = reinterpret_cast<const T::Type *>(subd_attr.data());
+  T::Type *mesh_data = reinterpret_cast<T::Type *>(mesh_attr.data_for_write());
+
+  assert(mesh_data != nullptr);
+
+  attr.interp = [subd_data, mesh_data](const i32 /*patch_index*/,
+                                       const i32 face_index,
+                                       const i32 /*corner*/,
+                                       const i32 *triangle_index,
+                                       const float2 * /*triangle_uv*/,
+                                       const i32 triangle_num) {
+    for (i32 i = 0; i < triangle_num; i++) {
+      mesh_data[triangle_index[i]] = subd_data[face_index];
+    }
+  };
+
+  this.triangle_attributes.push_back(std::move(attr));
+}
+
+template<typename T>
+void SubdAttributeInterpolation::setup_attribute_type(const Attribute &subd_attr,
+                                                      Attribute &mesh_attr)
+{
+  switch (subd_attr.element) {
+    case ATTR_ELEMENT_OBJECT, ATTR_ELEMENT_MESH: {
+      /* Uniform attributes don't need interpolation, just copy data. */
+      assert(mesh_attr.size == subd_attr.size);
+      memcpy(mesh_attr.data_for_write(), subd_attr.data(), subd_attr.data_sizeof());
+    }
+    case ATTR_ELEMENT_VERTEX, ATTR_ELEMENT_VERTEX_NORMAL: {
+      /* Center step. Position center is computed by patch evaluation
+       * during dicing, so skip it here. */
+      if (subd_attr.std != ATTR_STD_POSITION) {
+        {
+          this.setup_attribute_vertex_linear<T>(subd_attr, mesh_attr);
+        }
+      }
+      /* Motion steps. */
+      if (subd_attr.has_motion()) {
+        for (i32 step = 0; step < subd_attr.motion.size(); step++) {
+          {
+            this.setup_attribute_vertex_linear<T>(subd_attr, mesh_attr, step);
+          }
+        }
+      }
+    }
+    case ATTR_ELEMENT_CORNER, ATTR_ELEMENT_CORNER_BYTE, ATTR_ELEMENT_CORNER_NORMAL: {
+      this.setup_attribute_corner_linear<T>(subd_attr, mesh_attr);
+      /* Motion steps. */
+      if (subd_attr.has_motion()) {
+        for (i32 step = 0; step < subd_attr.motion.size(); step++) {
+          this.setup_attribute_corner_linear<T>(subd_attr, mesh_attr, step);
+        }
+      }
+    }
+    case ATTR_ELEMENT_FACE: {
+      this.setup_attribute_face<T>(subd_attr, mesh_attr);
+    }
+    default:
+  }
+}
+}

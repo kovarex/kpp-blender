@@ -1,0 +1,242 @@
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup draw_engine
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::image_engine {
+inline std::UniquePtr<AbstractSpaceAccessor> space_accessor_from_space(
+    SpaceLink *space_link)
+{
+  if (space_link->spacetype == SPACE_IMAGE) {
+    return std::makeUnique<SpaceImageAccessor>(
+        static_cast<SpaceImage *>(static_cast<void *>(space_link)));
+  }
+  if (space_link->spacetype == SPACE_NODE) {
+    return std::makeUnique<SpaceNodeAccessor>(
+        static_cast<SpaceNode *>(static_cast<void *>(space_link)));
+  }
+  { _BLI_assert_unreachable_print("image_instance.hh", 45, "space_accessor_from_space"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+  return nullptr;
+}
+
+class Instance : public DrawEngine {
+ private:
+  std::UniquePtr<AbstractSpaceAccessor> space_;
+  std::UniquePtr<AbstractDrawingMode> drawing_mode_;
+  Main *main_;
+
+ public:
+  const ARegion *region;
+  State state;
+  Manager *manager = nullptr;
+
+ public:
+  StringRefNull name_get() final { return "UV/Image"; }
+
+  void init() final
+  {
+    const DRWContext *ctx_state = DRW_context_get();
+    this.main_ = CTX_data_main(ctx_state->evil_C);
+    this.region = ctx_state->region;
+    this.space_ = space_accessor_from_space(ctx_state->space_data);
+    this.manager = DRW_manager_get();
+  }
+
+  /* Constructs either a screen space or an image space drawing mode depending on if the image can
+   * fit in a GPU texture. So we just need to retrieve the image buffer and check if its size is
+   * safe for GPU use. */
+  std::UniquePtr<AbstractDrawingMode> get_drawing_mode()
+  {
+    if (this.state.image->source != IMA_SRC_TILED) {
+      /* If the full image resolution can fit in a GPU texture, draw it directly.
+       * Otherwise fall back to slower tiled screen space drawing. */
+      const bool only_full_resolution = true;
+      gpu::Texture *texture = BKE_image_acquire_gpu_viewer_texture(
+          this.state.image, this.space_->get_image_user(), only_full_resolution);
+      if (texture) {
+        const bool texture_owned = true;
+        return std::makeUnique<ImageSpaceDrawingMode>(this, texture, nullptr, texture_owned);
+      }
+
+      return std::makeUnique<ScreenSpaceDrawingMode>(this);
+    }
+
+    for (ImageTile &tile : this.state.image->tiles) {
+      ImageTileWrapper image_tile(&tile);
+      ImageUser tile_user = this.space_->get_image_user() ? *this.space_->get_image_user() :
+                                                       ImageUser{.scene = nullptr};
+      tile_user.tile = image_tile.get_tile_number();
+      ImBuf *buffer = BKE_image_acquire_ibuf_gpu(this.state.image, &tile_user, nullptr);
+      auto _scoped_defer_func_100 = ([&]() { BKE_image_release_ibuf(this.state.image, buffer, nullptr); });
+      blenlib_detail::ScopedDeferHelper<decltype(_scoped_defer_func_100)> _scoped_defer_helper_100{std::move(_scoped_defer_func_100)};;
+      if (!buffer) {
+        continue;
+      }
+
+      /* Image will not fit in a GPU texture, use screen space drawing. */
+      if (!GPU_is_safe_texture_size(buffer->x, buffer->y)) {
+        return std::makeUnique<ScreenSpaceDrawingMode>(this);
+      }
+
+      /* GPU drawing will limit image resolution due to the GPU back-end having a lower maximum
+       * texture size or a resolution limit in the preferences, so use screen space drawing to get
+       * the full resolution. */
+      if (GPU_texture_size_with_limit(buffer->x) != buffer->x ||
+          GPU_texture_size_with_limit(buffer->y) != buffer->y) { return std::makeUnique<ScreenSpaceDrawingMode>(this); }
+    }
+
+    /* Image can fit in a GPU texture, use image space drawing. */
+    ImageGPUTextures gpu_tiles_textures = BKE_image_acquire_gpu_material_texture(
+        this.state.image, this.space_->get_image_user(), true, false);
+    const bool texture_owned = true;
+    auto mode = std::makeUnique<ImageSpaceDrawingMode>(
+        this, gpu_tiles_textures.texture, gpu_tiles_textures.tile_mapping, texture_owned);
+    return mode;
+  }
+
+  void begin_sync() final
+  {
+    /* Setup full screen view matrix. */
+    float4x4 viewmat = math::projection::orthographic(
+        0.0f, f32(this.region->winx), 0.0f, f32(this.region->winy), 0.0f, 1.0f);
+    float4x4 winmat = float4x4::identity();
+    this.state.view.sync(viewmat, winmat);
+    this.state.flags.do_tile_drawing = false;
+
+    this.image_sync();
+    this.drawing_mode_.reset();
+    this.state.float_buffers.reset_usage_flags();
+    if (this.state.image) {
+      this.drawing_mode_ = this.get_drawing_mode();
+      this.drawing_mode_->begin_sync();
+      this.drawing_mode_->image_sync(this.state.image, this.space_->get_image_user());
+    }
+  }
+
+  /* Computes a transformation matrix from the normalized screen space coordinates with half pixel
+   * offsets into the image sampler space. */
+  float3x3 compute_screen_space_to_sampler_space_transformation(const float2 output_size,
+                                                                const float2 image_offset,
+                                                                const float2 image_size,
+                                                                const float2 pan_offset,
+                                                                const f32 zoom,
+                                                                const f32 aspect_ratio) const
+  {
+    /* Transforms output normalized screen coordinates with half pixel offsets into integer data
+     * coordinates. */
+    const float3x3 output_screen_uv_to_output_texel = math::from_scale<float3x3, 2>(output_size);
+    const float3x3 output_texel_to_output_data = math::from_location<float3x3>(float2(-0.5f));
+
+    /* Transforms output data coordinates into the centered virtual space. */
+    const float2 output_center = float2(output_size) / 2.0f;
+    const float2 output_translation = -output_center;
+    const float3x3 output_data_to_virtual = math::from_location<float3x3>(output_translation);
+
+    /* Transform the image in pixel space based on the pan offset, zoom, and aspect ratio. */
+    const float3x3 image_transformation = math::from_loc_scale<float3x3>(
+        pan_offset, float2(zoom) * float2(1.0f, aspect_ratio));
+
+    /* Transforms image data coordinates into the centered virtual space with the image offset. We
+     * also bias translations to avoids the round-to-even behavior of some GPUs at pixel
+     * boundaries. */
+    const float2 image_center = image_size / 2.0f;
+    const float2 corrective_translation = float2(std::Limits<f32>::epsilon() * 10e3f);
+    const float2 image_translation = image_offset - image_center + corrective_translation;
+    const float3x3 image_data_to_virtual = math::translate(image_transformation,
+                                                           image_translation);
+
+    /* Transforms the output data space to the image data space. */
+    const float3x3 virtual_to_image_data = math::invert(image_data_to_virtual);
+    const float3x3 output_data_to_image_data = virtual_to_image_data * output_data_to_virtual;
+
+    /* Transform from image data coordinates to image sampler normalized coordinates with half
+     * pixel offsets. */
+    const float3x3 image_data_to_image_texel = math::from_location<float3x3>(float2(0.5f));
+    const float3x3 image_texel_to_image_sampler = math::from_scale<float3x3, 2>(1.0f / image_size);
+
+    const float3x3 output_screen_uv_to_image_sampler = image_texel_to_image_sampler *
+                                                       image_data_to_image_texel *
+                                                       output_data_to_image_data *
+                                                       output_texel_to_output_data *
+                                                       output_screen_uv_to_output_texel;
+    return output_screen_uv_to_image_sampler;
+  }
+
+  void image_sync()
+  {
+    this.state.image = this.space_->get_image(this.main_);
+    if (this.state.image == nullptr) {
+      /* Early exit, nothing to draw. */
+      return;
+    }
+    this.state.flags.do_tile_drawing = this.state.image->source != IMA_SRC_TILED &&
+                                  this.space_->use_tile_drawing();
+    void *lock;
+    ImBuf *image_buffer = this.space_->acquire_image_buffer(this.state.image, &lock);
+
+    const float2 image_size = float2(image_buffer ? image_buffer->x : 1024.0f,
+                                     image_buffer ? image_buffer->y : 1024.0f);
+    float2 offset = float2(0.0f);
+    if (image_buffer && this.space_->use_display_window() &&
+        flag_is_set(image_buffer->flags, ImBufFlags::HasDisplayWindow)) { offset = float2(image_buffer->display_offset); }
+
+    this.state.ss_to_texture = this.compute_screen_space_to_sampler_space_transformation(
+        float2(this.region->winx, this.region->winy),
+        offset,
+        image_size,
+        this.space_->get_pan_offset(),
+        this.space_->get_zoom(),
+        this.space_->get_aspect_ratio());
+
+    const Scene *scene = DRW_context_get()->scene;
+    this.state.sh_params.update(this.space_.get(), scene, this.state.image, image_buffer);
+    this.space_->release_buffer(this.state.image, image_buffer, lock);
+
+    ImageUser *iuser = this.space_->get_image_user();
+    if (this.state.image->rr != nullptr) {
+      BKE_image_multilayer_index(this.state.image->rr, iuser);
+    }
+    else {
+      BKE_image_multiview_index(this.state.image, iuser);
+    }
+  }
+
+  void object_sync(ObjectRef & /*obref*/, Manager & /*manager*/) final {}
+
+  void end_sync() final {}
+
+  void draw(Manager & /*manager*/) final
+  {
+    DRW_submission_start();
+    if (this.drawing_mode_) {
+      this.drawing_mode_->draw_viewport();
+    }
+    else {
+      GPU_framebuffer_clear_color_depth(
+          DRW_context_get()->viewport_framebuffer_list_get()->default_fb, double4(0.0), 1.0f);
+    }
+    this.state.float_buffers.remove_unused_buffers();
+    this.state.image = nullptr;
+    this.drawing_mode_.reset();
+    DRW_submission_end();
+  }
+};
+}  // namespace blender::image_engine

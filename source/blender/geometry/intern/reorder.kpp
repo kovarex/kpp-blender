@@ -1,0 +1,517 @@
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup geo
+ */
+
+namespace blender::geometry {
+const MultiValueMap<bke::GeometryComponent::Type, bke::AttrDomain> &
+components_supported_reordering()
+{
+  using namespace bke;
+  const static MultiValueMap<GeometryComponent::Type, AttrDomain> supported_types_and_domains =
+      []() {
+        MultiValueMap<GeometryComponent::Type, AttrDomain> supported_types_and_domains;
+        supported_types_and_domains.add_multiple(
+            GeometryComponent::Type::Mesh,
+            {AttrDomain::Point, AttrDomain::Edge, AttrDomain::Face});
+        supported_types_and_domains.add(GeometryComponent::Type::Curve, AttrDomain::Curve);
+        supported_types_and_domains.add(GeometryComponent::Type::PointCloud, AttrDomain::Point);
+        supported_types_and_domains.add(GeometryComponent::Type::Instance, AttrDomain::Instance);
+        return supported_types_and_domains;
+      }();
+  return supported_types_and_domains;
+}
+
+private void reorder_attributes_group_to_group(const bke::AttributeAccessor src_attributes,
+                                               const bke::AttrDomain domain,
+                                               const OffsetIndices<i32> src_offsets,
+                                               const OffsetIndices<i32> dst_offsets,
+                                               const Span<i32> old_by_new_map,
+                                               const bke::AttributeFilter &attribute_filter,
+                                               bke::MutableAttributeAccessor dst_attributes)
+{
+  src_attributes.foreach_attribute([&](const bke::AttributeIter &iter) {
+    if (iter.domain != domain) {
+      return;
+    }
+    if (iter.data_type == bke::AttrType::String) {
+      return;
+    }
+    if (attribute_filter.allow_skip(iter.name)) {
+      return;
+    }
+    const GVArray src = *iter.get(domain);
+
+    const CommonVArrayInfo info = src.common_info();
+    if (info.type == CommonVArrayInfo::Type::Single) {
+      const GPointer value(src.type(), info.data);
+      if (dst_attributes.add(iter.name, domain, iter.data_type, bke::AttributeInitValue(value))) {
+        return;
+      }
+    }
+
+    bke::GSpanAttributeWriter dst = dst_attributes.lookup_or_add_for_write_only_span(
+        iter.name, domain, iter.data_type);
+    if (!dst) {
+      return;
+    }
+
+    threading::parallel_for(old_by_new_map.index_range(), 1024, [&](const IndexRange range) {
+      for (const i32 new_i : range) {
+        const i32 old_i = old_by_new_map[new_i];
+        array_utils::copy(src.slice(src_offsets[old_i]), dst.span.slice(dst_offsets[new_i]));
+      }
+    });
+
+    dst.finish();
+  });
+}
+
+private Array<i32> invert_permutation(const Span<i32> permutation)
+{
+  Array<i32> data(permutation.size());
+  threading::parallel_for(permutation.index_range(), 2048, [&](const IndexRange range) {
+    for (const i64 i : range) {
+      data[permutation[i]] = i;
+    }
+  });
+  return data;
+}
+
+private void copy_and_reorder_mesh_verts(const Mesh &src_mesh,
+                                         const Span<i32> old_by_new_map,
+                                         const bke::AttributeFilter &attribute_filter,
+                                         Mesh &dst_mesh)
+{
+  const bke::AttributeAccessor src_attributes = src_mesh.attributes();
+  bke::MutableAttributeAccessor dst_attributes = dst_mesh.attributes_for_write();
+
+  bke::gather_attributes(src_attributes,
+                         bke::AttrDomain::Point,
+                         bke::AttrDomain::Point,
+                         attribute_filter,
+                         old_by_new_map,
+                         dst_attributes);
+
+  bke::copy_attributes(src_attributes,
+                       bke::AttrDomain::Edge,
+                       bke::AttrDomain::Edge,
+                       bke::attribute_filter_with_skip_ref(attribute_filter, {".edge_verts"}),
+                       dst_attributes);
+
+  bke::copy_attributes(src_attributes,
+                       bke::AttrDomain::Face,
+                       bke::AttrDomain::Face,
+                       attribute_filter,
+                       dst_attributes);
+
+  implicit_sharing::free_shared_data(&dst_mesh.face_offset_indices,
+                                     &dst_mesh.runtime->face_offsets_sharing_info);
+  implicit_sharing::copy_shared_pointer(src_mesh.face_offset_indices,
+                                        src_mesh.runtime->face_offsets_sharing_info,
+                                        &dst_mesh.face_offset_indices,
+                                        &dst_mesh.runtime->face_offsets_sharing_info);
+
+  bke::copy_attributes(src_attributes,
+                       bke::AttrDomain::Corner,
+                       bke::AttrDomain::Corner,
+                       bke::attribute_filter_with_skip_ref(attribute_filter, {".corner_vert"}),
+                       dst_attributes);
+
+  const Array<i32> new_by_old_map = invert_permutation(old_by_new_map);
+
+  dst_attributes.add<int2>(".edge_verts", bke::AttrDomain::Edge, bke::AttributeInitConstruct());
+  array_utils::gather(new_by_old_map.as_span(),
+                      src_mesh.edges().cast<i32>(),
+                      dst_mesh.edges_for_write().cast<i32>());
+
+  dst_attributes.add<i32>(".corner_vert", bke::AttrDomain::Corner, bke::AttributeInitConstruct());
+  array_utils::gather(
+      new_by_old_map.as_span(), src_mesh.corner_verts(), dst_mesh.corner_verts_for_write());
+}
+
+private void copy_and_reorder_mesh_edges(const Mesh &src_mesh,
+                                         const Span<i32> old_by_new_map,
+                                         const bke::AttributeFilter &attribute_filter,
+                                         Mesh &dst_mesh)
+{
+  const bke::AttributeAccessor src_attributes = src_mesh.attributes();
+  bke::MutableAttributeAccessor dst_attributes = dst_mesh.attributes_for_write();
+
+  bke::copy_attributes(src_attributes,
+                       bke::AttrDomain::Point,
+                       bke::AttrDomain::Point,
+                       attribute_filter,
+                       dst_attributes);
+
+  bke::gather_attributes(src_attributes,
+                         bke::AttrDomain::Edge,
+                         bke::AttrDomain::Edge,
+                         attribute_filter,
+                         old_by_new_map,
+                         dst_attributes);
+
+  bke::copy_attributes(src_attributes,
+                       bke::AttrDomain::Face,
+                       bke::AttrDomain::Face,
+                       attribute_filter,
+                       dst_attributes);
+
+  implicit_sharing::free_shared_data(&dst_mesh.face_offset_indices,
+                                     &dst_mesh.runtime->face_offsets_sharing_info);
+  implicit_sharing::copy_shared_pointer(src_mesh.face_offset_indices,
+                                        src_mesh.runtime->face_offsets_sharing_info,
+                                        &dst_mesh.face_offset_indices,
+                                        &dst_mesh.runtime->face_offsets_sharing_info);
+
+  bke::copy_attributes(src_attributes,
+                       bke::AttrDomain::Corner,
+                       bke::AttrDomain::Corner,
+                       bke::attribute_filter_with_skip_ref(attribute_filter, {".corner_edge"}),
+                       dst_attributes);
+
+  const Array<i32> new_by_old_map = invert_permutation(old_by_new_map);
+
+  dst_attributes.add<i32>(".corner_edge", bke::AttrDomain::Corner, bke::AttributeInitConstruct());
+  array_utils::gather(
+      new_by_old_map.as_span(), src_mesh.corner_edges(), dst_mesh.corner_edges_for_write());
+}
+
+private void copy_and_reorder_mesh_faces(const Mesh &src_mesh,
+                                         const Span<i32> old_by_new_map,
+                                         const bke::AttributeFilter &attribute_filter,
+                                         Mesh &dst_mesh)
+{
+  const bke::AttributeAccessor src_attributes = src_mesh.attributes();
+  bke::MutableAttributeAccessor dst_attributes = dst_mesh.attributes_for_write();
+
+  bke::copy_attributes(src_attributes,
+                       bke::AttrDomain::Point,
+                       bke::AttrDomain::Point,
+                       attribute_filter,
+                       dst_attributes);
+
+  bke::copy_attributes(src_attributes,
+                       bke::AttrDomain::Edge,
+                       bke::AttrDomain::Edge,
+                       attribute_filter,
+                       dst_attributes);
+
+  bke::gather_attributes(src_attributes,
+                         bke::AttrDomain::Face,
+                         bke::AttrDomain::Face,
+                         attribute_filter,
+                         old_by_new_map,
+                         dst_attributes);
+
+  const Span<i32> old_offsets = src_mesh.face_offsets();
+  MutableSpan<i32> new_offsets = dst_mesh.face_offsets_for_write();
+  offset_indices::gather_group_sizes(old_offsets, old_by_new_map, new_offsets);
+  offset_indices::accumulate_counts_to_offsets(new_offsets);
+  reorder_attributes_group_to_group(src_attributes,
+                                    bke::AttrDomain::Corner,
+                                    old_offsets,
+                                    new_offsets.as_span(),
+                                    old_by_new_map,
+                                    attribute_filter,
+                                    dst_attributes);
+}
+
+private void copy_and_reorder_mesh(const Mesh &src_mesh,
+                                   const Span<i32> old_by_new_map,
+                                   const bke::AttrDomain domain,
+                                   const bke::AttributeFilter &attribute_filter,
+                                   Mesh &dst_mesh)
+{
+  switch (domain) {
+    case bke::AttrDomain::Point:
+      copy_and_reorder_mesh_verts(src_mesh, old_by_new_map, attribute_filter, dst_mesh);
+    case bke::AttrDomain::Edge:
+      copy_and_reorder_mesh_edges(src_mesh, old_by_new_map, attribute_filter, dst_mesh);
+    case bke::AttrDomain::Face:
+      copy_and_reorder_mesh_faces(src_mesh, old_by_new_map, attribute_filter, dst_mesh);
+    default:
+  }
+  dst_mesh.tag_positions_changed();
+  dst_mesh.tag_topology_changed();
+}
+
+private void copy_and_reorder_points(const PointCloud &src_pointcloud,
+                                     const Span<i32> old_by_new_map,
+                                     const bke::AttributeFilter &attribute_filter,
+                                     PointCloud &dst_pointcloud)
+{
+  bke::gather_attributes(src_pointcloud.attributes(),
+                         bke::AttrDomain::Point,
+                         bke::AttrDomain::Point,
+                         attribute_filter,
+                         old_by_new_map,
+                         dst_pointcloud.attributes_for_write());
+  dst_pointcloud.tag_positions_changed();
+  dst_pointcloud.tag_radii_changed();
+}
+
+private void copy_and_reorder_curves(const bke::CurvesGeometry &src_curves,
+                                     const Span<i32> old_by_new_map,
+                                     const bke::AttributeFilter &attribute_filter,
+                                     bke::CurvesGeometry &dst_curves)
+{
+  bke::gather_attributes(src_curves.attributes(),
+                         bke::AttrDomain::Curve,
+                         bke::AttrDomain::Curve,
+                         attribute_filter,
+                         old_by_new_map,
+                         dst_curves.attributes_for_write());
+
+  const Span<i32> old_offsets = src_curves.offsets();
+  MutableSpan<i32> new_offsets = dst_curves.offsets_for_write();
+  offset_indices::gather_group_sizes(old_offsets, old_by_new_map, new_offsets);
+  offset_indices::accumulate_counts_to_offsets(new_offsets);
+
+  reorder_attributes_group_to_group(src_curves.attributes(),
+                                    bke::AttrDomain::Point,
+                                    old_offsets,
+                                    new_offsets.as_span(),
+                                    old_by_new_map,
+                                    attribute_filter,
+                                    dst_curves.attributes_for_write());
+  dst_curves.tag_topology_changed();
+  if (src_curves.nurbs_has_custom_knots()) {
+    dst_curves.nurbs_custom_knots_update_size();
+    IndexMaskMemory memory;
+    bke::curves::nurbs::gather_custom_knots(
+        src_curves, IndexMask::from_indices(old_by_new_map, memory), 0, dst_curves);
+  }
+}
+
+private void copy_and_reorder_instaces(const bke::Instances &src_instances,
+                                       const Span<i32> old_by_new_map,
+                                       const bke::AttributeFilter &attribute_filter,
+                                       bke::Instances &dst_instances)
+{
+  dst_instances.resize(src_instances.instances_num());
+
+  bke::gather_attributes(src_instances.attributes(),
+                         bke::AttrDomain::Instance,
+                         bke::AttrDomain::Instance,
+                         attribute_filter,
+                         old_by_new_map,
+                         dst_instances.attributes_for_write());
+
+  for (const bke::InstanceReference &reference : src_instances.references()) {
+    dst_instances.add_reference(reference);
+  }
+  assert(src_instances.references() == dst_instances.references());
+
+  const Span<float4x4> old_transforms = src_instances.transforms();
+  MutableSpan<float4x4> new_transforms = dst_instances.transforms_for_write();
+  array_utils::gather(old_transforms, old_by_new_map, new_transforms);
+}
+
+Mesh *reorder_mesh(const Mesh &src_mesh,
+                   Span<i32> old_by_new_map,
+                   bke::AttrDomain domain,
+                   const bke::AttributeFilter &attribute_filter)
+{
+  Mesh *dst_mesh = bke::mesh_new_no_attributes(
+      src_mesh.verts_num, src_mesh.edges_num, src_mesh.faces_num, src_mesh.corners_num);
+  BKE_mesh_copy_parameters_for_eval(dst_mesh, &src_mesh);
+  copy_and_reorder_mesh(src_mesh, old_by_new_map, domain, attribute_filter, *dst_mesh);
+  return dst_mesh;
+}
+
+PointCloud *reorder_points(const PointCloud &src_pointcloud,
+                           Span<i32> old_by_new_map,
+                           const bke::AttributeFilter &attribute_filter)
+{
+  PointCloud *dst_pointcloud = bke::pointcloud_new_no_attributes(src_pointcloud.type,
+                                                                 src_pointcloud.totpoint);
+  copy_and_reorder_points(src_pointcloud, old_by_new_map, attribute_filter, *dst_pointcloud);
+  return dst_pointcloud;
+}
+
+bke::CurvesGeometry reorder_curves_geometry(const bke::CurvesGeometry &src_curves,
+                                            Span<i32> old_by_new_map,
+                                            const bke::AttributeFilter &attribute_filter)
+{
+  bke::CurvesGeometry dst_curves = bke::curves_new_no_attributes(src_curves.points_num(),
+                                                                 src_curves.curves_num());
+  BKE_defgroup_copy_list(&dst_curves.vertex_group_names, &src_curves.vertex_group_names);
+  copy_and_reorder_curves(src_curves, old_by_new_map, attribute_filter, dst_curves);
+  return dst_curves;
+}
+
+Curves *reorder_curves(const Curves &src_curves,
+                       Span<i32> old_by_new_map,
+                       const bke::AttributeFilter &attribute_filter)
+{
+  const bke::CurvesGeometry src_curve_geometry = src_curves.geometry.wrap();
+  Curves *dst_curves = bke::curves_new_nomain(0, 0);
+  dst_curves->geometry.wrap() = reorder_curves_geometry(
+      src_curve_geometry, old_by_new_map, attribute_filter);
+  return dst_curves;
+}
+
+bke::Instances *reorder_instaces(const bke::Instances &src_instances,
+                                 Span<i32> old_by_new_map,
+                                 const bke::AttributeFilter &attribute_filter)
+{
+  bke::Instances *dst_instances = new bke::Instances(src_instances);
+  copy_and_reorder_instaces(src_instances, old_by_new_map, attribute_filter, *dst_instances);
+  return dst_instances;
+}
+
+bke::GeometryComponentPtr reordered_component(const bke::GeometryComponent &src_component,
+                                              const Span<i32> old_by_new_map,
+                                              const bke::AttrDomain domain,
+                                              const bke::AttributeFilter &attribute_filter)
+{
+  assert(!src_component.is_empty());
+
+  if (const bke::MeshComponent *src_mesh_component = dynamic_cast<const bke::MeshComponent *>(
+          &src_component))
+  {
+    Mesh *result_mesh = reorder_mesh(
+        *src_mesh_component->get(), old_by_new_map, domain, attribute_filter);
+    return bke::GeometryComponentPtr(new bke::MeshComponent(result_mesh));
+  }
+  if (const bke::PointCloudComponent *src_points_component =
+          dynamic_cast<const bke::PointCloudComponent *>(&src_component))
+  {
+    PointCloud *result_pointcloud = reorder_points(
+        *src_points_component->get(), old_by_new_map, attribute_filter);
+    return bke::GeometryComponentPtr(new bke::PointCloudComponent(result_pointcloud));
+  }
+  if (const bke::CurveComponent *src_curves_component = dynamic_cast<const bke::CurveComponent *>(
+          &src_component))
+  {
+    Curves *result_curves = reorder_curves(
+        *src_curves_component->get(), old_by_new_map, attribute_filter);
+    return bke::GeometryComponentPtr(new bke::CurveComponent(result_curves));
+  }
+  if (const bke::InstancesComponent *src_instances_component =
+          dynamic_cast<const bke::InstancesComponent *>(&src_component))
+  {
+    bke::Instances *result_instances = reorder_instaces(
+        *src_instances_component->get(), old_by_new_map, attribute_filter);
+    return bke::GeometryComponentPtr(new bke::InstancesComponent(result_instances));
+  }
+
+  { _BLI_assert_unreachable_print("reorder.cc", 435, "reordered_component"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+  return {};
+}
+
+private template<typename T, typename Func>
+void parallel_transform(MutableSpan<T> values, const i64 grain_size, const Func &func)
+{
+  threading::parallel_for(values.index_range(), grain_size, [&](const IndexRange range) {
+    MutableSpan<T> values_range = values.slice(range);
+    std::transform(values_range.begin(), values_range.end(), values_range.begin(), func);
+  });
+}
+
+private void grouped_sort(const OffsetIndices<i32> offsets,
+                          const Span<f32> weights,
+                          MutableSpan<i32> indices)
+{
+  const auto comparator = [&](const i32 index_a, const i32 index_b) {
+    const f32 weight_a = weights[index_a];
+    const f32 weight_b = weights[index_b];
+    if (weight_a == weight_b) [[unlikely]] {
+      return index_a < index_b;
+    }
+    return weight_a < weight_b;
+  };
+
+  threading::parallel_for(offsets.index_range(), 250, [&](const IndexRange range) {
+    for (const i32 group_index : range) {
+      MutableSpan<i32> group = indices.slice(offsets[group_index]);
+      parallel_sort(group.begin(), group.end(), comparator);
+    }
+  });
+}
+
+private void find_points_by_group_index(const Span<i32> indices,
+                                        MutableSpan<i32> r_offsets,
+                                        MutableSpan<i32> r_indices)
+{
+  const OffsetIndices offsets = offset_indices::build_reverse_offsets(indices, r_offsets);
+  offset_indices::reverse_indices_in_groups(indices, offsets, r_indices, false);
+}
+
+private i32 identifiers_to_indices(MutableSpan<i32> r_identifiers_to_indices)
+{
+  const VectorSet<i32> deduplicated_identifiers(r_identifiers_to_indices);
+  parallel_transform(r_identifiers_to_indices, 2048, [&](const i32 identifier) {
+    return deduplicated_identifiers.index_of(identifier);
+  });
+
+  Array<i32> indices(deduplicated_identifiers.size());
+  array_utils::fill_index_range<i32>(indices);
+  parallel_sort(indices.begin(), indices.end(), [&](const i32 index_a, const i32 index_b) {
+    return deduplicated_identifiers[index_a] < deduplicated_identifiers[index_b];
+  });
+  Array<i32> permutation = invert_permutation(indices);
+  parallel_transform(
+      r_identifiers_to_indices, 4096, [&](const i32 index) { return permutation[index]; });
+  return deduplicated_identifiers.size();
+}
+
+std::Optional<Array<i32>> sort_indices_by_weights(const i32 domain_size,
+                                                  const IndexMask &mask,
+                                                  const VArray<i32> &group_id,
+                                                  const VArray<f32> &weight)
+{
+  if (group_id.is_single() && weight.is_single()) {
+    return std::nullopt;
+  }
+  if (mask.is_empty()) {
+    return std::nullopt;
+  }
+
+  Array<i32> gathered_indices(mask.size());
+
+  if (group_id.is_single()) {
+    mask.to_indices<i32>(gathered_indices);
+    Array<f32> weight_values(domain_size);
+    array_utils::copy(weight, mask, weight_values.as_mutable_span());
+    grouped_sort(Span({0, i32(mask.size())}), weight_values, gathered_indices);
+  }
+  else {
+    Array<i32> gathered_group_id(mask.size());
+    array_utils::gather(group_id, mask, gathered_group_id.as_mutable_span());
+    const i32 total_groups = identifiers_to_indices(gathered_group_id);
+    Array<i32> offsets_to_sort(total_groups + 1, 0);
+    find_points_by_group_index(gathered_group_id, offsets_to_sort, gathered_indices);
+    if (!weight.is_single()) {
+      Array<f32> weight_values(mask.size());
+      array_utils::gather(weight, mask, weight_values.as_mutable_span());
+      grouped_sort(offsets_to_sort.as_span(), weight_values, gathered_indices);
+    }
+    parallel_transform<i32>(gathered_indices, 2048, [&](const i32 pos) { return mask[pos]; });
+  }
+
+  if (array_utils::indices_are_range(gathered_indices, IndexRange(domain_size))) {
+    return std::nullopt;
+  }
+
+  if (mask.size() == domain_size) {
+    return gathered_indices;
+  }
+
+  IndexMaskMemory memory;
+  const IndexMask unselected = mask.complement(IndexRange(domain_size), memory);
+  Array<i32> indices(domain_size);
+  array_utils::scatter<i32>(gathered_indices, mask, indices);
+  array_utils::fill_index_range<i32>(unselected, indices);
+
+  if (array_utils::indices_are_range(indices, indices.index_range())) {
+    return std::nullopt;
+  }
+
+  return indices;
+}
+}  // namespace blender::geometry

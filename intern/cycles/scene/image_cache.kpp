@@ -1,0 +1,1074 @@
+/* SPDX-FileCopyrightText: 2011-2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Eviction statistics tracking for ImageCache. All public methods are
+ * thread-safe; an internal mutex protects the counters and the evicted mask
+ * so callers can invoke these from parallel tile loaders without holding any
+ * other lock. */
+class ImageCacheStats {
+public:
+  /* Per-tile-descriptor flag set when a tile is evicted, to detect reloads. */
+  vector<u8> evicted_mask;
+
+  /* Current state. */
+  i64 current_loaded = 0;
+  i64 current_tiled_bytes = 0;
+
+  /* Cumulative counters. */
+  i64 total_loaded = 0;
+  i64 total_evicted = 0;
+  i64 total_reloaded = 0;
+
+  i64 peak_loaded = 0;
+  i64 peak_tiled_bytes = 0;
+
+  /* Reset all counters and the evicted mask. */
+  void reset()
+  {
+    thread_scoped_lock lock(this.mutex_);
+    this.evicted_mask.clear();
+    this.current_loaded = 0;
+    this.current_tiled_bytes = 0;
+    this.total_loaded = 0;
+    this.total_evicted = 0;
+    this.total_reloaded = 0;
+    this.peak_loaded = 0;
+    this.peak_tiled_bytes = 0;
+  }
+
+  /* Ensure the evicted mask can hold at least `size` entries. */
+  void resize(const usize size)
+  {
+    thread_scoped_lock lock(this.mutex_);
+    if (size > this.evicted_mask.size()) {
+      this.evicted_mask.resize(size, 0);
+    }
+  }
+
+  /* Clear the evicted mask for a tile descriptor range. */
+  void clear_range(const usize begin, const usize end)
+  {
+    thread_scoped_lock lock(this.mutex_);
+    const usize clipped_end = std::min(end, this.evicted_mask.size());
+    for (usize i = begin; i < clipped_end; i++) {
+      this.evicted_mask[i] = 0;
+    }
+  }
+
+  /* Record successful tile load. */
+  void load_tile(const usize bit_index)
+  {
+    thread_scoped_lock lock(this.mutex_);
+    this.total_loaded++;
+    this.current_loaded++;
+    this.peak_loaded = std::max(this.peak_loaded, this.current_loaded);
+
+    if (bit_index < this.evicted_mask.size() && this.evicted_mask[bit_index] != 0) {
+      this.evicted_mask[bit_index] = 0;
+      this.total_reloaded++;
+    }
+  }
+
+  /* Record a tile eviction. */
+  void evict_tile(const usize bit_index)
+  {
+    thread_scoped_lock lock(this.mutex_);
+    this.evicted_mask[bit_index] = 1;
+    this.total_evicted++;
+    this.current_loaded--;
+  }
+
+  /* Record tiled memory allocation and free. */
+  void add_tiled_bytes(const usize bytes)
+  {
+    thread_scoped_lock lock(this.mutex_);
+    this.current_tiled_bytes += bytes;
+    this.peak_tiled_bytes = std::max(this.peak_tiled_bytes, this.current_tiled_bytes);
+  }
+
+  void remove_tiled_bytes(const usize bytes)
+  {
+    thread_scoped_lock lock(this.mutex_);
+    this.current_tiled_bytes -= bytes;
+  }
+
+ private:
+  thread_mutex mutex_;
+};
+
+class ImageCache {
+  struct DeviceImageKey {
+    ImageDataType type;
+    InterpolationType interpolation;
+    i32 tile_size;
+
+    bool operator==(const DeviceImageKey &other) const
+    {
+      return this.type == other.type && this.interpolation == other.interpolation &&
+             this.tile_size == other.tile_size;
+    }
+
+    struct Hash {
+      usize operator()(const DeviceImageKey &key) const { return hash_uint3(key.type, key.interpolation, key.tile_size); }
+    };
+  };
+
+  /* TODO: doesn't this mutex need to be shared with image manager? */
+  thread_mutex device_mutex;
+
+  /* A device image may either contain a full resolution image, or a set of tiles
+   * from one or images packed together. */
+  class DeviceImage : public device_image {
+  public:
+    using device_image::device_image;
+
+    u64 occupancy = 0;
+
+    DeviceImageKey key() const
+    {
+      return {.type = ImageDataType(this.info.data_type),
+              .interpolation = InterpolationType(this.info.interpolation),
+              .tile_size = i32(this.info.height)};
+    }
+  };
+
+  static const i32 TILE_IMAGE_MAX_TILES = 64;
+  static_assert(This::TILE_IMAGE_MAX_TILES <= sizeof(u64) * 8);
+
+  unique_ptr_vector<DeviceImage> images;
+  std::HashMap<DeviceImageKey, usize, DeviceImageKey::Hash> images_first_free;
+
+  std::HashSet<device_image *> deferred_updates;
+
+ public:
+  ImageCache();
+  ~ImageCache() { assert(this.images.empty()); }
+
+  /* Image management. */
+  device_image *load_image_full(Device &device,
+                                ImageLoader &loader,
+                                const ImageMetaData &metadata,
+                                const f32 texture_resolution,
+                                KernelImageTexture &tex)
+  {
+    const ImageDataType type = metadata.type;
+    const InterpolationType interpolation = InterpolationType(tex.interpolation);
+    const ExtensionType extension = ExtensionType(tex.extension);
+    device_image *mem = nullptr;
+    uint image_info_id = KERNEL_IMAGE_NONE;
+
+    /* Create new texture. */
+    switch (type) {
+      case IMAGE_DATA_TYPE_FLOAT4:
+        mem = this.load_full<TypeDesc::FLOAT, f32>(
+            device, loader, metadata, interpolation, extension, texture_resolution, image_info_id);
+      case IMAGE_DATA_TYPE_FLOAT:
+        mem = this.load_full<TypeDesc::FLOAT, f32>(
+            device, loader, metadata, interpolation, extension, texture_resolution, image_info_id);
+      case IMAGE_DATA_TYPE_BYTE4:
+        mem = this.load_full<TypeDesc::UINT8, uchar>(
+            device, loader, metadata, interpolation, extension, texture_resolution, image_info_id);
+      case IMAGE_DATA_TYPE_BYTE:
+        mem = this.load_full<TypeDesc::UINT8, uchar>(
+            device, loader, metadata, interpolation, extension, texture_resolution, image_info_id);
+      case IMAGE_DATA_TYPE_HALF4:
+        mem = this.load_full<TypeDesc::HALF, half>(
+            device, loader, metadata, interpolation, extension, texture_resolution, image_info_id);
+      case IMAGE_DATA_TYPE_HALF:
+        mem = this.load_full<TypeDesc::HALF, half>(
+            device, loader, metadata, interpolation, extension, texture_resolution, image_info_id);
+      case IMAGE_DATA_TYPE_USHORT:
+        mem = this.load_full<TypeDesc::USHORT, u16>(
+            device, loader, metadata, interpolation, extension, texture_resolution, image_info_id);
+      case IMAGE_DATA_TYPE_USHORT4:
+        mem = this.load_full<TypeDesc::USHORT, u16>(
+            device, loader, metadata, interpolation, extension, texture_resolution, image_info_id);
+      case IMAGE_DATA_TYPE_NANOVDB_FLOAT, IMAGE_DATA_TYPE_NANOVDB_FLOAT3, IMAGE_DATA_TYPE_NANOVDB_FLOAT4, IMAGE_DATA_TYPE_NANOVDB_FPN, IMAGE_DATA_TYPE_NANOVDB_FP16, IMAGE_DATA_TYPE_NANOVDB_EMPTY: {
+      }
+      case IMAGE_DATA_NUM_TYPES:
+    }
+
+    tex.image_info_id = image_info_id;
+
+    return mem;
+  }
+
+  void load_image_tiled(const ImageMetaData &metadata, KernelImageTexture &tex)
+  {
+    assert(is_power_of_two(metadata.tile_size));
+
+    tex.image_info_id = KERNEL_IMAGE_NONE;
+    tex.tile_size_shift = __bsr(metadata.tile_size);
+
+    const i32 tile_size = metadata.tile_size;
+    const InterpolationType interpolation = InterpolationType(tex.interpolation);
+    const i32 max_miplevels = interpolation != INTERPOLATION_CLOSEST ? 1 : INT_MAX;
+
+    i32 num_levels = 0;
+    i32 num_tiles = 0;
+
+    for (i32 miplevel = 0; max_miplevels; miplevel++) {
+      const i32 mip_width = image_dimension_at_mip_level(tex.width, miplevel);
+      const i32 mip_height = image_dimension_at_mip_level(tex.height, miplevel);
+
+      num_levels++;
+      num_tiles += divide_up(mip_width, tile_size) * divide_up(mip_height, tile_size);
+
+      if (mip_width <= tile_size && mip_height <= tile_size) {
+        break;
+      }
+    }
+
+    /* The descriptor range is assigned later in #load_image_tiled_descriptors,
+     * to avoid lock contention. */
+    tex.tile_descriptor_offset = KERNEL_TILE_LOAD_NONE;
+    tex.tile_levels = num_levels;
+    tex.tile_num = num_tiles;
+  }
+
+  void load_image_tiled_descriptors(DeviceScene &dscene,
+                                    std::Span<KernelImageTexture> image_textures)
+  {
+    /* Find which image textures need tile descriptors filled. */
+    usize num_descriptors = 0;
+    for (const KernelImageTexture &tex : image_textures) {
+      if (tex.tile_num > 0 && tex.tile_descriptor_offset == KERNEL_TILE_LOAD_NONE) {
+        num_descriptors += tex.tile_levels + tex.tile_num;
+      }
+    }
+
+    if (num_descriptors == 0) {
+      return;
+    }
+
+    /* Resize device vector. */
+    const thread_scoped_lock device_lock(this.device_mutex);
+
+    device_vector<KernelTileDescriptor> &tile_descriptors = dscene.image_texture_tile_descriptors;
+    device_vector<u8> &tile_access = dscene.image_texture_tile_access_state;
+
+    usize offset = tile_descriptors.size();
+    tile_descriptors.resize(offset + num_descriptors);
+
+    /* Initialize with a single memset, with assumption about KERNEL_TILE_LOAD_NONE value.
+     * This is the bulk of memory that needs to be set. */
+    static_assert(KERNEL_TILE_LOAD_NONE == ~KernelTileDescriptor(0),
+                  "KERNEL_TILE_LOAD_NONE must be all 0xFF bytes for memset initialization");
+    memset(tile_descriptors.data() + offset, 0xFF, num_descriptors * sizeof(KernelTileDescriptor));
+
+    const usize tile_access_old_size = tile_access.size();
+    if (tile_descriptors.size() > tile_access_old_size) {
+      tile_access.resize(tile_descriptors.size());
+      memset(tile_access.data() + tile_access_old_size,
+             KERNEL_TILE_ACCESS_NONE,
+             tile_descriptors.size() - tile_access_old_size);
+    }
+
+    this.stats.resize(tile_descriptors.size());
+
+    /* Fill mip level information in tile descriptors. */
+    for (KernelImageTexture &tex : image_textures) {
+      if (!(tex.tile_num > 0 && tex.tile_descriptor_offset == KERNEL_TILE_LOAD_NONE)) {
+        continue;
+      }
+
+      tex.tile_descriptor_offset = offset;
+
+      KernelTileDescriptor *descr_data = tile_descriptors.data() + offset;
+      const i32 tile_size = 1 << tex.tile_size_shift;
+      i32 num_tiles = 0;
+
+      for (i32 miplevel = 0; miplevel < tex.tile_levels; miplevel++) {
+        descr_data[miplevel] = tex.tile_levels + num_tiles;
+
+        const i32 mip_width = image_dimension_at_mip_level(tex.width, miplevel);
+        const i32 mip_height = image_dimension_at_mip_level(tex.height, miplevel);
+        num_tiles += divide_up(mip_width, tile_size) * divide_up(mip_height, tile_size);
+      }
+
+      assert(num_tiles == tex.tile_num);
+
+      offset += tex.tile_levels + tex.tile_num;
+    }
+  }
+
+  void free_image(DeviceScene &dscene, const KernelImageTexture &tex)
+  {
+    if (tex.tile_descriptor_offset != KERNEL_TILE_LOAD_NONE) {
+      this.free_tiled_image(dscene, tex);
+    }
+    else if (tex.image_info_id != KERNEL_IMAGE_NONE) {
+      this.free_full(tex.image_info_id);
+    }
+  }
+
+  /* Tile request processing. */
+  void load_requested_tiles(Device &device,
+                            DeviceScene &dscene,
+                            const KernelImageTexture &tex,
+                            ImageLoader &loader,
+                            const ImageMetaData &metadata,
+                            i32 miplevel_offset,
+                            const u8 *access_state)
+  {
+    const i32 tile_size = metadata.tile_size;
+    const InterpolationType interpolation = InterpolationType(tex.interpolation);
+    const ExtensionType extension = ExtensionType(tex.extension);
+    const usize base_offset = tex.tile_descriptor_offset + tex.tile_levels;
+
+    KernelTileDescriptor *descriptors = dscene.image_texture_tile_descriptors.data() + base_offset;
+    const KernelTileDescriptor *levels = dscene.image_texture_tile_descriptors.data() +
+                                         tex.tile_descriptor_offset;
+
+    /* Scan access state for this image's tiles. */
+    for (usize tile_idx = 0; tile_idx < tex.tile_num; tile_idx++) {
+      if (!(access_state[base_offset + tile_idx] & KERNEL_TILE_ACCESS_REQUESTED)) {
+        continue;
+      }
+
+      /* Skip if already loaded, failed or being loaded by another thread. */
+      if (!image_tile_claim_load(descriptors[tile_idx])) {
+        continue;
+      }
+
+      /* Find miplevel for this tile index, and compute tile pixel coordinates. */
+      usize level_start;
+      const i32 miplevel = image_tile_find_miplevel(levels, tex.tile_levels, tile_idx, level_start);
+      const usize idx_in_level = tile_idx - level_start;
+      const i32 mip_width = image_dimension_at_mip_level(tex.width, miplevel);
+      const usize tiles_x = divide_up(mip_width, tile_size);
+      const usize tile_y = idx_in_level / tiles_x;
+      const usize tile_x = idx_in_level % tiles_x;
+      const usize x = tile_x * tile_size;
+      const usize y = tile_y * tile_size;
+
+      this.load_tile(device,
+                     dscene,
+                     loader,
+                     metadata,
+                     interpolation,
+                     extension,
+                     miplevel + miplevel_offset,
+                     x,
+                     y,
+                     base_offset + tile_idx,
+                     descriptors[tile_idx]);
+    }
+  }
+
+  void load_requested_tile(Device &device,
+                           DeviceScene &dscene,
+                           const KernelImageTexture &tex,
+                           KernelTileDescriptor &r_tile_descriptor,
+                           i32 miplevel,
+                           i32 x,
+                           i32 y,
+                           ImageLoader &loader,
+                           const ImageMetaData &metadata,
+                           i32 miplevel_offset)
+  {
+    /* This is called by the CPU kernel to immediately load a tile. */
+
+    /* Wait while another thread loads the tile, or load it if we can claim it. */
+    OIIO::atomic_backoff backoff;
+    while (true) {
+      const KernelTileDescriptor tile_descriptor = std::AtomicRef(r_tile_descriptor).load();
+      if (kernel_tile_descriptor_loaded(tile_descriptor) ||
+          tile_descriptor == KERNEL_TILE_LOAD_FAILED) { return; }
+      if (tile_descriptor == KERNEL_TILE_LOAD_NONE && image_tile_claim_load(r_tile_descriptor)) {
+        break;
+      }
+      backoff();
+    }
+
+    const InterpolationType interpolation = InterpolationType(tex.interpolation);
+    const ExtensionType extension = ExtensionType(tex.extension);
+    const usize bit_index = &r_tile_descriptor - dscene.image_texture_tile_descriptors.data();
+
+    this.load_tile(device,
+                   dscene,
+                   loader,
+                   metadata,
+                   interpolation,
+                   extension,
+                   miplevel + miplevel_offset,
+                   x,
+                   y,
+                   bit_index,
+                   r_tile_descriptor);
+  }
+
+  /* Copy image cache data to device if modified. Either for all devices, or a single
+   * device whose queue is provided. */
+  void copy_to_device(DeviceScene &dscene)
+  {
+    /* Copy all device memory managed by the image cache to all devices, for updates
+     * outside of rendering. */
+    thread_scoped_lock device_lock(this.device_mutex);
+    this.copy_images_to_device_no_lock();
+
+    dscene.image_texture_tile_descriptors.copy_to_device_if_modified();
+    dscene.image_texture_tile_access_state.copy_to_device_if_modified();
+
+    dscene.image_texture_tile_descriptors.clear_modified();
+    dscene.image_texture_tile_access_state.clear_modified();
+  }
+
+  void copy_to_device(DeviceScene &dscene, DeviceQueue &queue)
+  {
+    /* Copy data for a single GPU device during rendering. Note this may run
+     * concurrently for multiple GPU devices, or CPU and GPU devices.
+     *
+     * We run copy_device_images which will allocate image memory on all devices,
+     * which is safe to do while kernels are executing because we only allocate
+     * without freeing, and load_image_info() is delayed. */
+    {
+      thread_scoped_lock device_lock(this.device_mutex);
+      this.copy_images_to_device_no_lock();
+
+      /* Copy updated tile descriptors for this GPU device only.
+       * Note the tile access buffer is not zeroed here as we want to keep the USED
+       * state until cache eviction. Some tiles may remain as REQUESTED but that's
+       * fine, they will be skipped in load_requested_tiles if already loaded. */
+      queue.copy_to_device(dscene.image_texture_tile_descriptors);
+    }
+
+    /* Update image info only for this GPU device. */
+    queue.load_image_info();
+  }
+
+  /* Collect statistics about image cache. */
+  void collect_statistics(DeviceScene &dscene,
+                          const KernelImageTexture &tex,
+                          const ImageMetaData &metadata,
+                          ImageTileStats &tile_stats)
+  {
+    if (tex.tile_descriptor_offset == KERNEL_TILE_LOAD_NONE) {
+      return;
+    }
+
+    const KernelTileDescriptor *tile_descriptors = dscene.image_texture_tile_descriptors.data() +
+                                                   tex.tile_descriptor_offset + tex.tile_levels;
+    const KernelTileDescriptor *levels = dscene.image_texture_tile_descriptors.data() +
+                                         tex.tile_descriptor_offset;
+
+    /* Compute per-mip-level statistics. */
+    const i32 tile_size = metadata.tile_size;
+    const usize pixel_bytes = metadata.pixel_memory_size();
+    const usize tile_bytes = tile_size * tile_size * pixel_bytes;
+
+    for (i32 miplevel = 0; miplevel < tex.tile_levels; miplevel++) {
+      const i32 width = image_dimension_at_mip_level(tex.width, miplevel);
+      const i32 height = image_dimension_at_mip_level(tex.height, miplevel);
+      const i32 tiles_x = divide_up(width, tile_size);
+      const i32 tiles_y = divide_up(height, tile_size);
+      const i32 tiles_total = tiles_x * tiles_y;
+
+      /* Count loaded tiles for this mip level. */
+      const usize level_start = levels[miplevel] - tex.tile_levels;
+      i32 tiles_loaded = 0;
+      for (i32 i = 0; i < tiles_total; i++) {
+        if (kernel_tile_descriptor_loaded(tile_descriptors[level_start + i])) {
+          tiles_loaded++;
+        }
+      }
+
+      ImageMipLevelStats mip_stats;
+      mip_stats.width = width;
+      mip_stats.height = height;
+      mip_stats.tiles_total = tiles_total;
+      mip_stats.tiles_loaded = tiles_loaded;
+      tile_stats.mip_levels.push_back(mip_stats);
+
+      tile_stats.size += tiles_loaded * tile_bytes;
+    }
+  }
+
+  const ImageCacheStats &get_stats() const { return this.stats; }
+
+  void evict_unused(const Device &device,
+                    DeviceScene &dscene,
+                    std::Span<KernelImageTexture> image_textures,
+                    const u8 *access_state)
+  {
+    device_vector<KernelTileDescriptor> &tile_descriptors = dscene.image_texture_tile_descriptors;
+    if (tile_descriptors.size() == 0) {
+      return;
+    }
+
+    const bool cpu_only = (device.info.type == DEVICE_CPU);
+    const usize preserve_budget = usize(DebugFlags::get().texture_cache.preserve_unused) * 1024 * 1024;
+
+    /* Hold the mutex for the entire eviction pass. */
+    thread_scoped_lock device_lock(this.device_mutex);
+
+    /* Collect unused tiles. */
+    struct UnusedTile {
+      usize global_idx;
+      usize tile_bytes;
+    };
+
+    vector<UnusedTile> unused_tiles;
+    usize num_used = 0;
+    usize num_evicted = 0;
+    usize num_preserved = 0;
+    usize preserved_bytes = 0;
+
+    /* Free a single unused tile, updating descriptor and statistics. */
+    const auto evict_tile = [&](const usize global_idx) {
+      KernelTileDescriptor &descriptor = tile_descriptors[global_idx];
+      this.free_tile(descriptor);
+      descriptor = KERNEL_TILE_LOAD_NONE;
+      num_evicted++;
+      this.stats.evict_tile(global_idx);
+    };
+
+    for (usize img_idx = 0; img_idx < image_textures.size(); img_idx++) {
+      const KernelImageTexture &tex = image_textures[img_idx];
+      if (tex.tile_descriptor_offset == KERNEL_TILE_LOAD_NONE) {
+        continue;
+      }
+
+      const usize base_offset = tex.tile_descriptor_offset + tex.tile_levels;
+      for (i32 i = 0; i < tex.tile_num; i++) {
+        const usize global_idx = base_offset + i;
+        KernelTileDescriptor &descriptor = tile_descriptors[global_idx];
+        if (!kernel_tile_descriptor_loaded(descriptor)) {
+          continue;
+        }
+        if (access_state[global_idx] & KERNEL_TILE_ACCESS_USED) {
+          num_used++;
+          continue;
+        }
+
+        /* Look up the DeviceImage to determine host-mapped status and tile size. */
+        const uint image_info_id = kernel_tile_descriptor_image_info_id(descriptor);
+        DeviceImage *img = this.images[image_info_id];
+        bool is_host_mapped = false;
+        usize tile_bytes = 0;
+        if (img) {
+          is_host_mapped = !cpu_only && (img->shared_pointer != nullptr);
+          const usize pixel_bytes = img->data_elements * datatype_size(img->data_type);
+          const usize tile_size_padded = img->data_height;
+          tile_bytes = tile_size_padded * tile_size_padded * pixel_bytes;
+        }
+
+        if (is_host_mapped) {
+          /* Host-mapped tiles are slower to sample, always evict. */
+          evict_tile(global_idx);
+        }
+        else {
+          unused_tiles.push_back(UnusedTile{global_idx, tile_bytes});
+          preserved_bytes += tile_bytes;
+        }
+      }
+    }
+
+    /* Evict device-resident tiles until preserved bytes fits within the budget.
+     * Note this means tiles loaded earlier will be preserved, as tiles loaded later are
+     * less likely to be needed often. */
+    for (const UnusedTile &tile : unused_tiles) {
+      if (preserved_bytes <= preserve_budget) {
+        /* Within budget, preserve remaining device-resident tiles. */
+        num_preserved++;
+      }
+      else {
+        /* Over budget, evict to bring preserved bytes down. */
+        evict_tile(tile.global_idx);
+        preserved_bytes -= tile.tile_bytes;
+      }
+    }
+
+    if (num_evicted > 0) {
+      dscene.image_texture_tile_descriptors.tag_modified();
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "image_cache.cpp" ":" "" "" "961", "evict_unused").stream() << "Texture cache tile eviction: " << num_evicted << " evicted, " << num_used
+                << " used, " << num_preserved << " preserved (" << preserved_bytes / (1024 * 1024)
+                << " MB).";
+    }
+  }
+
+  usize memory_size(DeviceScene &dscene) const
+  {
+    return dscene.image_texture_tile_access_state.memory_size() +
+           dscene.image_texture_tile_descriptors.memory_size();
+  }
+
+  /* Free image cache device data. */
+  void device_free(DeviceScene &dscene)
+  {
+    this.images.clear();
+    this.images_first_free.clear();
+    dscene.image_texture_tile_descriptors.free();
+    dscene.image_texture_tile_access_state.free();
+
+    /* Reset eviction statistics. */
+    this.stats.reset();
+  }
+
+ private:
+  /* Full image */
+  device_image &alloc_full(Device &device,
+                           const ImageDataType type,
+                           const InterpolationType interpolation,
+                           const ExtensionType extension,
+                           const i64 width,
+                           const i64 height,
+                           uint &image_info_id);
+
+  void free_full(const uint image_info_id)
+  {
+    thread_scoped_lock device_lock(this.device_mutex);
+    this.deferred_updates.erase(this.images[image_info_id]);
+    this.images.steal(image_info_id);
+  }
+
+  template<TypeDesc::BASETYPE FileFormat, typename StorageType>
+  device_image *load_full(Device &device,
+                          ImageLoader &loader,
+                          const ImageMetaData &metadata,
+                          const InterpolationType interpolation,
+                          const ExtensionType extension,
+                          const f32 texture_resolution,
+                          uint &image_info_id);
+
+  /* Tile descriptor management. */
+  void free_tiled_image(DeviceScene &dscene, const KernelImageTexture &tex)
+  {
+    /* Hold the mutex across the whole loop as tile_descriptors may get resized elsewhere. */
+    thread_scoped_lock device_lock(this.device_mutex);
+
+    /* TODO: Shrink tile_descriptors by compacting. */
+    KernelTileDescriptor *descriptors = dscene.image_texture_tile_descriptors.data() +
+                                        tex.tile_descriptor_offset + tex.tile_levels;
+
+    for (i32 i = 0; i < tex.tile_num; i++) {
+      if (kernel_tile_descriptor_loaded(descriptors[i])) {
+        this.free_tile(descriptors[i]);
+      }
+      descriptors[i] = KERNEL_TILE_LOAD_NONE;
+    }
+
+    dscene.image_texture_tile_descriptors.tag_modified();
+
+    /* Clear eviction statistics bits for this image's tile descriptor range. */
+    const usize begin = usize(tex.tile_descriptor_offset) + usize(tex.tile_levels);
+    this.stats.clear_range(begin, begin + usize(tex.tile_num));
+  }
+
+  /* Tiled image */
+  device_image &alloc_tile(Device &device,
+                           ImageDataType type,
+                           InterpolationType interpolation,
+                           const i32 tile_size_padded,
+                           KernelTileDescriptor &r_tile_descriptor)
+  {
+    thread_scoped_lock device_lock(this.device_mutex);
+
+    DeviceImage *img = nullptr;
+    i32 tile_offset = -1;
+
+    /* Find image with free space by iterating pooled images. */
+    const DeviceImageKey key = {
+        .type = type, .interpolation = interpolation, .tile_size = tile_size_padded};
+
+    usize first_free = 0;
+    auto it = this.images_first_free.find(key);
+    if (it != this.images_first_free.end()) {
+      first_free = it->second;
+    }
+
+    for (usize i = first_free; i < this.images.size(); i++) {
+      DeviceImage *img_candidate = this.images[i];
+      if (img_candidate && img_candidate->occupancy != ~u64(0) && img_candidate->key() == key) {
+        img = img_candidate;
+
+        /* Find unoccupied space in image. */
+        tile_offset = bitscan(~img->occupancy);
+        break;
+      }
+    }
+
+    const bool alloc_image = img == nullptr;
+    if (alloc_image) {
+      /* Allocate new image. */
+      uint image_info_id;
+      for (image_info_id = 0; image_info_id < this.images.size(); image_info_id++) {
+        if (!this.images[image_info_id]) {
+          break;
+        }
+      }
+      if (image_info_id == this.images.size()) {
+        this.images.resize(this.images.size() + 1);
+      }
+
+      /* Extension doesn't matter as we do it through padding. */
+      std::UniquePtr<DeviceImage> new_img = std::makeUnique<DeviceImage>(
+          &device, "tile_image", image_info_id, type, interpolation, EXTENSION_EXTEND);
+      img = new_img.get();
+      this.images.replace(image_info_id, std::move(new_img));
+
+      img->alloc(tile_size_padded * This::TILE_IMAGE_MAX_TILES, tile_size_padded);
+      tile_offset = 0;
+
+      this.stats.add_tiled_bytes(img->memory_size());
+
+      auto it_first_free = this.images_first_free.find(key);
+      if (it_first_free == this.images_first_free.end()) {
+        this.images_first_free[key] = usize(image_info_id);
+      }
+      else {
+        it_first_free->second = std::min(usize(image_info_id), it_first_free->second);
+      }
+    }
+
+    if (alloc_image) {
+      /* Allocate the new image on all devices immediately:
+       * - If one of the devices is CPU or Metal using unified memory, the tile
+       *   descriptor will be updated and rendering kernels can start using the new
+       *   image immediately.
+       * - Allocation may perform host memory fallback, and other GPU device
+       *   threads should not perform copies to an old host pointer. */
+      img->copy_to_device();
+      this.deferred_updates.erase(img);
+    }
+
+    /* Note: deferred update insertion is delayed until after the tile pixels
+     * have been copied, so another device will not finalize its update before
+     * pixels are in device memory. */
+
+    /* Mark tile as occupied and compute descriptor. */
+    img->occupancy |= (u64(1) << tile_offset);
+
+    /* Maintain images_first_free index for this key. */
+    if (img->occupancy == ~u64(0)) {
+      usize new_first_free = img->image_info_id + 1;
+      while (new_first_free < this.images.size()) {
+        DeviceImage *next = this.images[new_first_free];
+        if (next && next->occupancy != ~u64(0) && next->key() == key) {
+          break;
+        }
+        new_first_free++;
+      }
+      this.images_first_free[key] = new_first_free;
+    }
+
+    r_tile_descriptor = kernel_tile_descriptor_encode(img->image_info_id, tile_offset);
+
+    return *img;
+  }
+
+  void free_tile(const KernelTileDescriptor tile, const bool free_empty_image = true)
+  {
+    const uint image_info_id = kernel_tile_descriptor_image_info_id(tile);
+    const uint tile_offset = kernel_tile_descriptor_offset(tile);
+
+    /* Look up pooled image by image_info_id. */
+    DeviceImage *img = this.images[image_info_id];
+    assert(img && img->image_info_id == image_info_id);
+
+    img->occupancy &= ~(u64(1) << tile_offset);
+
+    /* Reconstruct key to update first_free map. */
+    const DeviceImageKey key = img->key();
+
+    auto it_first_free = this.images_first_free.find(key);
+    if (it_first_free == this.images_first_free.end()) {
+      this.images_first_free[key] = usize(image_info_id);
+    }
+    else {
+      it_first_free->second = std::min(usize(image_info_id), it_first_free->second);
+    }
+
+    if (img->occupancy == 0 && free_empty_image) {
+      /* All tiles free, remove the device image entirely. */
+      this.stats.remove_tiled_bytes(img->memory_size());
+      this.deferred_updates.erase(this.images[image_info_id]);
+      this.images.replace(image_info_id, nullptr);
+
+      if (image_info_id == this.images_first_free[key]) {
+        /* Search for next free one. */
+        usize new_first_free = image_info_id + 1;
+        while (new_first_free < this.images.size()) {
+          DeviceImage *next = this.images[new_first_free];
+          if (next && next->occupancy != ~u64(0) && next->key() == key) {
+            break;
+          }
+          new_first_free++;
+        }
+        this.images_first_free[key] = new_first_free;
+      }
+    }
+  }
+
+  void load_tile(Device &device,
+                 DeviceScene &dscene,
+                 ImageLoader &loader,
+                 const ImageMetaData &metadata,
+                 InterpolationType interpolation,
+                 ExtensionType extension,
+                 i32 miplevel,
+                 i32 x,
+                 i32 y,
+                 const usize bit_index,
+                 KernelTileDescriptor &r_tile_descriptor)
+  {
+    const i32 width = image_dimension_at_mip_level(metadata.width, miplevel);
+    const i32 height = image_dimension_at_mip_level(metadata.height, miplevel);
+    const i32 tile_size = metadata.tile_size;
+    const usize w = min(usize(width - x), usize(tile_size));
+    const usize h = min(usize(height - y), usize(tile_size));
+    const usize tile_size_padded = tile_size + KERNEL_IMAGE_TEX_PADDING * 2;
+
+    KernelTileDescriptor tile_descriptor;
+
+    device_image &mem = this.alloc_tile(
+        device, metadata.type, interpolation, tile_size_padded, tile_descriptor);
+
+    const usize pixel_bytes = mem.data_elements * datatype_size(mem.data_type);
+    const usize x_stride = pixel_bytes;
+    const usize y_stride = mem.data_width * pixel_bytes;
+    const usize x_offset = kernel_tile_descriptor_offset(tile_descriptor) * tile_size_padded *
+                            pixel_bytes;
+
+    u8 *pixels = mem.data<u8>() + x_offset;
+
+    /* Isolate so we don't switch to a render task that waits for the same tile,
+     * in case (OIIO) loading does any parallel work. */
+    bool ok = false;
+    isolate_task([&]() {
+      ok = loader.load_pixels_tile(metadata,
+                                   miplevel,
+                                   x,
+                                   y,
+                                   w,
+                                   h,
+                                   x_stride,
+                                   y_stride,
+                                   KERNEL_IMAGE_TEX_PADDING,
+                                   extension,
+                                   pixels);
+    });
+
+    dscene.image_texture_tile_descriptors.tag_modified();
+
+    if (ok) {
+      if (__builtin_expect(!!(LOG_LEVEL_TRACE <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_TRACE, "image_cache.cpp" ":" "" "" "650", "load_tile").stream() << "Load image tile: " << loader.name() << ", mip level " << miplevel << " (" << x
+                << " " << y << ")";
+    }
+    else {
+      if (__builtin_expect(!!(LOG_LEVEL_WARNING <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_WARNING, "image_cache.cpp" ":" "" "" "654", "load_tile").stream() << "Failed to load image tile: " << loader.name() << ", mip level " << miplevel
+                  << " (" << x << " " << y << ")";
+    }
+
+    /* Mark image for deferred GPU update, after pixels have been loaded to all devices.
+     * Insert GPU update and update tile descriptor under the same device lock.
+     *
+     * This is copied by the next GPU tile loading round, also for CPU cache misses.
+     * Copying a pooled tile image on every CPU cache miss is not needed. */
+    const thread_scoped_lock device_lock(this.device_mutex);
+
+    /* Another thread should never loaded the same tile concurrently, but
+     * guard against it just in cast. */
+    if (kernel_tile_descriptor_loaded(r_tile_descriptor)) {
+      assert(!"Image cache tile loaded by another thread");
+      this.free_tile(tile_descriptor, false);
+      return;
+    }
+
+    if (!ok) {
+      /* Release the slot for another tile on failed to load. */
+      this.free_tile(tile_descriptor, false);
+      r_tile_descriptor = KERNEL_TILE_LOAD_FAILED;
+      return;
+    }
+
+    this.stats.load_tile(bit_index);
+
+    if (!device.has_unified_image_memory_all()) {
+      this.deferred_updates.insert(&mem);
+    }
+
+    /* Atomic store so render threads reading the descriptor without a lock
+     * see the pixels written above. */
+    std::AtomicRef(r_tile_descriptor).store(tile_descriptor);
+  }
+
+  void copy_images_to_device_no_lock()
+  {
+    for (device_image *mem : this.deferred_updates) {
+      mem->copy_to_device();
+    }
+    this.deferred_updates.clear();
+  }
+
+  ImageCacheStats stats;
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2025 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* ImageCacheStats. */
+
+/* ImageCache::DeviceImage */
+
+/* ImageCache */
+
+ImageCache::ImageCache() = default;
+
+/* Full image management. */
+
+device_image &ImageCache::alloc_full(Device &device,
+                                     ImageDataType type,
+                                     InterpolationType interpolation,
+                                     ExtensionType extension,
+                                     const i64 width,
+                                     const i64 height,
+                                     uint &image_info_id)
+{
+  thread_scoped_lock device_lock(this.device_mutex);
+
+  image_info_id = this.images.size();
+
+  std::UniquePtr<DeviceImage> img = std::makeUnique<DeviceImage>(
+      &device, "full_image", image_info_id, type, interpolation, extension);
+
+  img->occupancy = ~u64(0);
+  img->alloc(width, height);
+
+  this.images.push_back(std::move(img));
+
+  device_image &mem = *this.images.back();
+  this.deferred_updates.insert(&mem);
+
+  return mem;
+}
+
+template<TypeDesc::BASETYPE FileFormat, typename StorageType>
+device_image *ImageCache::load_full(Device &device,
+                                    ImageLoader &loader,
+                                    const ImageMetaData &metadata,
+                                    const InterpolationType interpolation,
+                                    const ExtensionType extension,
+                                    const f32 texture_resolution,
+                                    uint &image_info_id)
+{
+  /* Ignore empty images. */
+  if (!(metadata.channels > 0)) {
+    return nullptr;
+  }
+
+  /* Get metadata. */
+  const i32 width = metadata.width;
+  const i32 height = metadata.height;
+
+  /* Read pixels. */
+  vector<StorageType> pixels_storage;
+  StorageType *pixels;
+  const i64 max_size = max(width, height);
+  if (max_size == 0) {
+    /* Don't bother with empty images. */
+    return nullptr;
+  }
+
+  /* Compute scale factor rounded down to nearest power of 2. */
+  f32 scale_factor = 1.0f;
+  if (texture_resolution < 1.0f) {
+    scale_factor = powf(2.0f, floorf(log2f(texture_resolution)));
+  }
+
+  /* Allocate memory as needed, may be smaller to resize down. */
+  device_image *mem;
+  if (scale_factor > 0.0f && scale_factor < 1.0f) {
+    pixels_storage.resize(i64(width) * height * 4);
+    pixels = &pixels_storage[0];
+    mem = nullptr;
+  }
+  else {
+    mem = &this.alloc_full(
+        device, metadata.type, interpolation, extension, width, height, image_info_id);
+    pixels = mem->data<StorageType>();
+  }
+
+  if (pixels == nullptr || !loader.load_pixels(metadata, pixels)) {
+    /* Out of memory or failed to load image. */
+    if (mem) {
+      this.free_full(image_info_id);
+      image_info_id = KERNEL_IMAGE_NONE;
+    }
+    return nullptr;
+  }
+
+  /* Scale image down if needed. */
+  if (!pixels_storage.empty()) {
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "image_cache.cpp" ":" "" "" "249", "load_full").stream() << "Scaling image " << loader.name() << " by a factor of " << scale_factor << ".";
+    vector<StorageType> scaled_pixels;
+    i64 scaled_width;
+    i64 scaled_height;
+
+    util_image_resize_pixels(pixels_storage,
+                             width,
+                             height,
+                             metadata.is_rgba() ? 4 : 1,
+                             scale_factor,
+                             &scaled_pixels,
+                             &scaled_width,
+                             &scaled_height);
+
+    mem = &this.alloc_full(device,
+                           metadata.type,
+                           interpolation,
+                           extension,
+                           scaled_width,
+                           scaled_height,
+                           image_info_id);
+    StorageType *texture_pixels = mem->data<StorageType>();
+    std::copyN(scaled_pixels.data(), scaled_pixels.size(), texture_pixels);
+  }
+
+  return mem;
+}
+
+/* Tile image pool management. */
+
+/* Tile descriptor management. */
+
+/* Tile request processing. */
+
+/* Find the mip level that contains the tile index. */
+private i32 image_tile_find_miplevel(const KernelTileDescriptor *levels,
+                                     const i32 tile_levels,
+                                     const usize tile_idx,
+                                     usize &r_level_start)
+{
+  i32 miplevel = 0;
+  usize level_start = 0;
+  for (i32 m = 0; m < tile_levels; m++) {
+    const usize level_offset = levels[m] - tile_levels;
+    if (tile_idx < level_offset) {
+      break;
+    }
+    level_start = level_offset;
+    miplevel = m;
+  }
+  r_level_start = level_start;
+  return miplevel;
+}
+
+/* Atomically claim a tile for loading by this thread. Fails if the tile is loaded,
+ * failed or being loaded by another thread. */
+private bool image_tile_claim_load(KernelTileDescriptor &r_tile_descriptor)
+{
+  KernelTileDescriptor expected = KERNEL_TILE_LOAD_NONE;
+  return std::AtomicRef(r_tile_descriptor)
+      .compare_exchange_strong(expected, KERNEL_TILE_LOAD_IN_PROGRESS);
+}
+
+/* Statistics. */
+
+/* Copy to device. */
+}

@@ -1,0 +1,340 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bli
+ *
+ * A `BitVector` is a dynamically growing contiguous arrays of bits. Its main purpose is
+ * to provide a compact way to map indices to bools. It requires 8 times less memory compared to a
+ * `Vector<bool>`.
+ *
+ * Advantages of using a bit- instead of byte-vector are:
+ * - Uses less memory.
+ * - Allows checking the state of many elements at the same time (8 times more bits than bytes fit
+ *   into a CPU register). This can improve performance.
+ *
+ * The compact nature of storing bools in individual bits has some downsides that have to be kept
+ * in mind:
+ * - Writing to separate bits in the same int is not thread-safe. Therefore, an existing vector of
+ *   bool can't easily be replaced with a bit vector, if it is written to from multiple threads.
+ *   Read-only access from multiple threads is fine though.
+ * - Writing individual elements is more expensive when the array is in cache already. That is
+ *   because changing a bit is always a read-modify-write operation on the int the bit resides in.
+ * - Reading individual elements is more expensive when the array is in cache already. That is
+ *   because additional bit-wise operations have to be applied after the corresponding int is
+ *   read.
+ *
+ * Comparison to `std::Vector<bool>`:
+ * - `BitVector` has an interface that is more optimized for dealing with bits.
+ * - `BitVector` has an inline buffer that is used to avoid allocations when the vector is
+ *   small.
+ *
+ * Comparison to `BLI_bitmap`:
+ * - `BitVector` offers a more C++ friendly interface.
+ * - `BLI_bitmap` should only be used in C code that can not use `BitVector`.
+ */
+
+namespace blender {
+namespace bits {
+template<
+    /**
+     * Number of bits that can be stored in the vector without doing an allocation.
+     */
+    i64 InlineBufferCapacity = 64,
+
+    /**
+     * The allocator used by this vector. Should rarely be changed, except when you don't want that
+     * MEM_* is used internally.
+     */
+    typename Allocator = GuardedAllocator>
+class BitVector {
+ private:
+  static constexpr i64 required_ints_for_bits(const i64 number_of_bits) { return (number_of_bits + BitsPerInt - 1) / BitsPerInt; }
+
+  static constexpr i64 IntsInInlineBuffer = This::required_ints_for_bits(InlineBufferCapacity);
+  static constexpr i64 BitsInInlineBuffer = This::IntsInInlineBuffer * BitsPerInt;
+  static constexpr i64 AllocationAlignment = alignof(BitInt);
+
+  /**
+   * Points to the first integer used by the vector. It might point to the memory in the inline
+   * buffer.
+   */
+  BitInt *data_;
+
+  /** Current size of the vector in bits. */
+  i64 size_in_bits_;
+
+  /** Number of bits that fit into the vector until a reallocation has to occur. */
+  i64 capacity_in_bits_;
+
+  /** Used for allocations when the inline buffer is too small. */
+  [[no_unique_address]] Allocator allocator_;
+
+  /** Contains the bits as long as the vector is small enough. */
+  [[no_unique_address]] TypedBuffer<BitInt, IntsInInlineBuffer> inline_buffer_;
+
+ public:
+  implicit BitVector(Allocator allocator = {}) noexcept : allocator_(allocator)
+  {
+    this.data_ = this.inline_buffer_;
+    this.size_in_bits_ = 0;
+    this.capacity_in_bits_ = This::BitsInInlineBuffer;
+    uninitialized_fill_n(this.data_, This::IntsInInlineBuffer, BitInt(0));
+  }
+
+  implicit BitVector(NoExceptConstructor, Allocator allocator = {}) noexcept : BitVector(allocator) {}
+
+  implicit BitVector(const BoundedBitSpan span) : BitVector(NoExceptConstructor())
+  {
+    const i64 ints_to_copy = This::required_ints_for_bits(span.size());
+    if (span.size() <= This::BitsInInlineBuffer) {
+      /* The data is copied into the owned inline buffer. */
+      this.data_ = this.inline_buffer_;
+      this.capacity_in_bits_ = This::BitsInInlineBuffer;
+    }
+    else {
+      /* Allocate a new array because the inline buffer is too small. */
+      this.data_ = static_cast<BitInt *>(
+          this.allocator_.allocate(ints_to_copy * sizeof(BitInt), This::AllocationAlignment, "BitVector"));
+      this.capacity_in_bits_ = ints_to_copy * BitsPerInt;
+    }
+    this.size_in_bits_ = span.size();
+    uninitialized_copy_n(span.data(), ints_to_copy, this.data_);
+  }
+
+  BitVector(const BitVector &other) : BitVector(BoundedBitSpan(other)) { this.allocator_ = other.allocator_; }
+
+  BitVector(BitVector &&other) noexcept : BitVector(NoExceptConstructor(), other.allocator_)
+  {
+    if (other.is_inline()) {
+      /* Copy the data into the inline buffer. */
+      /* For small inline buffers, always copy all the bits because checking how many bits to copy
+       * would add additional overhead. */
+      i64 ints_to_copy = This::IntsInInlineBuffer;
+      if constexpr (This::IntsInInlineBuffer > 8) {
+        /* Avoid copying too much unnecessary data in case the inline buffer is large. */
+        ints_to_copy = other.used_ints_amount();
+      }
+      this.data_ = this.inline_buffer_;
+      uninitialized_copy_n(other.data_, ints_to_copy, this.data_);
+    }
+    else {
+      /* Steal the pointer. */
+      this.data_ = other.data_;
+    }
+    this.size_in_bits_ = other.size_in_bits_;
+    this.capacity_in_bits_ = other.capacity_in_bits_;
+
+    /* Clear the other vector because it has been moved from. */
+    other.data_ = other.inline_buffer_;
+    other.size_in_bits_ = 0;
+    other.capacity_in_bits_ = This::BitsInInlineBuffer;
+  }
+
+  /**
+   * Create a new vector with the given size and fill it with #value.
+   */
+  implicit BitVector(const i64 size_in_bits, const bool value = false, Allocator allocator = {})
+      : BitVector(NoExceptConstructor(), allocator)
+  {
+    this.resize(size_in_bits, value);
+  }
+
+  /**
+   * Create a bit vector based on an array of bools. Each byte of the input array maps to one bit.
+   */
+  BitVector(const Span<bool> values, Allocator allocator = {})
+      : BitVector(NoExceptConstructor(), allocator)
+  {
+    this.resize(values.size(), false);
+    or_bools_into_bits(values, this);
+  }
+
+  ~BitVector()
+  {
+    if (!this.is_inline()) {
+      this.allocator_.deallocate(this.data_);
+    }
+  }
+
+  BitVector &operator=(const BitVector &other) { return copy_assign_container(this, other); }
+  BitVector &operator=(BitVector &&other) { return move_assign_container(this, std::move(other)); }
+
+  implicit operator BoundedBitSpan() const
+  {
+    return {this.data_, IndexRange(this.size_in_bits_)};
+  }
+
+  implicit operator MutableBoundedBitSpan()
+  {
+    return {this.data_, IndexRange(this.size_in_bits_)};
+  }
+
+  /**
+   * Number of bits in the bit vector.
+   */
+  i64 size() const { return this.size_in_bits_; }
+
+  /**
+   * Number of bits that can be stored before the BitVector has to grow.
+   */
+  i64 capacity() const { return this.capacity_in_bits_; }
+  bool is_empty() const { return this.size_in_bits_ == 0; }
+  BitInt *data() { return this.data_; }
+  const BitInt *data() const { return this.data_; }
+
+  /**
+   * Get a read-only reference to a specific bit.
+   */
+  [[nodiscard]] BitRef operator[](const i64 index) const
+  {
+    assert(index >= 0);
+    assert(index < this.size_in_bits_);
+    return {this.data_, index};
+  }
+
+  /**
+   * Get a mutable reference to a specific bit.
+   */
+  [[nodiscard]] MutableBitRef operator[](const i64 index)
+  {
+    assert(index >= 0);
+    assert(index < this.size_in_bits_);
+    return {this.data_, index};
+  }
+
+  IndexRange index_range() const { return IndexRange(this.size_in_bits_); }
+
+  /**
+   * Add a new bit to the end of the vector.
+   */
+  void append(const bool value)
+  {
+    this.ensure_space_for_one();
+    MutableBitRef bit{this.data_, this.size_in_bits_};
+    bit.set(value);
+    this.size_in_bits_++;
+  }
+
+  BitIterator begin() const
+  {
+    return {this.data_, 0};
+  }
+
+  BitIterator end() const
+  {
+    return {this.data_, this.size_in_bits_};
+  }
+
+  MutableBitIterator begin()
+  {
+    return {this.data_, 0};
+  }
+
+  MutableBitIterator end()
+  {
+    return {this.data_, this.size_in_bits_};
+  }
+
+  /**
+   * Change the size of the vector. If the new vector is larger than the old one, the new elements
+   * are filled with #value.
+   */
+  void resize(const i64 new_size_in_bits, const bool value = false)
+  {
+    assert(new_size_in_bits >= 0);
+    const i64 old_size_in_bits = this.size_in_bits_;
+    if (new_size_in_bits > old_size_in_bits) {
+      this.reserve(new_size_in_bits);
+    }
+    this.size_in_bits_ = new_size_in_bits;
+    if (old_size_in_bits < new_size_in_bits) {
+      MutableBitSpan(this.data_, IndexRange::from_begin_end(old_size_in_bits, new_size_in_bits))
+          .set_all(value);
+    }
+  }
+
+  /**
+   * Set #value on every element.
+   */
+  void fill(const bool value) { MutableBitSpan(this.data_, this.size_in_bits_).set_all(value); }
+
+  /**
+   * Make sure that the capacity of the vector is large enough to hold the given amount of bits.
+   * The actual size is not changed.
+   */
+  void reserve(const i32 new_capacity_in_bits) { this.realloc_to_at_least(new_capacity_in_bits); }
+
+  /**
+   * Reset the size of the vector to zero elements, but keep the same memory capacity to be
+   * refilled again.
+   */
+  void clear() { this.size_in_bits_ = 0; }
+
+  /**
+   * Free memory and reset the vector to zero elements.
+   */
+  void clear_and_shrink()
+  {
+    this.size_in_bits_ = 0;
+    this.capacity_in_bits_ = 0;
+    if (!this.is_inline()) {
+      this.allocator_.deallocate(this.data_);
+    }
+    this.data_ = this.inline_buffer_;
+  }
+
+ private:
+  void ensure_space_for_one()
+  {
+    if (this.size_in_bits_ >= this.capacity_in_bits_) [[unlikely]] {
+      this.realloc_to_at_least(this.size_in_bits_ + 1);
+    }
+  }
+
+  __attribute__((noinline)) void realloc_to_at_least(const i64 min_capacity_in_bits,
+                                                     const BitInt initial_value_for_new_ints = 0)
+  {
+    if (this.capacity_in_bits_ >= min_capacity_in_bits) {
+      return;
+    }
+
+    const i64 min_capacity_in_ints = this.required_ints_for_bits(min_capacity_in_bits);
+
+    /* At least double the size of the previous allocation. */
+    const i64 min_new_capacity_in_ints = 2 * this.required_ints_for_bits(this.capacity_in_bits_);
+
+    const i64 new_capacity_in_ints = std::max(min_capacity_in_ints, min_new_capacity_in_ints);
+    const i64 ints_to_copy = this.used_ints_amount();
+
+    BitInt *new_data = static_cast<BitInt *>(
+        this.allocator_.allocate(new_capacity_in_ints * sizeof(BitInt), This::AllocationAlignment, "realloc_to_at_least"));
+    uninitialized_copy_n(this.data_, ints_to_copy, new_data);
+    /* Always initialize new capacity even if it isn't used yet. That's necessary to avoid warnings
+     * caused by using uninitialized memory. This happens when e.g. setting a clearing a bit in an
+     * uninitialized int. */
+    uninitialized_fill_n(
+        new_data + ints_to_copy, new_capacity_in_ints - ints_to_copy, initial_value_for_new_ints);
+
+    if (!this.is_inline()) {
+      this.allocator_.deallocate(this.data_);
+    }
+
+    this.data_ = new_data;
+    this.capacity_in_bits_ = new_capacity_in_ints * BitsPerInt;
+  }
+
+  bool is_inline() const { return this.data_ == this.inline_buffer_; }
+  i64 used_ints_amount() const { return this.required_ints_for_bits(this.size_in_bits_); }
+};
+
+template<i64 InlineBufferCapacity, typename Allocator>
+inline BoundedBitSpan to_best_bit_span(const BitVector<InlineBufferCapacity, Allocator> &data) { return data; }
+
+template<i64 InlineBufferCapacity, typename Allocator>
+inline MutableBoundedBitSpan to_best_bit_span(BitVector<InlineBufferCapacity, Allocator> &data) { return data; }
+}  // namespace bits
+
+using bits::BitVector;
+}  // namespace blender

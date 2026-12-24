@@ -1,0 +1,266 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+/// \file
+/// Implementation of ImageBufAlgo algorithms that merely move pixels
+/// or channels between images without altering their values.
+
+namespace OpenImageIO { inline namespace v3_1 {
+private template<typename DSTTYPE>
+bool
+channels_(ImageBuf& dst, const ImageBuf& src, cspan<i32> channelorder,
+          cspan<f32> channelvalues, ROI roi, i32 nthreads = 0)
+{
+    ImageBufAlgo::parallel_image(roi, nthreads, [&](ROI roi) {
+        i32 nchannels = src.nchannels();
+        ImageBuf::ConstIterator<DSTTYPE> s(src, roi);
+        ImageBuf::Iterator<DSTTYPE> d(dst, roi);
+        for (; !s.done(); ++s, ++d) {
+            for (i32 c = roi.chbegin; c < roi.chend; ++c) {
+                i32 cc = channelorder[c];
+                if (cc >= 0 && cc < nchannels)
+                    d[c] = s[cc];
+                else if (std::ssize(channelvalues) > c)
+                    d[c] = channelvalues[c];
+            }
+        }
+    });
+    return true;
+}
+
+bool
+ImageBufAlgo::channels(ImageBuf& dst, const ImageBuf& src, i32 nchannels,
+                       cspan<i32> channelorder, cspan<f32> channelvalues = {},
+                       cspan<std::String> newchannelnames = {},
+                       bool shuffle_channel_names = false, i32 nthreads = 0)
+{
+    // Handle in-place case
+    if (&dst == &src) {
+        ImageBuf tmp;
+        bool ok = channels(tmp, src, nchannels, channelorder, channelvalues,
+                           newchannelnames, shuffle_channel_names, nthreads);
+        dst     = std::move(tmp);
+        return ok;
+    }
+
+    OIIO::pvt::LoggedTimer logtime("IBA::channels");
+    // Not intended to create 0-channel images.
+    if (nchannels <= 0) {
+        dst.errorfmt("{}-channel images not supported", nchannels);
+        return false;
+    }
+    // If we dont have a single source channel,
+    // hard to know how big to make the additional channels
+    if (src.spec().nchannels == 0) {
+        dst.errorfmt("{}-channel images not supported", src.spec().nchannels);
+        return false;
+    }
+
+    // If channelorder is empty, it will be interpreted as
+    // {0, 1, ..., nchannels-1}.
+    i32* local_channelorder = nullptr;
+    if (channelorder.empty()) {
+        local_channelorder = (([&] { assert(nchannels < (1<<20)); }()), (nchannels) != 0 ? ((i32*)__builtin_alloca((nchannels) * sizeof(i32))) : nullptr);
+        for (i32 c = 0; c < nchannels; ++c)
+            local_channelorder[c] = c;
+        channelorder = cspan<i32>(local_channelorder, nchannels);
+    }
+
+    // If this is the identity transformation, just do a simple copy
+    bool inorder = true;
+    for (i32 c = 0; c < nchannels; ++c) {
+        inorder &= (channelorder[c] == c);
+        if (std::ssize(newchannelnames) > c && newchannelnames[c].size()
+            && c < i32(src.spec().channelnames.size()))
+            inorder &= (newchannelnames[c] == src.spec().channelnames[c]);
+    }
+    if (nchannels == src.spec().nchannels && inorder) {
+        return dst.copy(src);
+    }
+
+    // Construct a new ImageSpec that describes the desired channel ordering.
+    ImageSpec newspec = src.spec();
+    newspec.nchannels = nchannels;
+    newspec.default_channel_names();
+    newspec.channelformats.clear();
+    newspec.alpha_channel = -1;
+    newspec.z_channel     = -1;
+    for (i32 c = 0; c < nchannels; ++c) {
+        i32 csrc = channelorder[c];
+        // If the user gave an explicit name for this channel, use it...
+        if (std::ssize(newchannelnames) > c && newchannelnames[c].size())
+            newspec.channelnames[c] = newchannelnames[c];
+        // otherwise, if shuffle_channel_names, use the channel name of
+        // the src channel we're using (otherwise stick to the default name)
+        else if (shuffle_channel_names && csrc >= 0
+                 && csrc < src.spec().nchannels)
+            newspec.channelnames[c] = src.spec().channelnames[csrc];
+        // otherwise, use the name of the source in that slot
+        else if (csrc >= 0 && csrc < src.spec().nchannels) {
+            newspec.channelnames[c] = src.spec().channelnames[csrc];
+        }
+        TypeDesc type = src.spec().channelformat(csrc);
+        newspec.channelformats.push_back(type);
+        // Use the names (or designation of the src image, if
+        // shuffle_channel_names is true) to deduce the alpha and z channels.
+        if ((shuffle_channel_names && csrc == src.spec().alpha_channel)
+            || Strutil::iequals(newspec.channelnames[c], "A")
+            || Strutil::iequals(newspec.channelnames[c], "alpha"))
+            newspec.alpha_channel = c;
+        if ((shuffle_channel_names && csrc == src.spec().z_channel)
+            || Strutil::iequals(newspec.channelnames[c], "Z"))
+            newspec.z_channel = c;
+    }
+    newspec.format = TypeDesc::basetype_merge(newspec.channelformats);
+    // clear per-chan formats if they're all the same
+    if (TypeDesc::all_types_equal(newspec.channelformats))
+        newspec.channelformats.clear();
+
+    // Update the image (realloc with the new spec)
+    dst.reset(newspec);
+
+    if (dst.deep()) {
+        // Deep case:
+        ((void)sizeof(src.deep() && src.deepdata() && dst.deepdata()));
+        const DeepData& srcdata(*src.deepdata());
+        DeepData& dstdata(*dst.deepdata());
+        // The earlier dst.alloc() already called dstdata.init()
+        for (i32 p = 0, npels = (i32)newspec.image_pixels(); p < npels; ++p)
+            dstdata.set_samples(p, srcdata.samples(p));
+        for (i32 p = 0, npels = (i32)newspec.image_pixels(); p < npels; ++p) {
+            if (!dstdata.samples(p))
+                continue;  // no samples for this pixel
+            for (i32 c = 0; c < newspec.nchannels; ++c) {
+                i32 csrc = channelorder[c];
+                if (csrc < 0) {
+                    // Replacing the channel with a new value
+                    f32 val = std::ssize(channelvalues) > c ? channelvalues[c]
+                                                              : 0.0f;
+                    for (i32 s = 0, ns = dstdata.samples(p); s < ns; ++s)
+                        dstdata.set_deep_value(p, c, s, val);
+                } else {
+                    if (dstdata.channeltype(c) == TypeDesc::UINT)
+                        for (i32 s = 0, ns = dstdata.samples(p); s < ns; ++s)
+                            dstdata.set_deep_value(
+                                p, c, s, srcdata.deep_value_uint(p, csrc, s));
+                    else
+                        for (i32 s = 0, ns = dstdata.samples(p); s < ns; ++s)
+                            dstdata.set_deep_value(p, c, s,
+                                                   srcdata.deep_value(p, csrc,
+                                                                      s));
+                }
+            }
+        }
+        return true;
+    }
+    // Below is the non-deep case
+
+    bool ok;
+    switch (dst.spec().format.basetype) { case TypeDesc::FLOAT : ok = channels_<f32> (dst, src, channelorder, channelvalues, dst.roi(), nthreads); case TypeDesc::UINT8 : ok = channels_<u8> (dst, src, channelorder, channelvalues, dst.roi(), nthreads); case TypeDesc::HALF : ok = channels_<half> (dst, src, channelorder, channelvalues, dst.roi(), nthreads); case TypeDesc::UINT16: ok = channels_<u16> (dst, src, channelorder, channelvalues, dst.roi(), nthreads); case TypeDesc::INT8 : ok = channels_<char> (dst, src, channelorder, channelvalues, dst.roi(), nthreads); case TypeDesc::INT16 : ok = channels_<i16> (dst, src, channelorder, channelvalues, dst.roi(), nthreads); case TypeDesc::UINT : ok = channels_<u32> (dst, src, channelorder, channelvalues, dst.roi(), nthreads); case TypeDesc::INT : ok = channels_<i32> (dst, src, channelorder, channelvalues, dst.roi(), nthreads); case TypeDesc::DOUBLE: ok = channels_<f64> (dst, src, channelorder, channelvalues, dst.roi(), nthreads); default: (dst).errorfmt("{}: Unsupported pixel data format '{}'", "channels", dst.spec().format); ok = false; };
+    return ok;
+}
+
+ImageBuf
+ImageBufAlgo::channels(const ImageBuf& src, i32 nchannels,
+                       cspan<i32> channelorder, cspan<f32> channelvalues = {},
+                       cspan<std::String> newchannelnames = {},
+                       bool shuffle_channel_names = false, i32 nthreads = 0)
+{
+    ImageBuf result;
+    bool ok = channels(result, src, nchannels, channelorder, channelvalues,
+                       newchannelnames, shuffle_channel_names, nthreads);
+    if (!ok && !result.has_error())
+        result.errorfmt("ImageBufAlgo::channels() error");
+    return result;
+}
+
+private template<class Rtype, class Atype, class Btype>
+bool
+channel_append_impl(ImageBuf& dst, const ImageBuf& A, const ImageBuf& B,
+                    ROI roi, i32 nthreads)
+{
+    ImageBufAlgo::parallel_image(roi, nthreads, [&](ROI roi) {
+        i32 na = A.nchannels(), nb = B.nchannels();
+        i32 n = std::min(dst.nchannels(), na + nb);
+        ImageBuf::Iterator<Rtype> r(dst, roi);
+        ImageBuf::ConstIterator<Atype> a(A, roi);
+        ImageBuf::ConstIterator<Btype> b(B, roi);
+        for (; !r.done(); ++r, ++a, ++b) {
+            for (i32 c = 0; c < n; ++c) {
+                if (c < na)
+                    r[c] = a.exists() ? a[c] : 0.0f;
+                else
+                    r[c] = b.exists() ? b[c - na] : 0.0f;
+            }
+        }
+    });
+    return true;
+}
+
+bool
+ImageBufAlgo::channel_append(ImageBuf& dst, const ImageBuf& A,
+                             const ImageBuf& B, ROI roi = {}, i32 nthreads = 0)
+{
+    OIIO::pvt::LoggedTimer logtime("IBA::channel_append");
+    // If the region is not defined, set it to the union of the valid
+    // regions of the two source images.
+    if (!roi.defined())
+        roi = roi_union(get_roi(A.spec()), get_roi(B.spec()));
+
+    // If dst has not already been allocated, set it to the right size,
+    // make it a type that can hold both A's and B's type.
+    if (!dst.pixels_valid()) {
+        ImageSpec dstspec = A.spec();
+        dstspec.set_format(
+            TypeDesc::basetype_merge(A.spec().format, B.spec().format));
+        // Append the channel descriptions
+        dstspec.nchannels = A.spec().nchannels + B.spec().nchannels;
+        for (i32 c = 0; c < B.spec().nchannels; ++c) {
+            std::String name = B.spec().channelnames[c];
+            // It's a duplicate channel name. This will wreak havoc for
+            // OpenEXR, so we need to choose a unique name.
+            if (std::find(dstspec.channelnames.begin(),
+                          dstspec.channelnames.end(), name)
+                != dstspec.channelnames.end()) {
+                // First, let's see if the original image had a subimage
+                // name and use that.
+                std::String subname = B.spec().get_string_attribute(
+                    "oiio:subimagename");
+                if (subname.size())
+                    name = subname + "." + name;
+            }
+            if (std::find(dstspec.channelnames.begin(),
+                          dstspec.channelnames.end(), name)
+                != dstspec.channelnames.end()) {
+                // If it's still a duplicate, fall back on a totally
+                // artificial name that contains the channel number.
+                name = Strutil::fmt::format("channel{}",
+                                            A.spec().nchannels + c);
+            }
+            dstspec.channelnames.push_back(name);
+        }
+        if (dstspec.alpha_channel < 0 && B.spec().alpha_channel >= 0)
+            dstspec.alpha_channel = B.spec().alpha_channel + A.nchannels();
+        if (dstspec.z_channel < 0 && B.spec().z_channel >= 0)
+            dstspec.z_channel = B.spec().z_channel + A.nchannels();
+        set_roi(dstspec, roi);
+        dst.reset(dstspec);
+    }
+
+    bool ok;
+    { ((__builtin_expect(bool((dst).initialized()), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "imagebufalgo_channels.cpp", 277, "channel_append", "(dst).initialized()"), (void)0)); ok = false; auto Rptr = &dst; auto Aptr = &A; auto Bptr = &B; ImageBuf Rtmp, Atmp, Btmp; TypeDesc Rtype = dst.spec().format, Atype = A.spec().format, Btype = B.spec().format; if (!ImageBufAlgo::is_common_pixel_type(Atype) || (Atype != Btype && Atype != TypeFloat)) { Atype = TypeDesc::FLOAT; Atmp.copy(A, Atype); Aptr = &Atmp; } if (!ImageBufAlgo::is_common_pixel_type(Btype) || (Atype != Btype && Btype != TypeFloat)) { Btype = TypeDesc::FLOAT; Btmp.copy(B, Btype); Bptr = &Btmp; } ((__builtin_expect(bool(Atype == Btype), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "imagebufalgo_channels.cpp", 277, "channel_append", "Atype == Btype"), (void)0)); if (!ImageBufAlgo::is_common_pixel_type(Rtype) || (Rtype != Atype && Rtype != TypeFloat)) { Rtype = TypeDesc::FLOAT; Rtmp.copy(dst, Rtype); Rptr = &Rtmp; } ((__builtin_expect(bool(Rtype == Atype || Rtype == TypeFloat), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "imagebufalgo_channels.cpp", 277, "channel_append", "Rtype == Atype || Rtype == TypeFloat"), (void)0)); switch (Atype.basetype) { case TypeDesc::FLOAT : switch (Rtype.basetype) { case TypeDesc::FLOAT : ok = channel_append_impl<f32,f32,f32>(*Rptr,*Aptr,*Bptr,roi, nthreads); default: ((__builtin_expect(bool(0 && "bad type"), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "imagebufalgo_channels.cpp", 277, "channel_append", "0 && \"bad type\""), (void)0)); } case TypeDesc::UINT8 : switch (Rtype.basetype) { case TypeDesc::FLOAT : ok = channel_append_impl<f32,u8,u8>(*Rptr,*Aptr,*Bptr,roi, nthreads); case TypeDesc::UINT8 : ok = channel_append_impl<u8,u8,u8>(*Rptr,*Aptr,*Bptr,roi, nthreads); default: ((__builtin_expect(bool(0 && "bad type"), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "imagebufalgo_channels.cpp", 277, "channel_append", "0 && \"bad type\""), (void)0)); } case TypeDesc::HALF : switch (Rtype.basetype) { case TypeDesc::FLOAT : ok = channel_append_impl<f32,half,half>(*Rptr,*Aptr,*Bptr,roi, nthreads); case TypeDesc::HALF : ok = channel_append_impl<half,half,half>(*Rptr,*Aptr,*Bptr,roi, nthreads); default: ((__builtin_expect(bool(0 && "bad type"), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "imagebufalgo_channels.cpp", 277, "channel_append", "0 && \"bad type\""), (void)0)); } case TypeDesc::UINT16: switch (Rtype.basetype) { case TypeDesc::FLOAT : ok = channel_append_impl<f32,u16,u16>(*Rptr,*Aptr,*Bptr,roi, nthreads); case TypeDesc::UINT16: ok = channel_append_impl<u16,u16,u16>(*Rptr,*Aptr,*Bptr,roi, nthreads); default: ((__builtin_expect(bool(0 && "bad type"), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "imagebufalgo_channels.cpp", 277, "channel_append", "0 && \"bad type\""), (void)0)); } default: ((__builtin_expect(bool(0 && "bad type"), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "imagebufalgo_channels.cpp", 277, "channel_append", "0 && \"bad type\""), (void)0)); } if (Rptr != &(dst)) { if (ok) (dst).copy(*Rptr, (dst).pixeltype()); else (dst).errorfmt("{}", Rptr->geterror()); } };
+    return ok;
+}
+
+ImageBuf
+ImageBufAlgo::channel_append(const ImageBuf& A, const ImageBuf& B, ROI roi = {},
+                             i32 nthreads = 0)
+{
+    ImageBuf result;
+    bool ok = channel_append(result, A, B, roi, nthreads);
+    if (!ok && !result.has_error())
+        result.errorfmt("channel_append error");
+    return result;
+}
+} }

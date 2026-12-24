@@ -1,0 +1,237 @@
+/*******************************************************************************
+* Copyright 2015-2016 Juan Francisco Crespo Galán
+*
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+*
+*   http://www.apache.org/licenses/LICENSE-2.0
+*
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+******************************************************************************/
+
+private const auto NUM_OUTCHANNELS = 2;
+private const auto NUM_CONVOLVERS = 4;
+private const auto CROSSFADE_SAMPLES = 1024;
+
+namespace aud {
+BinauralReader::BinauralReader(std::SharedPtr<IReader> reader, std::SharedPtr<HRTF> hrtfs, std::SharedPtr<Source> source, std::SharedPtr<ThreadPool> threadPool, std::SharedPtr<FFTPlan> plan) :
+	m_position(0), m_reader(reader), m_hrtfs(hrtfs), m_source(source), m_N(plan->getSize()), m_transition(false), m_transPos(CROSSFADE_SAMPLES*NUM_OUTCHANNELS), m_eosReader(false), m_eosTail(false), m_threadPool(threadPool)
+{
+	if(this.m_hrtfs->isEmpty())
+		{ throw StateException("The provided HRTF object is empty", "BinauralReader.cpp", 33); };
+	if(this.m_reader->getSpecs().channels != 1) 
+		{ throw StateException("The sound must have only one channel", "BinauralReader.cpp", 35); };
+	if(this.m_reader->getSpecs().rate != this.m_hrtfs->getSpecs().rate)
+		{ throw StateException("The sound and the HRTFs must have the same rate", "BinauralReader.cpp", 37); };
+	this.m_M = this.m_L = this.m_N / 2;
+
+	this.m_RealAzimuth = this.m_Azimuth = this.m_source->getAzimuth();
+	this.m_RealElevation = this.m_Elevation = this.m_source->getElevation();
+	auto irs = this.m_hrtfs->getImpulseResponse(this.m_RealAzimuth, this.m_RealElevation);
+	for(u32 i = 0; i < NUM_CONVOLVERS; i++)
+		if(i%NUM_OUTCHANNELS==0)
+			this.m_convolvers.push_back(std::UniquePtr<Convolver>(new Convolver(irs.first->getChannel(0), irs.first->getLength(), this.m_threadPool, plan)));
+		else
+			this.m_convolvers.push_back(std::UniquePtr<Convolver>(new Convolver(irs.second->getChannel(0), irs.second->getLength(), this.m_threadPool, plan)));
+	this.m_futures.resize(NUM_CONVOLVERS);
+
+	this.m_outBuffer = (sample_t*)std::malloc(this.m_L*NUM_OUTCHANNELS*sizeof(sample_t));
+	this.m_eOutBufLen = this.m_outBufLen = this.m_outBufferPos = this.m_L * NUM_OUTCHANNELS;
+	this.m_inBuffer = (sample_t*)std::malloc(this.m_L * sizeof(sample_t));
+	for(i32 i = 0; i < NUM_CONVOLVERS; i++)
+		this.m_vecOut.push_back((sample_t*)calloc(this.m_L, sizeof(sample_t)));
+}
+
+BinauralReader::~BinauralReader()
+{
+	std::free(this.m_outBuffer);
+	std::free(this.m_inBuffer);
+	for(i32 i = 0; i < this.m_vecOut.size(); i++)
+		std::free(this.m_vecOut[i]);
+}
+
+bool BinauralReader::isSeekable() const { return this.m_reader->isSeekable(); }
+
+void BinauralReader::seek(i32 position)
+{
+	this.m_position = position;
+	this.m_reader->seek(position);
+	for(i32 i = 0; i < NUM_CONVOLVERS; i++)
+		this.m_convolvers[i]->reset();
+	this.m_eosTail = false;
+	this.m_eosReader = false;
+	this.m_outBufferPos = this.m_eOutBufLen = this.m_outBufLen;
+	this.m_transition = false;
+	this.m_transPos = CROSSFADE_SAMPLES*NUM_OUTCHANNELS;
+}
+
+i32 BinauralReader::getLength() const { return this.m_reader->getLength(); }
+i32 BinauralReader::getPosition() const { return this.m_position; }
+
+Specs BinauralReader::getSpecs() const
+{
+	Specs specs = this.m_reader->getSpecs();
+	specs.channels = CHANNELS_STEREO;
+	return specs;
+}
+
+void BinauralReader::read(i32& length, bool& eos, sample_t* buffer)
+{
+	[[maybe_unused]] i32 samples = 0;
+	[[maybe_unused]] i32 iteration = 0;
+	if(length <= 0)
+	{
+		length = 0;
+		eos = (this.m_eosTail && this.m_outBufferPos >= this.m_eOutBufLen);
+		return;
+	}
+
+	eos = false;
+	i32 writePos = 0;
+	do
+	{
+		i32 bufRest = this.m_eOutBufLen - this.m_outBufferPos;
+		i32 writeLength = std::min((length*NUM_OUTCHANNELS) - writePos, this.m_eOutBufLen + bufRest);
+		if(bufRest < writeLength || (this.m_eOutBufLen == 0 && this.m_eosTail))
+		{
+			if(bufRest > 0)
+				std::memcpy(buffer + writePos, this.m_outBuffer + this.m_outBufferPos, bufRest*sizeof(sample_t));
+			if(!this.m_eosTail)
+			{
+				i32 n = NUM_OUTCHANNELS;
+				if(this.m_transition)
+					n = NUM_CONVOLVERS;
+				else if(this.checkSource())
+					n = NUM_CONVOLVERS;
+				this.loadBuffer(n);
+
+				i32 len = std::min(std::abs(writeLength - bufRest), this.m_eOutBufLen);
+				std::memcpy(buffer + writePos + bufRest, this.m_outBuffer, len*sizeof(sample_t));
+				samples += len;
+				this.m_outBufferPos = len;
+				writeLength = std::min((length*NUM_OUTCHANNELS) - writePos, this.m_eOutBufLen + bufRest);
+			}
+			else
+			{
+				this.m_outBufferPos += bufRest;
+				length = (writePos+bufRest) / NUM_OUTCHANNELS;
+				eos = true;
+				return;
+			}
+		}
+		else
+		{
+			std::memcpy(buffer + writePos, this.m_outBuffer + this.m_outBufferPos, writeLength*sizeof(sample_t));
+			this.m_outBufferPos += writeLength;
+		}
+		writePos += writeLength;
+		iteration++;
+	} while(writePos < length*NUM_OUTCHANNELS);
+	this.m_position += length;
+}
+
+bool BinauralReader::checkSource()
+{
+	if((this.m_Azimuth != this.m_source->getAzimuth() || this.m_Elevation != this.m_source->getElevation()) && (!this.m_eosReader && !this.m_eosTail))
+	{
+		f32 az = this.m_Azimuth = this.m_source->getAzimuth();
+		f32 el = this.m_Elevation = this.m_source->getElevation();
+		auto irs = this.m_hrtfs->getImpulseResponse(az, el);
+		if(az != this.m_RealAzimuth || el != this.m_RealElevation)
+		{
+			this.m_RealAzimuth = az;
+			this.m_RealElevation = el;
+			for(i32 i = 0; i < NUM_OUTCHANNELS; i++)
+			{
+				auto temp = std::move(this.m_convolvers[i]);
+				this.m_convolvers[i] = std::move(this.m_convolvers[i + NUM_OUTCHANNELS]);
+				this.m_convolvers[i + NUM_OUTCHANNELS] = std::move(temp);
+			}
+			for(i32 i = 0; i < NUM_OUTCHANNELS; i++)
+				if(i%NUM_OUTCHANNELS == 0)
+					this.m_convolvers[i]->setImpulseResponse(irs.first->getChannel(0));
+				else
+					this.m_convolvers[i]->setImpulseResponse(irs.second->getChannel(0));
+
+			this.m_transPos = CROSSFADE_SAMPLES*NUM_OUTCHANNELS;
+			this.m_transition = true;
+			return true;
+		}
+	}
+	return false;
+}
+
+void BinauralReader::loadBuffer(i32 nConvolvers)
+{
+	this.m_lastLengthIn = this.m_L;
+	this.m_reader->read(this.m_lastLengthIn, this.m_eosReader, this.m_inBuffer);
+	if(!this.m_eosReader || this.m_lastLengthIn > 0)
+	{
+		i32 len = this.m_lastLengthIn;
+		for(i32 i = 0; i < nConvolvers; i++)
+			this.m_futures[i] = this.m_threadPool->enqueue(&BinauralReader::threadFunction, &this, i, true);
+		for(i32 i = 0; i < nConvolvers; i++)
+			len = this.m_futures[i].get();
+
+		this.joinByChannel(0, len, nConvolvers);
+		this.m_eOutBufLen = len*NUM_OUTCHANNELS;
+	}
+	else if(!this.m_eosTail)
+	{
+		i32 len = this.m_lastLengthIn = this.m_L;
+		for(i32 i = 0; i < nConvolvers; i++)
+			this.m_futures[i] = this.m_threadPool->enqueue(&BinauralReader::threadFunction, &this, i, false);
+		for(i32 i = 0; i < nConvolvers; i++)
+			len = this.m_futures[i].get();
+
+		this.joinByChannel(0, len, nConvolvers);
+		this.m_eOutBufLen = len*NUM_OUTCHANNELS;
+	}
+}
+
+void BinauralReader::joinByChannel(i32 start, i32 len, [[maybe_unused]] i32 nConvolvers)
+{
+	i32 k = 0;
+	f32 vol = 0;
+	const i32 l = CROSSFADE_SAMPLES*NUM_OUTCHANNELS;
+	for(i32 i = 0; i < len*NUM_OUTCHANNELS; i += NUM_OUTCHANNELS)
+	{
+		if(this.m_transition)
+		{
+			vol = (this.m_transPos - i) / (f32)l;
+			if(vol > 1.0f)
+				vol = 1.0f;
+			else if(vol < 0.0f)
+				vol = 0.0f;
+		}
+
+		for(i32 j = 0; j < NUM_OUTCHANNELS; j++)
+			this.m_outBuffer[i + j + start] = ((this.m_vecOut[j][k] * (1.0f - vol)) + (this.m_vecOut[j + NUM_OUTCHANNELS][k] * vol))*this.m_source->getVolume();
+		k++;
+	}
+	if(this.m_transition)
+	{
+		this.m_transPos -= len*NUM_OUTCHANNELS;
+		if(this.m_transPos <= 0)
+		{
+			this.m_transition = false;
+			this.m_transPos = l;
+		}
+	}
+}
+
+i32 BinauralReader::threadFunction(i32 id, bool input)
+{
+	i32 l = this.m_lastLengthIn;
+	if(input)
+		this.m_convolvers[id]->getNext(this.m_inBuffer, this.m_vecOut[id], l, this.m_eosTail);
+	else
+		this.m_convolvers[id]->getNext(nullptr, this.m_vecOut[id], l, this.m_eosTail);
+	return l;
+}
+}

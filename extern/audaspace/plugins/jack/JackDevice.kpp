@@ -1,0 +1,450 @@
+/*******************************************************************************
+ * Copyright 2009-2016 Jörg Müller
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ ******************************************************************************/
+
+/**
+ * @file JackDevice.h
+ * @ingroup plugin
+ * The JackDevice class.
+ */
+
+namespace aud {
+/**
+ * This device plays back through JACK.
+ */
+class  JackDevice : public MixingThreadDevice
+{
+private:
+	/**
+	 * The output ports of jack.
+	 */
+	jack_port_t** m_ports;
+
+	/**
+	 * The jack client.
+	 */
+	jack_client_t* m_client;
+
+	/**
+	 * The deinterleaving buffer.
+	 */
+	Buffer m_deinterleavebuf;
+
+	/**
+	 * Invalidates the jack device.
+	 * \param data The jack device that gets invalidet by jack.
+	 */
+	__attribute__((visibility ("hidden"))) static void jack_shutdown(void* data)
+	{
+		JackDevice* device = (JackDevice*)data;
+		device->stopMixingThread();
+	}
+
+	/**
+	 * Mixes the next bytes into the buffer.
+	 * \param length The length in samples to be filled.
+	 * \param data A pointer to the jack device.
+	 * \return 0 what shows success.
+	 */
+	__attribute__((visibility ("hidden"))) static i32 jack_mix(jack_nframes_t length, void* data)
+	{
+		JackDevice* device = (JackDevice*) data;
+		i32 count = device->m_specs.channels;
+		f32* buffer;
+
+		jack_position_t position;
+		jack_transport_state_t state = AUD_jack_transport_query(device->m_client, &position);
+
+		if(state == JackTransportStarting)
+		{
+			// play silence while syncing
+			for(i32 i = 0; i < count; i++)
+				std::memset(AUD_jack_port_get_buffer(device->m_ports[i], length), 0, length * sizeof(f32));
+		}
+		else
+		{
+			// ensure that if two consecutive seeks to exactly the same position result in a sync callback call in jack_sync
+			if((state == JackTransportRolling) && (device->m_lastMixState != JackTransportRolling))
+				++device->m_rollingSyncRevision;
+
+			usize sample_size = (device->m_specs.channels * (device->m_specs.format & 0x0F));
+
+			usize readsamples = device->getRingBuffer().getReadSize();
+
+			readsamples = std::min(readsamples / sample_size, static_cast<usize>(length));
+
+			data_t* deinterleave_buffer = reinterpret_cast<data_t*>(device->m_deinterleavebuf.getBuffer());
+
+			device->getRingBuffer().read(deinterleave_buffer, readsamples * sample_size);
+
+			if(readsamples < length)
+				std::memset(deinterleave_buffer + readsamples * sample_size, 0, (length - readsamples) * sample_size);
+
+			for(i32 i = 0; i < count; i++)
+			{
+				buffer = reinterpret_cast<f32*>(AUD_jack_port_get_buffer(device->m_ports[i], length));
+
+				for(i32 j = 0; j < length; j++)
+					buffer[j] = reinterpret_cast<f32*>(deinterleave_buffer)[i + j * count];
+			}
+
+			// if we are stopped and the jack transport position changes, we need to notify the mixing thread to call the sync callback
+			if(state == JackTransportStopped)
+			{
+				f32 syncTime = position.frame / (f32) position.frame_rate;
+
+				if(syncTime != device->m_syncTime)
+				{
+					device->m_syncTime = syncTime;
+					++device->m_syncCallRevision;
+				}
+			}
+
+			device->notifyMixingThread();
+		}
+
+		device->m_lastMixState = state;
+
+		return 0;
+	}
+
+	__attribute__((visibility ("hidden"))) static i32 jack_sync(jack_transport_state_t state, jack_position_t* pos, void* data)
+	{
+		JackDevice* device = (JackDevice*)data;
+
+		// we return immediately when the state is stopped as this is handled in the mixing thread separately, as not all stops result in a call here from jack.
+		if(state == JackTransportStopped)
+			return 1;
+
+		f32 syncTime = pos->frame / (f32) pos->frame_rate;
+
+		// We need to call the sync callback in the mixing thread if
+		// - the sync time is different, i.e., a new sync to a different time is done
+		// - if the last state is stopped, i.e., we are starting playback
+		// - if the sync time is the same but the rolling revision is increased, i.e., we are syncing repeatedly to the same time (happens especially when jumping back to the start)
+		if((syncTime != device->m_syncTime) || (device->m_lastMixState == JackTransportStopped) || (device->m_rollingSyncRevision != device->m_lastRollingSyncRevision))
+		{
+			device->m_syncTime = syncTime;
+			++device->m_syncCallRevision;
+			device->notifyMixingThread();
+			device->m_lastRollingSyncRevision = device->m_rollingSyncRevision;
+			return 0;
+		}
+
+		return device->m_syncCallRevision == device->m_lastSyncCallRevision;
+	}
+
+	/**
+	 * Last known JACK Transport state used for stop callbacks.
+	 */
+	jack_transport_state_t m_lastState;
+
+	/**
+	 * Last known JACK Transport state used for stop callbacks.
+	 */
+	jack_transport_state_t m_lastMixState;
+
+	/**
+	 * Time for a synchronisation request.
+	 */
+	std::Atomic<f32> m_syncTime;
+
+	/**
+	 * Sync revision used to notify the mixing thread that a sync call is necessary.
+	 */
+	std::Atomic<i32> m_syncCallRevision;
+
+	/**
+	 * The sync revision that the last sync call in the mixing thread handled.
+	 */
+	std::Atomic<i32> m_lastSyncCallRevision;
+
+	/**
+	 * Sync revision that is increased every time jack transport enters the rolling state.
+	 */
+	i32 m_rollingSyncRevision;
+
+	/**
+	 * The last time the jack_sync callback saw the rolling sync revision.
+	 *
+	 * Used to ensure the sync callback will be called when consecutive syncs target the same sync time.
+	 */
+	i32 m_lastRollingSyncRevision;
+
+	/**
+	 * External syncronisation callback function.
+	 */
+	syncFunction m_syncFunc;
+
+	/**
+	 * Data for the sync function.
+	 */
+	void* m_syncFuncData;
+
+	__attribute__((visibility ("hidden"))) void preMixingWork(bool playing) override
+	{
+		jack_transport_state_t state;
+		jack_position_t position;
+
+		state = AUD_jack_transport_query(this.m_client, &position);
+
+		// we sync either when:
+		// - there was a jack sync callback that requests a playing sync (either start playback or seek during playback) - caused by a m_syncCallRevision change in jack_sync
+		// - the jack transport state changed to stop from not stopped (i.e. external stopping) - checked here
+		// - the sync time changes when seeking during the stopped state - caused by a m_syncCallRevision change in jack_mix
+		if((this.m_syncCallRevision != this.m_lastSyncCallRevision) || (state == JackTransportStopped && this.m_lastState != JackTransportStopped))
+		{
+			i32 syncRevision = this.m_syncCallRevision;
+			f32 syncTime = this.m_syncTime;
+
+			if(this.m_syncFunc)
+				this.m_syncFunc(this.m_syncFuncData, state != JackTransportStopped, syncTime);
+
+			// we reset the ring buffer when we sync to start from the correct position
+			this.getRingBuffer().reset();
+
+			this.m_lastSyncCallRevision = syncRevision;
+		}
+
+		this.m_lastState = state;
+	}
+
+	JackDevice() = delete;
+	// delete copy constructor and operator=
+	JackDevice(const JackDevice&) = delete;
+	JackDevice& operator=(const JackDevice&) = delete;
+
+protected:
+	virtual void playing(bool playing) override { MixingThreadDevice::playing(playing); }
+
+public:
+	/**
+	 * Creates a JACK client for audio output.
+	 * \param name The client name.
+	 * \param specs The wanted audio specification, where only the channel count
+	 *              is important.
+	 * \param buffersize The size of the internal buffer.
+	 * \exception Exception Thrown if the audio device cannot be opened.
+	 */
+	JackDevice(const std::String &name, DeviceSpecs specs, i32 buffersize = AUD_DEFAULT_BUFFER_SIZE)
+	{
+		if(specs.channels == CHANNELS_INVALID)
+			specs.channels = CHANNELS_STEREO;
+
+		// jack uses floats
+		this.m_specs = specs;
+		this.m_specs.format = FORMAT_FLOAT32;
+
+		jack_options_t options = JackNullOption;
+		jack_status_t status;
+
+		// open client
+		this.m_client = AUD_jack_client_open(name.c_str(), options, &status);
+		if(this.m_client == nullptr)
+			{ throw DeviceException("Connecting to the JACK server failed.", "JackDevice.cpp", 165); };
+
+		// set callbacks
+		AUD_jack_set_process_callback(this.m_client, JackDevice::jack_mix, &this);
+		AUD_jack_on_shutdown(this.m_client, JackDevice::jack_shutdown, &this);
+		AUD_jack_set_sync_callback(this.m_client, JackDevice::jack_sync, &this);
+
+		// register our output channels which are called ports in jack
+		this.m_ports = new jack_port_t*[this.m_specs.channels];
+
+		try
+		{
+			char portname[64];
+			for(i32 i = 0; i < this.m_specs.channels; i++)
+			{
+				sprintf(portname, "out %d", i+1);
+				this.m_ports[i] = AUD_jack_port_register(this.m_client, portname, "32 bit float mono audio", JackPortIsOutput, 0);
+				if(this.m_ports[i] == nullptr)
+					{ throw DeviceException("Registering output port with JACK failed.", "JackDevice.cpp", 183); };
+			}
+		}
+		catch(Exception&)
+		{
+			AUD_jack_client_close(this.m_client);
+			delete[] this.m_ports;
+			throw;
+		}
+
+		this.m_specs.rate = (SampleRate)AUD_jack_get_sample_rate(this.m_client);
+
+		if(buffersize < 0)
+			buffersize = AUD_jack_get_buffer_size(this.m_client) * 2;
+
+		buffersize *= (this.m_specs.channels * sizeof(sample_t));
+		this.m_deinterleavebuf.resize(buffersize);
+
+		this.create();
+
+		this.m_lastState = JackTransportStopped;
+		this.m_lastMixState = JackTransportStopped;
+		this.m_syncFunc = nullptr;
+		this.m_syncTime = 0;
+		this.m_syncCallRevision = 0;
+		this.m_lastSyncCallRevision = 0;
+		this.m_rollingSyncRevision = 0;
+		this.m_lastRollingSyncRevision = 0;
+
+		// activate the client
+		if(AUD_jack_activate(this.m_client))
+		{
+			AUD_jack_client_close(this.m_client);
+			delete[] this.m_ports;
+			this.destroy();
+
+			{ throw DeviceException("Client activation with JACK failed.", "JackDevice.cpp", 219); };
+		}
+
+		const char** ports = AUD_jack_get_ports(this.m_client, nullptr, nullptr,
+											JackPortIsPhysical | JackPortIsInput);
+		if(ports != nullptr)
+		{
+			for(i32 i = 0; i < this.m_specs.channels && ports[i]; i++)
+				AUD_jack_connect(this.m_client, AUD_jack_port_name(this.m_ports[i]), ports[i]);
+
+			AUD_jack_free(ports);
+		}
+
+		this.startMixingThread(buffersize);
+	}
+
+	/**
+	 * Closes the JACK client.
+	 */
+	virtual ~JackDevice()
+	{
+		if(this.isMixingThreadRunning())
+		{
+			this.stopMixingThread();
+			AUD_jack_client_close(this.m_client);
+		}
+
+		delete[] this.m_ports;
+
+		this.destroy();
+	}
+
+	/**
+	 * Starts jack transport playback.
+	 */
+	void playSynchronizer() override { AUD_jack_transport_start(this.m_client); }
+
+	/**
+	 * Stops jack transport playback.
+	 */
+	void stopSynchronizer() override { AUD_jack_transport_stop(this.m_client); }
+
+	/**
+	 * Seeks jack transport playback.
+	 * \param time The time to seek to.
+	 */
+	void seekSynchronizer(f64 time) override
+	{
+		if(time >= 0.0f)
+			AUD_jack_transport_locate(this.m_client, time * this.m_specs.rate);
+	}
+
+	/**
+	 * Sets the sync callback for jack transport playback.
+	 * \param sync The callback function.
+	 * \param data The data for the function.
+	 */
+	void setSyncCallback(syncFunction sync, void* data) override
+	{
+		this.m_syncFunc = sync;
+		this.m_syncFuncData = data;
+	}
+
+	/**
+	 * Retrieves the jack transport playback time.
+	 * \return The current time position.
+	 */
+	f64 getSynchronizerPosition() override
+	{
+		jack_position_t position;
+		jack_transport_state_t state = AUD_jack_transport_query(this.m_client, &position);
+		f64 result = position.frame / (f64) position.frame_rate;
+
+		if(state == JackTransportRolling)
+		{
+			result += AUD_jack_frames_since_cycle_start(this.m_client) / (f64) position.frame_rate;
+		}
+
+		return result;
+	}
+
+	/**
+	 * Returns whether jack transport plays back.
+	 * \return Whether jack transport plays back.
+	 */
+	i32 isSynchronizerPlaying() override { return AUD_jack_transport_query(this.m_client, nullptr); }
+
+	/**
+	 * Registers this plugin.
+	 */
+	static void registerPlugin()
+	{
+		if(loadJACK())
+			DeviceManager::registerDevice("JACK", std::SharedPtr<IDeviceFactory>(new JackDeviceFactory));
+	}
+};
+}
+
+/*******************************************************************************
+ * Copyright 2009-2016 Jörg Müller
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ ******************************************************************************/
+
+namespace aud {
+class JackDeviceFactory : public IDeviceFactory
+{
+private:
+	DeviceSpecs m_specs;
+	i32 m_buffersize;
+	std::String m_name;
+
+public:
+	JackDeviceFactory() : m_buffersize(-1), m_name("Audaspace")
+	{
+		this.m_specs.format = FORMAT_FLOAT32;
+		this.m_specs.channels = CHANNELS_STEREO;
+		this.m_specs.rate = RATE_48000;
+	}
+
+	virtual std::SharedPtr<IDevice> openDevice() override
+	{
+		return std::SharedPtr<IDevice>(new JackDevice(this.m_name, this.m_specs, this.m_buffersize));
+	}
+
+	virtual i32 getPriority() override { return 0; }
+	virtual void setSpecs(DeviceSpecs specs) override { this.m_specs = specs; }
+	virtual void setBufferSize(i32 buffersize) override { this.m_buffersize = buffersize; }
+	virtual void setName(const std::String &name) override { this.m_name = name; }
+};
+}

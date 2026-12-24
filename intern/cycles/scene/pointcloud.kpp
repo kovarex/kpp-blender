@@ -1,0 +1,519 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+class PointCloud : public Geometry {
+ public:
+  static const NodeType *get_node_type();
+  template<typename T> static const NodeType *register_type();
+  static std::UniquePtr<Node> create(const NodeType *type);
+  static const NodeType *node_type_;
+  static thread_mutex node_type_mutex_;
+
+  enum RenderAs {
+    RENDER_AS_POINTS,
+    RENDER_AS_GSPLATS,
+  };
+
+  /* Default values for Gaussian splat attributes, matching defaults in Blender EEVEE.
+   * Default rotation is an identity quaternion. */
+  static inline const float4 DEFAULT_GSPLAT_RADIANCE_BASE = make_float4(0.0f, 0.0f, 0.0f, 0.5f);
+  static inline const float3 DEFAULT_GSPLAT_SCALE = make_float3(1e-3f, 1e-3f, 1e-3f);
+
+  /* PointCloud Point */
+  struct Point {
+    i32 index;
+
+    void bounds_grow(const packed_float3 *points, const f32 *radius, BoundBox &bounds) const
+    {
+      bounds.grow(points[this.index], radius[this.index]);
+    }
+
+    void bounds_grow(const packed_float3 *points,
+                     const f32 *radius,
+                     const Transform &aligned_space,
+                     BoundBox &bounds) const
+    {
+      const float3 P = transform_point(&aligned_space, float3(points[this.index]));
+      bounds.grow(P, radius[this.index]);
+    }
+
+    void bounds_grow(const float4 &point, BoundBox &bounds) const { bounds.grow(make_float3(point), point.w); }
+
+    float4 motion_key(const f32 *radius,
+                      const Attribute *attr_P,
+                      const Attribute *attr_R,
+                      const usize num_steps,
+                      const f32 time,
+                      usize p) const
+    {
+      /* Figure out which steps we need to fetch and their
+       * interpolation factor. */
+      const usize max_step = num_steps - 1;
+      const usize step = min((usize)(time * max_step), max_step - 1);
+      const f32 t = time * max_step - step;
+      /* Fetch vertex coordinates. */
+      const float4 curr_key = this.point_for_step(radius, attr_P, attr_R, step, p);
+      const float4 next_key = this.point_for_step(radius, attr_P, attr_R, step + 1, p);
+      /* Interpolate between steps. */
+      return (1.0f - t) * curr_key + t * next_key;
+    }
+
+    float4 point_for_step(const f32 *radius,
+                          const Attribute *attr_P,
+                          const Attribute *attr_R,
+                          const usize step,
+                          usize p) const
+    {
+      const i32 num_steps = attr_P->num_motion_steps();
+      const f32 r = attr_R ? attr_R->data_at_time_step<f32>(step, num_steps)[p] : radius[p];
+      return make_float4(float3(attr_P->data_at_time_step<packed_float3>(step, num_steps)[p]), r);
+    }
+  };
+
+  protected: array<i32> shader;
+
+  public: const SocketType *get_shader_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("shader"));
+    return socket;
+  }
+
+  bool shader_is_modified() const { const SocketType *socket = this.get_shader_socket(); return this.socket_is_modified(*socket); }
+  void tag_shader_modified() { const SocketType *socket = this.get_shader_socket(); this.socket_modified.set(socket->modified_flag_bit); }
+
+  array<i32> const &get_shader() const
+  {
+    const SocketType *socket = this.get_shader_socket();
+    return This::get_socket_value<array<i32>>(&this, *socket);
+  }
+
+  void set_shader(array<i32> &value) { const SocketType *socket = this.get_shader_socket(); this.set(*socket, value); }
+  array<i32> &get_shader() { const SocketType *socket = this.get_shader_socket(); return This::get_socket_value<array<i32>>(&this, *socket); }
+
+  /* Constructor/Destructor */
+  PointCloud() : Geometry(This::get_node_type(), Geometry::POINTCLOUD) { this.add_builtin_attributes(); }
+  ~PointCloud() override;
+
+  /* Geometry */
+  void clear_non_sockets() { Geometry::clear(true); }
+
+  void clear(const bool preserve_shaders = false) override
+  {
+    Geometry::clear(preserve_shaders);
+
+    this.shader.clear();
+    this.attributes.clear();
+    this.add_builtin_attributes();
+
+    this.tag_position_modified();
+    this.tag_radius_modified();
+    this.tag_shader_modified();
+  }
+
+  void resize(const i32 numpoints)
+  {
+    Attribute *attr_P = this.attributes.add(ATTR_STD_POSITION);
+    attr_P->resize(numpoints);
+    Attribute *attr_R = this.attributes.add(ATTR_STD_RADIUS);
+    attr_R->resize(numpoints);
+    this.shader.resize(numpoints);
+    this.attributes.resize();
+
+    this.tag_position_modified();
+    this.tag_radius_modified();
+    this.tag_shader_modified();
+  }
+
+  void copy_center_to_motion_step(const i32 motion_step)
+  {
+    const i32 attr_step = motion_step + 1;
+    const usize numpoints = this.num_points();
+
+    Attribute *attr_P = this.attributes.find(ATTR_STD_POSITION);
+    if (attr_P->has_motion()) {
+      std::copyN(this.get_position(), numpoints, attr_P->data_for_write<packed_float3>(attr_step));
+    }
+
+    Attribute *attr_R = this.attributes.find(ATTR_STD_RADIUS);
+    if (attr_R->has_motion()) {
+      std::copyN(this.get_radius(), numpoints, attr_R->data_for_write<f32>(attr_step));
+    }
+
+    /* Gaussian splat attributes. */
+    if (Attribute *attr_radiance_base = this.attributes.find(ATTR_STD_GSPLAT_RADIANCE_BASE);
+        attr_radiance_base && attr_radiance_base->has_motion())
+    {
+      std::copyN(attr_radiance_base->data<float4>(),
+                 numpoints,
+                 attr_radiance_base->data_for_write<float4>(attr_step));
+    }
+    if (Attribute *attr_scale = this.attributes.find(ATTR_STD_GSPLAT_SCALE);
+        attr_scale && attr_scale->has_motion())
+    {
+      std::copyN(attr_scale->data<packed_float3>(),
+                 numpoints,
+                 attr_scale->data_for_write<packed_float3>(attr_step));
+    }
+    if (Attribute *attr_rotation = this.attributes.find(ATTR_STD_GSPLAT_ROTATION);
+        attr_rotation && attr_rotation->has_motion())
+    {
+      std::copyN(attr_rotation->data<Quaternion>(),
+                 numpoints,
+                 attr_rotation->data_for_write<Quaternion>(attr_step));
+    }
+  }
+
+  void compute_bounds() override
+  {
+    BoundBox bnds = BoundBox::empty;
+    const usize numpoints = this.num_points();
+    const packed_float3 *points_data = this.get_position();
+    const f32 *radius_data = this.get_radius();
+
+    if (numpoints > 0) {
+      for (usize i = 0; i < numpoints; i++) {
+        bnds.grow(points_data[i], radius_data[i]);
+      }
+
+      const Attribute *attr_P = this.attributes.find(ATTR_STD_POSITION);
+      const Attribute *attr_R = this.attributes.find(ATTR_STD_RADIUS);
+      if (this.use_motion_blur && attr_P->has_motion()) {
+        for (i32 attr_step = 1; attr_step < attr_P->num_motion_steps(); attr_step++) {
+          const packed_float3 *motion_P = attr_P->data<packed_float3>(attr_step);
+          const f32 *motion_R = attr_R->data<f32>(attr_step);
+          for (usize i = 0; i < numpoints; i++) {
+            bnds.grow(motion_P[i], motion_R[i]);
+          }
+        }
+      }
+
+      if (!bnds.valid()) {
+        bnds = BoundBox::empty;
+
+        /* skip nan or inf coordinates */
+        for (usize i = 0; i < numpoints; i++) {
+          bnds.grow_safe(points_data[i], radius_data[i]);
+        }
+
+        if (this.use_motion_blur && attr_P->has_motion()) {
+          for (i32 attr_step = 1; attr_step < attr_P->num_motion_steps(); attr_step++) {
+            const packed_float3 *motion_P = attr_P->data<packed_float3>(attr_step);
+            const f32 *motion_R = attr_R->data<f32>(attr_step);
+            for (usize i = 0; i < numpoints; i++) {
+              bnds.grow_safe(motion_P[i], motion_R[i]);
+            }
+          }
+        }
+      }
+    }
+
+    if (!bnds.valid()) {
+      /* empty mesh */
+      bnds.grow(make_float3(0.0f, 0.0f, 0.0f));
+    }
+
+    this.bounds = bnds;
+  }
+
+  void apply_transform(const Transform &tfm, const bool apply_to_motion) override
+  {
+    /* compute uniform scale */
+    const float3 c0 = transform_get_column(&tfm, 0);
+    const float3 c1 = transform_get_column(&tfm, 1);
+    const float3 c2 = transform_get_column(&tfm, 2);
+    const f32 scalar = powf(fabsf(dot(cross(c0, c1), c2)), 1.0f / 3.0f);
+
+    /* apply transform to points */
+    packed_float3 *points_data = this.get_position_for_write();
+    f32 *radius_data = this.get_radius_for_write();
+    const usize numpoints = this.num_points();
+    for (usize i = 0; i < numpoints; i++) {
+      const float3 co = transform_point(&tfm, points_data[i]);
+      const f32 r = radius_data[i] * scalar;
+
+      /* scale for radius is only correct for uniform scale */
+      points_data[i] = co;
+      radius_data[i] = r;
+    }
+
+    if (apply_to_motion) {
+      Attribute *attr_P = this.attributes.find(ATTR_STD_POSITION);
+      Attribute *attr_R = this.attributes.find(ATTR_STD_RADIUS);
+
+      if (attr_P->has_motion()) {
+        const bool has_motion_radius = attr_R->has_motion();
+        for (i32 step = 1; step <= i32(attr_P->motion.size()); step++) {
+          packed_float3 *motion_P = attr_P->data_for_write<packed_float3>(step);
+          f32 *motion_R = has_motion_radius ? attr_R->data_for_write<f32>(step) : nullptr;
+          for (usize i = 0; i < numpoints; i++) {
+            motion_P[i] = transform_point(&tfm, motion_P[i]);
+            if (motion_R) {
+              /* scale for curve radius is only correct for uniform scale */
+              motion_R[i] *= scalar;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /* Points */
+  Point get_point(const i32 i) const
+  {
+    Point point = {i};
+    return point;
+  }
+
+  usize num_points() const
+  {
+    const Attribute *attr = this.attributes.find(ATTR_STD_POSITION);
+    return attr ? attr->size : 0;
+  }
+
+  usize num_attributes() const { return 1; }
+
+  /* UDIM */
+  void get_uv_tiles(ustring map, std::HashSet<i32> &tiles) override
+  {
+    Attribute *attr;
+
+    if (map.empty()) {
+      attr = this.attributes.find(ATTR_STD_UV);
+    }
+    else {
+      attr = this.attributes.find(map);
+    }
+
+    if (attr) {
+      attr->get_uv_tiles(&this, ATTR_PRIM_GEOMETRY, tiles);
+    }
+  }
+
+  PrimitiveType primitive_type() const override
+  {
+    if (this.render_as == RENDER_AS_GSPLATS) {
+      const Attribute *attr_radiance_base = this.attributes.find(ATTR_STD_GSPLAT_RADIANCE_BASE);
+      const Attribute *attr_scale = this.attributes.find(ATTR_STD_GSPLAT_SCALE);
+      const Attribute *attr_rotation = this.attributes.find(ATTR_STD_GSPLAT_ROTATION);
+      if (attr_radiance_base && attr_scale && attr_rotation) {
+        return this.has_motion_blur() ? PRIMITIVE_MOTION_GSPLAT : PRIMITIVE_GSPLAT;
+      }
+    }
+    return this.has_motion_blur() ? PRIMITIVE_MOTION_POINT : PRIMITIVE_POINT;
+  }
+
+  /* BVH */
+  void pack(Scene *scene, uint *packed_shader)
+  {
+    const usize numpoints = this.num_points();
+    i32 *shader_data = this.shader.data();
+
+    Shader *default_shader = (this.primitive_type() & PRIMITIVE_GSPLAT) ? scene->default_gsplat :
+                                                                     scene->default_surface;
+
+    uint shader_id = 0;
+    uint last_shader = -1;
+    for (usize i = 0; i < numpoints; i++) {
+      if (last_shader != shader_data[i]) {
+        last_shader = shader_data[i];
+        Shader *shader = (last_shader < this.used_shaders.size()) ?
+                             static_cast<Shader *>(this.used_shaders[last_shader]) :
+                             default_shader;
+        shader_id = scene->shader_manager->get_shader_id(shader);
+      }
+      packed_shader[i] = shader_id;
+    }
+  }
+
+  /* Recalculate point radius to bound Gaussian splats. */
+  void update_gsplat_radii()
+  {
+    /* Calculate radius attribute to bound the Gaussian splats based on the splat scale, allowing
+     * splats to be added to BVH as point primitives.
+     *
+     * Calculation is based on
+     *
+     *     Nicolas Moenne-Loccoz et al.
+     *     "3D Gaussian Ray Tracing: Fast Tracing of Particle Scenes" (2024)
+     *     ACM Transactions on Graphics and SIGGRAPH Asia
+     *     https://gaussiantracer.github.io/
+     *
+     * Using Formula (7) from the paper with some tweaks to work with bounding spheres.
+     * Since spheres are rotation-agnostic we only consider scale. */
+
+    if ((this.primitive_type() & PRIMITIVE_GSPLAT) == 0) {
+      return;
+    }
+
+    Attribute *attr_radiance_base = this.attributes.find(ATTR_STD_GSPLAT_RADIANCE_BASE);
+    Attribute *attr_scale = this.attributes.find(ATTR_STD_GSPLAT_SCALE);
+    if (!attr_radiance_base || !attr_scale) {
+      return;
+    }
+
+    const float4 *radiance_base_data = attr_radiance_base->data<float4>();
+    const packed_float3 *scale_data = attr_scale->data<packed_float3>();
+
+    f32 *radius_data = this.get_radius_for_write();
+
+    auto estimate_gsplat_radius = [](const f32 opacity, const float3 scale) -> f32 {
+      /* Minimum response of the Gaussian splat which must be captured.
+       * The value comes from the paper. */
+      constexpr f32 ALPHA_MIN = 0.01f;
+
+      if (opacity < ALPHA_MIN) {
+        return 0.0f;
+      }
+      const f32 factor = sqrtf(2.0f * logf(opacity / ALPHA_MIN));
+      return reduce_max(fabs(factor * scale));
+    };
+
+    /* Calculate bounding radius for the center step or Gaussian splats without motion blur. */
+    parallel_for(blocked_range<usize>(0, this.num_points(), 32), [&](const blocked_range<usize> &r) {
+      for (usize i = r.begin(); i != r.end(); i++) {
+        radius_data[i] = estimate_gsplat_radius(radiance_base_data[i].w, scale_data[i]);
+      }
+    });
+
+    Attribute *attr_R = this.attributes.find(ATTR_STD_RADIUS);
+    if (attr_R->has_motion()) {
+      for (i32 step = 1; step <= i32(attr_R->motion.size()); step++) {
+        const float4 *motion_radiance_base = attr_radiance_base->has_motion() ?
+                                                 attr_radiance_base->data<float4>(step) :
+                                                 radiance_base_data;
+        const packed_float3 *motion_scale = attr_scale->has_motion() ?
+                                                attr_scale->data<packed_float3>(step) :
+                                                scale_data;
+        f32 *motion_R = attr_R->data_for_write<f32>(step);
+        parallel_for(
+            blocked_range<usize>(0, this.num_points(), 32), [&](const blocked_range<usize> &r) {
+              for (usize i = r.begin(); i != r.end(); i++) {
+                motion_R[i] = estimate_gsplat_radius(motion_radiance_base[i].w, motion_scale[i]);
+              }
+            });
+      }
+    }
+  }
+
+  /* Create attributes that are required but missing for rendering the point cloud as a 3D
+   * gaussian splat. This includes radiance base, scale, and rotation. The attributes are filled
+   * with default values:
+   * - Radiance base is a half-opaque, neutral grey color.
+   * - Scale is a small value, mainly obtained empirically with the goal to provide a way to get
+   *   an idea of the shape of the 3D Gaussian splat without requiring too much render time.
+   * - Rotation is defaulted to identity quaternion. */
+  void create_missing_gsplat_attributes()
+  {
+    const usize numpoints = this.num_points();
+
+    if (Attribute *attr_radiance_base = this.attributes.find(ATTR_STD_GSPLAT_RADIANCE_BASE);
+        !attr_radiance_base)
+    {
+      attr_radiance_base = this.attributes.add(ATTR_STD_GSPLAT_RADIANCE_BASE);
+      float4 *radiance_base = attr_radiance_base->data_for_write<float4>();
+      std::fillN(radiance_base, numpoints, This::DEFAULT_GSPLAT_RADIANCE_BASE);
+    }
+
+    if (Attribute *attr_scale = this.attributes.find(ATTR_STD_GSPLAT_SCALE); !attr_scale) {
+      attr_scale = this.attributes.add(ATTR_STD_GSPLAT_SCALE);
+      packed_float3 *scale = attr_scale->data_for_write<packed_float3>();
+      std::fillN(scale, numpoints, This::DEFAULT_GSPLAT_SCALE);
+    }
+
+    if (Attribute *attr_rotation = this.attributes.find(ATTR_STD_GSPLAT_ROTATION); !attr_rotation) {
+      attr_rotation = this.attributes.add(ATTR_STD_GSPLAT_ROTATION);
+      Quaternion *quaternion = attr_rotation->data_for_write<Quaternion>();
+      std::fillN(quaternion, numpoints, identity_quaternion());
+    }
+  }
+
+  protected: RenderAs render_as;
+
+  public: const SocketType *get_render_as_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("render_as"));
+    return socket;
+  }
+
+  bool render_as_is_modified() const { const SocketType *socket = this.get_render_as_socket(); return this.socket_is_modified(*socket); }
+
+  void tag_render_as_modified()
+  {
+    const SocketType *socket = this.get_render_as_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  RenderAs const &get_render_as() const
+  {
+    const SocketType *socket = this.get_render_as_socket();
+    return This::get_socket_value<RenderAs>(&this, *socket);
+  }
+
+  void set_render_as(RenderAs value) { const SocketType *socket = this.get_render_as_socket(); this.set(*socket, value); }
+
+ private:
+  void add_builtin_attributes()
+  {
+    this.attributes.add(ATTR_STD_POSITION);
+    this.attributes.add(ATTR_STD_RADIUS);
+  }
+
+  friend class BVH2;
+  friend class BVHBuild;
+  friend class BVHSpatialSplit;
+  friend class DiagSplit;
+  friend class EdgeDice;
+  friend class GeometryManager;
+  friend class ObjectManager;
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* PointCloud Point */
+
+/* PointCloud */
+
+const NodeType *PointCloud::node_type_ = nullptr;
+thread_mutex PointCloud::node_type_mutex_;
+bool PointCloud_register_on_init = NodeType::register_on_init(PointCloud::get_node_type);
+std::UniquePtr<Node> PointCloud::create(const NodeType *) { return std::makeUnique<PointCloud>(); }
+
+const NodeType *PointCloud::get_node_type()
+{
+  if (This::node_type_ == nullptr)
+  {
+    thread_scoped_lock lock(This::node_type_mutex_);
+    if (This::node_type_ == nullptr)
+    {
+      This::node_type_ = PointCloud::register_type<PointCloud>();
+    }
+  }
+  return This::node_type_;
+}
+
+template<typename T> const NodeType *PointCloud::register_type()
+{
+  NodeType *type = NodeType::add(
+      "pointcloud", This::create, NodeType::NONE, Geometry::get_node_base_type());
+
+  { static array<i32> defval = array<i32>(); static_assert(std::isSame<decltype(T::shader), array<i32>>); type->register_input(ustring("shader"), ustring("Shader"), SocketType::INT_ARRAY, offsetof(T, shader), &defval, nullptr, nullptr, 0); };
+
+  static NodeEnum render_as_enum;
+  render_as_enum.insert("points", RENDER_AS_POINTS);
+  render_as_enum.insert("gaussian_splats", RENDER_AS_GSPLATS);
+
+  { static i32 defval = RENDER_AS_POINTS; assert((sizeof(T::render_as)) == sizeof(i32)); type->register_input(ustring("render_as"), ustring("Render As"), SocketType::ENUM, offsetof(T, render_as), &defval, &render_as_enum, nullptr); };
+
+  return type;
+}
+
+PointCloud::~PointCloud() = default;
+}

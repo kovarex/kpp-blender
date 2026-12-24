@@ -1,0 +1,437 @@
+/* SPDX-FileCopyrightText: 2024-2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup imbuf
+ */
+
+namespace blender {
+namespace imbuf::partial_update {
+/**
+ * Max number of changesets to keep in history.
+ *
+ * Longer history needs more memory and processing, but lets more consumers benefit from partial
+ * changes, when they don't redraw/update on every frame.
+ */
+constexpr i32 MAX_HISTORY_LEN = 4;
+
+/**
+ * Get the chunk number for the given pixel coordinate.
+ *
+ * As chunks are squares this can be used for both x and y axis.
+ */
+private i32 chunk_number_for_pixel(i32 pixel_offset)
+{
+  i32 chunk_offset = pixel_offset / CHUNK_SIZE;
+  if (pixel_offset < 0) {
+    chunk_offset -= 1;
+  }
+  return chunk_offset;
+}
+
+/** Dirty chunks of a buffer at a given resolution. */
+class Changeset {
+public:
+ private:
+  /** Dirty flag for each chunk. */
+  BitVector<> chunk_modified_flags_;
+  /** True if any chunk is modified. */
+  bool has_modified_chunks_ = false;
+
+ public:
+  /** Global changeset ID for these changes. */
+  ChangesetID changeset_id = 0;
+  /** Width of the buffer in pixels. */
+  i32 buffer_width = 0;
+  /** Height of the buffer in pixels. */
+  i32 buffer_height = 0;
+  /** Number of chunks along the x-axis. */
+  i32 chunk_x_len = 0;
+  /** Number of chunks along the y-axis. */
+  i32 chunk_y_len = 0;
+
+  void clear() { this.init_chunks(this.chunk_x_len, this.chunk_y_len); }
+
+  /**
+   * Update the chunk grid to match the buffer resolution.
+   *
+   * \returns true: resolution has been updated.
+   *          false: resolution was unchanged.
+   */
+  bool update_resolution(const ImBuf *image_buffer)
+  {
+    if (this.buffer_width == image_buffer->x && this.buffer_height == image_buffer->y) {
+      return false;
+    }
+
+    this.buffer_width = image_buffer->x;
+    this.buffer_height = image_buffer->y;
+
+    const i32 new_chunk_x_len = divide_ceil_u(this.buffer_width, CHUNK_SIZE);
+    const i32 new_chunk_y_len = divide_ceil_u(this.buffer_height, CHUNK_SIZE);
+    this.init_chunks(new_chunk_x_len, new_chunk_y_len);
+    return true;
+  }
+
+  void mark_region(const rcti &updated_region)
+  {
+    i32 start_x_chunk = chunk_number_for_pixel(updated_region.xmin);
+    i32 end_x_chunk = chunk_number_for_pixel(updated_region.xmax - 1);
+    i32 start_y_chunk = chunk_number_for_pixel(updated_region.ymin);
+    i32 end_y_chunk = chunk_number_for_pixel(updated_region.ymax - 1);
+
+    /* Clamp to chunks inside the buffer. */
+    start_x_chunk = max_ii(0, start_x_chunk);
+    start_y_chunk = max_ii(0, start_y_chunk);
+    end_x_chunk = min_ii(this.chunk_x_len - 1, end_x_chunk);
+    end_y_chunk = min_ii(this.chunk_y_len - 1, end_y_chunk);
+
+    /* Early exit when nothing overlaps the buffer. */
+    if (start_x_chunk >= this.chunk_x_len || start_y_chunk >= this.chunk_y_len || end_x_chunk < 0 ||
+        end_y_chunk < 0) { return; }
+
+    this.mark_chunks_modified(start_x_chunk, start_y_chunk, end_x_chunk, end_y_chunk);
+  }
+
+  void mark_chunks_modified(i32 start_x_chunk, i32 start_y_chunk, i32 end_x_chunk, i32 end_y_chunk)
+  {
+    for (i32 chunk_y = start_y_chunk; chunk_y <= end_y_chunk; chunk_y++) {
+      for (i32 chunk_x = start_x_chunk; chunk_x <= end_x_chunk; chunk_x++) {
+        const i32 chunk_index = chunk_y * this.chunk_x_len + chunk_x;
+        this.chunk_modified_flags_[chunk_index].set();
+      }
+    }
+    this.has_modified_chunks_ = true;
+  }
+
+  bool has_modified_chunks() const { return this.has_modified_chunks_; }
+
+  void init_chunks(i32 chunk_x_len_, i32 chunk_y_len_)
+  {
+    this.chunk_x_len = chunk_x_len_;
+    this.chunk_y_len = chunk_y_len_;
+    const i32 chunk_len = this.chunk_x_len * this.chunk_y_len;
+    const i32 previous_chunk_len = this.chunk_modified_flags_.size();
+
+    this.chunk_modified_flags_.resize(chunk_len);
+    /* Fast exit: when the changeset was already empty there is nothing to reset. */
+    if (!this.has_modified_chunks()) {
+      return;
+    }
+    for (i32 index = 0; index < min_ii(chunk_len, previous_chunk_len); index++) {
+      this.chunk_modified_flags_[index].reset();
+    }
+    this.has_modified_chunks_ = false;
+  }
+
+  /** Merge the given changeset into the receiver. */
+  void merge(const Changeset &other)
+  {
+    assert(this.chunk_x_len == other.chunk_x_len);
+    assert(this.chunk_y_len == other.chunk_y_len);
+    const i32 chunk_len = this.chunk_x_len * this.chunk_y_len;
+
+    for (i32 chunk_index = 0; chunk_index < chunk_len; chunk_index++) {
+      this.chunk_modified_flags_[chunk_index].set(this.chunk_modified_flags_[chunk_index] ||
+                                                       other.chunk_modified_flags_[chunk_index]);
+    }
+    this.has_modified_chunks_ |= other.has_modified_chunks_;
+  }
+
+  /** Has the given chunk changed inside this changeset. */
+  bool is_modified(i32 chunk_x, i32 chunk_y) const
+  {
+    const i32 chunk_index = chunk_y * this.chunk_x_len + chunk_x;
+    return this.chunk_modified_flags_[chunk_index];
+  }
+
+  BitVector<> extract_modified_flags() { return std::move(this.chunk_modified_flags_); }
+};
+
+/**
+ * Global change ID tracking.
+ *
+ * This is global so that consumers can store only changeset IDs and detect changes even
+ * as image buffers change. If they would store #ImBuf pointers, the same #ImBuf address
+ * might get reused for another UDIM tile or pass.
+ */
+private std::Atomic<u64> g_change_id_counter = 0;
+
+/** Tracker of changes to an image buffer over time. */
+struct Tracker {
+  /** Changeset id of the first changeset kept in #history. */
+  ChangesetID first_changeset_id = 0;
+  /** Changeset id of the top changeset kept in #history. */
+  ChangesetID last_changeset_id = 0;
+  /** Changeset id at which the buffer resolution last changed. */
+  ChangesetID last_resize_changeset_id = 0;
+  /** Buffer resolution the tracker last observed. */
+  i32 buffer_width = 0, buffer_height = 0;
+
+  /** History of changesets. */
+  Vector<Changeset> history;
+  /** The current changeset. New changes will be added to this changeset. */
+  Changeset current_changeset;
+
+  Tracker() = delete;
+
+  implicit Tracker(const ChangesetID change_id)
+      : first_changeset_id(change_id), last_changeset_id(change_id)
+  {
+  }
+
+  void update_resolution(const ImBuf *image_buffer)
+  {
+    this.current_changeset.update_resolution(image_buffer);
+
+    if (this.buffer_width == image_buffer->x && this.buffer_height == image_buffer->y) {
+      return;
+    }
+
+    const bool had_resolution = this.buffer_width != 0 || this.buffer_height != 0;
+    this.buffer_width = image_buffer->x;
+    this.buffer_height = image_buffer->y;
+
+    if (had_resolution) {
+      this.mark_full_update();
+      this.last_resize_changeset_id = this.last_changeset_id;
+    }
+  }
+
+  void mark_full_update()
+  {
+    this.history.clear();
+    this.current_changeset.clear();
+    this.last_changeset_id = IMB_partial_update_changeset_id_next();
+    this.first_changeset_id = this.last_changeset_id;
+  }
+
+  void mark_region(const rcti &updated_region) { this.current_changeset.mark_region(updated_region); }
+
+  void ensure_empty_changeset()
+  {
+    if (!this.current_changeset.has_modified_chunks()) {
+      /* No need to create a new changeset when previous changeset does not contain any
+       * modified chunks. */
+      return;
+    }
+    this.commit_current_changeset();
+    this.limit_history();
+  }
+
+  /** \brief Move the current changeset to the history and resets the current changeset. */
+  void commit_current_changeset()
+  {
+    this.last_changeset_id = IMB_partial_update_changeset_id_next();
+    this.current_changeset.changeset_id = this.last_changeset_id;
+    this.history.append_as(std::move(this.current_changeset));
+    this.current_changeset = Changeset();
+  }
+
+  /** Limit the number of changesets kept in history. */
+  void limit_history()
+  {
+    const i32 num_items_to_remove = max_ii(this.history.size() - MAX_HISTORY_LEN, 0);
+    if (num_items_to_remove == 0) {
+      return;
+    }
+    /* Changes up to and including the last removed changeset can no longer be reconstructed. */
+    this.first_changeset_id = this.history[num_items_to_remove - 1].changeset_id;
+    this.history.remove(0, num_items_to_remove);
+  }
+
+  /**
+   * Collect all historic changes since a given changeset.
+   */
+  std::Optional<Changeset> changed_chunks_since(const ChangesetID from_changeset)
+  {
+    std::Optional<Changeset> changed_chunks = std::nullopt;
+    for (const Changeset &changeset : this.history) {
+      if (changeset.changeset_id <= from_changeset || !changeset.has_modified_chunks()) {
+        continue;
+      }
+      if (!changed_chunks.has_value()) {
+        changed_chunks = std::makeOptional<Changeset>();
+        changed_chunks->init_chunks(changeset.chunk_x_len, changeset.chunk_y_len);
+      }
+      changed_chunks->merge(changeset);
+    }
+    return changed_chunks;
+  }
+};
+
+void Changes::set_all_chunks_modified()
+{
+  this.chunk_x_len = divide_ceil_u(this.buffer_width, CHUNK_SIZE);
+  this.chunk_y_len = divide_ceil_u(this.buffer_height, CHUNK_SIZE);
+  this.modified_chunks.resize(i64(this.chunk_x_len) * this.chunk_y_len);
+  this.modified_chunks.fill(true);
+}
+
+Vector<rcti> Changes::modified_regions() const
+{
+  assert(this.modified_chunks.size() == i64(this.chunk_x_len) * this.chunk_y_len);
+
+  Vector<rcti> regions;
+  BitVector<> remaining = this.modified_chunks;
+
+  for (i32 start_y = 0; start_y < this.chunk_y_len; start_y++) {
+    for (i32 start_x = 0; start_x < this.chunk_x_len;) {
+      if (!remaining[start_y * this.chunk_x_len + start_x]) {
+        start_x++;
+        continue;
+      }
+
+      /* Extend right. */
+      i32 end_x = start_x;
+      while (end_x < this.chunk_x_len && remaining[start_y * this.chunk_x_len + end_x]) {
+        end_x++;
+      }
+
+      /* Extend up. */
+      i32 end_y = start_y + 1;
+      while (end_y < this.chunk_y_len) {
+        bool row_matches = true;
+        for (i32 x = start_x; x < end_x; x++) {
+          if (!remaining[end_y * this.chunk_x_len + x]) {
+            row_matches = false;
+            break;
+          }
+        }
+        if (!row_matches) {
+          break;
+        }
+        end_y++;
+      }
+
+      /* Consume all chunks covered by the region. */
+      for (i32 y = start_y; y < end_y; y++) {
+        for (i32 x = start_x; x < end_x; x++) {
+          remaining[y * this.chunk_x_len + x].reset();
+        }
+      }
+
+      rcti region;
+      BLI_rcti_init(&region,
+                    start_x * CHUNK_SIZE,
+                    min_ii(end_x * CHUNK_SIZE, this.buffer_width),
+                    start_y * CHUNK_SIZE,
+                    min_ii(end_y * CHUNK_SIZE, this.buffer_height));
+      regions.append(region);
+
+      start_x = end_x;
+    }
+  }
+  return regions;
+}
+
+private Tracker &tracker_ensure(ImBuf *ibuf)
+{
+  if (ibuf->partial_update == nullptr) {
+    /* Allocate new changeset ID for new tracker, needed to disambiguate two ImBufs that happened
+     * to be allocated at the same memory address.
+     *
+     * The GPU changeset ID is used if there is already a GPU texture, so GPU texture consumers
+     * do not get unnecessarily updated. */
+    const ChangesetID gpu_changeset_id = ibuf->gpu.partial_update_changeset_id;
+    const ChangesetID changeset_id = gpu_changeset_id >= 0 ?
+                                         gpu_changeset_id :
+                                         IMB_partial_update_changeset_id_next();
+    ibuf->partial_update = MEM_new<Tracker>("tracker_ensure", changeset_id);
+  }
+  return *ibuf->partial_update;
+}
+}  // namespace imbuf::partial_update
+
+/**
+ * Check if update tracking is needed, when either there is a tracker or a
+ * GPU texture exists. To avoid unnecessary memory/performance overhead.
+ */
+private bool imb_track_updates(const ImBuf *ibuf) { return ibuf->partial_update != nullptr || ibuf->gpu.texture != nullptr; }
+
+imbuf::ChangesetID IMB_partial_update_changeset_id_next()
+{
+  return imbuf::ChangesetID(blender::imbuf::partial_update::g_change_id_counter.fetch_add(1) + 1);
+}
+
+imbuf::ChangesetID IMB_partial_update_changeset_id_current()
+{
+  return imbuf::ChangesetID(blender::imbuf::partial_update::g_change_id_counter.load());
+}
+
+void IMB_partial_update_mark_region(ImBuf *ibuf, const rcti &region)
+{
+  std::ScopedLock lock(ibuf->partial_update_mutex);
+  if (!imb_track_updates(ibuf)) {
+    return;
+  }
+  blender::imbuf::partial_update::Tracker &tracker = blender::imbuf::partial_update::tracker_ensure(ibuf);
+  tracker.update_resolution(ibuf);
+  tracker.mark_region(region);
+}
+
+void IMB_partial_update_mark_full(ImBuf *ibuf)
+{
+  ibuf->full_update_changeset_id = IMB_partial_update_changeset_id_next();
+
+  std::ScopedLock lock(ibuf->partial_update_mutex);
+  if (!imb_track_updates(ibuf)) {
+    return;
+  }
+  blender::imbuf::partial_update::Tracker &tracker = blender::imbuf::partial_update::tracker_ensure(ibuf);
+  tracker.mark_full_update();
+}
+
+void IMB_mark_dirty(ImBuf *ibuf) { ibuf->userflags |= IB_BITMAPDIRTY; }
+
+void IMB_partial_update_flush(ImBuf *ibuf)
+{
+  std::ScopedLock lock(ibuf->partial_update_mutex);
+  blender::imbuf::partial_update::Tracker &tracker = blender::imbuf::partial_update::tracker_ensure(ibuf);
+  tracker.update_resolution(ibuf);
+  tracker.ensure_empty_changeset();
+}
+
+blender::imbuf::partial_update::Changes IMB_partial_update_collect(ImBuf *ibuf, const imbuf::ChangesetID last_changeset_id)
+{
+  std::ScopedLock lock(ibuf->partial_update_mutex);
+  blender::imbuf::partial_update::Tracker &tracker = blender::imbuf::partial_update::tracker_ensure(ibuf);
+
+  blender::imbuf::partial_update::Changes changes;
+  changes.buffer_width = ibuf->x;
+  changes.buffer_height = ibuf->y;
+
+  if (last_changeset_id < tracker.first_changeset_id) {
+    const bool resized = tracker.last_resize_changeset_id != 0 &&
+                         last_changeset_id < tracker.last_resize_changeset_id;
+    changes.kind = resized ? blender::imbuf::partial_update::Changes::Kind::Resized : blender::imbuf::partial_update::Changes::Kind::Full;
+    return changes;
+  }
+
+  if (last_changeset_id >= tracker.last_changeset_id) {
+    changes.kind = blender::imbuf::partial_update::Changes::Kind::None;
+    return changes;
+  }
+
+  std::Optional<blender::imbuf::partial_update::Changeset> changed = tracker.changed_chunks_since(last_changeset_id);
+  if (!changed.has_value() || !changed->has_modified_chunks()) {
+    changes.kind = blender::imbuf::partial_update::Changes::Kind::None;
+    return changes;
+  }
+
+  changes.kind = blender::imbuf::partial_update::Changes::Kind::Partial;
+  changes.chunk_x_len = changed->chunk_x_len;
+  changes.chunk_y_len = changed->chunk_y_len;
+  changes.modified_chunks = changed->extract_modified_flags();
+  return changes;
+}
+
+void IMB_partial_update_free(ImBuf *ibuf)
+{
+  if (ibuf->partial_update != nullptr) {
+    MEM_delete(ibuf->partial_update);
+    ibuf->partial_update = nullptr;
+  }
+}
+}  // namespace blender

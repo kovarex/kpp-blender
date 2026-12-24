@@ -1,0 +1,324 @@
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+private using namespace volk;
+
+namespace blender::gpu::render_graph {
+/**
+ * Stencil dynamic data: op + compare/write masks + reference.
+ * Moved here so it can be shared between pipeline code and command-buffer wrappers.
+ */
+struct StencilState {
+  u8 compare_mask;
+  u8 reference;
+  u8 write_mask;
+
+  bool operator==(const StencilState &other) const noexcept
+  {
+    return this.compare_mask == other.compare_mask && this.reference == other.reference &&
+           this.write_mask == other.write_mask;
+  }
+};
+
+/**
+ * Container for storing shader descriptor set and push constants.
+ *
+ * Compute and graphic shaders use the same structure to setup the pipeline for execution.
+ */
+struct VKPipelineData {
+  VkPipeline vk_pipeline;
+  VkPipelineLayout vk_pipeline_layout;
+  VkDescriptorSet vk_descriptor_set;
+
+  /** Range where the push constants are stored in the render graph storage */
+  IndexRange push_constants_range;
+};
+
+/**
+ * Container for storing viewport and scissor data used for
+ * draw nodes.
+ */
+struct VKViewportData {
+  Vector<VkViewport, GPU_MAX_VIEWPORTS> viewports;
+  Vector<VkRect2D, GPU_MAX_VIEWPORTS> scissors;
+
+  bool operator==(const VKViewportData &other) const
+  {
+    if (this.viewports.size() != other.viewports.size() || this.scissors.size() != other.scissors.size()) {
+      return false;
+    }
+
+    if (memcmp(this.viewports.data(), other.viewports.data(), this.viewports.size() * sizeof(VkViewport)) !=
+        0) { return false; }
+
+    if (memcmp(this.scissors.data(), other.scissors.data(), this.scissors.size() * sizeof(VkRect2D)) != 0) {
+      return false;
+    }
+
+    return true;
+  }
+
+  void reset()
+  {
+    this.viewports.clear();
+    this.scissors.clear();
+  }
+
+  VKViewportData() = default;
+  VKViewportData(const VKViewportData &other) = default;
+  VKViewportData(VKViewportData &&other) = default;
+  VKViewportData &operator=(VKViewportData &&other) = default;
+
+  /**
+   * Assign operator to reuse memory.
+   *
+   * Has been added to improve the performance of larger scenes where the viewport is often
+   * switched. Without a custom assign operator calling `assign_if_different` inside
+   * `vk_pipeline_dynamic_graphics_build_commands` would construct a temp VKViewportData with
+   * unneeded frees/allocs and reallocs.
+   */
+  VKViewportData &operator=(const VKViewportData &other)
+  {
+    this.viewports.clear();
+    this.scissors.clear();
+    this.viewports.extend(other.viewports);
+    this.scissors.extend(other.scissors);
+
+    return this;
+  }
+};
+
+struct VKPipelineDataGraphics {
+  VKPipelineData pipeline_data;
+  VKViewportData viewport;
+  std::Optional<VKVertexInputDescriptionPool::Key> vertex_input_description;
+  std::Optional<f32> line_width;
+  std::Optional<StencilState> stencil_state;
+  std::Optional<VkFrontFace> front_face;
+
+  void reset()
+  {
+    this.pipeline_data = {};
+    this.viewport.reset();
+    this.vertex_input_description.reset();
+    this.line_width.reset();
+    this.stencil_state.reset();
+    this.front_face.reset();
+  }
+};
+
+/** Resources bound for a compute/graphics pipeline. */
+struct VKBoundPipeline {
+  VkPipeline vk_pipeline;
+  VkDescriptorSet vk_descriptor_set;
+  VkPipelineLayout vk_pipeline_layout;
+};
+
+struct VKIndexBufferBinding {
+  VKResourceWithHandle<VkBuffer> buffer;
+  VkIndexType index_type;
+
+  bool operator==(const VKIndexBufferBinding &other) const
+  {
+    return this.buffer.resource_handle == other.buffer.resource_handle &&
+           this.buffer.vk_handle == other.buffer.vk_handle && this.index_type == other.index_type;
+  }
+};
+
+struct VKVertexBufferBindings {
+  u32 buffer_count;
+  ResourceHandle resource_handles[16];
+  VkBuffer buffer[16];
+  VkDeviceSize offset[16];
+
+  bool operator==(const VKVertexBufferBindings &other) const
+  {
+    return this.buffer_count == other.buffer_count &&
+           Span<VkBuffer>(this.buffer, this.buffer_count) ==
+               Span<VkBuffer>(other.buffer, other.buffer_count) &&
+           Span<VkDeviceSize>(this.offset, this.buffer_count) ==
+               Span<VkDeviceSize>(other.offset, this.buffer_count);
+  }
+};
+
+/**
+ * Vulkan keeps track of bound resources for graphics separate from compute.
+ * This struct store last bound resources for both bind points.
+ */
+struct VKBoundPipelines {
+  /** Last bound resources for compute pipeline. */
+  VKBoundPipeline compute;
+
+  /** Last bound resources for graphics pipeline. */
+  struct {
+    VKBoundPipeline pipeline;
+    VKIndexBufferBinding index_buffer;
+    VKVertexBufferBindings vertex_buffers;
+    VKViewportData viewport_state;
+    std::Optional<f32> line_width;
+    std::Optional<StencilState> stencil_state;
+    std::Optional<VkFrontFace> front_face;
+    std::Optional<VKVertexInputDescriptionPool::Key> vertex_input_description;
+  } graphics;
+};
+
+/**
+ * Record commands that update the dynamic state.
+ *
+ * - viewports
+ * - scissors
+ * - line width
+ * - stencil op + compare/write masks + reference
+ * - front face (when VK_EXT_extended_dynamic_state is available)
+ * - vertex input (when VK_EXT_vertex_input_dynamic_state is available)
+ */
+
+/**
+ * Record the commands to the given command buffer to bind the descriptor set, pipeline and push
+ * constants.
+ *
+ * Descriptor set and pipeline are only bound, when they are different than the last bound. The
+ * r_bound_pipelines are checked to identify if they are the last bound. Descriptor set and
+ * pipeline are bound at the given pipeline bind point.
+ *
+ * storage_push_constants contains all the push constants of the render graph. The
+ * pipeline_data.push_constants_range contains the valid range that needs to be bound. Any
+ * available push constants in the pipeline data always update the shader stages provided by
+ * `vk_shader_stage_flags`.
+ */
+}  // namespace blender::gpu::render_graph
+
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender::gpu::render_graph {
+void vk_pipeline_dynamic_graphics_build_commands(VKCommandBufferInterface &command_buffer,
+                                                 const VKPipelineDataGraphics &graphics,
+                                                 VKBoundPipelines &r_bound_pipelines)
+{
+  if (assign_if_different(r_bound_pipelines.graphics.viewport_state, graphics.viewport)) {
+    command_buffer.set_viewport(graphics.viewport.viewports);
+    command_buffer.set_scissor(graphics.viewport.scissors);
+  }
+  if (assign_if_different(r_bound_pipelines.graphics.line_width, graphics.line_width)) {
+    if (graphics.line_width.has_value()) {
+      command_buffer.set_line_width(*graphics.line_width);
+    }
+  }
+  if (assign_if_different(r_bound_pipelines.graphics.stencil_state, graphics.stencil_state)) {
+    if (graphics.stencil_state.has_value()) {
+      const StencilState &stencil_state = *graphics.stencil_state;
+      command_buffer.set_stencil_compare_mask(stencil_state.compare_mask);
+      command_buffer.set_stencil_write_mask(stencil_state.write_mask);
+      command_buffer.set_stencil_reference(stencil_state.reference);
+    }
+  }
+  if (assign_if_different(r_bound_pipelines.graphics.front_face, graphics.front_face)) {
+    if (graphics.front_face.has_value()) {
+      command_buffer.set_front_face(*graphics.front_face);
+    }
+  }
+  if (assign_if_different(r_bound_pipelines.graphics.vertex_input_description,
+                          graphics.vertex_input_description))
+  {
+    if (graphics.vertex_input_description.has_value()) {
+      VKDevice &device = VKBackend::get().device;
+      const VKVertexInputDescription &description = device.vertex_input_descriptions.get(
+          *graphics.vertex_input_description);
+      command_buffer.set_vertex_input(description.bindings, description.attributes);
+    }
+  }
+}
+
+void vk_pipeline_data_build_commands(VKCommandBufferInterface &command_buffer,
+                                     const VKPipelineData &pipeline_data,
+                                     Span<u8> storage_push_constants,
+                                     VKBoundPipeline &r_bound_pipeline,
+                                     VkPipelineBindPoint vk_pipeline_bind_point,
+                                     VkShaderStageFlags vk_shader_stage_flags)
+{
+  if (assign_if_different(r_bound_pipeline.vk_pipeline, pipeline_data.vk_pipeline)) {
+    command_buffer.bind_pipeline(vk_pipeline_bind_point, r_bound_pipeline.vk_pipeline);
+  }
+
+  const bool descriptor_set_changed = assign_if_different(r_bound_pipeline.vk_descriptor_set,
+                                                          pipeline_data.vk_descriptor_set);
+  const bool layout_changed = assign_if_different(r_bound_pipeline.vk_pipeline_layout,
+                                                  pipeline_data.vk_pipeline_layout);
+  if ((descriptor_set_changed || layout_changed) &&
+      r_bound_pipeline.vk_descriptor_set != VK_NULL_HANDLE)
+  {
+    command_buffer.bind_descriptor_sets(vk_pipeline_bind_point,
+                                        pipeline_data.vk_pipeline_layout,
+                                        0,
+                                        1,
+                                        &r_bound_pipeline.vk_descriptor_set,
+                                        0,
+                                        nullptr);
+  }
+
+  if (!pipeline_data.push_constants_range.is_empty()) {
+    Span<u8> pipeline_push_constants = storage_push_constants.slice(
+        pipeline_data.push_constants_range);
+    command_buffer.push_constants(pipeline_data.vk_pipeline_layout,
+                                  vk_shader_stage_flags,
+                                  0,
+                                  pipeline_push_constants.size(),
+                                  pipeline_push_constants.data());
+  }
+}
+
+void vk_index_buffer_binding_build_links(VKResourceStateTracker &resources,
+                                         VKRenderGraphLinks &links,
+                                         const VKIndexBufferBinding &index_buffer_binding)
+{
+  ResourceWithStamp resource = resources.get_buffer(index_buffer_binding.buffer);
+  links.buffers.append(blender::gpu::render_graph::VKRenderGraphBuffer{{resource, VK_ACCESS_INDEX_READ_BIT}});
+}
+
+void vk_index_buffer_binding_build_commands(VKCommandBufferInterface &command_buffer,
+                                            const VKIndexBufferBinding &index_buffer_binding,
+                                            VKIndexBufferBinding &r_bound_index_buffer)
+{
+  if (assign_if_different(r_bound_index_buffer, index_buffer_binding)) {
+    command_buffer.bind_index_buffer(
+        r_bound_index_buffer.buffer, 0, r_bound_index_buffer.index_type);
+  }
+}
+
+void vk_vertex_buffer_bindings_build_links(VKResourceStateTracker &resources,
+                                           VKRenderGraphLinks &links,
+                                           const VKVertexBufferBindings &vertex_buffers)
+{
+  for (const ResourceHandle resource_handle :
+       Span<ResourceHandle>(vertex_buffers.resource_handles, vertex_buffers.buffer_count))
+  {
+    ResourceWithStamp resource = resources.get_buffer(resource_handle);
+    links.buffers.append(blender::gpu::render_graph::VKRenderGraphBuffer{{resource, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT}});
+  }
+}
+
+void vk_vertex_buffer_bindings_build_commands(VKCommandBufferInterface &command_buffer,
+                                              const VKVertexBufferBindings &vertex_buffer_bindings,
+                                              VKVertexBufferBindings &r_bound_vertex_buffers)
+{
+  if (assign_if_different(r_bound_vertex_buffers, vertex_buffer_bindings) &&
+      r_bound_vertex_buffers.buffer_count)
+  {
+    command_buffer.bind_vertex_buffers(0,
+                                       r_bound_vertex_buffers.buffer_count,
+                                       r_bound_vertex_buffers.buffer,
+                                       r_bound_vertex_buffers.offset);
+  }
+}
+}  // namespace blender::gpu::render_graph

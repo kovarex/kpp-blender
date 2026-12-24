@@ -1,0 +1,1646 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* PathTrace class takes care of kernel graph and scheduling on a (multi)device. It takes care of
+ * all the common steps of path tracing which are not device-specific. The list of tasks includes
+ * but is not limited to:
+ *  - Kernel graph.
+ *  - Scheduling logic.
+ *  - Queues management.
+ *  - Adaptive stopping. */
+class PathTrace {
+ public:
+  /* Render scheduler is used to report timing information and access things like start/finish
+   * sample. */
+  PathTrace(Device *device,
+            Device *denoise_device,
+            Film *film,
+            DeviceScene *device_scene,
+            RenderScheduler &render_scheduler,
+            TileManager &tile_manager)
+      : device_(device),
+        denoise_device_(denoise_device),
+        film_(film),
+        device_scene_(device_scene),
+        render_scheduler_(render_scheduler),
+        tile_manager_(tile_manager)
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((this.device_)!=(nullptr)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "path_trace.cpp" ":" "" "" "44", "PathTrace").stream() << "Failed " << "" "" "device_" << " (" << this.device_ << ") " << "" "" "!=" << " " << "" "" "nullptr" << " (" << nullptr << ") ";
+
+    {
+      vector<DeviceInfo> cpu_devices;
+      device_cpu_info(cpu_devices);
+
+      this.cpu_device_ = device_cpu_create(
+          cpu_devices[0], device->stats, device->profiler, this.device_->headless);
+    }
+
+    /* Create path tracing work in advance, so that it can be reused by incremental sampling as much
+     * as possible. */
+    this.device_->foreach_device([&](Device *path_trace_device) {
+      std::UniquePtr<PathTraceWork> work = PathTraceWork::create(
+          path_trace_device, film, device_scene, &this.render_cancel_.is_requested);
+      if (work) {
+        this.path_trace_works_.emplace_back(std::move(work));
+      }
+    });
+
+    this.work_balance_infos_.resize(this.path_trace_works_.size());
+    work_balance_do_initial(this.work_balance_infos_);
+
+    render_scheduler.set_need_schedule_rebalance(this.path_trace_works_.size() > 1);
+  }
+
+  ~PathTrace() { this.destroy_gpu_resources(); }
+
+  /* Create devices and load kernels which are created on-demand (for example, denoising devices).
+   * The progress is reported to the currently configure progress object (via `set_progress`). */
+  void load_kernels()
+  {
+    if (this.denoiser_) {
+      /* Activate graphics interop while denoiser device is created, so that it can choose a device
+       * that supports interop for faster display updates. */
+      if (this.display_ && this.path_trace_works_.size() > 1) {
+        this.display_->graphics_interop_activate();
+      }
+
+      this.denoiser_->load_kernels(this.progress_);
+
+      if (this.display_ && this.path_trace_works_.size() > 1) {
+        this.display_->graphics_interop_deactivate();
+      }
+    }
+  }
+
+  /* Allocate working memory. This runs after scene memory allocation, so that the number of
+   * path states can take the updated scene into account. Scene memory can be moved back to
+   * the host as part of this allocation, as work memory is not host mapped and allocating
+   * it may request more space to be freed on the GPU. */
+  void alloc_work_memory()
+  {
+    for (auto &&path_trace_work : this.path_trace_works_) {
+      path_trace_work->alloc_work_memory();
+    }
+  }
+
+  /* Check whether now it is a good time to reset rendering.
+   * Used to avoid very often resets in the viewport, giving it a chance to draw intermediate
+   * render result. */
+  bool ready_to_reset()
+  {
+    /* The logic here is optimized for the best feedback in the viewport, which implies having a GPU
+     * display. Of there is no such display, the logic here will break. */
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !(this.display_))), 0)) LogMessage(LOG_LEVEL_DFATAL, "path_trace.cpp" ":" "" "" "103", "ready_to_reset").stream() << "" "" "display_" << " ";
+
+    /* The logic here tries to provide behavior which feels the most interactive feel to artists.
+     * General idea is to be able to reset as quickly as possible, while still providing interactive
+     * feel.
+     *
+     * If the render result was ever drawn after previous reset, consider that reset is now possible.
+     * This way camera navigation gives the quickest feedback of rendered pixels, regardless of
+     * whether CPU or GPU drawing pipeline is used.
+     *
+     * Consider reset happening after redraw "slow" enough to not clog anything. This is a bit
+     * arbitrary, but seems to work very well with viewport navigation in Blender. */
+
+    if (this.did_draw_after_reset_) {
+      return true;
+    }
+
+    return false;
+  }
+
+  void reset(const BufferParams &full_params,
+             const BufferParams &big_tile_params,
+             bool reset_rendering)
+  {
+    if (this.big_tile_params_.modified(big_tile_params)) {
+      this.big_tile_params_ = big_tile_params;
+      this.render_state_.need_reset_params = true;
+    }
+
+    this.full_params_ = full_params;
+
+    /* NOTE: GPU display checks for buffer modification and avoids unnecessary re-allocation.
+     * It is requires to inform about reset whenever it happens, so that the redraw state tracking is
+     * properly updated. */
+    if (this.display_) {
+      this.display_->reset(big_tile_params, reset_rendering);
+    }
+
+    this.render_state_.has_denoised_result = false;
+    this.render_state_.tile_written = false;
+
+    this.did_draw_after_reset_ = false;
+  }
+
+  void device_free()
+  {
+    /* Free render buffers used by the path trace work to reduce memory peak. */
+    BufferParams empty_params;
+    empty_params.pass_stride = 0;
+    empty_params.update_offset_stride();
+    for (auto &&path_trace_work : this.path_trace_works_) {
+      path_trace_work->get_render_buffers()->reset(empty_params);
+    }
+    this.render_state_.need_reset_params = true;
+  }
+
+  /* Set progress tracker.
+   * Used to communicate details about the progress to the outer world, check whether rendering is
+   * to be canceled.
+   *
+   * The path tracer writes to this object, and then at a convenient moment runs
+   * progress_update_cb() callback. */
+  void set_progress(Progress *progress) { this.progress_ = progress; }
+
+  /* NOTE: This is a blocking call. Meaning, it will not return until given number of samples are
+   * rendered (or until rendering is requested to be canceled). */
+  void render(const RenderWork &render_work)
+  {
+    /* Indicate that rendering has started and that it can be requested to cancel. */
+    {
+      const thread_scoped_lock lock(this.render_cancel_.mutex);
+      if (this.render_cancel_.is_requested) {
+        return;
+      }
+      this.render_cancel_.is_rendering = true;
+    }
+
+    this.render_pipeline(render_work);
+
+    /* Indicate that rendering has finished, making it so thread which requested `cancel()` can carry
+     * on. */
+    {
+      const thread_scoped_lock lock(this.render_cancel_.mutex);
+      this.render_cancel_.is_rendering = false;
+      this.render_cancel_.condition.notify_one();
+    }
+  }
+
+  /* TODO(sergey): Decide whether denoiser is really a part of path tracer. Currently it is
+   * convenient to have it here because then its easy to access render buffer. But the downside is
+   * that this adds too much of entities which can live separately with some clear API. */
+
+  /* Set denoiser parameters.
+   * Use this to configure the denoiser before rendering any samples. */
+  void set_denoiser_params(const DenoiseParams &params)
+  {
+    if (!params.use) {
+      this.denoiser_.reset();
+      this.render_scheduler_.set_denoiser_params(params);
+      return;
+    }
+
+    GraphicsInteropDevice interop_device;
+    if (this.display_) {
+      interop_device = this.display_->graphics_interop_get_device();
+    }
+
+    Device *effective_denoise_device;
+    Device *cpu_fallback_device = this.cpu_device_.get();
+    const DenoiseParams effective_denoise_params = get_effective_denoise_params(
+        this.denoise_device_, cpu_fallback_device, params, interop_device, effective_denoise_device);
+
+    bool need_to_recreate_denoiser = false;
+    if (this.denoiser_) {
+      const DenoiseParams old_denoiser_params = this.denoiser_->get_params();
+
+      const bool is_cpu_denoising = old_denoiser_params.type == DENOISER_OPENIMAGEDENOISE &&
+                                    old_denoiser_params.use_gpu == false;
+      const bool always_gpu_denoising = effective_denoise_params.type == DENOISER_DLSS ||
+                                        effective_denoise_params.type == DENOISER_OPTIX;
+      const bool requested_gpu_denoising = always_gpu_denoising ||
+                                           (effective_denoise_params.type ==
+                                                DENOISER_OPENIMAGEDENOISE &&
+                                            effective_denoise_params.use_gpu == true);
+      if (requested_gpu_denoising && is_cpu_denoising &&
+          effective_denoise_device->info.type == DEVICE_CPU)
+      {
+        /* It won't be possible to use GPU denoising when according to user settings we have
+         * only CPU as available denoising device. So we just exiting early to avoid
+         * unnecessary denoiser recreation or parameters update. */
+        return;
+      }
+
+      const bool is_same_denoising_device_type = old_denoiser_params.use_gpu ==
+                                                 effective_denoise_params.use_gpu;
+      /* Optix Denoiser is not supporting CPU devices, so use_gpu option is not
+       * shown in the UI and changes in the option value should not be checked. */
+      if (old_denoiser_params.type == effective_denoise_params.type &&
+          (is_same_denoising_device_type || always_gpu_denoising)) { this.denoiser_->set_params(effective_denoise_params); }
+      else {
+        need_to_recreate_denoiser = true;
+      }
+    }
+    else {
+      /* if there is no denoiser and param.use is true, then we need to create it. */
+      need_to_recreate_denoiser = true;
+    }
+
+    if (need_to_recreate_denoiser) {
+      this.denoiser_ = Denoiser::create(
+          effective_denoise_device, cpu_fallback_device, effective_denoise_params, interop_device);
+
+      if (this.denoiser_) {
+        /* Only take into account the "immediate" cancel to have interactive rendering responding to
+         * navigation as quickly as possible, but allow to run denoiser after user hit Escape key
+         * while doing offline rendering. */
+        this.denoiser_->is_cancelled_cb = [&this]() { return this.render_cancel_.is_requested; };
+      }
+    }
+
+    /* Use actual parameters, if available */
+    if (this.denoise_device_ && this.denoiser_) {
+      this.render_scheduler_.set_denoiser_params(this.denoiser_->get_params());
+    }
+    else {
+      this.render_scheduler_.set_denoiser_params(effective_denoise_params);
+    }
+  }
+
+  /* Set parameters used for adaptive sampling.
+   * Use this to configure the adaptive sampler before rendering any samples. */
+  void set_adaptive_sampling(const AdaptiveSampling &adaptive_sampling)
+  {
+    this.render_scheduler_.set_adaptive_sampling(adaptive_sampling);
+  }
+
+  /* Set the parameters for guiding.
+   * Use to setup the guiding structures before each rendering iteration. */
+  void set_guiding_params(const GuidingParams &guiding_params, const bool reset)
+  {
+    (void)guiding_params;
+    (void)reset;
+  }
+
+  /* Sets output driver for render buffer output. */
+  void set_output_driver(std::UniquePtr<OutputDriver> driver) { this.output_driver_ = std::move(driver); }
+
+  /* Set display driver for interactive render buffer display. */
+  void set_display_driver(std::UniquePtr<DisplayDriver> driver)
+  {
+    /* The display driver is the source of the drawing context which might be used by
+     * path trace works. Make sure there is no graphics interop using resources from
+     * the old display, as it might no longer be available after this call. */
+    this.destroy_gpu_resources();
+
+    if (driver) {
+      this.display_ = std::makeUnique<PathTraceDisplay>(std::move(driver));
+    }
+    else {
+      this.display_ = nullptr;
+    }
+  }
+
+  /* Clear the display buffer by filling it in with all zeroes. */
+  void zero_display()
+  {
+    if (this.display_) {
+      this.display_->zero();
+    }
+  }
+
+  /* Perform drawing of the current state of the DisplayDriver. */
+  void draw()
+  {
+    if (!this.display_) {
+      return;
+    }
+
+    this.did_draw_after_reset_ |= this.display_->draw();
+  }
+
+  /* Flush outstanding display commands before ending the render loop. */
+  void flush_display()
+  {
+    if (!this.display_) {
+      return;
+    }
+
+    this.display_->flush();
+  }
+
+  /* Cancel rendering process as soon as possible, without waiting for full tile to be sampled.
+   * Used in cases like reset of render session.
+   *
+   * This is a blocking call, which returns as soon as there is no running `render_samples()` call.
+   */
+  void cancel()
+  {
+    thread_scoped_lock lock(this.render_cancel_.mutex);
+
+    /* With interactive denoisers like DLSS always render 1 complete sample,
+     * otherwise interactivity becomes bad. Otherwise cancel immediately so
+     * the main thread isn't blocked. */
+    if (!this.render_scheduler_.is_denoiser_interactive() || this.get_num_samples_in_buffer() > 1) {
+      this.render_cancel_.is_requested = true;
+    }
+
+    while (this.render_cancel_.is_rendering) {
+      this.render_cancel_.condition.wait(lock);
+    }
+
+    this.render_cancel_.is_requested = false;
+
+    if (this.display_) {
+      this.display_->reset();
+    }
+  }
+
+  /* Copy an entire render buffer to/from the path trace. */
+
+  /* Copy happens via CPU side buffer: data will be copied from every device of the path trace, and
+   * the data will be copied to the device of the given render buffers. */
+  void copy_to_render_buffers(RenderBuffers *render_buffers)
+  {
+    parallel_for_each(this.path_trace_works_,
+                           [&render_buffers](std::UniquePtr<PathTraceWork> &path_trace_work) {
+                        path_trace_work->copy_to_render_buffers(render_buffers);
+                      });
+    render_buffers->copy_to_device();
+  }
+
+  /* Copy happens via CPU side buffer: data will be copied from the device of the given render
+   * buffers and will be copied to all devices of the path trace. */
+  void copy_from_render_buffers(RenderBuffers *render_buffers)
+  {
+    render_buffers->copy_from_device();
+    parallel_for_each(this.path_trace_works_,
+                           [&render_buffers](std::UniquePtr<PathTraceWork> &path_trace_work) {
+                        path_trace_work->copy_from_render_buffers(render_buffers);
+                      });
+  }
+
+  /* Copy render buffers of the big tile from the device to host.
+   * Return true if all copies are successful. */
+  bool copy_render_tile_from_device()
+  {
+    if (this.full_frame_state_.render_buffers) {
+      /* Full-frame buffer is always allocated on CPU. */
+      return true;
+    }
+
+    if (this.big_tile_denoise_work_ && this.render_state_.has_denoised_result) {
+      return this.big_tile_denoise_work_->copy_render_buffers_from_device();
+    }
+
+    bool success = true;
+
+    parallel_for_each(this.path_trace_works_, [&](std::UniquePtr<PathTraceWork> &path_trace_work) {
+      if (!success) {
+        return;
+      }
+      if (!path_trace_work->copy_render_buffers_from_device()) {
+        success = false;
+      }
+    });
+
+    return success;
+  }
+
+  /* Read given full-frame file from disk, perform needed processing and write it to the software
+   * via the write callback. */
+  void process_full_buffer_from_disk(string_view filename)
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "1155", "process_full_buffer_from_disk").stream() << "Processing full frame buffer file " << filename;
+
+    this.progress_set_status("Reading full buffer from disk");
+
+    RenderBuffers full_frame_buffers(this.cpu_device_.get());
+
+    DenoiseParams denoise_params;
+    if (!this.tile_manager_.read_full_buffer_from_disk(filename, &full_frame_buffers, &denoise_params)) {
+      const std::String error_message = "Error reading tiles from file";
+      if (this.progress_) {
+        this.progress_->set_error(error_message);
+        this.progress_->set_cancel(error_message);
+      }
+      else {
+        if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "path_trace.cpp" ":" "" "" "1169", "process_full_buffer_from_disk").stream() << error_message;
+      }
+      return;
+    }
+
+    const std::String layer_view_name = get_layer_view_name(full_frame_buffers);
+
+    this.render_state_.has_denoised_result = false;
+
+    if (denoise_params.use && this.denoiser_ && !this.progress_->get_cancel()) {
+      this.progress_set_status(layer_view_name, "Denoising");
+
+      /* If GPU should be used is not based on file metadata. */
+      denoise_params.use_gpu = this.render_scheduler_.is_denoiser_gpu_used();
+
+      /* Re-use the denoiser as much as possible, avoiding possible device re-initialization.
+       *
+       * It will not conflict with the regular rendering as:
+       *  - Rendering is supposed to be finished here.
+       *  - The next rendering will go via Session's `run_update_for_next_iteration` which will
+       *    ensure proper denoiser is used. */
+      this.set_denoiser_params(denoise_params);
+
+      /* Number of samples doesn't matter too much, since the samples count pass will be used. */
+      this.render_state_.has_denoised_result = this.denoiser_->denoise_buffer(
+          full_frame_buffers.params, full_frame_buffers.params, &full_frame_buffers, 0, false);
+    }
+
+    this.full_frame_state_.render_buffers = &full_frame_buffers;
+
+    this.progress_set_status(layer_view_name, "Finishing");
+
+    /* Write the full result pretending that there is a single tile.
+     * Requires some state change, but allows to use same communication API with the software. */
+    this.tile_buffer_write();
+
+    this.full_frame_state_.render_buffers = nullptr;
+  }
+
+  /* Get number of samples in the current big tile render buffers. */
+  i32 get_num_render_tile_samples() const
+  {
+    if (this.full_frame_state_.render_buffers) {
+      return this.full_frame_state_.render_buffers->params.samples;
+    }
+
+    return this.render_scheduler_.get_num_rendered_samples();
+  }
+
+  /* Get pass data of the entire big tile.
+   * This call puts pass render result from all devices into the final pixels storage.
+   *
+   * NOTE: Expects buffers to be copied to the host using `copy_render_tile_from_device()`.
+   *
+   * Returns false if any of the accessor's `get_render_tile_pixels()` returned false. */
+  bool get_render_tile_pixels(const PassAccessor &pass_accessor,
+                              const PassAccessor::Destination &destination)
+  {
+    if (this.full_frame_state_.render_buffers) {
+      return pass_accessor.get_render_tile_pixels(this.full_frame_state_.render_buffers, destination);
+    }
+
+    if (this.big_tile_denoise_work_ && this.render_state_.has_denoised_result) {
+      /* Only use the big tile denoised buffer to access the denoised passes.
+       * The guiding passes are allowed to be modified in-place for the needs of the denoiser,
+       * so copy those from the original devices buffers. */
+      if (pass_accessor.get_pass_access_info().mode == PassMode::DENOISED) {
+        return this.big_tile_denoise_work_->get_render_tile_pixels(pass_accessor, destination);
+      }
+    }
+
+    bool success = true;
+
+    parallel_for_each(this.path_trace_works_, [&](std::UniquePtr<PathTraceWork> &path_trace_work) {
+      if (!success) {
+        return;
+      }
+      if (!path_trace_work->get_render_tile_pixels(pass_accessor, destination)) {
+        success = false;
+      }
+    });
+
+    return success;
+  }
+
+  /* Set pass data for baking. */
+  bool set_render_tile_pixels(PassAccessor &pass_accessor, const PassAccessor::Source &source)
+  {
+    bool success = true;
+
+    parallel_for_each(this.path_trace_works_, [&](std::UniquePtr<PathTraceWork> &path_trace_work) {
+      if (!success) {
+        return;
+      }
+      if (!path_trace_work->set_render_tile_pixels(pass_accessor, source)) {
+        success = false;
+      }
+    });
+
+    return success;
+  }
+
+  /* Check whether denoiser was run and denoised passes are available. */
+  bool has_denoised_result() const { return this.render_state_.has_denoised_result; }
+
+  /* Get size and offset (relative to the buffer's full x/y) of the currently rendering tile.
+   * In the case of tiled rendering this will return full-frame after all tiles has been rendered.
+   *
+   * NOTE: If the full-frame buffer processing is in progress, returns parameters of the full-frame
+   * instead. */
+  int2 get_render_tile_size() const
+  {
+    if (this.full_frame_state_.render_buffers) {
+      return make_int2(this.full_frame_state_.render_buffers->params.window_width,
+                       this.full_frame_state_.render_buffers->params.window_height);
+    }
+
+    const Tile &tile = this.tile_manager_.get_current_tile();
+    return make_int2(tile.window_width, tile.window_height);
+  }
+
+  int2 get_render_tile_offset() const
+  {
+    if (this.full_frame_state_.render_buffers) {
+      return make_int2(0, 0);
+    }
+
+    const Tile &tile = this.tile_manager_.get_current_tile();
+    return make_int2(tile.x + tile.window_x, tile.y + tile.window_y);
+  }
+
+  int2 get_render_size() const { return this.tile_manager_.get_size(); }
+
+  /* Get buffer parameters of the current tile.
+   *
+   * NOTE: If the full-frame buffer processing is in progress, returns parameters of the full-frame
+   * instead. */
+  const BufferParams &get_render_tile_params() const
+  {
+    if (this.full_frame_state_.render_buffers) {
+      return this.full_frame_state_.render_buffers->params;
+    }
+
+    return this.big_tile_params_;
+  }
+
+  /* Generate full multi-line report of the rendering process, including rendering parameters,
+   * times, and so on. */
+  std::String full_report() const
+  {
+    std::String result = "Full path tracing report:\n";
+
+    result << path_trace_devices_report(this.path_trace_works_);
+    result << denoiser_device_report(this.denoiser_.get());
+
+    /* Report from the render scheduler, which includes:
+     * - Render mode (interactive, offline, headless)
+     * - Adaptive sampling and denoiser parameters
+     * - Breakdown of timing. */
+    result << this.render_scheduler_.full_report();
+
+    return result;
+  }
+
+  /* Callback which is called to report current rendering progress.
+   *
+   * It is supposed to be cheaper than buffer update/write, hence can be called more often.
+   * Additionally, it might be called form the middle of wavefront (meaning, it is not guaranteed
+   * that the buffer is "uniformly" sampled at the moment of this callback). */
+  std::Function<void(void)> progress_update_cb;
+
+ protected:
+  /* Actual implementation of the rendering pipeline.
+   * Calls steps in order, checking for the cancel to be requested in between.
+   *
+   * Is separate from `render()` to simplify dealing with the early outputs and keeping
+   * `render_cancel_` in the consistent state. */
+  void render_pipeline(RenderWork render_work)
+  {
+    /* NOTE: Only check for "instant" cancel here. The user-requested cancel via progress is
+     * checked in Session and the work in the event of cancel is to be finished here. */
+
+    this.render_scheduler_.set_need_schedule_cryptomatte(this.device_scene_->data.film.cryptomatte_passes !=
+                                                              0);
+
+    this.render_init_kernel_execution();
+    auto _scoped_defer_195 = make_scoped_defer([&]() { this.render_deinit_kernel_execution(); });
+
+    this.render_scheduler_.report_work_begin(render_work);
+
+    this.init_render_buffers(render_work);
+
+    this.rebalance(render_work);
+
+    /* Reset sample limit. */
+    this.render_scheduler_.set_limit_samples_per_update(0);
+
+    /* Prepare all per-thread guiding structures before we start with the next rendering
+     * iteration/progression. */
+    const bool use_guiding = this.device_scene_->data.integrator.use_guiding;
+    if (use_guiding) {
+      this.guiding_prepare_structures();
+    }
+
+    const bool has_volume = this.device_scene_->data.integrator.use_volumes;
+    if (has_volume) {
+      const uint num_rendered_samples = this.render_scheduler_.get_num_rendered_samples();
+      const uint limit = next_power_of_two(num_rendered_samples) - num_rendered_samples;
+      this.render_scheduler_.set_limit_samples_per_update(limit);
+    }
+
+    this.path_trace(render_work);
+    if (this.render_cancel_.is_requested) {
+      return;
+    }
+
+    /* Update the guiding field using the training data/samples collected during the rendering
+     * iteration/progression. */
+    const bool train_guiding = this.device_scene_->data.integrator.train_guiding;
+    if (use_guiding && train_guiding) {
+      this.guiding_update_structures();
+    }
+
+    this.adaptive_sample(render_work);
+    if (this.render_cancel_.is_requested) {
+      return;
+    }
+
+    this.cryptomatte_postprocess(render_work);
+    if (this.render_cancel_.is_requested) {
+      return;
+    }
+
+    this.denoise(render_work);
+    if (this.render_cancel_.is_requested) {
+      return;
+    }
+
+    this.denoise_volume_guiding_buffers(render_work, has_volume);
+    if (this.render_cancel_.is_requested) {
+      return;
+    }
+
+    this.write_tile_buffer(render_work);
+    this.update_display(render_work);
+
+    this.progress_update_if_needed(render_work);
+
+    this.finalize_full_buffer_on_disk(render_work);
+  }
+
+  /* Initialize kernel execution on all integrator queues. */
+  void render_init_kernel_execution()
+  {
+    for (auto &&path_trace_work : this.path_trace_works_) {
+      path_trace_work->init_execution();
+    }
+  }
+
+  /* Release kernel execution resources on all integrator queues. */
+  void render_deinit_kernel_execution()
+  {
+    for (auto &&path_trace_work : this.path_trace_works_) {
+      path_trace_work->deinit_execution();
+    }
+  }
+
+  /* Make sure both allocated and effective buffer parameters of path tracer works are up to date
+   * with the current big tile parameters, performance-dependent slicing, and resolution divider.
+   */
+  void update_work_buffer_params_if_needed(const RenderWork &render_work)
+  {
+    if (this.render_state_.need_reset_params) {
+      this.update_allocated_work_buffer_params();
+    }
+
+    if (this.render_state_.need_reset_params ||
+        this.render_state_.resolution_divider != render_work.resolution_divider)
+    {
+      this.update_effective_work_buffer_params(render_work);
+    }
+
+    this.render_state_.resolution_divider = render_work.resolution_divider;
+    this.render_state_.need_reset_params = false;
+  }
+
+  void update_allocated_work_buffer_params()
+  {
+    const i32 overscan = this.tile_manager_.get_tile_overscan();
+
+    const i32 num_works = this.path_trace_works_.size();
+    for (i32 i = 0; i < num_works; ++i) {
+      const BufferParams slice_params = slice_buffer_params(
+          this.big_tile_params_, 1.0f, this.big_tile_params_.window_height, this.work_balance_infos_, i, overscan);
+
+      RenderBuffers *buffers = this.path_trace_works_[i]->get_render_buffers();
+      buffers->reset(slice_params);
+    }
+  }
+
+  void update_effective_work_buffer_params(const RenderWork &render_work)
+  {
+    const f32 denoised_resolution_divider = render_work.denoised_resolution_divider;
+    const f32 resolution_divider = render_work.resolution_divider / denoised_resolution_divider;
+
+    const BufferParams denoised_big_tile_params = scale_buffer_params(this.big_tile_params_,
+                                                                           denoised_resolution_divider);
+    const BufferParams scaled_big_tile_params = scale_buffer_params(denoised_big_tile_params,
+                                                                    resolution_divider);
+
+    const i32 overscan = this.tile_manager_.get_tile_overscan();
+    const i32 scaled_overscan = i32(overscan / resolution_divider);
+    const i32 full_res_window_height = this.big_tile_params_.window_height;
+
+    const i32 num_works = this.path_trace_works_.size();
+    for (i32 i = 0; i < num_works; ++i) {
+      const BufferParams denoised_slice_params = slice_buffer_params(denoised_big_tile_params,
+                                                                     denoised_resolution_divider,
+                                                                     full_res_window_height,
+                                                                     this.work_balance_infos_,
+                                                                     i,
+                                                                     overscan);
+
+      const BufferParams slice_params = slice_buffer_params(scaled_big_tile_params,
+                                                            render_work.resolution_divider,
+                                                            full_res_window_height,
+                                                            this.work_balance_infos_,
+                                                            i,
+                                                            scaled_overscan);
+
+      this.path_trace_works_[i]->set_effective_buffer_params(
+          scaled_big_tile_params, slice_params, denoised_big_tile_params, denoised_slice_params);
+    }
+
+    this.render_state_.effective_big_tile_params = scaled_big_tile_params;
+    this.render_state_.effective_denoised_big_tile_params = denoised_big_tile_params;
+  }
+
+  /* Perform various steps of the render work.
+   *
+   * Note that some steps might modify the work, forcing some steps to happen within this iteration
+   * of rendering. */
+  void init_render_buffers(const RenderWork &render_work)
+  {
+    this.update_work_buffer_params_if_needed(render_work);
+
+    /* Handle initialization scheduled by the render scheduler. */
+    if (render_work.init_render_buffers) {
+      parallel_for_each(this.path_trace_works_, [&](std::UniquePtr<PathTraceWork> &path_trace_work) {
+        path_trace_work->zero_render_buffers();
+      });
+
+      this.tile_buffer_read();
+    }
+  }
+
+  void path_trace(RenderWork &render_work)
+  {
+    if (!render_work.path_trace.num_samples) {
+      return;
+    }
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "460", "path_trace").stream() << "Will path trace " << render_work.path_trace.num_samples
+              << " samples at the resolution divider " << render_work.resolution_divider;
+
+    const f64 start_time = time_dt();
+
+    const i32 num_works = this.path_trace_works_.size();
+
+    thread_capture_fp_settings();
+
+    parallel_for(0, num_works, [&](i32 i) {
+      const f64 work_start_time = time_dt();
+      const i32 num_samples = render_work.path_trace.num_samples;
+
+      PathTraceWork *path_trace_work = this.path_trace_works_[i].get();
+      if (path_trace_work->get_device()->have_error()) {
+        return;
+      }
+
+      PathTraceWork::RenderStatistics statistics;
+      path_trace_work->render_samples(statistics,
+                                      render_work.path_trace.start_sample,
+                                      num_samples,
+                                      render_work.path_trace.sample_offset);
+
+      if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !(std::isfinite(statistics.occupancy)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "path_trace.cpp" ":" "" "" "484", "operator()").stream() << "" "" "isfinite(statistics.occupancy)" << " ";
+
+      const f64 work_time = time_dt() - work_start_time;
+      this.work_balance_infos_[i].time_spent += work_time;
+      this.work_balance_infos_[i].occupancy = statistics.occupancy;
+
+      if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "path_trace.cpp" ":" "" "" "490", "operator()").stream() << "Rendered " << num_samples << " samples in " << work_time << " seconds ("
+               << work_time / num_samples
+               << " seconds per sample), occupancy: " << statistics.occupancy;
+    });
+
+    f32 occupancy_accum = 0.0f;
+    for (const WorkBalanceInfo &balance_info : this.work_balance_infos_) {
+      occupancy_accum += balance_info.occupancy;
+    }
+    const f32 occupancy = occupancy_accum / num_works;
+    this.render_scheduler_.report_path_trace_occupancy(render_work, occupancy);
+
+    this.render_scheduler_.report_path_trace_time(
+        render_work, time_dt() - start_time, this.is_cancel_requested());
+  }
+
+  void adaptive_sample(RenderWork &render_work)
+  {
+    if (!render_work.adaptive_sampling.filter) {
+      return;
+    }
+
+    bool did_reschedule_on_idle = false;
+
+    while (true) {
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "515", "adaptive_sample").stream() << "Will filter adaptive stopping buffer, threshold "
+                << render_work.adaptive_sampling.threshold;
+      if (render_work.adaptive_sampling.reset) {
+        if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "518", "adaptive_sample").stream() << "Will re-calculate convergency flag for currently converged pixels.";
+      }
+
+      const f64 start_time = time_dt();
+
+      std::Atomic<uint> num_active_pixels = 0;
+      parallel_for_each(this.path_trace_works_, [&](std::UniquePtr<PathTraceWork> &path_trace_work) {
+        const uint num_active_pixels_in_work =
+            path_trace_work->adaptive_sampling_converge_filter_count_active(
+                render_work.adaptive_sampling.threshold, render_work.adaptive_sampling.reset);
+        if (num_active_pixels_in_work) {
+          num_active_pixels.fetch_add(num_active_pixels_in_work);
+        }
+      });
+
+      this.render_scheduler_.report_adaptive_filter_time(
+          render_work, time_dt() - start_time, this.is_cancel_requested());
+
+      if (num_active_pixels.load() == 0) {
+        if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "537", "adaptive_sample").stream() << "All pixels converged.";
+        if (!this.render_scheduler_.render_work_reschedule_on_converge(render_work)) {
+          break;
+        }
+        if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "541", "adaptive_sample").stream() << "Continuing with lower threshold.";
+      }
+      else if (did_reschedule_on_idle) {
+        break;
+      }
+      else if (num_active_pixels.load() < 128 * 128) {
+        /* NOTE: The hardcoded value of 128^2 is more of an empirical value to keep GPU busy so that
+         * there is no performance loss from the progressive noise floor feature.
+         *
+         * A better heuristic is possible here: for example, use maximum of 128^2 and percentage of
+         * the final resolution. */
+        if (!this.render_scheduler_.render_work_reschedule_on_idle(render_work)) {
+          if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "553", "adaptive_sample").stream() << "Rescheduling is not possible: final threshold is reached.";
+          break;
+        }
+        if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "556", "adaptive_sample").stream() << "Rescheduling lower threshold.";
+        did_reschedule_on_idle = true;
+      }
+      else {
+        break;
+      }
+    }
+  }
+
+  void denoise(const RenderWork &render_work)
+  {
+    if (!render_work.tile.denoise) {
+      return;
+    }
+
+    if (!this.denoiser_) {
+      /* Denoiser was not configured, so nothing to do here. */
+      return;
+    }
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "671", "denoise").stream() << "Perform denoising work.";
+
+    const f64 start_time = time_dt();
+
+    RenderBuffers *buffer_to_denoise = nullptr;
+    bool allow_inplace_modification = false;
+
+    Device *denoiser_device = this.denoiser_->get_denoiser_device();
+    if (this.path_trace_works_.size() > 1 && denoiser_device && !this.big_tile_denoise_work_) {
+      this.big_tile_denoise_work_ = PathTraceWork::create(denoiser_device, this.film_, this.device_scene_, nullptr);
+    }
+
+    if (this.big_tile_denoise_work_) {
+      this.big_tile_denoise_work_->set_effective_buffer_params(
+          this.render_state_.effective_big_tile_params,
+          this.render_state_.effective_big_tile_params,
+          this.render_state_.effective_denoised_big_tile_params,
+          this.render_state_.effective_denoised_big_tile_params);
+
+      buffer_to_denoise = this.big_tile_denoise_work_->get_render_buffers();
+      buffer_to_denoise->reset(this.render_state_.effective_denoised_big_tile_params);
+
+      this.copy_to_render_buffers(buffer_to_denoise);
+
+      allow_inplace_modification = true;
+    }
+    else {
+      if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((this.path_trace_works_.size())==(1)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "path_trace.cpp" ":" "" "" "698", "denoise").stream() << "Failed " << "" "" "path_trace_works_.size()" << " (" << this.path_trace_works_.size() << ") " << "" "" "==" << " " << "" "" "1" << " (" << 1 << ") ";
+
+      buffer_to_denoise = this.path_trace_works_.front()->get_render_buffers();
+    }
+
+    if (this.denoiser_->denoise_buffer(this.render_state_.effective_big_tile_params,
+                                  this.render_state_.effective_denoised_big_tile_params,
+                                  buffer_to_denoise,
+                                  this.get_num_samples_in_buffer(),
+                                  allow_inplace_modification,
+                                  this.device_scene_->data.integrator.pixel_jitter))
+    {
+      this.render_state_.has_denoised_result = true;
+    }
+
+    this.render_scheduler_.report_denoise_time(render_work, time_dt() - start_time);
+  }
+
+  void denoise_volume_guiding_buffers(const RenderWork &render_work, const bool has_volume)
+  {
+    if (!has_volume || !render_work.volume_guiding_denoise) {
+      return;
+    }
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "723", "denoise_volume_guiding_buffers").stream() << "Denoise volume guiding buffers.";
+
+    const f64 start_time = time_dt();
+
+    /* TODO: in the multi-GPU case, we can denoise on one device and copy to the rest, instead of
+     * denoising on each device separately. */
+    parallel_for_each(this.path_trace_works_, [&](std::UniquePtr<PathTraceWork> &path_trace_work) {
+      path_trace_work->denoise_volume_guiding_buffers();
+    });
+
+    this.render_scheduler_.report_volume_guiding_denoise_time(render_work, time_dt() - start_time);
+  }
+
+  void cryptomatte_postprocess(const RenderWork &render_work)
+  {
+    if (!render_work.cryptomatte.postprocess) {
+      return;
+    }
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "653", "cryptomatte_postprocess").stream() << "Perform cryptomatte work.";
+
+    parallel_for_each(this.path_trace_works_, [&](std::UniquePtr<PathTraceWork> &path_trace_work) {
+      path_trace_work->cryptomatte_postproces();
+    });
+  }
+
+  void update_display(const RenderWork &render_work)
+  {
+    if (!render_work.display.update) {
+      return;
+    }
+
+    if (!this.display_ && !this.output_driver_) {
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "788", "update_display").stream() << "Ignore display update.";
+      return;
+    }
+
+    if (this.full_params_.width == 0 || this.full_params_.height == 0) {
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "793", "update_display").stream() << "Skipping PathTraceDisplay update due to 0 size of the render buffer.";
+      return;
+    }
+
+    const f64 start_time = time_dt();
+
+    if (this.output_driver_) {
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "800", "update_display").stream() << "Invoke buffer update callback.";
+
+      const PathTraceTile tile(this);
+      this.output_driver_->update_render_tile(tile);
+    }
+
+    if (this.display_) {
+      Device *const device = (this.big_tile_denoise_work_ && this.render_state_.has_denoised_result) ?
+                                 this.big_tile_denoise_work_->get_device() :
+                                 this.device_;
+      if (device->have_error()) {
+        /* Don't attempt to update GPU display if the device has errors: the error state will make
+         * wrong decisions to happen about interop, causing more chained bugs. */
+        return;
+      }
+
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "816", "update_display").stream() << "Perform copy to GPUDisplay work.";
+
+      const PassType pass_type = this.film_->get_display_pass();
+      const bool show_denoised =
+          ((render_work.display.use_denoised_result && this.has_denoised_result() &&
+            this.big_tile_params_.get_pass_offset(pass_type, PassMode::DENOISED) != PASS_UNUSED) ||
+           is_volume_guiding_pass(pass_type));
+
+      const i32 texture_width = show_denoised ?
+                                    this.render_state_.effective_denoised_big_tile_params.window_width :
+                                    this.render_state_.effective_big_tile_params.window_width;
+      const i32 texture_height = show_denoised ?
+                                     this.render_state_.effective_denoised_big_tile_params.window_height :
+                                     this.render_state_.effective_big_tile_params.window_height;
+      if (!this.display_->update_begin(texture_width, texture_height)) {
+        if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "path_trace.cpp" ":" "" "" "831", "update_display").stream() << "Error beginning GPUDisplay update.";
+        return;
+      }
+
+      const PassMode pass_mode = show_denoised ? PassMode::DENOISED : PassMode::NOISY;
+
+      /* TODO(sergey): When using multi-device rendering map the GPUDisplay once and copy data from
+       * all works in parallel. */
+      const i32 num_samples = this.get_num_samples_in_buffer();
+      if (this.big_tile_denoise_work_ && this.render_state_.has_denoised_result) {
+        this.big_tile_denoise_work_->copy_to_display(this.display_.get(), pass_mode, num_samples);
+      }
+      else {
+        for (auto &&path_trace_work : this.path_trace_works_) {
+          path_trace_work->copy_to_display(this.display_.get(), pass_mode, num_samples);
+        }
+      }
+
+      this.display_->update_end();
+    }
+
+    this.render_scheduler_.report_display_update_time(render_work, time_dt() - start_time);
+  }
+
+  void rebalance(const RenderWork &render_work)
+  {
+    if (!render_work.rebalance) {
+      return;
+    }
+
+    const i32 num_works = this.path_trace_works_.size();
+
+    if (num_works == 1) {
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "864", "rebalance").stream() << "Ignoring rebalance work due to single device render.";
+      return;
+    }
+
+    const f64 start_time = time_dt();
+
+    if (((LOG_LEVEL_DEBUG) <= LOG_LEVEL)) {
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "871", "rebalance").stream() << "Perform rebalance work.";
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "872", "rebalance").stream() << "Per-device path tracing time (seconds):";
+      for (i32 i = 0; i < num_works; ++i) {
+        if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "874", "rebalance").stream() << this.path_trace_works_[i]->get_device()->info.description << ": "
+                  << this.work_balance_infos_[i].time_spent;
+      }
+    }
+
+    const bool did_rebalance = work_balance_do_rebalance(this.work_balance_infos_);
+
+    if (((LOG_LEVEL_DEBUG) <= LOG_LEVEL)) {
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "882", "rebalance").stream() << "Calculated per-device weights for works:";
+      for (i32 i = 0; i < num_works; ++i) {
+        if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "884", "rebalance").stream() << this.path_trace_works_[i]->get_device()->info.description << ": "
+                  << this.work_balance_infos_[i].weight;
+      }
+    }
+
+    if (!did_rebalance) {
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "890", "rebalance").stream() << "Balance in path trace works did not change.";
+      this.render_scheduler_.report_rebalance_time(render_work, time_dt() - start_time, false);
+      return;
+    }
+
+    RenderBuffers big_tile_cpu_buffers(this.cpu_device_.get());
+    big_tile_cpu_buffers.reset(this.render_state_.effective_big_tile_params);
+
+    this.copy_to_render_buffers(&big_tile_cpu_buffers);
+
+    this.render_state_.need_reset_params = true;
+    this.update_work_buffer_params_if_needed(render_work);
+
+    this.copy_from_render_buffers(&big_tile_cpu_buffers);
+
+    this.render_scheduler_.report_rebalance_time(render_work, time_dt() - start_time, true);
+  }
+
+  void write_tile_buffer(const RenderWork &render_work)
+  {
+    if (!render_work.tile.write) {
+      return;
+    }
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "914", "write_tile_buffer").stream() << "Write tile result.";
+
+    this.render_state_.tile_written = true;
+
+    const bool has_multiple_tiles = this.tile_manager_.has_multiple_tiles();
+
+    /* Write render tile result, but only if not using tiled rendering.
+     *
+     * Tiles are written to a file during rendering, and written to the software at the end
+     * of rendering (wither when all tiles are finished, or when rendering was requested to be
+     * canceled).
+     *
+     * Important thing is: tile should be written to the software via callback only once. */
+    if (!has_multiple_tiles) {
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "928", "write_tile_buffer").stream() << "Write tile result via buffer write callback.";
+      this.tile_buffer_write();
+    }
+    /* Write tile to disk, so that the render work's render buffer can be re-used for the next tile.
+     */
+    else {
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "934", "write_tile_buffer").stream() << "Write tile result to disk.";
+      this.tile_buffer_write_to_disk();
+    }
+  }
+
+  void finalize_full_buffer_on_disk(const RenderWork &render_work)
+  {
+    if (!render_work.full.write) {
+      return;
+    }
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "945", "finalize_full_buffer_on_disk").stream() << "Handle full-frame render buffer work.";
+
+    if (!this.tile_manager_.has_written_tiles()) {
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace.cpp" ":" "" "" "948", "finalize_full_buffer_on_disk").stream() << "No tiles on disk.";
+      return;
+    }
+
+    /* Make sure writing to the file is fully finished.
+     * This will include writing all possible missing tiles, ensuring validness of the file. */
+    this.tile_manager_.finish_write_tiles();
+
+    /* NOTE: The rest of full-frame post-processing (such as full-frame denoising) will be done after
+     * all scenes and layers are rendered by the Session (which happens after freeing Session memory,
+     * so that we never hold scene and full-frame buffer in memory at the same time). */
+  }
+
+  /* Updates/initializes the guiding structures after a rendering iteration.
+   * The structures are updated using the training data/samples generated during the previous
+   * rendering iteration */
+  void guiding_update_structures()
+  {
+  }
+
+  /* Prepares the per-kernel thread related guiding structures (e.g., PathSegmentStorage,
+   * pointers to the global Field and SegmentStorage)*/
+  void guiding_prepare_structures()
+  {
+  }
+
+  /* Get number of samples in the current state of the render buffers. */
+  i32 get_num_samples_in_buffer() { return this.render_scheduler_.get_num_rendered_samples(); }
+
+  /* Check whether user requested to cancel rendering, so that path tracing is to be finished as
+   * soon as possible. */
+  bool is_cancel_requested()
+  {
+    if (this.render_cancel_.is_requested) {
+      return true;
+    }
+
+    if (this.progress_ != nullptr) {
+      if (this.progress_->get_cancel()) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /* Write the big tile render buffer via the write callback. */
+  void tile_buffer_write()
+  {
+    if (!this.output_driver_) {
+      return;
+    }
+
+    const PathTraceTile tile(this);
+    this.output_driver_->write_render_tile(tile);
+  }
+
+  /* Read the big tile render buffer via the read callback. */
+  void tile_buffer_read()
+  {
+    if (!this.device_scene_->data.bake.use) {
+      return;
+    }
+
+    if (!this.output_driver_) {
+      return;
+    }
+
+    /* Read buffers back from device. */
+    parallel_for_each(this.path_trace_works_, [&](std::UniquePtr<PathTraceWork> &path_trace_work) {
+      path_trace_work->copy_render_buffers_from_device();
+    });
+
+    /* Read (subset of) passes from output driver. */
+    const PathTraceTile tile(this);
+    if (this.output_driver_->read_render_tile(tile)) {
+      /* Copy buffers to device again. */
+      parallel_for_each(this.path_trace_works_, [](std::UniquePtr<PathTraceWork> &path_trace_work) {
+        path_trace_work->copy_render_buffers_to_device();
+      });
+    }
+  }
+
+  /* Write current tile into the file on disk. */
+  void tile_buffer_write_to_disk()
+  {
+    /* Sample count pass is required to support per-tile partial results stored in the file. */
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((this.big_tile_params_.get_pass_offset(PASS_SAMPLE_COUNT))!=(PASS_UNUSED)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "path_trace.cpp" ":" "" "" "1041", "tile_buffer_write_to_disk").stream() << "Failed " << "" "" "big_tile_params_.get_pass_offset(PASS_SAMPLE_COUNT)" << " (" << this.big_tile_params_.get_pass_offset(PASS_SAMPLE_COUNT) << ") " << "" "" "!=" << " " << "" "" "(~0)" << " (" << PASS_UNUSED << ") ";
+
+    const i32 num_rendered_samples = this.render_scheduler_.get_num_rendered_samples();
+
+    if (num_rendered_samples == 0) {
+      /* The tile has zero samples, no need to write it. */
+      return;
+    }
+
+    /* Get access to the CPU-side render buffers of the current big tile. */
+    RenderBuffers *buffers;
+    RenderBuffers big_tile_cpu_buffers(this.cpu_device_.get());
+
+    if (this.path_trace_works_.size() == 1) {
+      this.path_trace_works_[0]->copy_render_buffers_from_device();
+      buffers = this.path_trace_works_[0]->get_render_buffers();
+    }
+    else {
+      big_tile_cpu_buffers.reset(this.render_state_.effective_big_tile_params);
+      this.copy_to_render_buffers(&big_tile_cpu_buffers);
+
+      buffers = &big_tile_cpu_buffers;
+    }
+
+    if (!this.tile_manager_.write_tile(*buffers)) {
+      this.device_->set_error("Error writing tile to file");
+    }
+  }
+
+  /* Run the progress_update_cb callback if it is needed. */
+  void progress_update_if_needed(const RenderWork &render_work)
+  {
+    if (this.progress_ != nullptr) {
+      const int2 tile_size = this.get_render_tile_size();
+      const u64 num_samples_added = u64(tile_size.x) * tile_size.y *
+                                         render_work.path_trace.num_samples;
+      const i32 current_sample = this.render_scheduler_.get_total_rendered_samples();
+      this.progress_->add_samples(num_samples_added, current_sample);
+    }
+
+    if (this.progress_update_cb) {
+      this.progress_update_cb();
+    }
+  }
+
+  void progress_set_status(const std::String &status, const std::String &substatus = "")
+  {
+    if (this.progress_ != nullptr) {
+      this.progress_->set_status(status, substatus);
+    }
+  }
+
+  /* Destroy GPU resources (such as graphics interop) used by work. */
+  void destroy_gpu_resources()
+  {
+    /* Destroy any GPU resource which was used for graphics interop.
+     * Need to have access to the PathTraceDisplay as it is the only source of drawing context which
+     * is used for interop. */
+    if (this.display_) {
+      for (auto &&path_trace_work : this.path_trace_works_) {
+        path_trace_work->destroy_gpu_resources(this.display_.get());
+      }
+
+      if (this.big_tile_denoise_work_) {
+        this.big_tile_denoise_work_->destroy_gpu_resources(this.display_.get());
+      }
+    }
+  }
+
+  /* Pointer to a device which is configured to be used for path tracing. If multiple devices
+   * are configured this is a `MultiDevice`. */
+  Device *device_ = nullptr;
+
+  /* Pointer to a device which is configured to be used for denoising. Can be identical
+   * to the device */
+  Device *denoise_device_ = nullptr;
+
+  /* CPU device for creating temporary render buffers on the CPU side. */
+  std::UniquePtr<Device> cpu_device_;
+
+  Film *film_;
+  DeviceScene *device_scene_;
+
+  RenderScheduler &render_scheduler_;
+  TileManager &tile_manager_;
+
+  /* Display driver for interactive render buffer display. */
+  std::UniquePtr<PathTraceDisplay> display_;
+
+  /* Output driver to write render buffer to. */
+  std::UniquePtr<OutputDriver> output_driver_;
+
+  /* Per-compute device descriptors of work which is responsible for path tracing on its configured
+   * device. */
+  vector<std::UniquePtr<PathTraceWork>> path_trace_works_;
+
+  /* Per-path trace work information needed for multi-device balancing. */
+  vector<WorkBalanceInfo> work_balance_infos_;
+
+  /* Render buffer parameters of the full frame and current big tile. */
+  BufferParams full_params_;
+  BufferParams big_tile_params_;
+
+  /* Denoiser which takes care of denoising the big tile. */
+  std::UniquePtr<Denoiser> denoiser_;
+
+  /* Denoiser device descriptor which holds the denoised big tile for multi-device workloads. */
+  std::UniquePtr<PathTraceWork> big_tile_denoise_work_;
+
+  /* State which is common for all the steps of the render work.
+   * Is brought up to date in the `render()` call and is accessed from all the steps involved into
+   * rendering the work. */
+  struct {
+    /* Denotes whether render buffers parameters of path trace works are to be reset for the new
+     * value of the big tile parameters. */
+    bool need_reset_params = false;
+
+    /* Divider of the resolution for faster previews.
+     *
+     * Allows to re-use same render buffer, but have less pixels rendered into in it. The way to
+     * think of render buffer in this case is as an over-allocated array: the resolution divider
+     * affects both resolution and stride as visible by the integrator kernels. */
+    f32 resolution_divider = 0;
+
+    /* Parameters of the big tile with the current resolution divider applied. */
+    BufferParams effective_big_tile_params;
+    BufferParams effective_denoised_big_tile_params;
+
+    /* Denoiser was run and there are denoised versions of the passes in the render buffers. */
+    bool has_denoised_result = false;
+
+    /* Current tile has been written (to either disk or callback.
+     * Indicates that no more work will be done on this tile. */
+    bool tile_written = false;
+  } render_state_;
+
+  /* Progress object which is used to communicate sample progress. */
+  Progress *progress_;
+
+  /* Fields required for canceling render on demand, as quickly as possible. */
+  struct {
+    /* Indicates whether there is an on-going `render_samples()` call. */
+    bool is_rendering = false;
+
+    /* Indicates whether rendering is requested to be canceled by `cancel()`. */
+    bool is_requested = false;
+
+    /* Synchronization between thread which does `render_samples()` and thread which does
+     * `cancel()`. */
+    thread_mutex mutex;
+    thread_condition_variable condition;
+  } render_cancel_;
+
+  /* Indicates whether a render result was drawn after latest session reset.
+   * Used by `ready_to_reset()` to implement logic which feels the most interactive. */
+  bool did_draw_after_reset_ = true;
+
+  /* State of the full frame processing and writing to the software. */
+  struct {
+    RenderBuffers *render_buffers = nullptr;
+  } full_frame_state_;
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Scale down an Y coordinate for slicing the buffer. */
+private i32 scale_window_y(const i32 window_y,
+                           const i32 window_height,
+                           const i32 scaled_window_height,
+                           const f32 resolution_divider)
+{
+  if (window_y >= window_height) {
+    return scaled_window_height;
+  }
+
+  return min(i32(window_y / resolution_divider), scaled_window_height);
+}
+
+/*
+ * Get the parameters of the horizontal slice of the buffer, for a given work index and
+ * balancing weights. Note the result can be empty with many devices and small height.
+ *
+ * The split is computed at the full resolution, and then scaled down. This keeps the slices
+ * filling the window exactly at every resolution and keeps a slice that is empty at full
+ * resolution empty at the downscaled resolution. Slicing at different resolutions with
+ * float weights can lead to mismatches.
+ */
+private BufferParams slice_buffer_params(const BufferParams &buffer_params,
+                                         const f32 resolution_divider,
+                                         const i32 full_res_window_height,
+                                         const vector<WorkBalanceInfo> &work_balance_infos,
+                                         const i32 index,
+                                         const i32 overscan)
+{
+  const i32 num_works = work_balance_infos.size();
+
+  /* Find the Y coordinates at which the slice starts and ends, at the full resolution. */
+  i32 full_res_window_y = 0;
+  i32 full_res_window_end_y = 0;
+
+  for (i32 i = 0; i <= index; i++) {
+    full_res_window_y = full_res_window_end_y;
+
+    const f64 weight = work_balance_infos[i].weight;
+    const i32 slice_window_height = max(std::lround(full_res_window_height * weight), 1);
+
+    const i32 remaining_window_height = max(0, full_res_window_height - full_res_window_y);
+    full_res_window_end_y = full_res_window_y +
+                            ((i < num_works - 1) ?
+                                 min(slice_window_height, remaining_window_height) :
+                                 remaining_window_height);
+  }
+
+  /* Scale the Y coordinates down to the resolution of the buffer. */
+  const i32 window_y = scale_window_y(
+      full_res_window_y, full_res_window_height, buffer_params.window_height, resolution_divider);
+  const i32 window_end_y = scale_window_y(full_res_window_end_y,
+                                          full_res_window_height,
+                                          buffer_params.window_height,
+                                          resolution_divider);
+
+  const i32 slice_window_full_y = buffer_params.full_y + buffer_params.window_y + window_y;
+
+  BufferParams slice_params = buffer_params;
+
+  slice_params.full_y = max(slice_window_full_y - overscan, buffer_params.full_y);
+  slice_params.window_y = slice_window_full_y - slice_params.full_y;
+  slice_params.window_height = window_end_y - window_y;
+
+  slice_params.height = slice_params.window_y + slice_params.window_height + overscan;
+  slice_params.height = min(slice_params.height,
+                            buffer_params.height + buffer_params.full_y - slice_params.full_y);
+
+  slice_params.update_offset_stride();
+
+  return slice_params;
+}
+
+private BufferParams scale_buffer_params(const BufferParams &params, const f32 resolution_divider)
+{
+  BufferParams scaled_params = params;
+
+  scaled_params.window_x = i32(params.window_x / resolution_divider);
+  scaled_params.window_y = i32(params.window_y / resolution_divider);
+  scaled_params.window_width = max(1, i32(params.window_width / resolution_divider));
+  scaled_params.window_height = max(1, i32(params.window_height / resolution_divider));
+
+  /* Scaled down buffer size, but not smaller than the window that we need to write into. */
+  scaled_params.width = max(i32(params.width / resolution_divider),
+                            scaled_params.window_x + scaled_params.window_width);
+  scaled_params.height = max(i32(params.height / resolution_divider),
+                             scaled_params.window_y + scaled_params.window_height);
+
+  scaled_params.full_x = i32(params.full_x / resolution_divider);
+  scaled_params.full_y = i32(params.full_y / resolution_divider);
+  scaled_params.full_width = max(1, i32(params.full_width / resolution_divider));
+  scaled_params.full_height = max(1, i32(params.full_height / resolution_divider));
+
+  scaled_params.update_offset_stride();
+
+  return scaled_params;
+}
+
+private std::String get_layer_view_name(const RenderBuffers &buffers)
+{
+  std::String result;
+
+  if (!buffers.params.layer.empty()) {
+    result << std::String(buffers.params.layer);
+  }
+
+  if (!buffers.params.view.empty()) {
+    if (!result.empty()) {
+      result << ", ";
+    }
+    result << std::String(buffers.params.view);
+  }
+
+  return result;
+}
+
+/* --------------------------------------------------------------------
+ * Report generation.
+ */
+
+private const char *device_type_for_description(const DeviceType type)
+{
+  switch (type) {
+    case DEVICE_NONE:
+      return "None";
+
+    case DEVICE_CPU:
+      return "CPU";
+    case DEVICE_CUDA:
+      return "CUDA";
+    case DEVICE_OPTIX:
+      return "OptiX";
+    case DEVICE_HIP:
+      return "HIP";
+    case DEVICE_HIPRT:
+      return "HIPRT";
+    case DEVICE_ONEAPI:
+      return "oneAPI";
+    case DEVICE_DUMMY:
+      return "Dummy";
+    case DEVICE_MULTI:
+      return "Multi";
+    case DEVICE_METAL:
+      return "Metal";
+  }
+
+  return "UNKNOWN";
+}
+
+/* Construct description of the device which will appear in the full report. */
+/* TODO(sergey): Consider making it more reusable utility. */
+private std::String full_device_info_description(const DeviceInfo &device_info)
+{
+  std::String full_description = device_info.description;
+
+  full_description << " (" + std::String(device_type_for_description(device_info.type)) + ")";
+
+  if (device_info.display_device) {
+    full_description << " (display)";
+  }
+
+  if (device_info.type == DEVICE_CPU) {
+    full_description << " (" + to_string(device_info.cpu_threads) + " threads)";
+  }
+
+  full_description << " [" + device_info.id + "]";
+
+  return full_description;
+}
+
+/* Construct string which will contain information about devices, possibly multiple of the devices.
+ *
+ * In the simple case the result looks like:
+ *
+ *   Message: Full Device Description
+ *
+ * If there are multiple devices then the result looks like:
+ *
+ *   Message: Full First Device Description
+ *            Full Second Device Description
+ *
+ * Note that the newlines are placed in a way so that the result can be easily concatenated to the
+ * full report. */
+private std::String device_info_list_report(const std::String &message,
+                                            const DeviceInfo &device_info,
+                                            const bool show_hardware_raytracing)
+{
+  std::String result = "\n" + message + ": ";
+  const std::String pad(message.length() + 2, ' ');
+
+  if (device_info.multi_devices.empty()) {
+    result << full_device_info_description(device_info) + "\n";
+    if (show_hardware_raytracing) {
+      result << pad +
+                "  Hardware Ray-Tracing: " + (device_info.use_hardware_raytracing ? "On" : "Off") +
+                "\n";
+    }
+    return result;
+  }
+
+  bool is_first = true;
+  for (const DeviceInfo &sub_device_info : device_info.multi_devices) {
+    if (!is_first) {
+      result << pad;
+    }
+
+    result << full_device_info_description(sub_device_info) + "\n";
+    if (show_hardware_raytracing) {
+      result << pad + "  Hardware Ray-Tracing: " +
+                (sub_device_info.use_hardware_raytracing ? "On" : "Off") + "\n";
+    }
+
+    is_first = false;
+  }
+
+  return result;
+}
+
+private std::String path_trace_devices_report(const vector<std::UniquePtr<PathTraceWork>> &path_trace_works)
+{
+  DeviceInfo device_info;
+  device_info.type = DEVICE_MULTI;
+
+  for (auto &&path_trace_work : path_trace_works) {
+    device_info.multi_devices.push_back(path_trace_work->get_device()->info);
+  }
+
+  return device_info_list_report("Path tracing on", device_info, true);
+}
+
+private std::String denoiser_device_report(const Denoiser *denoiser)
+{
+  if (!denoiser) {
+    return "";
+  }
+
+  if (!denoiser->get_params().use) {
+    return "";
+  }
+
+  const Device *denoiser_device = denoiser->get_denoiser_device();
+  if (!denoiser_device) {
+    return "";
+  }
+
+  return device_info_list_report("Denoising on", denoiser_device->info, false);
+}
+}

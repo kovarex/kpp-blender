@@ -1,0 +1,355 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bke
+ */
+
+namespace blender::geometry {
+private void extend_curve_straight(const f32 used_percent_length,
+                                   const f32 new_size,
+                                   const Span<i32> start_points,
+                                   const Span<i32> end_points,
+                                   const i32 curve,
+                                   const IndexRange new_curve,
+                                   const Span<f32> use_start_lengths,
+                                   const Span<f32> use_end_lengths,
+                                   MutableSpan<float3> positions)
+{
+  f32 overshoot_point_param = used_percent_length * (new_size - 1);
+  if (start_points[curve]) {
+    /* Here we use the vector between two adjacent points around #overshoot_point_param as
+     * our reference for the direction of extension, however to have better tolerance for jitter,
+     * using the vector (a_few_points_back - end_point) might be a better solution in the future.
+     */
+    i32 index1 = math::floor(overshoot_point_param);
+    i32 index2 = math::ceil(overshoot_point_param);
+
+    /* When #overshoot_point_param is zero */
+    if (index2 == 0) {
+      index2 = 1;
+    }
+    float3 result = math::interpolate(positions[new_curve[index1]],
+                                      positions[new_curve[index2]],
+                                      fmodf(overshoot_point_param, 1.0f));
+    result -= positions[new_curve.first()];
+    if (math::is_zero(result)) [[unlikely]] {
+      result = positions[new_curve[1]] - positions[new_curve[0]];
+    }
+    positions[new_curve[0]] += result * (-use_start_lengths[curve] / math::length(result));
+  }
+
+  if (end_points[curve]) {
+    i32 index1 = new_size - 1 - math::floor(overshoot_point_param);
+    i32 index2 = new_size - 1 - math::ceil(overshoot_point_param);
+    float3 result = math::interpolate(positions[new_curve[index1]],
+                                      positions[new_curve[index2]],
+                                      fmodf(overshoot_point_param, 1.0f));
+    result -= positions[new_curve.last()];
+    if (math::is_zero(result)) [[unlikely]] {
+      result = positions[new_curve[new_size - 2]] - positions[new_curve[new_size - 1]];
+    }
+    positions[new_curve[new_size - 1]] += result *
+                                          (-use_end_lengths[curve] / math::length(result));
+  }
+}
+
+private void extend_curve_curved(const f32 used_percent_length,
+                                 const Span<i32> start_points,
+                                 const Span<i32> end_points,
+                                 const OffsetIndices<i32> points_by_curve,
+                                 const i32 curve,
+                                 const IndexRange new_curve,
+                                 const Span<f32> use_start_lengths,
+                                 const Span<f32> use_end_lengths,
+                                 const f32 max_angle,
+                                 const f32 segment_influence,
+                                 const bool invert_curvature,
+                                 MutableSpan<float3> positions)
+{
+  /* Curvature calculation. */
+  const i32 first_old_index = start_points[curve] ? start_points[curve] : 0;
+  const i32 last_old_index = points_by_curve[curve].size() - 1 + first_old_index;
+  const i32 orig_totpoints = points_by_curve[curve].size();
+
+  /* The fractional amount of points to query when calculating the average curvature of the
+   * strokes. */
+  const f32 overshoot_parameter = used_percent_length * (orig_totpoints - 2);
+  i32 overshoot_pointcount = math::ceil(overshoot_parameter);
+  overshoot_pointcount = math::clamp(overshoot_pointcount, 1, orig_totpoints - 2);
+
+  /* Do for both sides without code duplication. */
+  float3 vec1, total_angle;
+  for (i32 k = 0; k < 2; k++) {
+    if ((k == 0 && !start_points[curve]) || (k == 1 && !end_points[curve])) {
+      continue;
+    }
+
+    const i32 start_i = k == 0 ? first_old_index : last_old_index;
+    const i32 dir_i = 1 - k * 2;
+
+    vec1 = positions[new_curve[start_i + dir_i]] - positions[new_curve[start_i]];
+    total_angle = float3(blender::VecBase<f32, 3>{0, 0, 0});
+
+    f32 segment_length;
+    vec1 = math::normalize_and_get_length(vec1, segment_length);
+
+    f32 overshoot_length = 0.0f;
+
+    /* Accumulate rotation angle and length. */
+    i32 j = 0;
+    float3 no, vec2;
+    for (i32 i = start_i; j < overshoot_pointcount; i += dir_i, j++) {
+      /* Don't fully add last segment to get continuity in overshoot_fac. */
+      f32 fac = math::min(overshoot_parameter - j, 1.0f);
+
+      /* Read segments. */
+      vec2 = vec1;
+      vec1 = positions[new_curve[i + dir_i * 2]] - positions[new_curve[i + dir_i]];
+
+      f32 len;
+      vec1 = math::normalize_and_get_length(vec1, len);
+      f32 angle = math::angle_between(vec1, vec2).radian() * fac;
+
+      /* Add half of both adjacent legs of the current angle. */
+      const f32 added_len = (segment_length + len) * 0.5f * fac;
+      overshoot_length += added_len;
+      segment_length = len;
+
+      if (angle > max_angle) {
+        continue;
+      }
+      if (angle > 3.14159265358979323846 * 0.995f) {
+        continue;
+      }
+
+      angle *= math::pow(added_len, segment_influence);
+
+      no = math::cross(vec1, vec2);
+      no = math::normalize(no) * angle;
+      total_angle += no;
+    }
+
+    if (overshoot_length == 0.0f) [[unlikely]] {
+      /* Don't do a proper extension if the used points are all in the same position. */
+      continue;
+    }
+
+    vec1 = positions[new_curve[start_i]] - positions[new_curve[start_i + dir_i]];
+    /* In general curvature = 1/radius. For the case without the
+     * weights introduced by #segment_influence, the calculation is:
+     * `curvature = delta angle/delta arclength = len_v3(total_angle) / overshoot_length` */
+    f32 curvature = normalize_v3(total_angle) / overshoot_length;
+    /* Compensate for the weights powf(added_len, segment_influence). */
+    curvature /= math::pow(overshoot_length / math::min(overshoot_parameter, f32(j)),
+                           segment_influence);
+    if (invert_curvature) {
+      curvature = -curvature;
+    }
+    const f32 dist = k == 0 ? use_start_lengths[curve] : use_end_lengths[curve];
+    const i32 extra_point_count = k == 0 ? start_points[curve] : end_points[curve];
+    const f32 angle_step = curvature * dist / extra_point_count;
+    f32 step_length = dist / extra_point_count;
+    if (math::abs(angle_step) > FLT_EPSILON) {
+      /* Make a direct step length from the assigned arc step length. */
+      step_length *= std::sin(angle_step * 0.5f) / (angle_step * 0.5f);
+    }
+    else {
+      total_angle = float3(blender::VecBase<f32, 3>{0, 0, 0});
+    }
+    f32 prev_length;
+    vec1 = math::normalize_and_get_length(vec1, prev_length);
+    vec1 *= step_length;
+
+    /* Build rotation matrix here to get best performance. */
+    math::AxisAngle axis_base(total_angle, angle_step);
+    math::Quaternion q = math::to_quaternion(axis_base);
+    float3x3 rot = math::from_rotation<float3x3>(q);
+
+    /* Rotate the starting direction to account for change in edge lengths. */
+    math::AxisAngle step_base(total_angle,
+                              math::max(0.0f, 1.0f - math::abs(segment_influence)) *
+                                  (curvature * prev_length - angle_step) / 2.0f);
+    q = math::to_quaternion(step_base);
+    vec1 = math::transform_point(q, vec1);
+
+    /* Now iteratively accumulate the segments with a rotating added direction. */
+    for (i32 i = start_i - dir_i, j = 0; j < extra_point_count; i -= dir_i, j++) {
+      vec1 = rot * vec1;
+      positions[new_curve[i]] = vec1 + positions[new_curve[i + dir_i]];
+    }
+  }
+}
+
+bke::CurvesGeometry extend_curves(bke::CurvesGeometry &src_curves,
+                                  const IndexMask &selection,
+                                  const VArray<f32> &start_lengths,
+                                  const VArray<f32> &end_lengths,
+                                  const f32 overshoot_fac,
+                                  const bool follow_curvature,
+                                  const f32 point_density,
+                                  const f32 segment_influence,
+                                  const f32 max_angle,
+                                  const bool invert_curvature,
+                                  const GeometryNodeCurveSampleMode sample_mode,
+                                  const bke::AttributeFilter &attribute_filter)
+{
+  if (src_curves.points_num() < 2) {
+    return src_curves;
+  }
+  if (selection.is_empty()) {
+    return src_curves;
+  }
+
+  const i32 src_curves_num = src_curves.curves_num();
+
+  /* Extra point count at the start/end of extended strokes. For straight extension, or for strokes
+   * with only 2 points (thus unable to curve), the value of their respective index should be set
+   * to 1 to allow #extend_curves_straight() to identify strokes to work on. */
+  Array<i32> start_points(src_curves_num, 0);
+  Array<i32> end_points(src_curves_num, 0);
+
+  Array<f32> use_start_lengths(src_curves_num);
+  Array<f32> use_end_lengths(src_curves_num);
+
+  const OffsetIndices<i32> points_by_curve = src_curves.points_by_curve();
+
+  src_curves.ensure_evaluated_lengths();
+  selection.foreach_index([&](const i32 curve) {
+    use_start_lengths[curve] = start_lengths[curve];
+    use_end_lengths[curve] = end_lengths[curve];
+    if (sample_mode == GEO_NODE_CURVE_SAMPLE_FACTOR) {
+      f32 total_length = src_curves.evaluated_length_total_for_curve(curve, false);
+      use_start_lengths[curve] *= total_length;
+      use_end_lengths[curve] *= total_length;
+    }
+  });
+
+  bke::CurvesGeometry dst_curves;
+
+  if (!follow_curvature) {
+    /* Use the old curves when extending straight when no new points are added. */
+    dst_curves = std::move(src_curves);
+    /* Enable affected curves for #extend_curves_straight(). */
+    index_mask::masked_fill<i32>(start_points, 1, selection);
+    index_mask::masked_fill<i32>(end_points, 1, selection);
+  }
+  else {
+    /* Copy only curves domain since we are not changing the number of curves here. */
+    dst_curves = bke::curves::copy_only_curve_domain(src_curves);
+    MutableSpan<i32> dst_points_by_curve = dst_curves.offsets_for_write();
+    offset_indices::copy_group_sizes(
+        src_curves.points_by_curve(), src_curves.curves_range(), dst_points_by_curve);
+    /* Count how many points we need. */
+    selection.foreach_index([&](const i32 curve) {
+      const i32 point_count = dst_points_by_curve[curve];
+      if (point_count <= 2) {
+        /* Can't make a curve, set start/end points to 1 to allow straight extension. */
+        start_points[curve] = 1;
+        end_points[curve] = 1;
+        return;
+      }
+
+      const i32 count_start = (use_start_lengths[curve] > 0) ?
+                                  math::ceil(use_start_lengths[curve] * point_density) :
+                                  0;
+      const i32 count_end = (use_end_lengths[curve] > 0) ?
+                                math::ceil(use_end_lengths[curve] * point_density) :
+                                0;
+      dst_points_by_curve[curve] += count_start;
+      dst_points_by_curve[curve] += count_end;
+      start_points[curve] = count_start;
+      end_points[curve] = count_end;
+    });
+
+    OffsetIndices dst_indices = offset_indices::accumulate_counts_to_offsets(dst_points_by_curve);
+    i32 target_point_count = dst_points_by_curve.last();
+
+    /* Make destination to source map for points. */
+    Array<i32> dst_to_src_point(target_point_count);
+    for (const i32 curve : src_curves.curves_range()) {
+      const i32 point_count = points_by_curve[curve].size();
+      i32 local_front = 0;
+      MutableSpan<i32> new_points_by_curve = dst_to_src_point.as_mutable_span().slice(
+          dst_indices[curve]);
+      if (point_count <= 2) {
+        for (const i32 point_i : new_points_by_curve.index_range()) {
+          new_points_by_curve[point_i] = points_by_curve[curve][point_i];
+        }
+        continue;
+      }
+      if (follow_curvature) {
+        MutableSpan<i32> starts = new_points_by_curve.slice(0, start_points[curve]);
+        starts.fill(points_by_curve[curve].first());
+        local_front = start_points[curve];
+        MutableSpan<i32> ends = new_points_by_curve.slice(
+            new_points_by_curve.size() - end_points[curve], end_points[curve]);
+        ends.fill(points_by_curve[curve].last());
+      }
+      MutableSpan<i32> original_points = new_points_by_curve.slice(local_front, point_count);
+      for (const i32 point_i : original_points.index_range()) {
+        original_points[point_i] = points_by_curve[curve][point_i];
+      }
+    }
+
+    dst_curves.resize(target_point_count, src_curves_num);
+
+    const bke::AttributeAccessor src_attributes = src_curves.attributes();
+    bke::MutableAttributeAccessor dst_attributes = dst_curves.attributes_for_write();
+
+    /* Transfer point attributes. */
+    gather_attributes(src_attributes,
+                      bke::AttrDomain::Point,
+                      bke::AttrDomain::Point,
+                      attribute_filter,
+                      dst_to_src_point,
+                      dst_attributes);
+  }
+
+  MutableSpan<float3> positions = dst_curves.positions_for_write();
+
+  const OffsetIndices<i32> new_points_by_curve = dst_curves.points_by_curve();
+  threading::parallel_for(dst_curves.curves_range(), 512, [&](const IndexRange curves_range) {
+    for (const i32 curve : curves_range) {
+      const IndexRange new_curve = new_points_by_curve[curve];
+      i32 new_size = new_curve.size();
+
+      /* #used_percent_length must always be finite and non-zero. */
+      const f32 used_percent_length = math::clamp(
+          std::isfinite(overshoot_fac) ? overshoot_fac : 0.1f, 1e-4f, 1.0f);
+
+      if (!follow_curvature || new_size == 2) {
+        extend_curve_straight(used_percent_length,
+                              new_size,
+                              start_points.as_span(),
+                              end_points.as_span(),
+                              curve,
+                              new_curve,
+                              use_start_lengths.as_span(),
+                              use_end_lengths.as_span(),
+                              positions);
+      }
+      else if (start_points[curve] > 0 || end_points[curve] > 0) {
+        extend_curve_curved(used_percent_length,
+                            start_points.as_span(),
+                            end_points.as_span(),
+                            points_by_curve,
+                            curve,
+                            new_curve,
+                            use_start_lengths.as_span(),
+                            use_end_lengths.as_span(),
+                            max_angle,
+                            segment_influence,
+                            invert_curvature,
+                            positions);
+      }
+    }
+  });
+  if (src_curves.nurbs_has_custom_knots()) {
+    bke::curves::nurbs::update_custom_knot_modes(
+        dst_curves.curves_range(), NURBS_KNOT_MODE_NORMAL, NURBS_KNOT_MODE_NORMAL, dst_curves);
+  }
+  return dst_curves;
+}
+}  // namespace blender::geometry

@@ -1,0 +1,687 @@
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup draw_engine
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::image_engine {
+constexpr f32 EPSILON_UV_BOUNDS = 0.00001f;
+
+class BaseTextureMethod {
+ protected:
+  State *instance_data;
+
+ protected:
+  BaseTextureMethod() = delete;
+  implicit BaseTextureMethod(State *instance_data) : instance_data(instance_data) {}
+
+ public:
+  /**
+   * \brief Ensure enough texture infos are allocated in `instance_data`.
+   */
+  virtual void ensure_texture_infos() = 0;
+
+  /**
+   * \brief Update the uv and region bounds of all texture_infos of instance_data.
+   */
+  virtual void update_bounds(const ARegion *region) = 0;
+
+  virtual void ensure_gpu_textures_allocation() = 0;
+};
+
+/**
+ * Uses a single texture that covers the area. Every zoom/pan change requires a full
+ * update of the texture.
+ */
+class OneTexture : public BaseTextureMethod {
+ public:
+  OneTexture() = delete;
+  implicit OneTexture(State *instance_data) : BaseTextureMethod(instance_data) {}
+  void ensure_texture_infos() override { this.instance_data->texture_infos.resize(1); }
+
+  void update_bounds(const ARegion *region) override
+  {
+    float3x3 mat = this.instance_data->ss_to_texture;
+    float2 region_uv_min = math::transform_point(mat, float2(0.0f, 0.0f));
+    float2 region_uv_max = math::transform_point(mat, float2(1.0f, 1.0f));
+
+    TextureInfo &texture_info = this.instance_data->texture_infos[0];
+    texture_info.tile_id = int2(0);
+    texture_info.need_full_update = false;
+    rctf new_clipping_uv_bounds;
+    BLI_rctf_init(&new_clipping_uv_bounds,
+                  region_uv_min.x,
+                  region_uv_max.x,
+                  region_uv_min.y,
+                  region_uv_max.y);
+
+    if (memcmp(&new_clipping_uv_bounds, &texture_info.clipping_uv_bounds, sizeof(rctf))) {
+      texture_info.clipping_uv_bounds = new_clipping_uv_bounds;
+      texture_info.need_full_update = true;
+    }
+
+    rcti new_clipping_bounds;
+    BLI_rcti_init(&new_clipping_bounds, 0, region->winx, 0, region->winy);
+    if (memcmp(&new_clipping_bounds, &texture_info.clipping_bounds, sizeof(rcti))) {
+      texture_info.clipping_bounds = new_clipping_bounds;
+      texture_info.need_full_update = true;
+    }
+  }
+
+  void ensure_gpu_textures_allocation() override
+  {
+    TextureInfo &texture_info = this.instance_data->texture_infos[0];
+    int2 texture_size = int2(BLI_rcti_size_x(&texture_info.clipping_bounds),
+                             BLI_rcti_size_y(&texture_info.clipping_bounds));
+    texture_info.ensure_gpu_texture(texture_size);
+  }
+};
+
+/**
+ * \brief Screen space method using a multiple textures covering the region.
+ *
+ * This method improves panning speed, but has some drawing artifacts and
+ * therefore isn't selected.
+ */
+template<usize Divisions> class ScreenTileTextures : public BaseTextureMethod {
+ public:
+  static const usize TexturesPerDimension = Divisions + 1;
+  static const usize TexturesRequired = This::TexturesPerDimension * This::TexturesPerDimension;
+  static const usize VerticesPerDimension = This::TexturesPerDimension + 1;
+
+ private:
+  /**
+   * \brief Helper struct to pair a texture info and a region in uv space of the area.
+   */
+  struct TextureInfoBounds {
+    TextureInfo *info = nullptr;
+    rctf uv_bounds;
+    /* Offset of this tile to be drawn on the screen (number of tiles from bottom left corner). */
+    int2 tile_id;
+  };
+
+ public:
+  ScreenTileTextures() = delete;
+  implicit ScreenTileTextures(State *instance_data) : BaseTextureMethod(instance_data) {}
+
+  /**
+   * \brief Ensure enough texture infos are allocated in `instance_data`.
+   */
+  void ensure_texture_infos() override { this.instance_data->texture_infos.resize(This::TexturesRequired); }
+
+  /**
+   * \brief Update the uv and region bounds of all texture_infos of instance_data.
+   */
+  void update_bounds(const ARegion *region) override
+  {
+    /* determine uv_area of the region. */
+    Vector<TextureInfo *> unassigned_textures;
+    float3x3 mat = this.instance_data->ss_to_texture;
+    float2 region_uv_min = math::transform_point(mat, float2(0.0f, 0.0f));
+    float2 region_uv_max = math::transform_point(mat, float2(1.0f, 1.0f));
+    float2 region_uv_span = region_uv_max - region_uv_min;
+
+    /* Calculate uv coordinates of each vert in the grid of textures. */
+
+    /* Construct the uv bounds of the 4 textures that are needed to fill the region. */
+    Vector<TextureInfoBounds> info_bounds = this.create_uv_bounds(region_uv_span, region_uv_min);
+    this.assign_texture_infos_by_uv_bounds(info_bounds, unassigned_textures);
+    this.assign_unused_texture_infos(info_bounds, unassigned_textures);
+
+    /* Calculate the region bounds from the uv bounds. */
+    rctf region_uv_bounds;
+    BLI_rctf_init(
+        &region_uv_bounds, region_uv_min.x, region_uv_max.x, region_uv_min.y, region_uv_max.y);
+    this.update_region_bounds_from_uv_bounds(region_uv_bounds, int2(region->winx, region->winy));
+  }
+
+  /**
+   * Get the texture size of a single texture for the current settings.
+   */
+  int2 gpu_texture_size() const
+  {
+    float2 viewport_size = DRW_context_get()->viewport_size_get();
+    int2 texture_size(ceil(viewport_size.x / Divisions), ceil(viewport_size.y / Divisions));
+    return texture_size;
+  }
+
+  void ensure_gpu_textures_allocation() override
+  {
+    int2 texture_size = this.gpu_texture_size();
+    for (TextureInfo &info : this.instance_data->texture_infos) {
+      info.ensure_gpu_texture(texture_size);
+    }
+  }
+
+ private:
+  Vector<TextureInfoBounds> create_uv_bounds(float2 region_uv_span, float2 region_uv_min)
+  {
+    float2 uv_coords[This::VerticesPerDimension][This::VerticesPerDimension];
+    float2 region_tile_uv_span = region_uv_span / float2(f32(Divisions));
+    float2 onscreen_multiple = (math::floor(region_uv_min / region_tile_uv_span) + float2(1.0f)) *
+                               region_tile_uv_span;
+    for (i32 y = 0; y < This::VerticesPerDimension; y++) {
+      for (i32 x = 0; x < This::VerticesPerDimension; x++) {
+        uv_coords[x][y] = region_tile_uv_span * float2(f32(x - 1), f32(y - 1)) +
+                          onscreen_multiple;
+      }
+    }
+
+    Vector<TextureInfoBounds> info_bounds;
+    for (i32 x = 0; x < This::TexturesPerDimension; x++) {
+      for (i32 y = 0; y < This::TexturesPerDimension; y++) {
+        TextureInfoBounds texture_info_bounds;
+        texture_info_bounds.tile_id = int2(x, y);
+        BLI_rctf_init(&texture_info_bounds.uv_bounds,
+                      uv_coords[x][y].x,
+                      uv_coords[x + 1][y + 1].x,
+                      uv_coords[x][y].y,
+                      uv_coords[x + 1][y + 1].y);
+        info_bounds.append(texture_info_bounds);
+      }
+    }
+    return info_bounds;
+  }
+
+  void assign_texture_infos_by_uv_bounds(Vector<TextureInfoBounds> &info_bounds,
+                                         Vector<TextureInfo *> &r_unassigned_textures)
+  {
+    for (TextureInfo &info : this.instance_data->texture_infos) {
+      bool assigned = false;
+      for (TextureInfoBounds &info_bound : info_bounds) {
+        if (info_bound.info == nullptr &&
+            BLI_rctf_compare(&info_bound.uv_bounds, &info.clipping_uv_bounds, 0.001))
+        {
+          info_bound.info = &info;
+          info.tile_id = info_bound.tile_id;
+          assigned = true;
+          break;
+        }
+      }
+      if (!assigned) {
+        r_unassigned_textures.append(&info);
+      }
+    }
+  }
+
+  void assign_unused_texture_infos(Vector<TextureInfoBounds> &info_bounds,
+                                   Vector<TextureInfo *> &unassigned_textures)
+  {
+    for (TextureInfoBounds &info_bound : info_bounds) {
+      if (info_bound.info == nullptr) {
+        info_bound.info = unassigned_textures.pop_last();
+        info_bound.info->tile_id = info_bound.tile_id;
+        info_bound.info->need_full_update = true;
+        info_bound.info->clipping_uv_bounds = info_bound.uv_bounds;
+      }
+    }
+  }
+
+  void update_region_bounds_from_uv_bounds(const rctf &region_uv_bounds, const int2 region_size)
+  {
+    rctf region_bounds;
+    BLI_rctf_init(&region_bounds, 0.0, region_size.x, 0.0, region_size.y);
+    float4x4 uv_to_screen;
+    BLI_rctf_transform_calc_m4_pivot_min(&region_uv_bounds, &region_bounds, uv_to_screen.ptr());
+    int2 tile_origin(0);
+    for (const TextureInfo &info : this.instance_data->texture_infos) {
+      if (info.tile_id == int2(0)) {
+        tile_origin = int2(math::transform_point(
+            uv_to_screen,
+            float3(info.clipping_uv_bounds.xmin, info.clipping_uv_bounds.ymin, 0.0)));
+        break;
+      }
+    }
+
+    const int2 texture_size = this.gpu_texture_size();
+    for (TextureInfo &info : this.instance_data->texture_infos) {
+      int2 bottom_left = tile_origin + texture_size * info.tile_id;
+      int2 top_right = bottom_left + texture_size;
+      BLI_rcti_init(&info.clipping_bounds, bottom_left.x, top_right.x, bottom_left.y, top_right.y);
+    }
+  }
+};
+
+using namespace blender::bke::image;
+
+class ScreenSpaceDrawingMode : public AbstractDrawingMode {
+ private:
+  Instance &instance_;
+
+ public:
+  implicit ScreenSpaceDrawingMode(Instance &instance) : instance_(instance) {}
+
+ private:
+  void add_shgroups() const
+  {
+    PassSimple &pass = this.instance_.state.image_ps;
+    gpu::Shader *shader = ShaderModule::module_get().color.get();
+    const ShaderParameters &sh_params = this.instance_.state.sh_params;
+    DefaultTextureList *dtxl = DRW_context_get()->viewport_texture_list_get();
+
+    pass.shader_set(shader);
+    pass.push_constant("far_near_distances", sh_params.far_near);
+    pass.push_constant("shuffle", sh_params.shuffle);
+    pass.push_constant("draw_flags", i32(sh_params.flags));
+    pass.push_constant("is_image_premultiplied", sh_params.use_premul_alpha);
+    pass.bind_texture("depth_tx", dtxl->depth);
+
+    float4x4 image_mat = float4x4::identity();
+    ResourceHandleRange handle = this.instance_.manager->resource_handle(image_mat);
+    for (const TextureInfo &info : this.instance_.state.texture_infos) {
+      PassSimple::Sub &sub = pass.sub("Texture");
+      sub.push_constant("offset", info.offset());
+      sub.bind_texture("image_tx", info.texture);
+      sub.draw(info.batch.get(), handle);
+    }
+  }
+
+  /**
+   * \brief add depth drawing calls.
+   *
+   * The depth is used to identify if the tile exist or transparent.
+   */
+  void add_depth_shgroups(blender::Image *image, blender::ImageUser *image_user) const;
+
+  /**
+   * \brief Update GPUTextures for drawing the image.
+   *
+   * GPUTextures that are marked dirty are rebuild. GPUTextures that aren't marked dirty are
+   * updated with changed region of the image.
+   */
+  void update_textures(blender::Image *image, blender::ImageUser *image_user) const;
+
+  /**
+   * Update the cached float buffer from \a src in the given changed \a region.
+   */
+  void do_partial_update_float_buffer(ImBuf *float_buffer, ImBuf *src, const rcti &region) const
+  {
+    assert(float_buffer->float_data() != nullptr);
+    assert(float_buffer->byte_data() == nullptr);
+    assert(src->float_data() == nullptr);
+    assert(src->byte_data() != nullptr);
+
+    /* Calculate the overlap between the updated region and the buffer size. A region is
+     * chunk-aligned (CHUNK_SIZE) and could lay partially outside the buffer when using different
+     * resolutions. */
+    rcti buffer_rect;
+    BLI_rcti_init(&buffer_rect, 0, float_buffer->x, 0, float_buffer->y);
+    rcti clipped_update_region;
+    const bool has_overlap = BLI_rcti_isect(&buffer_rect, &region, &clipped_update_region);
+    if (!has_overlap) {
+      return;
+    }
+
+    IMB_float_from_byte_ex(float_buffer, src, &clipped_update_region);
+  }
+
+  /**
+   * Upload one changed \a region of a tile's \a src_buffer into the screen-space texture slots.
+   */
+  void apply_partial_change(ImBuf *src_buffer,
+                            const ImageTileWrapper &image_tile,
+                            const rcti &region) const
+  {
+    const f32 tile_width = f32(src_buffer->x);
+    const f32 tile_height = f32(src_buffer->y);
+    const f32 tile_offset_x = f32(image_tile.get_tile_x_offset());
+    const f32 tile_offset_y = f32(image_tile.get_tile_y_offset());
+
+    for (const TextureInfo &info : this.instance_.state.texture_infos) {
+      /* Dirty images will receive a full update. No need to do a partial one now. */
+      if (info.need_full_update) {
+        continue;
+      }
+      gpu::Texture *texture = info.texture;
+      const f32 texture_width = GPU_texture_width(texture);
+      const f32 texture_height = GPU_texture_height(texture);
+      /* TODO: early bound check. */
+      rctf changed_region_in_uv_space;
+      BLI_rctf_init(&changed_region_in_uv_space,
+                    f32(region.xmin) / tile_width + tile_offset_x,
+                    f32(region.xmax) / tile_width + tile_offset_x,
+                    f32(region.ymin) / tile_height + tile_offset_y,
+                    f32(region.ymax) / tile_height + tile_offset_y);
+      rctf changed_overlapping_region_in_uv_space;
+      const bool region_overlap = BLI_rctf_isect(&info.clipping_uv_bounds,
+                                                 &changed_region_in_uv_space,
+                                                 &changed_overlapping_region_in_uv_space);
+      if (!region_overlap) {
+        continue;
+      }
+      /* Convert the overlapping region to texel space and to ss_pixel space...
+       * TODO: first convert to ss_pixel space as integer based. and from there go back to texel
+       * space. But perhaps this isn't needed and we could use an extraction offset somehow. */
+      rcti gpu_texture_region_to_update;
+      BLI_rcti_init(
+          &gpu_texture_region_to_update,
+          floor((changed_overlapping_region_in_uv_space.xmin - info.clipping_uv_bounds.xmin) *
+                texture_width / BLI_rctf_size_x(&info.clipping_uv_bounds)),
+          floor((changed_overlapping_region_in_uv_space.xmax - info.clipping_uv_bounds.xmin) *
+                texture_width / BLI_rctf_size_x(&info.clipping_uv_bounds)),
+          ceil((changed_overlapping_region_in_uv_space.ymin - info.clipping_uv_bounds.ymin) *
+               texture_height / BLI_rctf_size_y(&info.clipping_uv_bounds)),
+          ceil((changed_overlapping_region_in_uv_space.ymax - info.clipping_uv_bounds.ymin) *
+               texture_height / BLI_rctf_size_y(&info.clipping_uv_bounds)));
+      gpu_texture_region_to_update.xmax = min_ii(gpu_texture_region_to_update.xmax,
+                                                 info.clipping_bounds.xmax);
+      gpu_texture_region_to_update.ymax = min_ii(gpu_texture_region_to_update.ymax,
+                                                 info.clipping_bounds.ymax);
+
+      /* Create an image buffer with a size.
+       * Extract and scale into an imbuf. */
+      const i32 texture_region_width = BLI_rcti_size_x(&gpu_texture_region_to_update);
+      const i32 texture_region_height = BLI_rcti_size_y(&gpu_texture_region_to_update);
+
+      ImBuf extracted_buffer;
+      IMB_initImBuf(
+          &extracted_buffer, texture_region_width, texture_region_height, ImBufFlags::FloatData);
+
+      i32 offset = 0;
+      f32 *float_data = extracted_buffer.float_data_for_write();
+      for (i32 y = gpu_texture_region_to_update.ymin; y < gpu_texture_region_to_update.ymax; y++) {
+        f32 yf = y / f32(texture_height);
+        f32 v = info.clipping_uv_bounds.ymax * yf + info.clipping_uv_bounds.ymin * (1.0 - yf) -
+                  tile_offset_y;
+        for (i32 x = gpu_texture_region_to_update.xmin; x < gpu_texture_region_to_update.xmax; x++) {
+          f32 xf = x / f32(texture_width);
+          f32 u = info.clipping_uv_bounds.xmax * xf + info.clipping_uv_bounds.xmin * (1.0 - xf) -
+                    tile_offset_x;
+          imbuf::interpolate_nearest_border_fl(
+              src_buffer, &float_data[offset * 4], u * src_buffer->x, v * src_buffer->y);
+          offset++;
+        }
+      }
+      IMB_gpu_clamp_half_float(&extracted_buffer);
+
+      GPU_texture_update_sub(texture,
+                             GPU_DATA_FLOAT,
+                             float_data,
+                             gpu_texture_region_to_update.xmin,
+                             gpu_texture_region_to_update.ymin,
+                             0,
+                             extracted_buffer.x,
+                             extracted_buffer.y,
+                             0);
+      IMB_free_all_data(&extracted_buffer);
+    }
+  }
+
+  void do_full_update_for_dirty_textures(const blender::ImageUser *image_user) const;
+  void do_full_update_gpu_texture(TextureInfo &info, const blender::ImageUser *image_user) const;
+
+  /**
+   * texture_buffer is the image buffer belonging to the texture_info.
+   * tile_buffer is the image buffer of the tile.
+   */
+  void do_full_update_texture_slot(const TextureInfo &texture_info,
+                                   ImBuf &texture_buffer,
+                                   ImBuf &tile_buffer,
+                                   const ImageTileWrapper &image_tile) const
+  {
+    const i32 texture_width = texture_buffer.x;
+    const i32 texture_height = texture_buffer.y;
+    ImBuf *float_tile_buffer = this.instance_.state.float_buffers.cached_float_buffer(&tile_buffer);
+
+    /* IMB_transform works in a non-consistent space. This should be documented or fixed!.
+     * Construct a variant of the info_uv_to_texture that adds the texel space
+     * transformation. */
+    float3x3 uv_to_texel;
+    rctf texture_area;
+    rctf tile_area;
+
+    BLI_rctf_init(&texture_area, 0.0, texture_width, 0.0, texture_height);
+    BLI_rctf_init(
+        &tile_area,
+        tile_buffer.x * (texture_info.clipping_uv_bounds.xmin - image_tile.get_tile_x_offset()),
+        tile_buffer.x * (texture_info.clipping_uv_bounds.xmax - image_tile.get_tile_x_offset()),
+        tile_buffer.y * (texture_info.clipping_uv_bounds.ymin - image_tile.get_tile_y_offset()),
+        tile_buffer.y * (texture_info.clipping_uv_bounds.ymax - image_tile.get_tile_y_offset()));
+    BLI_rctf_transform_calc_m3_pivot_min(&tile_area, &texture_area, uv_to_texel.ptr());
+    uv_to_texel = math::invert(uv_to_texel);
+
+    rctf crop_rect;
+    const rctf *crop_rect_ptr = nullptr;
+    eIMBTransformMode transform_mode;
+    if (this.instance_.state.flags.do_tile_drawing) {
+      transform_mode = IMB_TRANSFORM_MODE_WRAP_REPEAT;
+    }
+    else {
+      BLI_rctf_init(&crop_rect, 0.0, tile_buffer.x, 0.0, tile_buffer.y);
+      crop_rect_ptr = &crop_rect;
+      transform_mode = IMB_TRANSFORM_MODE_CROP_SRC;
+    }
+
+    IMB_transform(float_tile_buffer,
+                  &texture_buffer,
+                  transform_mode,
+                  IMB_FILTER_NEAREST,
+                  uv_to_texel,
+                  crop_rect_ptr);
+  }
+
+ public:
+  void begin_sync() const override
+  {
+    {
+      DefaultTextureList *dtxl = DRW_context_get()->viewport_texture_list_get();
+      this.instance_.state.depth_fb.ensure(GPUAttachment { dtxl->depth, -1, 0, });
+      this.instance_.state.color_fb.ensure(GPUAttachment    {      nullptr, -1, 0,    }, GPUAttachment { dtxl->color, -1, 0, });
+    }
+    {
+      PassSimple &pass = this.instance_.state.image_ps;
+      pass.init();
+      pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_ALWAYS | DRW_STATE_BLEND_ALPHA_PREMUL);
+    }
+    {
+      PassSimple &pass = this.instance_.state.depth_ps;
+      pass.init();
+      pass.state_set(DRW_STATE_WRITE_DEPTH | DRW_STATE_DEPTH_LESS_EQUAL);
+    }
+  }
+
+  void image_sync(blender::Image *image, blender::ImageUser *iuser) const override;
+
+  void draw_viewport() const override
+  {
+    f32 clear_depth = this.instance_.state.flags.do_tile_drawing ? 0.75 : 1.0f;
+    GPU_framebuffer_bind(this.instance_.state.depth_fb);
+    this.instance_.state.depth_fb.clear_depth(clear_depth);
+    this.instance_.manager->submit(this.instance_.state.depth_ps, this.instance_.state.view);
+
+    GPU_framebuffer_bind(this.instance_.state.color_fb);
+    GPU_framebuffer_clear_color(this.instance_.state.color_fb, double4(0.0));
+    this.instance_.manager->submit(this.instance_.state.image_ps, this.instance_.state.view);
+  }
+};
+}  // namespace blender::image_engine
+
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup draw_engine
+ */
+
+namespace blender::image_engine {
+void ScreenSpaceDrawingMode::add_depth_shgroups(blender::Image *image, ImageUser *image_user) const
+{
+  PassSimple &pass = this.instance_.state.depth_ps;
+  gpu::Shader *shader = ShaderModule::module_get().depth.get();
+  pass.shader_set(shader);
+
+  float4x4 image_mat = float4x4::identity();
+  ResourceHandleRange handle = this.instance_.manager->resource_handle(image_mat);
+
+  ImageUser tile_user = {nullptr};
+  if (image_user) {
+    tile_user = *image_user;
+  }
+
+  for (const TextureInfo &info : this.instance_.state.texture_infos) {
+    for (ImageTile &image_tile_ptr : image->tiles) {
+      const ImageTileWrapper image_tile(&image_tile_ptr);
+      const i32 tile_x = image_tile.get_tile_x_offset();
+      const i32 tile_y = image_tile.get_tile_y_offset();
+      tile_user.tile = image_tile.get_tile_number();
+
+      /* NOTE: `BKE_image_has_ibuf` doesn't work as it fails for render results. That could be a
+       * bug or a feature. For now we just acquire to determine if there is a texture. */
+      void *lock;
+      ImBuf *tile_buffer = BKE_image_acquire_ibuf(image, &tile_user, &lock);
+      if (tile_buffer != nullptr) {
+        this.instance_.state.float_buffers.mark_used(tile_buffer);
+        PassSimple::Sub &sub = pass.sub("Tile");
+        float4 min_max_uv(tile_x, tile_y, tile_x + 1, tile_y + 1);
+        sub.push_constant("min_max_uv", min_max_uv);
+        sub.draw(info.batch.get(), handle);
+      }
+      BKE_image_release_ibuf(image, tile_buffer, lock);
+    }
+  }
+}
+
+void ScreenSpaceDrawingMode::update_textures(blender::Image *image, ImageUser *image_user) const
+{
+  using namespace blender::imbuf::partial_update;
+  State &state = this.instance_.state;
+
+  ImageUser tile_user = {};
+  if (image_user) {
+    tile_user = *image_user;
+  }
+
+  /* Get changeset ID that we will update to, and last changeset ID. */
+  const imbuf::ChangesetID new_changeset_id = BKE_image_partial_update_flush(image, image_user);
+  const imbuf::ChangesetID last_changset_id = state.partial_update.last_changeset_id;
+
+  bool need_full_update = false;
+  for (ImageTile &image_tile_ptr : image->tiles) {
+    const ImageTileWrapper image_tile(&image_tile_ptr);
+    tile_user.tile = image_tile.get_tile_number();
+
+    void *lock;
+    ImBuf *tile_buffer = BKE_image_acquire_ibuf(image, &tile_user, &lock);
+    if (tile_buffer == nullptr) {
+      BKE_image_release_ibuf(image, tile_buffer, lock);
+      continue;
+    }
+
+    const Changes changes = IMB_partial_update_collect(tile_buffer, last_changset_id);
+    switch (changes.kind) {
+      case Changes::Kind::Full, Changes::Kind::Resized:
+        need_full_update = true;
+      case Changes::Kind::Partial:
+        /* Partial update when wrap repeat is enabled is not supported. */
+        if (state.flags.do_tile_drawing) {
+          need_full_update = true;
+        }
+        else {
+          ImBuf *float_buffer = state.float_buffers.cached_float_buffer(tile_buffer);
+          for (const rcti &region : changes.modified_regions()) {
+            if (float_buffer != tile_buffer) {
+              this.do_partial_update_float_buffer(float_buffer, tile_buffer, region);
+            }
+            this.apply_partial_change(float_buffer, image_tile, region);
+          }
+        }
+      case Changes::Kind::None:
+    }
+    BKE_image_release_ibuf(image, tile_buffer, lock);
+  }
+
+  state.partial_update.last_changeset_id = new_changeset_id;
+
+  if (need_full_update) {
+    state.float_buffers.clear();
+    state.mark_all_texture_slots_dirty();
+  }
+  this.do_full_update_for_dirty_textures(image_user);
+}
+
+void ScreenSpaceDrawingMode::do_full_update_for_dirty_textures(const ImageUser *image_user) const
+{
+  for (TextureInfo &info : this.instance_.state.texture_infos) {
+    if (!info.need_full_update) {
+      continue;
+    }
+    this.do_full_update_gpu_texture(info, image_user);
+  }
+}
+
+void ScreenSpaceDrawingMode::do_full_update_gpu_texture(TextureInfo &info,
+                                                        const ImageUser *image_user) const
+{
+  ImBuf texture_buffer;
+  const i32 texture_width = GPU_texture_width(info.texture);
+  const i32 texture_height = GPU_texture_height(info.texture);
+  IMB_initImBuf(&texture_buffer, texture_width, texture_height, ImBufFlags::FloatData);
+  ImageUser tile_user = {nullptr};
+  if (image_user) {
+    tile_user = *image_user;
+  }
+
+  void *lock;
+
+  blender::Image *image = this.instance_.state.image;
+  for (ImageTile &image_tile_ptr : image->tiles) {
+    const ImageTileWrapper image_tile(&image_tile_ptr);
+    tile_user.tile = image_tile.get_tile_number();
+
+    ImBuf *tile_buffer = BKE_image_acquire_ibuf(image, &tile_user, &lock);
+    if (tile_buffer != nullptr) {
+      this.do_full_update_texture_slot(info, texture_buffer, *tile_buffer, image_tile);
+    }
+    BKE_image_release_ibuf(image, tile_buffer, lock);
+  }
+  IMB_gpu_clamp_half_float(&texture_buffer);
+  GPU_texture_update(info.texture, GPU_DATA_FLOAT, texture_buffer.float_data());
+  IMB_free_all_data(&texture_buffer);
+}
+
+void ScreenSpaceDrawingMode::image_sync(blender::Image *image, ImageUser *iuser) const
+{
+  State &state = this.instance_.state;
+
+  state.partial_update.ensure_image(image);
+  state.clear_need_full_update_flag();
+
+  /* Step: Find out which screen space textures are needed to draw on the screen. Recycle
+   * textures that are not on screen anymore. */
+  OneTexture method(&state);
+  method.ensure_texture_infos();
+  method.update_bounds(this.instance_.region);
+
+  /* Step: Check for changes in the image user compared to the last time. */
+  state.update_image_usage(iuser);
+
+  /* Step: Update the GPU textures based on the changes in the image. */
+  method.ensure_gpu_textures_allocation();
+  this.update_textures(image, iuser);
+
+  /* Step: Add the GPU textures to the shgroup. */
+  state.update_batches();
+  if (!state.flags.do_tile_drawing) {
+    this.add_depth_shgroups(image, iuser);
+  }
+  this.add_shgroups();
+}
+}  // namespace blender::image_engine

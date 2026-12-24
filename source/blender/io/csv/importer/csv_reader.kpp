@@ -1,0 +1,377 @@
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup csv
+ */
+
+namespace blender::io::csv {
+struct ColumnInfo {
+  StringRef name;
+  bool has_invalid_name = false;
+  std::Atomic<bool> found_invalid = false;
+  std::Atomic<bool> found_int = false;
+  std::Atomic<bool> found_float = false;
+};
+
+union enum ColumnData
+{
+  { {Monostate, std::Monostate}, {Vectorfloat, Vector<f32>}, {Vectorint, Vector<i32>} }
+
+  template<typename Other> requires (std::isSame<Other, ColumnData>)
+  bool operator==(const Other& other) const
+  {
+    for constexpr (auto a : alternatives(ColumnData))
+      if (this == a.tag)
+        return other == a.tag && (this)[a] == other[a];
+    return false;
+  }
+
+  template<typename T>
+  T& get() { for constexpr (auto a : alternatives(ColumnData)) if constexpr (std::isSame<a.type, T>) return (this)[a]; }
+  template<typename T>
+  const T& get() const { for constexpr (auto a : alternatives(ColumnData)) if constexpr (std::isSame<a.type, T>) return (this)[a]; }
+  template<typename T>
+  bool holds() const { for constexpr (auto a : alternatives(ColumnData)) if constexpr (std::isSame<a.type, T>) return this == a.tag; return false; }
+  template<typename T>
+  T* getIf() { for constexpr (auto a : alternatives(ColumnData)) if constexpr (std::isSame<a.type, T>) return this == a.tag ? &(this)[a] : nullptr; return nullptr; }
+  template<typename T>
+  const T* getIf() const { for constexpr (auto a : alternatives(ColumnData)) if constexpr (std::isSame<a.type, T>) return this == a.tag ? &(this)[a] : nullptr; return nullptr; }
+  template<typename T, typename... Args>
+  T& emplace(Args&&... args) { for constexpr (auto a : alternatives(ColumnData)) if constexpr (std::isSame<a.type, T>) { this.~ColumnData(); new (&this) ColumnData(a.tag, T(std::forward<Args>(args)...)); return (this)[a]; } }
+  usize index() const { return usize(this.tag()); }
+  static constexpr i32 size = 3;
+  template<i32 I>
+  std::VariantAlternative<I, ColumnData>& get() & { for constexpr (auto a : alternatives(ColumnData)) if constexpr (i32(a.tag) == I) return (this)[a]; }
+  template<i32 I>
+  const std::VariantAlternative<I, ColumnData>& get() const& { for constexpr (auto a : alternatives(ColumnData)) if constexpr (i32(a.tag) == I) return (this)[a]; }
+  template<i32 I>
+  std::VariantAlternative<I, ColumnData>&& get() && { for constexpr (auto a : alternatives(ColumnData)) if constexpr (i32(a.tag) == I) return std::move((this)[a]); }
+};
+
+struct ChunkResult {
+  i32 rows_num;
+  Vector<ColumnData> columns;
+};
+
+struct ParseFloatColumnResult {
+  Vector<f32> data;
+  bool found_invalid = false;
+};
+
+struct ParseIntColumnResult {
+  Vector<i32> data;
+  bool found_invalid = false;
+  bool found_float = false;
+};
+
+private ParseFloatColumnResult parse_column_as_floats(const csv_parse::CsvRecords &records,
+                                                      const i32 column_i)
+{
+  ParseFloatColumnResult result;
+  result.data.reserve(records.size());
+  for (const i32 row_i : records.index_range()) {
+    const Span<char> value_span = records.record(row_i).field(column_i);
+    const char *value_begin = value_span.begin();
+    const char *value_end = value_span.end();
+    /* Skip leading white-space and plus sign. */
+    while (value_begin < value_end && (((*value_begin) == (' ')) || ((*value_begin) == ('+')))) {
+      value_begin++;
+    }
+    f32 value;
+    fast_float::from_chars_result res = fast_float::from_chars(value_begin, value_end, value);
+    if (res.ec != std::Errc()) {
+      result.found_invalid = true;
+      return result;
+    }
+    if (res.ptr < value_end) {
+      /* Allow trailing white-space in the value. */
+      while (res.ptr < value_end && res.ptr[0] == ' ') {
+        res.ptr++;
+      }
+      if (res.ptr < value_end) {
+        result.found_invalid = true;
+        return result;
+      }
+    }
+    result.data.append(value);
+  }
+  return result;
+}
+
+private ParseIntColumnResult parse_column_as_ints(const csv_parse::CsvRecords &records,
+                                                  const i32 column_i)
+{
+  ParseIntColumnResult result;
+  result.data.reserve(records.size());
+  for (const i32 row_i : records.index_range()) {
+    const Span<char> value_span = records.record(row_i).field(column_i);
+    const char *value_begin = value_span.begin();
+    const char *value_end = value_span.end();
+    /* Skip leading white-space and plus sign. */
+    while (value_begin < value_end && (((*value_begin) == (' ')) || ((*value_begin) == ('+')))) {
+      value_begin++;
+    }
+    i32 value;
+    std::FromCharsResult res = std::fromChars(value_begin, value_end, value);
+    if (res.ec != std::Errc()) {
+      result.found_invalid = true;
+      return result;
+    }
+    if (res.ptr < value_end) {
+      /* If the next character after the value is a dot, it should be parsed again as float. */
+      if (res.ptr[0] == '.') {
+        result.found_float = true;
+        return result;
+      }
+      /* Allow trailing white-space in the value. */
+      while (res.ptr < value_end && res.ptr[0] == ' ') {
+        res.ptr++;
+      }
+      if (res.ptr < value_end) {
+        result.found_invalid = true;
+        return result;
+      }
+    }
+    result.data.append(value);
+  }
+  return result;
+}
+
+private ChunkResult parse_records_chunk(const csv_parse::CsvRecords &records,
+                                        MutableSpan<ColumnInfo> columns_info)
+{
+  const i32 columns_num = columns_info.size();
+  ChunkResult chunk_result;
+  chunk_result.rows_num = records.size();
+  chunk_result.columns.resize(columns_num);
+  for (const i32 column_i : IndexRange(columns_num)) {
+    ColumnInfo &column_info = columns_info[column_i];
+    if (column_info.has_invalid_name) {
+      /* Column can be ignored. */
+      continue;
+    }
+    if (column_info.found_invalid.load(std::memory_order_relaxed)) {
+      /* Invalid values have been found in this column already, skip it. */
+      continue;
+    }
+    /* A float was found in this column already, so parse everything as floats. */
+    const bool found_float = column_info.found_float.load(std::memory_order_relaxed);
+    if (found_float) {
+      ParseFloatColumnResult float_column_result = parse_column_as_floats(records, column_i);
+      if (float_column_result.found_invalid) {
+        column_info.found_invalid.store(true, std::memory_order_relaxed);
+        continue;
+      }
+      chunk_result.columns[column_i] = std::move(float_column_result.data);
+      continue;
+    }
+    /* No float was found so far in this column, so attempt to parse it as integers. */
+    ParseIntColumnResult int_column_result = parse_column_as_ints(records, column_i);
+    if (int_column_result.found_invalid) {
+      column_info.found_invalid.store(true, std::memory_order_relaxed);
+      continue;
+    }
+    if (!int_column_result.found_float) {
+      chunk_result.columns[column_i] = std::move(int_column_result.data);
+      column_info.found_int.store(true, std::memory_order_relaxed);
+      continue;
+    }
+    /* While parsing it as integers, floats were detected. So parse it as floats again. */
+    column_info.found_float.store(true, std::memory_order_relaxed);
+    ParseFloatColumnResult float_column_result = parse_column_as_floats(records, column_i);
+    if (float_column_result.found_invalid) {
+      column_info.found_invalid.store(true, std::memory_order_relaxed);
+      continue;
+    }
+    chunk_result.columns[column_i] = std::move(float_column_result.data);
+  }
+  return chunk_result;
+}
+
+/**
+ * So far, the parsed data is still split into many chunks. This function flattens the chunks into
+ * continuous buffers that can be used as attributes.
+ */
+private Array<std::Optional<GArray<>>> flatten_valid_attribute_chunks(
+    const Span<ColumnInfo> columns_info,
+    OffsetIndices<i32> chunk_offsets,
+    MutableSpan<ChunkResult> chunks)
+{
+  const i32 points_num = chunk_offsets.total_size();
+  Array<std::Optional<GArray<>>> flattened_attributes(columns_info.size());
+
+  threading::parallel_for(columns_info.index_range(), 1, [&](const IndexRange columns_range) {
+    for (const i32 column_i : columns_range) {
+      const ColumnInfo &column_info = columns_info[column_i];
+      if (column_info.has_invalid_name || column_info.found_invalid) {
+        /* Column can be ignored. */
+        continue;
+      }
+      if (column_info.found_float) {
+        /* Should read column as floats. */
+        GArray<> attribute(CPPType::get<f32>(), points_num);
+        f32 *attribute_buffer = static_cast<f32 *>(attribute.data());
+        threading::parallel_for(chunks.index_range(), 1, [&](const IndexRange chunks_range) {
+          for (const i32 chunk_i : chunks_range) {
+            const IndexRange dst_range = chunk_offsets[chunk_i];
+            ChunkResult &chunk = chunks[chunk_i];
+            ColumnData &column_data = chunk.columns[column_i];
+            if (const auto *float_vec = (*(&column_data) == ::blender::io::csv::ColumnData::Vectorfloat ? &(*(&column_data))[::blender::io::csv::ColumnData::Vectorfloat] : nullptr)) {
+              assert(float_vec->size() == dst_range.size());
+              uninitialized_copy_n(
+                  float_vec->data(), dst_range.size(), attribute_buffer + dst_range.first());
+            }
+            else if (const auto *int_vec = (*(&column_data) == ::blender::io::csv::ColumnData::Vectorint ? &(*(&column_data))[::blender::io::csv::ColumnData::Vectorint] : nullptr)) {
+              /* This chunk was read entirely as integers, so it still has to be converted to
+               * floats. */
+              assert(int_vec->size() == dst_range.size());
+              uninitialized_convert_n(int_vec->data(), dst_range.size(), attribute_buffer);
+            }
+            else {
+              /* Expected data to be available, because the `found_invalid` flag was not
+               * set. */
+              { _BLI_assert_unreachable_print("csv_reader.cc", 223, "operator()"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+            }
+            /* Free data for chunk. */
+            column_data = std::Monostate{};
+          }
+        });
+        flattened_attributes[column_i] = std::move(attribute);
+        continue;
+      }
+      if (column_info.found_int) {
+        /* Should read column as ints. */
+        GArray<> attribute(CPPType::get<i32>(), points_num);
+        i32 *attribute_buffer = static_cast<i32 *>(attribute.data());
+        threading::parallel_for(chunks.index_range(), 1, [&](const IndexRange chunks_range) {
+          for (const i32 chunk_i : chunks_range) {
+            const IndexRange dst_range = chunk_offsets[chunk_i];
+            ChunkResult &chunk = chunks[chunk_i];
+            ColumnData &column_data = chunk.columns[column_i];
+            if (const auto *int_vec = (*(&column_data) == ::blender::io::csv::ColumnData::Vectorint ? &(*(&column_data))[::blender::io::csv::ColumnData::Vectorint] : nullptr)) {
+              assert(int_vec->size() == dst_range.size());
+              uninitialized_copy_n(
+                  int_vec->data(), dst_range.size(), attribute_buffer + dst_range.first());
+            }
+            else {
+              /* Expected data to be available, because the `found_invalid` and
+               * `found_float` flags were not set. */
+              { _BLI_assert_unreachable_print("csv_reader.cc", 249, "operator()"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+            }
+            /* Free data for chunk. */
+            column_data = std::Monostate{};
+          }
+        });
+        flattened_attributes[column_i] = std::move(attribute);
+        continue;
+      }
+    }
+  });
+  return flattened_attributes;
+}
+
+PointCloud *import_csv_as_pointcloud(const CSVImportParams &import_params)
+{
+  const std::Optional<Vector<char>> buffer = BLI_file_read_text_as_mem(import_params.filepath);
+  if (!buffer) {
+    BKE_reportf(import_params.reports,
+                RPT_ERROR,
+                "CSV Import: Cannot open file '%s'",
+                import_params.filepath);
+    return nullptr;
+  }
+  if (buffer->is_empty()) {
+    BKE_reportf(
+        import_params.reports, RPT_ERROR, "CSV Import: empty file '%s'", import_params.filepath);
+    return nullptr;
+  }
+
+  LinearAllocator<> allocator;
+  Array<ColumnInfo> columns_info;
+  csv_parse::CsvParseOptions parse_options;
+  parse_options.delimiter = import_params.delimiter;
+
+  const auto parse_header = [&](const csv_parse::CsvRecord &record) {
+    columns_info.reinitialize(record.size());
+    for (const i32 i : record.index_range()) {
+      ColumnInfo &column_info = columns_info[i];
+      const StringRef name = csv_parse::unescape_field(
+          record.field_str(i), parse_options, allocator);
+      column_info.name = name;
+      if (!bke::allow_procedural_attribute_access(name) ||
+          bke::attribute_name_is_anonymous(name) || name.is_empty())
+      {
+        column_info.has_invalid_name = true;
+        continue;
+      }
+    }
+  };
+  const auto parse_data_chunk = [&](const csv_parse::CsvRecords &records) {
+    return parse_records_chunk(records, columns_info);
+  };
+
+  std::Optional<Vector<ChunkResult>> parsed_chunks = csv_parse::parse_csv_in_chunks<ChunkResult>(
+      *buffer, parse_options, parse_header, parse_data_chunk);
+
+  if (!parsed_chunks.has_value()) {
+    BKE_reportf(import_params.reports,
+                RPT_ERROR,
+                "CSV import: failed to parse file '%s'",
+                import_params.filepath);
+    return nullptr;
+  }
+
+  /* Count the total number of records and compute the offset of each chunk which is used when
+   * flattening the parsed data. */
+  Vector<i32> chunk_offsets_vec;
+  chunk_offsets_vec.append(0);
+  for (const ChunkResult &chunk : *parsed_chunks) {
+    chunk_offsets_vec.append(chunk_offsets_vec.last() + chunk.rows_num);
+  }
+  const OffsetIndices<i32> chunk_offsets(chunk_offsets_vec);
+  const i32 points_num = chunk_offsets_vec.last();
+
+  PointCloud *pointcloud = BKE_pointcloud_new_nomain(PointCloudType::Points, points_num);
+
+  Array<std::Optional<GArray<>>> flattened_attributes;
+  threading::memory_bandwidth_bound_task(points_num * 16, [&]() {
+    threading::parallel_invoke(
+        [&]() {
+          array_utils::copy(VArray<float3>::from_single(float3(0), points_num),
+                            pointcloud->positions_for_write());
+        },
+        [&]() {
+          flattened_attributes = flatten_valid_attribute_chunks(
+              columns_info, chunk_offsets, *parsed_chunks);
+        });
+  });
+
+  /* Add all valid attributes to the pointcloud. */
+  bke::MutableAttributeAccessor attributes = pointcloud->attributes_for_write();
+  for (const i32 column_i : columns_info.index_range()) {
+    std::Optional<GArray<>> &attribute = flattened_attributes[column_i];
+    if (!attribute.has_value()) {
+      continue;
+    }
+    const auto *data = new ImplicitSharedValue<GArray<>>(std::move(*attribute));
+    const bke::AttrType type = bke::cpp_type_to_attribute_type(attribute->type());
+    const ColumnInfo &column_info = columns_info[column_i];
+    attributes.add(column_info.name,
+                   bke::AttrDomain::Point,
+                   type,
+                   bke::AttributeInitShared{data->data.data(), *data});
+    data->remove_user_and_delete_if_last();
+  }
+
+  /* Since all positions are set to zero, the bounding box can be updated eagerly to avoid
+   * computing it later. */
+  pointcloud->runtime->bounds_cache.ensure([](Bounds<float3> &r_bounds) {
+    r_bounds.min = float3(0);
+    r_bounds.max = float3(0);
+  });
+
+  return pointcloud;
+}
+}  // namespace blender::io::csv

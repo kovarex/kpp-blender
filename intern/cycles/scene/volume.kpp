@@ -1,0 +1,670 @@
+/* SPDX-FileCopyrightText: 2020-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+class Volume : public Mesh {
+ public:
+  static const NodeType *get_node_type();
+  template<typename T> static const NodeType *register_type();
+  static std::UniquePtr<Node> create(const NodeType *type);
+  static const NodeType *node_type_;
+  static thread_mutex node_type_mutex_;
+
+  Volume() : Mesh(This::get_node_type(), Geometry::VOLUME)
+  {
+    this.step_size = 0.0f;
+    this.object_space = false;
+  }
+
+  protected: f32 step_size;
+
+  public: const SocketType *get_step_size_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("step_size"));
+    return socket;
+  }
+
+  bool step_size_is_modified() const { const SocketType *socket = this.get_step_size_socket(); return this.socket_is_modified(*socket); }
+
+  void tag_step_size_modified()
+  {
+    const SocketType *socket = this.get_step_size_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  f32 const &get_step_size() const
+  {
+    const SocketType *socket = this.get_step_size_socket();
+    return This::get_socket_value<f32>(&this, *socket);
+  }
+
+  void set_step_size(f32 value) { const SocketType *socket = this.get_step_size_socket(); this.set(*socket, value); }
+  protected: bool object_space;
+
+  public: const SocketType *get_object_space_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("object_space"));
+    return socket;
+  }
+
+  bool object_space_is_modified() const
+  {
+    const SocketType *socket = this.get_object_space_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_object_space_modified()
+  {
+    const SocketType *socket = this.get_object_space_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  bool const &get_object_space() const
+  {
+    const SocketType *socket = this.get_object_space_socket();
+    return This::get_socket_value<bool>(&this, *socket);
+  }
+
+  void set_object_space(bool value) { const SocketType *socket = this.get_object_space_socket(); this.set(*socket, value); }
+  protected: f32 velocity_scale;
+
+  public: const SocketType *get_velocity_scale_socket() const
+  {
+    const Node *self_node = &this;
+    static const SocketType *socket = self_node->type->find_input(ustring("velocity_scale"));
+    return socket;
+  }
+
+  bool velocity_scale_is_modified() const
+  {
+    const SocketType *socket = this.get_velocity_scale_socket();
+    return this.socket_is_modified(*socket);
+  }
+
+  void tag_velocity_scale_modified()
+  {
+    const SocketType *socket = this.get_velocity_scale_socket();
+    this.socket_modified.set(socket->modified_flag_bit);
+  }
+
+  f32 const &get_velocity_scale() const
+  {
+    const SocketType *socket = this.get_velocity_scale_socket();
+    return This::get_socket_value<f32>(&this, *socket);
+  }
+
+  void set_velocity_scale(f32 value) { const SocketType *socket = this.get_velocity_scale_socket(); this.set(*socket, value); }
+
+  /* Merge attributes for efficiency, call right after creating them. */
+  void merge_grids(const Scene *scene) { (void)scene; }
+  void clear(bool preserve_shaders = false) override { Mesh::clear(preserve_shaders, true); }
+};
+
+class VolumeManager {
+ public:
+  VolumeManager()
+  {
+    this.need_rebuild_ = true;
+    this.need_update_step_size = true;
+  }
+
+  ~VolumeManager()
+  {
+  }
+
+  void device_update(Device * device, DeviceScene * dscene, const Scene * scene, Progress & progress)
+  {
+    if (scene->integrator->get_volume_ray_marching()) {
+      /* No need to update octree for ray marching. */
+      if (this.algorithm_modified_) {
+        dscene->volume_tree_nodes.free();
+        dscene->volume_tree_roots.free();
+        dscene->volume_tree_root_ids.free();
+      }
+      this.update_step_size(scene, dscene, progress);
+      this.algorithm_modified_ = false;
+      return;
+    }
+
+    if (this.need_rebuild_) {
+      /* Data needed for volume shader evaluation. */
+      device->const_copy_to("data", &dscene->data, sizeof(dscene->data));
+
+      this.initialize_octree(scene, progress);
+      this.build_octree(device, progress);
+      this.flatten_octree(dscene, scene);
+
+      this.update_visualization_ = true;
+      this.need_rebuild_ = false;
+      this.update_root_indices_ = false;
+    }
+    else if (this.update_root_indices_) {
+      this.update_root_indices(dscene, scene);
+      this.update_root_indices_ = false;
+    }
+
+    if (this.update_visualization_) {
+      static const bool dump_octree = getenv("CYCLES_VOLUME_OCTREE_DUMP") != nullptr;
+      if (dump_octree) {
+        const std::String octree_path = this.visualize_octree("octree.py");
+        if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "volume.cpp" ":" "" "" "1288", "device_update").stream() << "Octree visualization has been written to " << octree_path;
+      }
+      this.update_visualization_ = false;
+    }
+
+    if (this.algorithm_modified_) {
+      dscene->volume_step_size.free();
+      this.algorithm_modified_ = false;
+    }
+  }
+
+  void device_free(DeviceScene * dscene)
+  {
+    dscene->volume_tree_nodes.free();
+    dscene->volume_tree_roots.free();
+    dscene->volume_tree_root_ids.free();
+    dscene->volume_step_size.free();
+  }
+
+  /* Tag volume octree for update when scene changes. */
+  void tag_update() { this.need_rebuild_ = true; }
+
+  void tag_update(const Shader *shader)
+  {
+    this.tag_update();
+    for (auto it = this.object_octrees_.begin(); it != this.object_octrees_.end();) {
+      if (it->first.second == shader) {
+        it = this.object_octrees_.erase(it);
+      }
+      else {
+        it++;
+      }
+    }
+  }
+
+  void tag_update(const std::Set<Object *> &objects, const u32 flag);
+
+  void tag_update(const std::Set<Geometry *> &geometry)
+  {
+    bool volume_geometry_updated = false;
+    for (Geometry *geometry : geometry) {
+      if (geometry->has_volume) {
+        volume_geometry_updated = true;
+      }
+    }
+
+    if (!volume_geometry_updated) {
+      return;
+    }
+
+    this.tag_update();
+    /* Tag Octree for update. */
+    for (auto it = this.object_octrees_.begin(); it != this.object_octrees_.end();) {
+      const Object *object = it->first.first;
+      if (geometry.contains(object->get_geometry())) {
+        it = this.object_octrees_.erase(it);
+      }
+      else {
+        it++;
+      }
+    }
+  }
+
+  void tag_update_indices() { this.update_root_indices_ = true; }
+
+  void tag_update_algorithm()
+  {
+    this.need_rebuild_ = true;
+    this.algorithm_modified_ = true;
+  }
+
+  /* Check whether the shader is a homogeneous volume. */
+  static bool is_homogeneous_volume(const Object * object, const Shader * shader)
+  {
+    if (!shader->has_volume || shader->has_volume_spatial_varying) {
+      return false;
+    }
+
+    if (shader->has_volume_attribute_dependency) {
+      for (Attribute &attr : object->get_geometry()->attributes.attributes) {
+        /* If both the shader and the object needs volume attributes, the volume is heterogeneous. */
+        if (attr.element == ATTR_ELEMENT_VOXEL) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  }
+
+  bool need_update_step_size;
+
+ private:
+  /* Initialize octrees from the volumes in the scene. */
+  void initialize_octree(const Scene * scene, Progress & progress)
+  {
+    /* Instanced objects without spatial variation can share one octree. */
+    std::Map<std::Pair<const Geometry *, const Shader *>, std::SharedPtr<Octree>> geometry_octrees;
+    for (const auto &it : this.object_octrees_) {
+      const Shader *shader = it.first.second;
+      if (!shader->has_volume_spatial_varying) {
+        if (const Object *object = it.first.first) {
+          geometry_octrees[{object->get_geometry(), shader}] = it.second;
+        }
+      }
+    }
+
+    /* Loop through the volume objects to initialize their root nodes. */
+    for (const Object *object : scene->objects) {
+      const Geometry *geom = object->get_geometry();
+      if (!geom->has_volume) {
+        continue;
+      }
+
+      /* Create Octree. */
+      for (const Node *node : geom->get_used_shaders()) {
+        const Shader *shader = static_cast<const Shader *>(node);
+        if (!shader->has_volume) {
+          continue;
+        }
+
+        if (!this.object_octrees_.contains(std::Pair<const ccl::Object*, const ccl::Shader*>{object, shader})) {
+          if (geom->is_light()) {
+            const Light *light = static_cast<const Light *>(geom);
+            if (light->is_background_light()) {
+              /* World volume is unbounded, use some practical large number instead. */
+              const float3 size = make_float3(10000.0f);
+              this.object_octrees_[{object, shader}] = std::makeShared<Octree>(BoundBox(-size, size));
+            }
+          }
+          else {
+            if (is_zero(geom->bounds.size())) {
+              continue;
+            }
+            if (!shader->has_volume_spatial_varying) {
+              /* TODO(weizhen): check object attribute. */
+              if (auto it = geometry_octrees.find(std::Pair<const ccl::Geometry*, const ccl::Shader*>{geom, shader}); it != geometry_octrees.end()) {
+                /* Share octree with other instances. */
+                this.object_octrees_[{object, shader}] = it->second;
+              }
+              else {
+                auto octree = std::makeShared<Octree>(geom->bounds);
+                geometry_octrees[{geom, shader}] = octree;
+                this.object_octrees_[{object, shader}] = octree;
+              }
+            }
+            else {
+              /* TODO(weizhen): we can still share the octree if the spatial variation is in object
+               * space, but that might be tricky to determine. */
+              this.object_octrees_[{object, shader}] = std::makeShared<Octree>(geom->bounds);
+            }
+          }
+        }
+
+        (void)progress;
+      }
+    }
+  }
+
+  /* Build octrees based on the volume density. */
+  void build_octree(Device * device, Progress & progress)
+  {
+    const f64 start_time = time_dt();
+
+    for (auto &it : this.object_octrees_) {
+      if (it.second->is_built()) {
+        continue;
+      }
+
+      const Object *object = it.first.first;
+      const Shader *shader = it.first.second;
+      it.second->build(device, progress, object, shader);
+    }
+
+    this.update_num_octree_nodes();
+
+    const f64 build_time = time_dt() - start_time;
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "volume.cpp" ":" "" "" "1091", "build_octree").stream() << usize(this.object_octrees_.size()) << " volume octree(s) with a total of " << this.num_octree_nodes()
+              << " nodes are built in " << build_time << " seconds.";
+  }
+
+  /* Update the object and shader index of octree root nodes. */
+  void update_root_indices(DeviceScene * dscene, const Scene * scene) const
+  {
+    if (this.object_octrees_.empty()) {
+      return;
+    }
+
+    /* Keep track of the root index of the unique octrees. */
+    std::Map<const Octree *, i32> octree_root_indices;
+
+    i32 *roots = dscene->volume_tree_root_ids.alloc(scene->objects.size());
+
+    i32 root_index = 0;
+    for (const auto &it : this.object_octrees_) {
+      const Object *object = it.first.first;
+      const i32 object_id = object->get_device_index();
+      const Octree *octree = it.second.get();
+      auto entry = octree_root_indices.find(octree);
+      if (entry == octree_root_indices.end()) {
+        roots[object_id] = root_index;
+        octree_root_indices[octree] = root_index;
+
+        root_index++;
+      }
+      else {
+        /* Instances share the same octree. */
+        roots[object_id] = entry->second;
+      }
+    }
+
+    dscene->volume_tree_root_ids.copy_to_device();
+  }
+
+  /* Converting the octrees into an array for uploading to the kernel. */
+  void flatten_octree(DeviceScene * dscene, const Scene * scene) const
+  {
+    if (this.object_octrees_.empty()) {
+      return;
+    }
+
+    this.update_root_indices(dscene, scene);
+
+    for (const auto &it : this.object_octrees_) {
+      /* Octrees need to be re-flattened. */
+      it.second->set_flattened(false);
+    }
+
+    KernelOctreeRoot *kroots = dscene->volume_tree_roots.alloc(this.num_octree_roots());
+    KernelOctreeNode *knodes = dscene->volume_tree_nodes.alloc(this.num_octree_nodes());
+
+    i32 node_index = 0;
+    i32 root_index = 0;
+    for (const auto &it : this.object_octrees_) {
+      std::SharedPtr<Octree> octree = it.second;
+      if (octree->is_flattened()) {
+        continue;
+      }
+
+      /* If an object has multiple shaders, the root index is overwritten, so we also write the
+       * shader id, and perform a linear search in the kernel to find the correct octree. */
+      kroots[root_index].shader = it.first.second->id;
+      kroots[root_index].id = node_index;
+
+      /* Transform from object space into octree space. */
+      auto root = octree->get_root();
+      const float3 scale = 1.0f / root->bbox.size();
+      kroots[root_index].scale = scale;
+      kroots[root_index].translation = -root->bbox.min * scale + 1.0f;
+
+      root_index++;
+
+      /* Flatten octree. */
+      const uint current_index = node_index++;
+      knodes[current_index].parent = -1;
+      octree->flatten(knodes, current_index, root, node_index);
+      octree->set_flattened();
+    }
+
+    dscene->volume_tree_nodes.copy_to_device();
+    dscene->volume_tree_roots.copy_to_device();
+
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "volume.cpp" ":" "" "" "1174", "flatten_octree").stream() << "Memory usage of volume octrees: "
+              << (dscene->volume_tree_nodes.size() * sizeof(KernelOctreeNode) +
+                  dscene->volume_tree_roots.size() * sizeof(KernelOctreeRoot) +
+                  dscene->volume_tree_root_ids.size() * sizeof(i32)) /
+                     (1024.0 * 1024.0)
+              << "Mb.";
+  }
+
+  /* Count all the nodes of the octrees. */
+  void update_num_octree_nodes()
+  {
+    this.num_octree_nodes_ = 0;
+    this.num_octree_roots_ = 0;
+
+    std::Set<const Octree *> unique_octrees;
+    for (const auto &it : this.object_octrees_) {
+      const Octree *octree = it.second.get();
+      if (unique_octrees.contains(octree)) {
+        continue;
+      }
+
+      unique_octrees.insert(octree);
+
+      this.num_octree_roots_++;
+      this.num_octree_nodes_ += octree->get_num_nodes();
+    }
+  }
+
+  i32 num_octree_nodes() const { return this.num_octree_nodes_; }
+  i32 num_octree_roots() const { return this.num_octree_roots_; }
+
+  /* When running Blender with environment variable `CYCLES_VOLUME_OCTREE_DUMP`, an octree
+   * visualization is written to `filename`, which is a Python script that can be run inside
+   * Blender. */
+  std::String visualize_octree(const char *filename) const
+  {
+    const std::String filename_full = path_join(OIIO::Filesystem::current_path(), filename);
+
+    std::OutFileStream file(filename_full);
+    if (file.is_open()) {
+      std::OutStringStream buffer;
+      file << "# Visualize volume octree.\n\n"
+              "import bpy\nimport mathutils\n\n"
+              "if bpy.context.active_object:\n"
+              "    bpy.context.active_object.select_set(False)\n\n"
+              "octree = bpy.data.collections.new(name='Octree')\n"
+              "bpy.context.scene.collection.children.link(octree)\n\n";
+
+      for (const auto &it : this.object_octrees_) {
+        /* Draw Octree. */
+        const auto octree = it.second;
+        const std::String object_name = it.first.first->get_asset_name().string();
+        octree->visualize(file, object_name);
+
+        /* Apply transform. */
+        const Object *object = it.first.first;
+        const Geometry *geom = object->get_geometry();
+        if (!geom->is_light() && !geom->transform_applied) {
+          const Transform t = object->get_tfm();
+          file << "obj.matrix_world = mathutils.Matrix((" << t.x << ", " << t.y << ", " << t.z
+               << ", (" << 0 << "," << 0 << "," << 0 << "," << 1 << ")))\n\n";
+        }
+      }
+
+      file.close();
+    }
+
+    return filename_full;
+  }
+
+  /* Step size for ray marching. */
+  void update_step_size(const Scene * scene, DeviceScene * dscene, Progress &progress)
+  {
+    assert(scene->integrator->get_volume_ray_marching());
+
+    if (!this.need_update_step_size && !dscene->volume_step_size.is_modified() &&
+        !scene->integrator->volume_step_rate_is_modified() && !this.algorithm_modified_) { return; }
+
+    if (dscene->volume_step_size.need_realloc()) {
+      dscene->volume_step_size.alloc(scene->objects.size());
+    }
+
+    f32 *volume_step_size = dscene->volume_step_size.data();
+
+    for (const Object *object : scene->objects) {
+      const Geometry *geom = object->get_geometry();
+      if (!geom->has_volume) {
+        continue;
+      }
+
+      volume_step_size[object->index] = scene->integrator->get_volume_step_rate() *
+                                        object->compute_volume_step_size(progress);
+    }
+
+    dscene->volume_step_size.copy_to_device();
+    dscene->volume_step_size.clear_modified();
+    this.need_update_step_size = false;
+  }
+
+  /* One octree per object per shader. */
+  std::Map<std::Pair<const Object *, const Shader *>, std::SharedPtr<Octree>> object_octrees_;
+
+  /* TODO(weizhen): replace booleans with enum `update_flags`? */
+  bool update_root_indices_ = false;
+  bool need_rebuild_;
+  bool update_visualization_ = false;
+  bool algorithm_modified_ = true;
+
+  i32 num_octree_nodes_;
+  i32 num_octree_roots_;
+};
+}
+
+/* SPDX-FileCopyrightText: 2020-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+const NodeType *Volume::node_type_ = nullptr;
+thread_mutex Volume::node_type_mutex_;
+bool Volume_register_on_init = NodeType::register_on_init(Volume::get_node_type);
+std::UniquePtr<Node> Volume::create(const NodeType *) { return std::makeUnique<Volume>(); }
+
+const NodeType *Volume::get_node_type()
+{
+  if (This::node_type_ == nullptr)
+  {
+    thread_scoped_lock lock(This::node_type_mutex_);
+    if (This::node_type_ == nullptr)
+    {
+      This::node_type_ = Volume::register_type<Volume>();
+    }
+  }
+  return This::node_type_;
+}
+
+template<typename T> const NodeType *Volume::register_type()
+{
+  NodeType *type = NodeType::add("volume", This::create, NodeType::NONE, Mesh::get_node_type());
+
+  { static f32 defval = 0.0f; static_assert(std::isSame<decltype(T::step_size), f32>); type->register_input(ustring("step_size"), ustring("Step Size"), SocketType::FLOAT, offsetof(T, step_size), &defval, nullptr, nullptr, 0); };
+  { static bool defval = false; static_assert(std::isSame<decltype(T::object_space), bool>); type->register_input(ustring("object_space"), ustring("Object Space"), SocketType::BOOLEAN, offsetof(T, object_space), &defval, nullptr, nullptr, 0); };
+  { static f32 defval = 1.0f; static_assert(std::isSame<decltype(T::velocity_scale), f32>); type->register_input(ustring("velocity_scale"), ustring("Velocity Scale"), SocketType::FLOAT, offsetof(T, velocity_scale), &defval, nullptr, nullptr, 0); };
+
+  return type;
+}
+
+struct QuadData {
+  i32 v0, v1, v2, v3;
+
+  float3 normal;
+};
+
+struct VertHash {
+  usize operator()(const int3 &i) const { return hash_uint3(i.x, i.y, i.z); }
+};
+
+using VertHashMap = std::HashMap<int3, i32, VertHash>;
+
+enum {
+  QUAD_X_MIN = 0,
+  QUAD_X_MAX = 1,
+  QUAD_Y_MIN = 2,
+  QUAD_Y_MAX = 3,
+  QUAD_Z_MIN = 4,
+  QUAD_Z_MAX = 5,
+};
+
+/* ************************************************************************** */
+
+void GeometryManager::create_volume_mesh(const Scene *scene, Volume *volume, Progress &progress)
+{
+  const std::String msg = string_printf("Computing Volume Mesh %s", volume->name.c_str());
+  progress.set_status("Updating Mesh", msg);
+
+  /* Find shader and compute padding based on volume shader interpolation settings. */
+  Shader *volume_shader = nullptr;
+  i32 pad_size = 0;
+
+  for (Node *node : volume->get_used_shaders()) {
+    Shader *shader = static_cast<Shader *>(node);
+
+    if (!shader->has_volume) {
+      continue;
+    }
+
+    volume_shader = shader;
+
+    if (shader->get_volume_interpolation_method() == VOLUME_INTERPOLATION_LINEAR) {
+      pad_size = max(1, pad_size);
+    }
+    else if (shader->get_volume_interpolation_method() == VOLUME_INTERPOLATION_CUBIC) {
+      pad_size = max(2, pad_size);
+    }
+
+    break;
+  }
+
+  /* Clear existing volume mesh, done here in case we early out due to
+   * empty grid or missing volume shader.
+   * Also keep the shaders to avoid infinite loops when synchronizing, as this will tag the shaders
+   * as having changed. */
+  volume->clear(true);
+  volume->need_update_rebuild = true;
+
+  if (!volume_shader) {
+    return;
+  }
+
+  (void)scene;
+}
+
+/* Remove changed objects from the list of octrees and tag for rebuild. */
+void VolumeManager::tag_update(const std::Set<Object *> &objects, u32 flag)
+{
+  if (this.object_octrees_.empty()) {
+    /* Volume object is not in the octree, can happen when using ray marching. */
+    return;
+  }
+
+  bool volume_object_updated = false;
+  for (const Object *object : objects) {
+    if (!object->get_geometry()->has_volume) {
+      continue;
+    }
+
+    volume_object_updated = true;
+
+    for (const Node *node : object->get_geometry()->get_used_shaders()) {
+      const Shader *shader = static_cast<const Shader *>(node);
+      if (shader->has_volume_spatial_varying || (flag & ObjectManager::OBJECT_REMOVED)) {
+        /* TODO(weizhen): no need to update if the spatial variation is not in world space. */
+        this.tag_update();
+        this.object_octrees_.erase(std::Pair<const ccl::Object*, const ccl::Shader*>{object, shader});
+      }
+    }
+  }
+
+  if (volume_object_updated) {
+    if (flag & ObjectManager::VISIBILITY_MODIFIED) {
+      this.tag_update();
+    }
+    if (!this.need_rebuild_ && (flag & ObjectManager::TRANSFORM_MODIFIED)) {
+      /* Octree is not tagged for rebuild but the transformation changed, so a redraw is needed. */
+      this.update_visualization_ = true;
+    }
+  }
+}
+
+/* Remove object with changed shader from the list of octrees and tag for rebuild. */
+
+/* Remove objects with changed geometry from the list of octrees and tag for rebuild. */
+
+/* Dump octree as python script, enabled by `CYCLES_VOLUME_OCTREE_DUMP` environment variable. */
+}

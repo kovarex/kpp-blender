@@ -1,0 +1,687 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+// OpenJPEG >= 2.1 defines these symbols
+private const auto OIIO_OPJ_VERSION = 
+            (OPJ_VERSION_MAJOR * 10000 + OPJ_VERSION_MINOR * 100 
+             + OPJ_VERSION_BUILD);
+
+namespace OpenImageIO { inline namespace v3_1 {
+class Jpeg2000Output final : public ImageOutput {
+public:
+    Jpeg2000Output() { this.init(); }
+    ~Jpeg2000Output() override { this.close(); }
+    const char* format_name(void) const override { return "jpeg2000"; }
+
+    i32 supports(string_view feature) const override
+    {
+        return feature == "alpha" || feature == "ioproxy" || feature == "tiles";
+        // FIXME: we should support Exif/IPTC, but currently don't.
+    }
+
+    bool open(const std::String& name, const ImageSpec& spec,
+              OpenMode mode = Create) override
+    {
+        if (!this.check_open(mode, spec, OpenImageIO::v3_1::ROI{ 0, 1 << 30, 0, 1 << 30, 0, 1, 0, 4 },
+                             u64(OpenChecks::Disallow2Channel)))
+            return false;
+
+        this.m_filename = name;
+
+        // If not uint8 or uint16, default to uint16
+        if (this.m_spec.format != TypeDesc::UINT8 && this.m_spec.format != TypeDesc::UINT16)
+            this.m_spec.set_format(TypeDesc::UINT16);
+
+        this.m_dither        = (this.m_spec.format == TypeDesc::UINT8)
+                              ? this.m_spec.get_int_attribute("oiio:dither", 0)
+                              : 0;
+        this.m_convert_alpha = this.m_spec.alpha_channel != -1
+                          && !this.m_spec.get_int_attribute("oiio:UnassociatedAlpha", 0);
+
+        this.ioproxy_retrieve_from_config(this.m_spec);
+        if (!this.ioproxy_use_or_open(name))
+            return false;
+
+        // If user asked for tiles -- which this format doesn't support, emulate
+        // it by buffering the whole image.
+        if (this.m_spec.tile_width && this.m_spec.tile_height)
+            this.m_tilebuffer.resize(this.m_spec.image_bytes());
+
+        const ParamValue* compressionparams = this.m_spec.find_attribute("compression",
+                                                                         TypeString);
+
+        bool use_openjph = false;
+
+        // If a j2c file is specified, we default to j2c
+        // otherwise we check the compression parameter.
+
+        std::String compressionparms_str;
+        if (compressionparams) {
+            compressionparms_str = compressionparams->get_string();
+            if (compressionparms_str.compare(0, 5, "htj2k") == 0)
+                use_openjph = true;
+        }
+        std::String ext = Filesystem::extension(name);
+        if (ext == ".j2c")
+            // TODO - Need to check if j2c files can be created with openjpeg
+            use_openjph = true;
+
+        if (use_openjph) {
+            this.create_jph_image();
+            return true;
+        }
+        this.m_image = this.create_jpeg2000_image();
+        return true;
+    }
+
+    bool close() override
+    {
+        if (!this.m_stream) {  // Already closed
+            return true;
+        }
+
+        bool ok = true;
+        if (this.m_spec.tile_width) {
+            // We've been emulating tiles; now dump as scanlines.
+            ((__builtin_expect(bool(this.m_tilebuffer.size()), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "jpeg2000output.cpp", 358, "close", "m_tilebuffer.size()"), (void)0));
+            ok &= this.write_scanlines(this.m_spec.y, this.m_spec.y + this.m_spec.height, 0,
+                                  this.m_spec.format, &this.m_tilebuffer[0]);
+            std::Vector<u8>().swap(this.m_tilebuffer);
+        }
+
+        if (this.m_jph_image) {
+            this.m_jph_stream->flush();
+            this.m_jph_stream->close();
+            this.destroy_stream();
+            return true;
+        }
+
+        if (this.m_image) {
+            opj_image_destroy(this.m_image);
+            this.m_image = nullptr;
+        }
+        this.destroy_compressor();
+        this.destroy_stream();
+        this.init();
+        return ok;
+    }
+
+    bool write_scanline(i32 y, i32 z, TypeDesc format, const void* data,
+                        stride_t xstride) override
+    {
+        y -= this.m_spec.y;
+        if (y > this.m_spec.height) {
+            this.errorfmt("Attempt to write too many scanlines to {}", this.m_filename);
+            return false;
+        }
+
+        this.m_spec.auto_stride(xstride, format, this.spec().nchannels);
+        const void* origdata = data;
+        data = this.to_native_scanline(format, data, xstride, this.m_scratch, this.m_dither, y, z);
+        if (data == origdata) {
+            this.m_scratch.assign((u8*)data,
+                                  (u8*)data + this.m_spec.scanline_bytes());
+            data = &this.m_scratch[0];
+        }
+
+        // JPEG-2000 specifically dictates unassociated (un-"premultiplied") alpha
+        if (this.m_convert_alpha) {
+            if (this.m_spec.format == TypeDesc::UINT16)
+                deassociateAlpha((u16*)data, this.m_spec.width,
+                                 this.m_spec.nchannels, this.m_spec.alpha_channel, 2.2f);
+            else
+                deassociateAlpha((u8*)data, this.m_spec.width,
+                                 this.m_spec.nchannels, this.m_spec.alpha_channel, 2.2f);
+        }
+
+        if (this.m_jph_image) {
+            if (this.m_spec.format == TypeDesc::UINT8)
+                this.write_jph_scanline<u8>(y, z, data);
+            else
+                this.write_jph_scanline<u16>(y, z, data);
+        } else
+            if (this.m_spec.format == TypeDesc::UINT8)
+                this.copy_scanline<u8>(y, z, data);
+            else
+                this.copy_scanline<u16>(y, z, data);
+
+        if (y == this.m_spec.height - 1)
+            this.save_image();
+
+        return true;
+    }
+
+    bool write_tile(i32 x, i32 y, i32 z, TypeDesc format, const void* data,
+                    stride_t xstride, stride_t ystride,
+                    stride_t zstride) override
+    {
+        // Emulate tiles by buffering the whole image
+        return this.copy_tile_to_image_buffer(x, y, z, format, data, xstride, ystride,
+                                              zstride, &this.m_tilebuffer[0]);
+    }
+
+private:
+    std::String m_filename;
+    opj_cparameters_t m_compression_parameters;
+    opj_image_t* m_image;
+    opj_codec_t* m_codec;
+    opj_stream_t* m_stream;
+    u32 m_dither;
+    bool m_convert_alpha;  //< Do we deassociate alpha?
+    std::Vector<u8> m_tilebuffer;
+    std::Vector<u8> m_scratch;
+
+    // opj_cparameters_t m_compression_parameters;
+    std::UniquePtr<ojph::j2c_outfile> m_jph_image;
+    std::UniquePtr<ojph::codestream> m_jph_stream;
+    i32 output_depth;
+
+    void init(void)
+    {
+        this.m_image         = nullptr;
+        this.m_codec         = nullptr;
+        this.m_stream        = nullptr;
+        this.m_convert_alpha = true;
+
+        this.ioproxy_clear();
+    }
+
+    opj_image_t* create_jpeg2000_image()
+    {
+        this.setup_compression_params();
+
+        OPJ_COLOR_SPACE color_space = OPJ_CLRSPC_SRGB;
+        if (this.m_spec.nchannels == 1)
+            color_space = OPJ_CLRSPC_GRAY;
+
+        i32 precision          = 16;
+        const ParamValue* prec = this.m_spec.find_attribute("oiio:BitsPerSample",
+                                                            TypeDesc::INT);
+        if (prec)
+            precision = *(i32*)prec->data();
+        else if (this.m_spec.format == TypeDesc::UINT8
+                      || this.m_spec.format == TypeDesc::INT8)
+            precision = 8;
+
+        const i32 MAX_J2K_COMPONENTS = 4;
+        opj_image_cmptparm_t component_params[MAX_J2K_COMPONENTS];
+        this.init_components(component_params, precision);
+
+        this.m_image = opj_image_create(this.m_spec.nchannels, &component_params[0],
+                                             color_space);
+
+        this.m_image->x0 = this.m_compression_parameters.image_offset_x0;
+        this.m_image->y0 = this.m_compression_parameters.image_offset_y0;
+        this.m_image->x1 = this.m_compression_parameters.image_offset_x0
+                      + (this.m_spec.width - 1) * this.m_compression_parameters.subsampling_dx
+                      + 1;
+        this.m_image->y1
+            = this.m_compression_parameters.image_offset_y0
+              + (this.m_spec.height - 1) * this.m_compression_parameters.subsampling_dy + 1;
+
+        return this.m_image;
+    }
+
+    void init_components(opj_image_cmptparm_t* components, i32 precision)
+    {
+        memset(components, 0x00, this.m_spec.nchannels * sizeof(opj_image_cmptparm_t));
+        for (i32 i = 0; i < this.m_spec.nchannels; i++) {
+            components[i].dx   = this.m_compression_parameters.subsampling_dx;
+            components[i].dy   = this.m_compression_parameters.subsampling_dy;
+            components[i].w    = this.m_spec.width;
+            components[i].h    = this.m_spec.height;
+            components[i].prec = precision;
+            components[i].sgnd = 0;
+        }
+    }
+
+    opj_codec_t* create_compressor()
+    {
+        std::String ext         = Filesystem::extension(this.m_filename);
+        opj_codec_t* compressor = nullptr;
+        if (ext == ".j2k")
+            compressor = opj_create_compress(OPJ_CODEC_J2K);
+        else if (ext == ".jp2")
+            compressor = opj_create_compress(OPJ_CODEC_JP2);
+
+        return compressor;
+    }
+
+    void destroy_compressor()
+    {
+        if (this.m_codec) {
+            opj_destroy_codec(this.m_codec);
+            this.m_codec = nullptr;
+        }
+    }
+
+    void destroy_stream()
+    {
+        if (this.m_stream) {
+            opj_stream_destroy(this.m_stream);
+            this.m_stream = nullptr;
+        }
+        this.m_jph_stream.reset();
+        this.m_jph_image.reset();
+    }
+
+    bool save_image()
+    {
+        if (this.m_jph_stream) {
+            this.m_jph_stream->flush();
+            this.m_jph_stream->close();
+            this.destroy_stream();
+            return true;
+        }
+
+        this.m_codec = this.create_compressor();
+        if (!this.m_codec)
+            return false;
+
+        opj_set_error_handler(this.m_codec, This::openjpeg_error_callback, &this);
+        opj_set_warning_handler(this.m_codec, This::openjpeg_dummy_callback, nullptr);
+        opj_set_info_handler(this.m_codec, This::openjpeg_dummy_callback, nullptr);
+
+        opj_setup_encoder(this.m_codec, &this.m_compression_parameters, this.m_image);
+
+        // Set up multithread in OpenJPEG library -- added in OpenJPEG 2.2,
+        // but it doesn't seem reliably safe until 2.4.
+        i32 nthreads = this.threads();
+        if (!nthreads)
+            nthreads = OIIO::get_int_attribute("threads");
+        opj_codec_set_threads(this.m_codec, nthreads);
+
+        this.m_stream = opj_stream_default_create(false /* is_input */);
+        if (!this.m_stream) {
+            this.errorfmt("Failed write jpeg2000::save_image");
+            return false;
+        }
+
+        opj_stream_set_user_data(this.m_stream, &this, This::StreamFree);
+        opj_stream_set_seek_function(this.m_stream, This::StreamSeek);
+        opj_stream_set_skip_function(this.m_stream, This::StreamSkip);
+        opj_stream_set_write_function(this.m_stream, This::StreamWrite);
+        // opj_stream_set_user_data_length(m_stream, ioproxy()->size());
+
+        if (!opj_start_compress(this.m_codec, this.m_image, this.m_stream)
+            || !opj_encode(this.m_codec, this.m_stream)
+            || !opj_end_compress(this.m_codec, this.m_stream)) {
+            this.errorfmt("Failed write jpeg2000::save_image");
+            return false;
+        }
+
+        return true;
+    }
+
+    template<typename T> void copy_scanline(i32 y, i32 z, const void* data);
+
+    void setup_cinema_compression(OPJ_RSIZ_CAPABILITIES p_rsizCap)
+    {
+        this.m_compression_parameters.tile_size_on = false;
+        this.m_compression_parameters.cp_tdx       = 1;
+        this.m_compression_parameters.cp_tdy       = 1;
+
+        this.m_compression_parameters.tp_flag = 'C';
+        this.m_compression_parameters.tp_on   = 1;
+
+        this.m_compression_parameters.cp_tx0          = 0;
+        this.m_compression_parameters.cp_ty0          = 0;
+        this.m_compression_parameters.image_offset_x0 = 0;
+        this.m_compression_parameters.image_offset_y0 = 0;
+
+        this.m_compression_parameters.cblockw_init = 32;
+        this.m_compression_parameters.cblockh_init = 32;
+        this.m_compression_parameters.csty |= 0x01;
+
+        this.m_compression_parameters.prog_order = OPJ_CPRL;
+
+        this.m_compression_parameters.roi_compno = -1;
+
+        this.m_compression_parameters.subsampling_dx = 1;
+        this.m_compression_parameters.subsampling_dy = 1;
+
+        this.m_compression_parameters.irreversible = 1;
+
+        this.m_compression_parameters.cp_rsiz = p_rsizCap;
+        if (p_rsizCap == OPJ_CINEMA4K) {
+            this.m_compression_parameters.cp_cinema      = OPJ_CINEMA4K_24;
+            this.m_compression_parameters.POC[0].tile    = 1;
+            this.m_compression_parameters.POC[0].resno0  = 0;
+            this.m_compression_parameters.POC[0].compno0 = 0;
+            this.m_compression_parameters.POC[0].layno1  = 1;
+            this.m_compression_parameters.POC[0].resno1
+                = this.m_compression_parameters.numresolution - 1;
+            this.m_compression_parameters.POC[0].compno1 = 3;
+            this.m_compression_parameters.POC[0].prg1    = OPJ_CPRL;
+            this.m_compression_parameters.POC[1].tile    = 1;
+            this.m_compression_parameters.POC[1].resno0
+                = this.m_compression_parameters.numresolution - 1;
+            this.m_compression_parameters.POC[1].compno0 = 0;
+            this.m_compression_parameters.POC[1].layno1  = 1;
+            this.m_compression_parameters.POC[1].resno1
+                = this.m_compression_parameters.numresolution;
+            this.m_compression_parameters.POC[1].compno1 = 3;
+            this.m_compression_parameters.POC[1].prg1    = OPJ_CPRL;
+        } else if (p_rsizCap == OPJ_CINEMA2K) {
+            this.m_compression_parameters.cp_cinema = OPJ_CINEMA2K_24;
+        }
+    }
+
+    void setup_compression_params()
+    {
+        opj_set_default_encoder_parameters(&this.m_compression_parameters);
+        this.m_compression_parameters.tcp_rates[0] = 0;
+        this.m_compression_parameters.tcp_numlayers++;
+        this.m_compression_parameters.cp_disto_alloc = 1;
+
+        const ParamValue* is_cinema2k = this.m_spec.find_attribute("jpeg2000:Cinema2K",
+                                                                   TypeDesc::UINT);
+        if (is_cinema2k)
+            this.setup_cinema_compression(OPJ_CINEMA2K);
+
+        const ParamValue* is_cinema4k = this.m_spec.find_attribute("jpeg2000:Cinema4K",
+                                                                   TypeDesc::UINT);
+        if (is_cinema4k)
+            this.setup_cinema_compression(OPJ_CINEMA4K);
+
+        const ParamValue* initial_cb_width
+            = this.m_spec.find_attribute("jpeg2000:InitialCodeBlockWidth",
+                                         TypeDesc::UINT);
+        if (initial_cb_width && initial_cb_width->data())
+            this.m_compression_parameters.cblockw_init
+                = *(u32*)initial_cb_width->data();
+
+        const ParamValue* initial_cb_height
+            = this.m_spec.find_attribute("jpeg2000:InitialCodeBlockHeight",
+                                         TypeDesc::UINT);
+        if (initial_cb_height && initial_cb_height->data())
+            this.m_compression_parameters.cblockh_init
+                = *(u32*)initial_cb_height->data();
+
+        const ParamValue* progression_order
+            = this.m_spec.find_attribute("jpeg2000:ProgressionOrder", TypeDesc::STRING);
+        if (progression_order && progression_order->data()) {
+            std::String prog_order((const char*)progression_order->data());
+            this.m_compression_parameters.prog_order = this.get_progression_order(prog_order);
+        }
+
+        const ParamValue* compression_mode
+            = this.m_spec.find_attribute("jpeg2000:CompressionMode", TypeDesc::INT);
+        if (compression_mode && compression_mode->data())
+            this.m_compression_parameters.mode = *(i32*)compression_mode->data();
+    }
+
+    OPJ_PROG_ORDER get_progression_order(const std::String& progression_order)
+    {
+        if (progression_order == "LRCP")
+            return OPJ_LRCP;
+        else if (progression_order == "RLCP")
+            return OPJ_RLCP;
+        else if (progression_order == "RPCL")
+            return OPJ_RPCL;
+        else if (progression_order == "PCRL")
+            return OPJ_PCRL;
+        else if (progression_order == "PCRL")
+            return OPJ_CPRL;
+        return OPJ_PROG_UNKNOWN;
+    }
+
+    static OPJ_SIZE_T StreamWrite(void* p_buffer, OPJ_SIZE_T p_nb_bytes,
+                                  void* p_user_data)
+    {
+        auto in = static_cast<Jpeg2000Output*>(p_user_data);
+        auto r  = in->ioproxy()->write(p_buffer, p_nb_bytes);
+        return r ? OPJ_SIZE_T(r) : OPJ_SIZE_T(-1);
+    }
+
+    static OPJ_BOOL StreamSeek(OPJ_OFF_T p_nb_bytes, void* p_user_data)
+    {
+        auto in = static_cast<Jpeg2000Output*>(p_user_data);
+        return in->ioseek(p_nb_bytes, SEEK_SET);
+    }
+
+    static OPJ_OFF_T StreamSkip(OPJ_OFF_T p_nb_bytes, void* p_user_data)
+    {
+        auto in = static_cast<Jpeg2000Output*>(p_user_data);
+        return in->ioseek(p_nb_bytes, SEEK_CUR) ? p_nb_bytes : OPJ_SIZE_T(-1);
+    }
+
+    static void StreamFree(void* p_user_data) {}
+
+    static void openjpeg_error_callback(const char* msg, void* data)
+    {
+        if (ImageOutput* output = (ImageOutput*)data) {
+            output->errorfmt("{}",
+                             msg && msg[0] ? msg : "Unknown OpenJpeg error");
+        }
+    }
+
+    static void openjpeg_dummy_callback(const char* /*msg*/, void* /*data*/) {}
+
+    void create_jph_image();
+    template<typename T>
+    void write_jph_scanline(i32 y, i32 /*z*/, const void* data);
+};
+
+// Obligatory material to make this a recognizable imageio plugin
+
+__attribute__((visibility("default"))) ImageOutput*
+jpeg2000_output_imageio_create() { return new Jpeg2000Output; }
+
+__attribute__((visibility("default"))) const char* jpeg2000_output_extensions[] = { "jp2", "j2k",
+                                                                                    "j2c", "jph",
+                                                                                    nullptr };
+
+private template<class T>
+void
+deassociateAlpha(T* data, i32 size, i32 channels, i32 alpha_channel,
+                 f32 gamma)
+{
+    u32 max = std::Limits<T>::max();
+    if (gamma == 1) {
+        for (i32 x = 0; x < size; ++x, data += channels)
+            if (data[alpha_channel])
+                for (i32 c = 0; c < channels; c++)
+                    if (c != alpha_channel) {
+                        u32 f = data[c];
+                        f              = (f * max) / data[alpha_channel];
+                        data[c]        = (T)std::min(max, f);
+                    }
+    } else {
+        for (i32 x = 0; x < size; ++x, data += channels)
+            if (data[alpha_channel]) {
+                using std::pow;
+                // See associateAlpha() for an explanation.
+                f32 alpha_deassociate = pow((f32)max / data[alpha_channel],
+                                            gamma);
+                for (i32 c = 0; c < channels; c++)
+                    if (c != alpha_channel)
+                        data[c] = static_cast<T>(std::min(
+                            max, (u32)(data[c] * alpha_deassociate)));
+            }
+    }
+}
+
+template<typename T>
+void
+Jpeg2000Output::copy_scanline(i32 y, i32 /*z*/, const void* data)
+{
+    i32 bits                  = sizeof(T) * 8;
+    const T* scanline         = static_cast<const T*>(data);
+    const usize scanline_pos = (y - this.m_spec.y) * this.m_spec.width;
+    for (i32 i = 0, j = 0; i < this.m_spec.width; i++) {
+        for (i32 c = 0; c < this.m_spec.nchannels; ++c) {
+            u32 val = scanline[j++];
+            if (bits != i32(this.m_image->comps[c].prec))
+                val = bit_range_convert(val, bits, this.m_image->comps[c].prec);
+            this.m_image->comps[c].data[scanline_pos + i] = val;
+        }
+    }
+}
+
+class size_list_interpreter : public ojph::cli_interpreter::arg_inter_base {
+public:
+    size_list_interpreter(const i32 max_num_elements, i32& num_elements,
+                          ojph::size* list)
+        : max_num_eles(max_num_elements)
+        , sizelist(list)
+        , num_eles(num_elements)
+    {
+    }
+
+    virtual void operate(const char* str) override
+    {
+        const char* next_char = str;
+        this.num_eles              = 0;
+        do {
+            if (this.num_eles) {
+                if (*next_char != ',')  //separate sizes by a comma
+                    throw "sizes in a sizes list must be separated by a comma";
+                next_char++;
+            }
+
+            char* endptr;
+            this.sizelist[this.num_eles].w = (ojph::ui32)strtoul(next_char, &endptr, 10);
+            if (endptr == next_char)
+                throw "size number is improperly formatted";
+            next_char = endptr;
+            if (*next_char != ',')
+                throw "size must have a "
+                      ","
+                      " between the two numbers";
+            next_char++;
+            this.sizelist[this.num_eles].h = (ojph::ui32)strtoul(next_char, &endptr, 10);
+            if (endptr == next_char)
+                throw "number is improperly formatted";
+            next_char = endptr;
+
+            ++this.num_eles;
+        } while (*next_char == ',' && this.num_eles < this.max_num_eles);
+        if (this.num_eles < this.max_num_eles) {
+            if (*next_char)
+                throw "size elements must separated by a "
+                      ","
+                      "";
+        } else if (*next_char)
+            throw "there are too many elements in the size list";
+    }
+
+    const i32 max_num_eles;
+    ojph::size* sizelist;
+    i32& num_eles;
+};
+
+void
+Jpeg2000Output::create_jph_image()
+{
+    this.m_jph_stream        = std::makeUnique<ojph::codestream>();
+    ojph::param_siz siz = this.m_jph_stream->access_siz();
+    siz.set_image_extent(ojph::point(this.m_spec.width, this.m_spec.height));
+
+    // TODO
+    /*
+    OPJ_COLOR_SPACE color_space = OPJ_CLRSPC_SRGB;
+    if (m_spec.nchannels == 1)
+        color_space = OPJ_CLRSPC_GRAY;
+    */
+
+    i32 precision          = 16;
+    const ParamValue* prec = this.m_spec.find_attribute("oiio:BitsPerSample",
+                                                        TypeDesc::INT);
+    bool is_signed         = false;
+
+    if (prec)
+        precision = *(i32*)prec->data();
+
+    switch (this.m_spec.format.basetype) {
+    case TypeDesc::INT8, TypeDesc::UINT8:
+        precision = 8;
+        is_signed = false;
+    case TypeDesc::FLOAT, TypeDesc::HALF, TypeDesc::DOUBLE:
+        throw "OpenJPH::Write Double is not currently supported.";
+    default:
+    }
+
+    this.output_depth = this.m_spec.get_int_attribute("jph:bit_depth", precision);
+
+    siz.set_num_components(this.m_spec.nchannels);
+    ojph::point subsample(1, 1);  // Default subsample
+    for (i32 c = 0; c < this.m_spec.nchannels; ++c)
+        siz.set_component(static_cast<ojph::ui32>(c), subsample, this.output_depth,
+                          is_signed);
+
+    ojph::size tile_size(0, 0);
+    ojph::point tile_offset(0, 0);
+    ojph::point image_offset(0, 0);
+    siz.set_image_offset(image_offset);
+    siz.set_tile_size(tile_size);
+    siz.set_tile_offset(tile_offset);
+    ojph::param_cod cod = this.m_jph_stream->access_cod();
+
+    std::String block_args = this.m_spec.get_string_attribute("jph:block_size",
+                                                              "64,64");
+    std::StringStream ss(block_args);
+    char comma;
+    i32 block_size_x, block_size_y;
+    ss >> block_size_x >> comma >> block_size_y;
+
+    cod.set_block_dims(block_size_x, block_size_y);
+    cod.set_color_transform(true);
+
+    i32 num_precincts            = -1;
+    const i32 max_precinct_sizes = 33;  //maximum number of decompositions is 32
+    ojph::size precinct_size[max_precinct_sizes];
+    std::String precinct_size_args
+        = this.m_spec.get_string_attribute("jph:precincts", "undef");
+    if (precinct_size_args != "undef") {
+        size_list_interpreter sizelist(max_precinct_sizes, num_precincts,
+                                       precinct_size);
+        sizelist.operate(precinct_size_args.c_str());
+
+        if (num_precincts != -1)
+            cod.set_precinct_size(num_precincts, precinct_size);
+    }
+
+    std::String progression_order
+        = this.m_spec.get_string_attribute("jph:prog_order", "RPCL");
+
+    cod.set_progression_order(progression_order.c_str());
+
+    cod.set_reversible(true);
+
+    f32 qstep = this.m_spec.get_float_attribute("jph:qstep", -1);
+
+    if (qstep > 0) {
+        cod.set_reversible(false);
+        this.m_jph_stream->access_qcd().set_irrev_quant(qstep);
+    }
+
+    cod.set_num_decomposition(this.m_spec.get_int_attribute("jph:num_decomps", 5));
+    this.m_jph_stream->set_planar(false);
+    this.m_jph_image = std::makeUnique<ojph::j2c_outfile>();
+    this.m_jph_image->open(this.m_filename.c_str());
+    this.m_jph_stream->write_headers(this.m_jph_image.get());  //, "test comment", 1);
+}
+
+template<typename T>
+void
+Jpeg2000Output::write_jph_scanline([[maybe_unused]] i32 y, i32 /*z*/, const void* data)
+{
+    i32 bits                 = sizeof(T) * 8;
+    const T* scanline        = static_cast<const T*>(data);
+    ojph::ui32 next_comp     = 0;
+    ojph::line_buf* cur_line = this.m_jph_stream->exchange(nullptr, next_comp);
+    for (i32 c = 0; c < this.m_spec.nchannels; ++c) {
+        ((__builtin_expect(bool(ojph::ui32(c) == next_comp), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "jpeg2000output.cpp", 834, "write_jph_scanline", "ojph::ui32(c) == next_comp"), (void)0));
+        for (i32 i = 0, j = c; i < this.m_spec.width; i++) {
+            u32 val = scanline[j];
+            j += this.m_spec.nchannels;
+            if (bits != this.output_depth)
+                val = bit_range_convert(val, bits, this.output_depth);
+            cur_line->i32[i] = val;
+        }
+        cur_line = this.m_jph_stream->exchange(cur_line, next_comp);
+    }
+}
+} }

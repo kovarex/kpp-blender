@@ -1,0 +1,671 @@
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * A view is either:
+ * - The entire main view.
+ * - A portion of the main view (for panoramic projections).
+ * - A light-probe view (either planar, cube-map, irradiance grid).
+ *
+ * A pass is a container for scene data. It is view agnostic but has specific logic depending on
+ * its type. Passes are shared between views.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::eevee {
+/* -------------------------------------------------------------------- */
+/** \name ShadingView
+ *
+ * Render the scene and fill all render passes data.
+ * \{ */
+
+class ShadingView {
+ private:
+  Instance &inst_;
+  /** Static string pointer. Used as debug name and as UUID for texture pool. */
+  const char *name_;
+  /** Matrix to apply to the `viewmat`. */
+  float4x4 face_matrix_;
+  /** Cubemap face index. Used by panoramic views and film reprojection. */
+  ePanoramicFace face_id_;
+
+  /** Ray-tracing persistent buffers. Only opaque and refraction can have surface tracing. */
+  RayTraceBuffer rt_buffer_opaque_;
+  RayTraceBuffer rt_buffer_refract_;
+  DepthOfFieldBuffer dof_buffer_;
+
+  Framebuffer prepass_fb_ = {"prepass_fb_"};
+  Framebuffer prepass_hide_from_raycast_fb_ = {"prepass_hide_from_raycast_fb_"};
+  Framebuffer combined_fb_ = {"combined_fb_"};
+  Framebuffer gbuffer_fb_ = {"gbuffer_fb_"};
+  Framebuffer transparent_fb_ = {"transparent"};
+  TextureFromPool postfx_tx_;
+
+  /** Main views is created from the camera (or is from the viewport). It is not jittered. */
+  View main_view_ = {"main_view"};
+  /**
+   * Sub views is jittered versions or the main views. This allows jitter updates without trashing
+   * the visibility culling cache.
+   */
+  View jitter_view_ = {"jitter_view"};
+  /** Same as jitter_view_ but has Depth Of Field jitter applied. */
+  View render_view_;
+
+  /** Render size of the view. Can change between scene sample eval. */
+  int2 extent_ = {-1, -1};
+
+  bool is_enabled_ = false;
+
+ public:
+  ShadingView(Instance &inst,
+              const char *name,
+              const float4x4 &face_matrix,
+              ePanoramicFace face_id)
+      : inst_(inst),
+        name_(name),
+        face_matrix_(face_matrix),
+        face_id_(face_id),
+        render_view_(name) {};
+
+  ~ShadingView() {};
+
+  void init() {}
+
+  void sync()
+  {
+    this.extent_ = this.inst_.film.render_extent_get();
+    const CameraData &cam = this.inst_.camera.data_get();
+
+    if (this.inst_.camera.is_panoramic()) {
+      this.is_enabled_ = (cam.panoramic_view_mask & (1u << uint(this.face_id_))) != 0u;
+    }
+    else {
+      /* Only enable -Z view. */
+      this.is_enabled_ = (this.face_id_ == PANORAMIC_FACE_NEG_Z);
+    }
+
+    if (!this.is_enabled_) {
+      return;
+    }
+
+    /* Create views. */
+    float4x4 viewmat, winmat;
+    if (this.inst_.camera.is_panoramic()) {
+      /* panoramic_view_overscan has included the 5% overscan (see Camera::sync). */
+      f32 side = cam.clip_near * cam.panoramic_view_overscan;
+      if (this.face_id_ == PANORAMIC_FACE_NEG_Z) {
+        side *= cam.panoramic_front_face_extent;
+      }
+      f32 near = cam.clip_near;
+      f32 far = cam.clip_far;
+      winmat = math::projection::perspective(-side, side, -side, side, near, far);
+      viewmat = this.face_matrix_ * cam.viewmat;
+    }
+    else {
+      viewmat = cam.viewmat;
+      winmat = cam.winmat;
+    }
+
+    this.main_view_.sync(viewmat, winmat);
+
+    this.inst_.uniform_data.pipeline.is_main_view_inverted = this.main_view_.is_inverted();
+  }
+
+  void render()
+  {
+    if (!this.is_enabled_) {
+      return;
+    }
+
+    this.update_view();
+    this.inst_.shadows.set_view(this.render_view_, this.extent_);
+    this.inst_.volume.set_view(this.main_view_, this.extent_);
+    this.inst_.uniform_data.data.push_update();
+    /* Need to be set early for planar probe rendering (if using ray-cast node) and ray-cast nodes in
+     * deferred / forward pipelines. */
+    this.inst_.raytracing.thickness_parameters_setup(this.render_view_.winmat(), this.extent_);
+    this.inst_.uniform_data.raytrace.push_update();
+
+    GPU_debug_group_begin(this.name_);
+
+    /* Needs to be before anything else because it query its own gbuffer. */
+    this.inst_.planar_probes.set_view(this.render_view_, this.extent_);
+
+    /* Hand off gsplat compute workload for the current view before draws. */
+    DRW_gsplat_ensure_radiance(*this.inst_.manager, this.render_view_);
+
+    RenderBuffers &rbufs = this.inst_.render_buffers;
+    rbufs.acquire(this.extent_);
+
+    this.combined_fb_.ensure(GPUAttachment { rbufs.depth_tx, -1, 0, },
+                        GPUAttachment { rbufs.combined_tx, -1, 0, });
+
+    const bool with_raycast = this.inst_.pipelines.has_raycast;
+    this.prepass_fb_.ensure(
+        GPUAttachment { rbufs.depth_tx, -1, 0, },
+        with_raycast ? GPUAttachment { rbufs.prepass_normal_tx, -1, 0, } : GPUAttachment    {      nullptr, -1, 0,    },
+        with_raycast ? GPUAttachment { rbufs.object_id_tx, -1, 0, } : GPUAttachment    {      nullptr, -1, 0,    },
+        GPUAttachment { rbufs.vector_tx, -1, 0, });
+    this.prepass_hide_from_raycast_fb_.ensure(GPUAttachment { rbufs.depth_tx, -1, 0, },
+                                         GPUAttachment    {      nullptr, -1, 0,    },
+                                         GPUAttachment    {      nullptr, -1, 0,    },
+                                         GPUAttachment { rbufs.vector_tx, -1, 0, });
+
+    GBuffer &gbuf = this.inst_.gbuffer;
+    gbuf.acquire(this.extent_,
+                 this.inst_.pipelines.deferred.header_layer_count(),
+                 this.inst_.pipelines.deferred.closure_layer_count(),
+                 this.inst_.pipelines.deferred.normal_layer_count());
+
+    this.gbuffer_fb_.ensure(GPUAttachment { rbufs.depth_tx, -1, 0, },
+                       GPUAttachment { rbufs.combined_tx, -1, 0, },
+                       GPUAttachment { gbuf.header_tx.layer_view(0), 0, 0, },
+                       GPUAttachment { gbuf.normal_tx.layer_view(0), 0, 0, },
+                       GPUAttachment { gbuf.closure_tx.layer_view(0), 0, 0, },
+                       GPUAttachment { gbuf.closure_tx.layer_view(1), 0, 0, });
+
+    /* If camera has any motion, compute motion vector in the film pass. Otherwise, we avoid float
+     * precision issue by setting the motion of all static geometry to 0. */
+    /* TODO: Clear using GPU_framebuffer. */
+    float4 clear_velocity = float4(this.inst_.velocity.camera_has_motion() ? VELOCITY_INVALID : 0.0f);
+    GPU_texture_clear(rbufs.vector_tx, GPU_DATA_FLOAT, &clear_velocity);
+    if (with_raycast) {
+      rbufs.object_id_tx.clear(uint4(0));
+      rbufs.prepass_normal_tx.clear(float4(0.0f));
+    }
+
+    GPU_framebuffer_bind(this.combined_fb_);
+    /* Alpha stores transmittance. So start at 1. */
+    GPU_framebuffer_clear_color_depth(
+        this.combined_fb_, blender::double4{0.0, 0.0, 0.0, 1.0}, this.inst_.film.depth.clear_value);
+    this.inst_.pipelines.background.clear(this.render_view_);
+
+    /* TODO(fclem): Move it after the first prepass (and hiz update) once pipeline is stabilized. */
+    this.inst_.lights.set_view(this.render_view_, this.extent_);
+
+    this.inst_.hiz_buffer.set_source(&this.inst_.render_buffers.depth_tx);
+
+    this.inst_.volume.draw_prepass(this.main_view_);
+
+    this.inst_.pipelines.deferred.render(this.main_view_,
+                                    this.render_view_,
+                                    this.prepass_fb_,
+                                    this.prepass_hide_from_raycast_fb_,
+                                    this.combined_fb_,
+                                    this.gbuffer_fb_,
+                                    this.extent_,
+                                    this.rt_buffer_opaque_,
+                                    this.rt_buffer_refract_);
+
+    this.inst_.pipelines.background.render(this.render_view_, this.combined_fb_);
+
+    this.inst_.gbuffer.release();
+
+    this.inst_.volume.draw_compute(this.main_view_, this.extent_);
+
+    this.inst_.volume.draw_resolve(this.main_view_);
+
+    this.inst_.ambient_occlusion.render_pass(this.render_view_);
+
+    this.inst_.pipelines.forward.render(this.render_view_,
+                                             rbufs.depth_tx,
+                                   this.prepass_fb_,
+                                   this.prepass_hide_from_raycast_fb_,
+                                   this.transparent_fb_,
+                                   this.combined_fb_,
+                                   this.extent_);
+
+    this.inst_.lights.shape_display_draw(this.render_view_, this.combined_fb_);
+
+    this.inst_.lights.debug_draw(this.render_view_, this.combined_fb_);
+    this.inst_.hiz_buffer.debug_draw(this.render_view_, this.combined_fb_);
+    this.inst_.shadows.debug_draw(this.render_view_, this.combined_fb_);
+    this.inst_.volume_probes.viewport_draw(this.render_view_, this.combined_fb_);
+    this.inst_.sphere_probes.viewport_draw(this.render_view_, this.combined_fb_);
+    this.inst_.planar_probes.viewport_draw(this.render_view_, this.combined_fb_);
+
+    gpu::Texture *combined_final_tx = this.render_postfx(rbufs.combined_tx);
+    this.inst_.film.accumulate(this.jitter_view_, combined_final_tx);
+
+    rbufs.release();
+    this.postfx_tx_.release();
+
+    GPU_debug_group_end();
+  }
+
+ private:
+  void render_transparent_pass(RenderBuffers &rbufs);
+
+  gpu::Texture *render_postfx(gpu::Texture *input_tx)
+  {
+    if (!this.inst_.depth_of_field.postfx_enabled() && !this.inst_.motion_blur.postfx_enabled()) {
+      return input_tx;
+    }
+    this.postfx_tx_.acquire_2d(this.extent_, gpu::TextureFormat::SFLOAT_16_16_16_16);
+
+    /* Fix a sync bug on AMD + Mesa when volume + motion blur create artifacts
+     * except if there is a clear event between them. */
+    if (this.inst_.volume.enabled() && this.inst_.motion_blur.postfx_enabled() &&
+             !this.inst_.depth_of_field.postfx_enabled() &&
+             GPU_type_matches_ex(GPU_DEVICE_ATI, GPU_OS_UNIX, GPU_DRIVER_OFFICIAL, GPU_BACKEND_OPENGL))
+    {
+      this.postfx_tx_.clear(float4(0.0f));
+    }
+
+    gpu::Texture *output_tx = this.postfx_tx_;
+
+    /* Swapping is done internally. Actual output is set to the next input. */
+    this.inst_.motion_blur.render(this.render_view_, &input_tx, &output_tx);
+    this.inst_.depth_of_field.render(this.render_view_, &input_tx, &output_tx, this.dof_buffer_);
+
+    return input_tx;
+  }
+
+  void update_view()
+  {
+    const Film &film = this.inst_.film;
+
+    float4x4 viewmat = this.main_view_.viewmat();
+    float4x4 winmat = this.main_view_.winmat();
+
+    if (film.scaling_factor_get() > 1) {
+      /* This whole section ensures that the render target pixel grid will match the film pixel grid.
+       * Otherwise the weight computation inside the film accumulation will be wrong. */
+
+      f32 left, right, bottom, top, near, far;
+      projmat_dimensions(winmat.ptr(), &left, &right, &bottom, &top, &near, &far);
+      const float2 bottom_left_with_overscan = float2(left, bottom);
+      const float2 top_right_with_overscan = float2(right, top);
+      const float2 render_size_with_overscan = top_right_with_overscan - bottom_left_with_overscan;
+
+      float2 bottom_left = bottom_left_with_overscan;
+      float2 top_right = top_right_with_overscan;
+      float2 render_size = render_size_with_overscan;
+
+      /* Panoramic overscan widens the face FOV. */
+      f32 overscan = this.inst_.camera.is_panoramic() ? 0.0f : this.inst_.camera.overscan();
+      if (overscan > 0.0f) {
+        /* Size of overscan on the screen. */
+        const f32 max_size_with_overscan = math::reduce_max(render_size);
+        const f32 max_size_original = max_size_with_overscan / (1.0f + 2.0f * overscan);
+        const f32 overscan_size = (max_size_with_overscan - max_size_original) / 2.0f;
+        /* Undo overscan to get the initial dimension of the screen. */
+        bottom_left = bottom_left_with_overscan + overscan_size;
+        top_right = top_right_with_overscan - overscan_size;
+        /* Render target size on the screen (without overscan). */
+        render_size = top_right - bottom_left;
+      }
+
+      /* Final pixel size on the screen. */
+      const float2 pixel_size = render_size / float2(film.film_extent_get());
+
+      /* Render extent in final film pixel unit. */
+      const int2 render_extent = film.render_extent_original_get() * film.scaling_factor_get();
+      const i32 overscan_pixels = film.render_overscan_get() * film.scaling_factor_get();
+
+      const float2 render_bottom_left = bottom_left - pixel_size * f32(overscan_pixels);
+      const float2 render_top_right = render_bottom_left + pixel_size * float2(render_extent);
+
+      if (this.main_view_.is_persp()) {
+        winmat = math::projection::perspective(render_bottom_left.x,
+                                               render_top_right.x,
+                                               render_bottom_left.y,
+                                               render_top_right.y,
+                                               near,
+                                               far);
+      }
+      else {
+        winmat = math::projection::orthographic(render_bottom_left.x,
+                                                render_top_right.x,
+                                                render_bottom_left.y,
+                                                render_top_right.y,
+                                                near,
+                                                far);
+      }
+    }
+
+    /* Anti-Aliasing / Super-Sampling jitter. */
+    float2 jitter = this.inst_.film.pixel_jitter_get() / float2(this.extent_);
+    /* Transform to NDC space. */
+    jitter *= 2.0f;
+
+    window_translate_m4(winmat.ptr(), winmat.ptr(), ((jitter)[0]), ((jitter)[1]));
+    this.jitter_view_.sync(viewmat, winmat);
+
+    /* FIXME(fclem): The offset may be noticeably large and the culling might make object pop
+     * out of the blurring radius. To fix this, use custom enlarged culling matrix. */
+    this.inst_.depth_of_field.jitter_apply(winmat, viewmat);
+    this.render_view_.sync(viewmat, winmat);
+  }
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Main View
+ *
+ * Container for all views needed to render the final image.
+ * We might need up to 6 views for panoramic cameras.
+ * All views are always available but only enabled for if needed.
+ * \{ */
+
+class MainView {
+ private:
+  /* WORKAROUND: Defining this as an array does not seems to work on GCC < 9.4.
+   * It tries to use the copy constructor and fails because ShadingView is non-copyable and
+   * non-movable. */
+  ShadingView shading_views_0;
+  ShadingView shading_views_1;
+  ShadingView shading_views_2;
+  ShadingView shading_views_3;
+  ShadingView shading_views_4;
+  ShadingView shading_views_5;
+// macro written out at its uses: shading_views_
+
+ public:
+  MainView() = delete;
+
+  implicit MainView(Instance &inst)
+      : shading_views_0(inst, "posX_view", cubeface_mat(0), PANORAMIC_FACE_POS_X),
+        shading_views_1(inst, "negX_view", cubeface_mat(1), PANORAMIC_FACE_NEG_X),
+        shading_views_2(inst, "posY_view", cubeface_mat(2), PANORAMIC_FACE_POS_Y),
+        shading_views_3(inst, "negY_view", cubeface_mat(3), PANORAMIC_FACE_NEG_Y),
+        shading_views_4(inst, "posZ_view", cubeface_mat(4), PANORAMIC_FACE_POS_Z),
+        shading_views_5(inst, "negZ_view", cubeface_mat(5), PANORAMIC_FACE_NEG_Z)
+  {
+  }
+
+  void init()
+  {
+    for (auto i : IndexRange(6)) {
+      (&this.shading_views_0)[i].init();
+    }
+  }
+
+  void sync()
+  {
+    for (auto i : IndexRange(6)) {
+      (&this.shading_views_0)[i].sync();
+    }
+  }
+
+  void render()
+  {
+    for (auto i : IndexRange(6)) {
+      (&this.shading_views_0)[i].render();
+    }
+  }
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Capture View
+ *
+ * View for capturing cube-map renders outside a ShadingView.
+ * \{ */
+
+class CaptureView {
+ private:
+  Instance &inst_;
+  Framebuffer combined_fb_ = {"Capture.Combined"};
+  Framebuffer gbuffer_fb_ = {"Capture.Gbuffer"};
+
+ public:
+  implicit CaptureView(Instance &inst) : inst_(inst) {}
+
+  void render_world()
+  {
+    const auto update_info = this.inst_.sphere_probes.world_update_info_pop();
+    if (!update_info.has_value()) {
+      return;
+    }
+
+    View view = {"Capture.View"};
+    GPU_debug_group_begin("World.Capture");
+
+    if (update_info->do_render) {
+      this.inst_.sphere_probes.ensure_cubemap_render_target(update_info->cube_target_extent);
+
+      auto render_cubemap = [&](RayPipelineType ray_type) {
+        if (assign_if_different(this.inst_.pipelines.data.ray_type, ray_type)) {
+          this.inst_.uniform_data.pipeline.push_update();
+        }
+
+        for (i32 face : IndexRange(6)) {
+          float4x4 view_m4 = cubeface_mat(face);
+          float4x4 win_m4 = math::projection::perspective(-update_info->clipping_distances.x,
+                                                          update_info->clipping_distances.x,
+                                                          -update_info->clipping_distances.x,
+                                                          update_info->clipping_distances.x,
+                                                          update_info->clipping_distances.x,
+                                                          update_info->clipping_distances.y);
+          view.sync(view_m4, win_m4);
+
+          this.combined_fb_.ensure(
+              GPUAttachment    {      nullptr, -1, 0,    },
+              GPUAttachment { this.inst_.sphere_probes.cubemap_tx_, face, 0, });
+          GPU_framebuffer_bind(this.combined_fb_);
+          this.inst_.pipelines.world.render(view);
+        }
+      };
+
+      if (this.inst_.pipelines.world.use_lightpath_node()) {
+        render_cubemap(RAY_TYPE_DIFFUSE);
+        this.inst_.sphere_probes.remap_to_octahedral_projection(
+            update_info->atlas_coord, false, true, WORLD_SUN_DIFFUSE);
+
+        render_cubemap(RAY_TYPE_GLOSSY);
+        this.inst_.sphere_probes.remap_to_octahedral_projection(
+            update_info->atlas_coord, true, false, WORLD_SUN_GLOSSY);
+      }
+      else {
+        render_cubemap(RAY_TYPE_GLOSSY);
+        this.inst_.sphere_probes.remap_to_octahedral_projection(
+            update_info->atlas_coord, true, true, WORLD_SUN_COMBINED);
+      }
+
+      /* All volume probe that needs to composite the world probe need to be updated. */
+      this.inst_.volume_probes.update_world_irradiance();
+    }
+
+    this.inst_.sphere_probes.release_render_target();
+
+    if (assign_if_different(this.inst_.pipelines.data.ray_type, RAY_TYPE_CAMERA)) {
+      this.inst_.uniform_data.pipeline.push_update();
+    }
+
+    GPU_debug_group_end();
+  }
+
+  void render_probes()
+  {
+    Framebuffer prepass_fb;
+    Framebuffer prepass_hide_from_raycast_fb;
+    View view = {"Capture.View"};
+
+    /* Any 90 degree FOV view will do it. */
+    float4x4 win_m4 = math::projection::perspective(-0.1f, 0.1f, -0.1f, 0.1f, 0.1f, 10.0f);
+    /* Check if uniform_data needs to be updated. */
+    i32 prev_extent = 0;
+
+    while (const auto update_info = this.inst_.sphere_probes.probe_update_info_pop()) {
+      GPU_debug_group_begin("Probe.Capture");
+
+      this.inst_.sphere_probes.ensure_cubemap_render_target(update_info->cube_target_extent);
+
+      if (assign_if_different(this.inst_.pipelines.data.ray_type, RAY_TYPE_GLOSSY)) {
+        this.inst_.uniform_data.pipeline.push_update();
+      }
+      if (prev_extent != update_info->cube_target_extent) {
+        /* Set correct thickness for raycast node in probe pipelines. */
+        this.inst_.raytracing.thickness_parameters_setup(win_m4, int2(update_info->cube_target_extent));
+        this.inst_.uniform_data.raytrace.push_update();
+      }
+
+      prev_extent = update_info->cube_target_extent;
+
+      int2 extent = int2(update_info->cube_target_extent);
+      RenderBuffers &rbufs = this.inst_.render_buffers;
+      rbufs.acquire(extent);
+
+      const bool with_raycast = this.inst_.pipelines.has_raycast;
+      prepass_fb.ensure(
+          GPUAttachment { rbufs.depth_tx, -1, 0, },
+          with_raycast ? GPUAttachment { rbufs.prepass_normal_tx, -1, 0, } : GPUAttachment    {      nullptr, -1, 0,    },
+          with_raycast ? GPUAttachment { rbufs.object_id_tx, -1, 0, } : GPUAttachment    {      nullptr, -1, 0,    },
+          GPUAttachment    {      nullptr, -1, 0,    } /* Motion vectors not supported. */);
+      prepass_hide_from_raycast_fb.ensure(GPUAttachment { rbufs.depth_tx, -1, 0, },
+                                          GPUAttachment    {      nullptr, -1, 0,    },
+                                          GPUAttachment    {      nullptr, -1, 0,    },
+                                          GPUAttachment    {      nullptr, -1, 0,    });
+
+      this.inst_.gbuffer.acquire(extent,
+                            this.inst_.pipelines.probe.header_layer_count(),
+                            this.inst_.pipelines.probe.closure_layer_count(),
+                            this.inst_.pipelines.probe.normal_layer_count());
+
+      for (i32 face : IndexRange(6)) {
+        float4x4 view_m4 = cubeface_mat(face);
+        view_m4 = math::translate(view_m4, -update_info->probe_pos);
+        float4x4 win_m4 = math::projection::perspective(-update_info->clipping_distances.x,
+                                                        update_info->clipping_distances.x,
+                                                        -update_info->clipping_distances.x,
+                                                        update_info->clipping_distances.x,
+                                                        update_info->clipping_distances.x,
+                                                        update_info->clipping_distances.y);
+        view.sync(view_m4, win_m4);
+
+        /* Hand off gsplat compute workload for the capture before draws. */
+        DRW_gsplat_ensure_radiance(*this.inst_.manager, view);
+
+        this.inst_.shadows.set_view(view, extent);
+        this.inst_.volume.set_view(view, extent);
+        this.inst_.uniform_data.data.push_update();
+
+        this.combined_fb_.ensure(GPUAttachment { this.inst_.render_buffers.depth_tx, -1, 0, },
+                            GPUAttachment { this.inst_.sphere_probes.cubemap_tx_, face, 0, });
+
+        this.gbuffer_fb_.ensure(GPUAttachment { this.inst_.render_buffers.depth_tx, -1, 0, },
+                           GPUAttachment { this.inst_.sphere_probes.cubemap_tx_, face, 0, },
+                           GPUAttachment { this.inst_.gbuffer.header_tx.layer_view(0), 0, 0, },
+                           GPUAttachment { this.inst_.gbuffer.normal_tx.layer_view(0), 0, 0, },
+                           GPUAttachment { this.inst_.gbuffer.closure_tx.layer_view(0), 0, 0, },
+                           GPUAttachment { this.inst_.gbuffer.closure_tx.layer_view(1), 0, 0, });
+
+        /* TODO: Clear from gbuffer.bind ? */
+        GPU_framebuffer_bind(this.combined_fb_);
+        /* Alpha stores transmittance. So start at 1. */
+        GPU_framebuffer_clear_color(this.combined_fb_, blender::double4{0.0, 0.0, 0.0, 1.0});
+        this.inst_.pipelines.probe.render(
+            view, prepass_fb, prepass_hide_from_raycast_fb, this.combined_fb_, this.gbuffer_fb_, extent);
+      }
+
+      this.inst_.render_buffers.release();
+      this.inst_.gbuffer.release();
+      GPU_debug_group_end();
+      this.inst_.sphere_probes.remap_to_octahedral_projection(update_info->atlas_coord, true, false);
+    }
+
+    this.inst_.sphere_probes.release_render_target();
+
+    if (assign_if_different(this.inst_.pipelines.data.ray_type, RAY_TYPE_CAMERA)) {
+      this.inst_.uniform_data.pipeline.push_update();
+    }
+  }
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Lookdev View
+ *
+ * View for rendering the lookdev HDRI spheres.
+ * \{ */
+
+class LookdevView {
+ private:
+  Instance &inst_;
+
+  View view_ = {"Lookdev.View"};
+
+ public:
+  implicit LookdevView(Instance &inst) : inst_(inst) {}
+
+  void render()
+  {
+    if (!this.inst_.lookdev.use_reference_spheres_) {
+      return;
+    }
+    GPU_debug_group_begin("Lookdev");
+
+    const f32 radius = this.inst_.lookdev.sphere_radius_;
+    const f32 clip = this.inst_.camera.data_get().clip_near;
+    const float4x4 win_m4 = math::projection::orthographic_infinite(
+        -radius, radius, -radius, radius, clip);
+    const float4x4 &view_m4 = this.inst_.camera.data_get().viewmat;
+    this.view_.sync(view_m4, win_m4);
+
+    this.inst_.lookdev.draw(this.view_);
+    this.inst_.lookdev.display();
+
+    GPU_debug_group_end();
+  }
+};
+
+/** \} */
+}  // namespace blender::eevee
+
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * A view is either:
+ * - The entire main view.
+ * - A fragment of the main view (for panoramic projections).
+ * - A shadow map view.
+ * - A light-probe view (either planar, cube-map, irradiance grid).
+ *
+ * A pass is a container for scene data. It is view agnostic but has specific logic depending on
+ * its type. Passes are shared between views.
+ */
+
+namespace blender::eevee {
+/* -------------------------------------------------------------------- */
+/** \name ShadingView
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Capture View
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Lookdev View
+ * \{ */
+
+/** \} */
+}  // namespace blender::eevee

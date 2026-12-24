@@ -1,0 +1,2249 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: BSD-3-Clause and Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+//
+// General information about PSD:
+// https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/
+//
+
+// #include "jpeg_memory_src.h"
+
+namespace OpenImageIO { inline namespace v3_1 {
+class PSDInput final : public ImageInput {
+public:
+    PSDInput() { this.init(); }
+    ~PSDInput() override { this.close(); }
+    const char* format_name(void) const override { return "psd"; }
+
+    i32 supports(string_view feature) const override
+    {
+        return (feature == "exif" || feature == "iptc" || feature == "thumbnail"
+                || feature == "ioproxy");
+    }
+
+    bool valid_file(Filesystem::IOProxy* ioproxy) const override
+    {
+        if (!ioproxy || ioproxy->mode() != Filesystem::IOProxy::Mode::Read)
+            return false;
+
+        char signature[4] {};
+        const usize numRead = ioproxy->pread(signature, sizeof(signature), 0);
+        return numRead == sizeof(signature) && This::validate_signature(signature);
+    }
+
+    bool open(const std::String& name, ImageSpec& newspec) override
+    {
+        this.m_filename = name;
+        if (!this.ioproxy_use_or_open(name))
+            return false;
+        this.ioseek(0);
+
+        // File Header
+        if (!this.load_header()) {
+            this.errorfmt("failed to open \"{}\": failed load_header", name);
+            return false;
+        }
+
+        // Color Mode Data
+        if (!this.load_color_data()) {
+            this.errorfmt("failed to open \"{}\": failed load_color_data", name);
+            return false;
+        }
+
+        // Image Resources
+        if (!this.load_resources()) {
+            this.errorfmt("failed to open \"{}\": failed load_resources", name);
+            return false;
+        }
+
+        // Layers
+        if (!this.load_layers()) {
+            this.errorfmt("failed to open \"{}\": failed load_layers", name);
+            return false;
+        }
+
+        // Global Mask Info
+        if (!this.load_global_mask_info()) {
+            this.errorfmt("failed to open \"{}\": failed load_global_mask_info", name);
+            return false;
+        }
+
+        // Global Additional Layer Info
+        if (!this.load_global_additional()) {
+            this.errorfmt("failed to open \"{}\": failed load_global_additional", name);
+            return false;
+        }
+
+        // Image Data
+        if (!this.load_image_data()) {
+            this.errorfmt("failed to open \"{}\": failed load_image_data", name);
+            return false;
+        }
+
+        // Set m_type_desc to the appropriate TypeDesc
+        this.set_type_desc();
+        // Setup ImageSpecs and m_channels
+        bool ok = true;
+        ok &= this.setup();
+
+        if (ok)
+            ok &= this.seek_subimage(0, 0);
+        if (ok)
+            newspec = this.spec();
+        else
+            this.close();
+        return ok;
+    }
+
+    bool open(const std::String& name, ImageSpec& newspec,
+              const ImageSpec& config) override
+    {
+        this.m_WantRaw = config.get_int_attribute("psd:RawData")
+                    || config.get_int_attribute("oiio:RawColor");
+
+        if (config.get_int_attribute("oiio:UnassociatedAlpha", 0) == 1)
+            this.m_keep_unassociated_alpha = true;
+
+        this.ioproxy_retrieve_from_config(config);
+
+        return this.open(name, newspec);
+    }
+
+    bool close() override
+    {
+        this.init();
+        return true;
+    }
+
+    i32 current_subimage() const override { return this.m_subimage; }
+
+    bool seek_subimage(i32 subimage, i32 miplevel) override
+    {
+        if (miplevel != 0)
+            return false;
+        if (subimage == this.m_subimage)
+            return true;  // Early return when not changing subimages
+        if (subimage < 0 || subimage >= this.m_subimage_count)
+            return false;
+
+        this.m_subimage = subimage;
+        this.m_spec     = this.m_specs[subimage];
+        return true;
+    }
+
+    bool read_native_scanline(i32 subimage, i32 miplevel, i32 y, i32,
+                              void* data) override
+    {
+        if (subimage < 0 || subimage >= this.m_subimage_count || miplevel != 0)
+            return false;
+        // The subimage specs were fully read by open(), so we can access them
+        // here safely.
+        const ImageSpec& spec = this.m_specs[subimage];
+        y -= spec.y;
+        if (y < 0 || y > spec.height) {
+            this.errorfmt("Requested scanline {} out of range [0-{}]", y,
+                          spec.height - 1);
+            return false;
+        }
+
+        // Buffers for channel data, one per channel
+        std::Vector<std::Vector<u8>> channel_buffers;
+        channel_buffers.resize(this.m_channels[subimage].size());
+
+        i32 bps = (this.m_header.depth + 7) / 8;  // bytes per sample
+        ((void)sizeof(bps == 1 || bps == 2 || bps == 4));
+        std::Vector<ChannelInfo*>& channels = this.m_channels[subimage];
+        i32 channel_count                   = (i32)channels.size();
+        for (i32 c = 0; c < channel_count; ++c) {
+            ChannelInfo& channel_info = *channels[c];
+            channel_buffers[c].resize(channel_info.row_length);
+            if (!this.read_channel_row(channel_info, y, (char*)channel_buffers[c].data()))
+                return false;
+        }
+        // OIIO_ASSERT(m_channels[subimage].size() == size_t(spec.nchannels));
+        char* dst = (char*)data;
+        if (this.m_WantRaw || this.m_header.color_mode == ColorMode_RGB
+                 || this.m_header.color_mode == ColorMode_Multichannel
+                 || this.m_header.color_mode == ColorMode_Grayscale) {
+            switch (bps) {
+            case 4:
+                if (!This::interleave_row((f32*)dst, channel_buffers, spec.width,
+                                          spec.nchannels)) {
+                    this.errorfmt("Corrupt PSD channel data for row {}", y + spec.y);
+                    return false;
+                }
+            case 2:
+                if (!This::interleave_row((u16*)dst, channel_buffers,
+                                          spec.width, spec.nchannels)) {
+                    this.errorfmt("Corrupt PSD channel data for row {}", y + spec.y);
+                    return false;
+                }
+            default:
+                if (!This::interleave_row((u8*)dst, channel_buffers,
+                                          spec.width, spec.nchannels)) {
+                    this.errorfmt("Corrupt PSD channel data for row {}", y + spec.y);
+                    return false;
+                }
+            }
+        } else if (this.m_header.color_mode == ColorMode_CMYK) {
+            span_size_t cmyklen = channel_count * spec.width;
+            switch (bps) {
+            case 4: {
+                std::UniqueArray<f32> cmyk(new f32[cmyklen]);
+                if (!This::interleave_row(cmyk.get(), channel_buffers, spec.width,
+                                          channel_count)) {
+                    this.errorfmt("Corrupt PSD channel data for row {}", y + spec.y);
+                    return false;
+                }
+                This::cmyk_to_rgb(spec.width, make_cspan(cmyk.get(), cmyklen),
+                                  channel_count,
+                                  make_span((f32*)dst, spec.width * spec.nchannels),
+                                  spec.nchannels);
+            }
+            case 2: {
+                std::UniqueArray<u16> cmyk(new u16[cmyklen]);
+                if (!This::interleave_row(cmyk.get(), channel_buffers, spec.width,
+                                          channel_count)) {
+                    this.errorfmt("Corrupt PSD channel data for row {}", y + spec.y);
+                    return false;
+                }
+                This::cmyk_to_rgb(spec.width, make_cspan(cmyk.get(), cmyklen),
+                                  channel_count,
+                                  make_span((u16*)dst, spec.width * spec.nchannels),
+                                  spec.nchannels);
+            }
+            default: {
+                std::UniqueArray<u8> cmyk(new u8[cmyklen]);
+                if (!This::interleave_row(cmyk.get(), channel_buffers, spec.width,
+                                          channel_count)) {
+                    this.errorfmt("Corrupt PSD channel data for row {}", y + spec.y);
+                    return false;
+                }
+                This::cmyk_to_rgb(spec.width, make_cspan(cmyk.get(), cmyklen),
+                                  channel_count,
+                                  make_span((u8*)dst, spec.width * spec.nchannels),
+                                  spec.nchannels);
+            }
+            }
+        } else if (this.m_header.color_mode == ColorMode_Indexed) {
+            if (!this.indexed_to_rgb(OpenImageIO::v3_1::span<u8>{ (u8*)dst,
+                                                                  span_size_t(spec.width * spec.nchannels) },
+                                     channel_buffers[0], spec.width))
+                return false;
+        } else if (this.m_header.color_mode == ColorMode_Bitmap) {
+            if (!this.bitmap_to_rgb(OpenImageIO::v3_1::span<u8>{ (u8*)dst,
+                                                                 span_size_t(spec.width * spec.nchannels) },
+                                    channel_buffers[0], spec.width))
+                return false;
+        } else {
+            this.errorfmt("Unknown color mode: {:d}", this.m_header.color_mode);
+            ((__builtin_expect(bool(0 && "unknown color mode"), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "psdinput.cpp", 888, "read_native_scanline", "0 && \"unknown color mode\""), (void)0));
+            return false;
+        }
+
+        // PSD specifically dictates unassociated (un-"premultiplied") alpha.
+        // Convert to associated unless we were requested not to do so.
+        //
+        // Composite layer (subimage 0) is mixed with background, which
+        // affects the alpha (aka white borders if background not removed).
+        //
+        // Composite:
+        // m_keep_unassociated_alpha true: remove background and convert to unassociated
+        // m_keep_unassociated_alpha false: remove background only
+        //
+        // Other Layers:
+        // m_keep_unassociated_alpha true: do nothing
+        // m_keep_unassociated_alpha false: convert to associated
+        //
+        //
+        if (spec.alpha_channel != -1) {
+            if (subimage == 0) {
+                if (this.m_keep_unassociated_alpha) {
+                    this.background_to_unassalpha(spec.width, data, spec.nchannels,
+                                                  spec.alpha_channel, spec.format);
+                } else {
+                    this.background_to_assocalpha(spec.width, data, spec.nchannels,
+                                                  spec.alpha_channel, spec.format);
+                }
+            } else {
+                if (this.m_keep_unassociated_alpha) {
+                    // do nothing - leave as it is
+                } else {
+                    this.unassalpha_to_assocalpha(spec.width, data, spec.nchannels,
+                                                  spec.alpha_channel, spec.format);
+                }
+            }
+        }
+
+        return true;
+    }
+
+    bool get_thumbnail(ImageBuf& thumb, i32 subimage) override
+    {
+        thumb = this.m_thumbnail;
+        return this.m_thumbnail.initialized();
+    }
+
+private:
+    enum ColorMode {
+        ColorMode_Bitmap       = 0,
+        ColorMode_Grayscale    = 1,
+        ColorMode_Indexed      = 2,
+        ColorMode_RGB          = 3,
+        ColorMode_CMYK         = 4,
+        ColorMode_Multichannel = 7,
+        ColorMode_Duotone      = 8,
+        ColorMode_Lab          = 9
+    };
+
+    enum Compression {
+        Compression_Raw         = 0,
+        Compression_RLE         = 1,
+        Compression_ZIP         = 2,
+        Compression_ZIP_Predict = 3
+    };
+
+    enum ChannelID {
+        ChannelID_Transparency = -1,
+        ChannelID_LayerMask    = -2,
+        ChannelID_UserMask     = -3
+    };
+
+    // Image resource loaders to handle loading certain image resources
+    // into ImageSpec
+    struct ResourceLoader {
+        u16 resource_id;
+        std::Function<bool(PSDInput*, u32)> load;
+    };
+
+    // Map image resource ID to image resource block
+    typedef std::Map<u16, OpenImageIO::v3_1::psd_pvt::ImageResourceBlock> ImageResourceMap;
+
+    struct ResolutionInfo {
+        f32 hRes         = 0.0f;
+        i16 hResUnit   = 0;
+        i16 widthUnit  = 0;
+        f32 vRes         = 0.0f;
+        i16 vResUnit   = 0;
+        i16 heightUnit = 0;
+
+        enum ResolutionUnit { PixelsPerInch = 1, PixelsPerCentimeter = 2 };
+
+        enum Unit {
+            Inches      = 1,
+            Centimeters = 2,
+            Points      = 3,
+            Picas       = 4,
+            Columns     = 5
+        };
+    };
+
+    struct LayerMaskInfo {
+        u64 length;
+        i64 begin;
+        i64 end;
+
+        struct LayerInfo {
+            u64 length;
+            i16 layer_count;
+            i64 begin;
+            i64 end;
+        };
+
+        LayerInfo layer_info;
+    };
+
+    struct ChannelInfo {
+        u32 row_length;
+        i16 channel_id;
+        u64 data_length;
+        i64 data_pos;
+        u16 compression;
+
+        u32 width;
+        u32 height;
+
+        // This data is only relevant for the compression
+        // codecs zip and zipprediction as we need to preallocate
+        // the memory this vector is already decompressed and byteswapped
+        std::Vector<char> decompressed_data;
+
+        std::Vector<u32> rle_lengths;
+        std::Vector<i64> row_pos;
+    };
+
+    struct Layer {
+        i32 top, left, bottom, right;
+        u32 width, height;
+        u16 channel_count;
+
+        bool empty() const { return this.width == 0 || this.height == 0; }
+
+        std::Vector<ChannelInfo> channel_info;
+        std::Map<i16, ChannelInfo*> channel_id_map;
+
+        char bm_key[4];
+        u8 opacity;
+        u8 clipping;
+        u8 flags;
+        u32 extra_length;
+
+        struct MaskData {
+            i32 top, left, bottom, right;
+            u8 default_color;
+            u8 flags;
+        };
+
+        MaskData mask_data;
+
+        //TODO: layer blending ranges?
+
+        std::String name;
+
+        struct AdditionalInfo {
+            char key[4];
+            u64 length;
+            i64 pos;
+        };
+
+        std::Vector<AdditionalInfo> additional_info;
+    };
+
+    struct GlobalMaskInfo {
+        u16 overlay_color_space;
+        u16 color_components[4];
+        u16 opacity;
+        i8 kind;
+    };
+
+    struct ImageDataSection {
+        std::Vector<ChannelInfo> channel_info;
+        //When the layer count is negative, this is true and indicates that
+        //the first alpha channel should be used as transparency (for the
+        //merged image)
+        bool transparency;
+    };
+
+    std::String m_filename;
+    //Current subimage
+    i32 m_subimage;
+    //Subimage count (composite plus nonempty layers)
+    i32 m_subimage_count;
+    std::Vector<ImageSpec> m_specs;
+    static const ResourceLoader resource_loaders[];
+    //This holds the attributes for the merged image (subimage 0)
+    ImageSpec m_composite_attribs;
+    //This holds common attributes that apply to all subimages
+    ImageSpec m_common_attribs;
+    //psd:RawData config option, indicates that the user wants the raw,
+    //unconverted channel data
+    bool m_WantRaw;
+    TypeDesc m_type_desc;
+    //This holds all the ChannelInfos for all subimages
+    //Example: m_channels[subimg][channel]
+    std::Vector<std::Vector<ChannelInfo*>> m_channels;
+    //Alpha Channel Names, not currently used
+    std::Vector<std::String> m_alpha_names;
+    //Index of the transparent color, if any (for Indexed color mode only)
+    i16 m_transparency_index;
+    bool m_has_transparency_index;
+    //Background color
+    f32 m_background_color[4];
+    ///< Do not convert unassociated alpha
+    bool m_keep_unassociated_alpha;
+
+    OpenImageIO::v3_1::psd_pvt::FileHeader m_header;
+    OpenImageIO::v3_1::psd_pvt::ColorModeData m_color_data;
+    LayerMaskInfo m_layer_mask_info;
+    std::Vector<Layer> m_layers;
+    GlobalMaskInfo m_global_mask_info;
+    ImageDataSection m_image_data;
+    ImageBuf m_thumbnail;
+    u32 m_maxres = 30000;  // Maximum resolution based on header version
+
+    //Reset to initial state
+    void init()
+    {
+        this.m_filename.clear();
+        this.m_subimage       = -1;
+        this.m_subimage_count = 0;
+        this.m_specs.clear();
+        this.m_WantRaw = false;
+        this.m_layers.clear();
+        this.m_image_data.channel_info.clear();
+        this.m_image_data.transparency = false;
+        this.m_channels.clear();
+        this.m_alpha_names.clear();
+        this.m_transparency_index      = -1;
+        this.m_has_transparency_index  = false;
+        this.m_keep_unassociated_alpha = false;
+        this.m_background_color[0]     = 1.0;
+        this.m_background_color[1]     = 1.0;
+        this.m_background_color[2]     = 1.0;
+        this.m_background_color[3]     = 1.0;
+        this.m_thumbnail.clear();
+        this.ioproxy_clear();
+    }
+
+    //File Header
+    bool load_header()
+    {
+        if (!this.read_header() || !this.validate_header())
+            return false;
+
+        return true;
+    }
+
+    bool read_header()
+    {
+        return this.ioread(this.m_header.signature, 4)
+               && this.read_bige<u16>(this.m_header.version) && this.ioseek(6, SEEK_CUR)
+               && this.read_bige<u16>(this.m_header.channel_count)
+               && this.read_bige<u32>(this.m_header.height)
+               && this.read_bige<u32>(this.m_header.width)
+               && this.read_bige<u16>(this.m_header.depth)
+               && this.read_bige<u16>(this.m_header.color_mode);
+    }
+
+    bool validate_header()
+    {
+        if (!This::validate_signature(this.m_header.signature)) {
+            this.errorfmt("[Header] invalid signature");
+            return false;
+        }
+        if (this.m_header.version != 1 && this.m_header.version != 2) {
+            this.errorfmt("[Header] invalid version");
+            return false;
+        }
+        if (this.m_header.channel_count < 1 || this.m_header.channel_count > 56) {
+            this.errorfmt("[Header] invalid channel count");
+            return false;
+        }
+        if (this.m_header.version == 2 /* PSB - Large Document Format */)
+            this.m_maxres = 300000;
+        else /* PSD */
+            this.m_maxres = 30000;
+        if (!this.validate_resolution("Header", this.m_header.height, this.m_header.width))
+            return false;
+
+        // Valid depths are 1,8,16,32
+        if (this.m_header.depth != 1 && this.m_header.depth != 8 && this.m_header.depth != 16
+                 && this.m_header.depth != 32) {
+            this.errorfmt("[Header] invalid depth {}", this.m_header.depth);
+            return false;
+        }
+        // Reject color modes outside the known set
+        switch (this.m_header.color_mode) {
+        case ColorMode_Bitmap, ColorMode_Indexed, ColorMode_RGB, ColorMode_Grayscale, ColorMode_CMYK, ColorMode_Multichannel,
+             ColorMode_Duotone, ColorMode_Lab:
+        default:
+            this.errorfmt("[Header] unrecognized color mode {:d}", this.m_header.color_mode);
+            return false;
+        }
+
+        if (this.m_WantRaw)
+            return true;
+
+        // Duotone and Lab are only supported via the raw path (handled above).
+        switch (this.m_header.color_mode) {
+        case ColorMode_Duotone, ColorMode_Lab:
+            this.errorfmt("[Header] unsupported color mode {:d}", this.m_header.color_mode);
+            return false;
+        default:
+        }
+        return true;
+    }
+
+    static bool validate_signature(const char signature[4]) { return std::memcmp(signature, "8BPS", 4) == 0; }
+
+    bool validate_resolution(string_view name, u32 width, u32 height)
+    {
+        if (width < 1 || width > this.m_maxres) {
+            this.errorfmt("[{}] invalid image width {}", name, width);
+            return false;
+        }
+        if (height < 1 || height > this.m_maxres) {
+            this.errorfmt("[{}] invalid image height {}", name, height);
+            return false;
+        }
+        return true;
+    }
+
+    //Color Mode Data
+    bool load_color_data()
+    {
+        if (!this.read_bige<u32>(this.m_color_data.length))
+            return false;
+
+        if (!this.validate_color_data())
+            return false;
+
+        if (this.m_color_data.length) {
+            this.m_color_data.data.reset(new u8[this.m_color_data.length]);
+            return this.ioread(this.m_color_data.data.get(), this.m_color_data.length);
+        }
+        return true;
+    }
+
+    bool validate_color_data()
+    {
+        if (this.m_header.color_mode == ColorMode_Duotone && this.m_color_data.length == 0) {
+            this.errorfmt(
+                "[Color Mode Data] color mode data should be present for duotone image");
+            return false;
+        }
+        if (this.m_header.color_mode == ColorMode_Indexed
+                 && this.m_color_data.length != 768) {
+            this.errorfmt(
+                "[Color Mode Data] length should be 768 for indexed color mode");
+            return false;
+        }
+        return true;
+    }
+
+    //Image Resources
+    bool load_resources()
+    {
+        u32 length;
+        if (!this.read_bige<u32>(length))
+            return false;
+
+        OpenImageIO::v3_1::psd_pvt::ImageResourceBlock block;
+        ImageResourceMap resources;
+        i64 begin = this.iotell();
+        i64 end   = begin + i64(length);
+        while (this.iotell() < end) {
+            if (!this.read_resource(block) || !this.validate_resource(block))
+                return false;
+
+            resources.insert(std::makePair(block.id, block));
+        }
+
+        if (!this.handle_resources(resources))
+            return false;
+
+        return this.ioseek(end);
+    }
+
+    bool read_resource(OpenImageIO::v3_1::psd_pvt::ImageResourceBlock& block)
+    {
+        bool ok = this.ioread(block.signature, 4) && this.read_bige<u16>(block.id)
+                  && this.read_pascal_string(block.name, 2)
+                  && this.read_bige<u32>(block.length);
+        // Save the file position of the image resource data
+        block.pos = this.iotell();
+        // Skip the image resource data
+        ok &= this.ioseek(block.length, SEEK_CUR);
+        // Image resource blocks are supposed to be padded to an even size.
+        // I'm not sure if the padding is included in the length field
+        if (block.length % 2 != 0)
+            ok &= this.ioseek(1, SEEK_CUR);
+        return ok;
+    }
+
+    bool validate_resource(OpenImageIO::v3_1::psd_pvt::ImageResourceBlock& block)
+    {
+        if (std::memcmp(block.signature, "8BIM", 4) != 0) {
+            this.errorfmt("[Image Resource] invalid signature");
+            return false;
+        }
+        return true;
+    }
+
+    //Call the resource_loaders to load the resources into an ImageSpec
+    //m_specs should be resized to m_subimage_count first
+    bool handle_resources(ImageResourceMap& resources)
+    {
+        // Loop through each of our resource loaders
+        const ImageResourceMap::const_iterator end(resources.end());
+        for (const ResourceLoader& loader : This::resource_loaders) {
+            ImageResourceMap::const_iterator it(resources.find(loader.resource_id));
+            // If a resource with that ID exists in the file, call the loader
+            if (it != end) {
+                if (!this.ioseek(it->second.pos)
+                    || !loader.load(&this, it->second.length))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    //ResolutionInfo
+    bool load_resource_1005(u32)
+    {
+        ResolutionInfo resinfo;
+        // Fixed 16.16
+        bool ok = this.read_bige<u32>(resinfo.hRes);
+        resinfo.hRes /= 65536.0f;
+        ok &= this.read_bige<i16>(resinfo.hResUnit);
+        ok &= this.read_bige<i16>(resinfo.widthUnit);
+        // Fixed 16.16
+        ok &= this.read_bige<u32>(resinfo.vRes);
+        resinfo.vRes /= 65536.0f;
+        ok &= this.read_bige<i16>(resinfo.vResUnit);
+        ok &= this.read_bige<i16>(resinfo.heightUnit);
+        if (!ok)
+            return false;
+
+        // Make sure the same unit is used both horizontally and vertically
+        // FIXME(dewyatt): I don't know for sure that the unit can differ. However,
+        // if it can, perhaps we should be using ResolutionUnitH/ResolutionUnitV or
+        // something similar.
+        if (resinfo.hResUnit != resinfo.vResUnit) {
+            this.errorfmt(
+                "[Image Resource] [ResolutionInfo] Resolutions must have the same unit");
+            return false;
+        }
+        // Make sure the unit is supported
+        // Note: This relies on the above check that the units are the same.
+        if (resinfo.hResUnit != ResolutionInfo::PixelsPerInch
+            && resinfo.hResUnit != ResolutionInfo::PixelsPerCentimeter) {
+            this.errorfmt(
+                "[Image Resource] [ResolutionInfo] Unrecognized resolution unit");
+            return false;
+        }
+        this.common_attribute("XResolution", resinfo.hRes);
+        this.common_attribute("YResolution", resinfo.vRes);
+        switch (resinfo.hResUnit) {
+        case ResolutionInfo::PixelsPerInch:
+            this.common_attribute("ResolutionUnit", "in");
+        case ResolutionInfo::PixelsPerCentimeter:
+            this.common_attribute("ResolutionUnit", "cm");
+        };
+        return true;
+    }
+
+    //Alpha Channel Names
+    bool load_resource_1006(u32 length)
+    {
+        i32 bytes_remaining = length;
+        std::String name;
+        while (bytes_remaining >= 2) {
+            i32 b = 0;
+            if (!this.read_pascal_string(name, 1, &b))
+                return false;
+            bytes_remaining -= b;
+            this.m_alpha_names.push_back(name);
+        }
+        return true;
+    }
+
+    //Background Color
+    bool load_resource_1010(u32)
+    {
+        i8 color_id = 0;
+        i32 color   = 0;
+
+        bool ok = this.read_bige<i8>(color_id) && this.read_bige<i32>(color);
+
+        this.m_background_color[0] = convert_type<u8, f32>(color & 0xFF);
+        this.m_background_color[1] = convert_type<u8, f32>((color >> 8) & 0xFF);
+        this.m_background_color[2] = convert_type<u8, f32>((color >> 16) & 0xFF);
+        this.m_background_color[3] = convert_type<u8, f32>((color >> 24) & 0xFF);
+
+        return ok;
+    }
+
+    //JPEG thumbnail (Photoshop 4.0)
+    bool load_resource_1033(u32 length) { return this.load_resource_thumbnail(length, true); }
+    //JPEG thumbnail (Photoshop 5.0)
+    bool load_resource_1036(u32 length) { return this.load_resource_thumbnail(length, false); }
+
+    // ICC Profile (Photoshop 5.0)
+    bool load_resource_1039(u32 length)
+    {
+        if (length > 10 * 1024 * 1024) {
+            if (OIIO::get_int_attribute("imageinput:strict")) {
+                this.errorfmt(
+                    "Implausibly large ICC profile ({} bytes), presumed corrupted file\n",
+                    length);
+                return false;
+            } else {
+                // non-strict mode: skip the probable corruption, but no error
+                return true;
+            }
+        }
+        std::UniqueArray<u8> icc_buf(new u8[length]);
+        if (!this.ioread(icc_buf.get(), length))
+            return false;
+
+        TypeDesc type(TypeDesc::UINT8, length);
+        this.common_attribute("ICCProfile", type, icc_buf.get());
+        std::String errormsg;
+        bool ok = decode_icc_profile(cspan<u8>(icc_buf.get(), length),
+                                     this.m_common_attribs, errormsg)
+                  && decode_icc_profile(cspan<u8>(icc_buf.get(), length),
+                                        this.m_composite_attribs, errormsg);
+        if (!ok && OIIO::get_int_attribute("imageinput:strict")) {
+            this.errorfmt("Possible corrupt file, could not decode ICC profile: {}\n",
+                          errormsg);
+            return false;
+        }
+        return true;
+    }
+
+    //Transparency index (Indexed color mode)
+    bool load_resource_1047(u32 length)
+    {
+        if (length != sizeof(this.m_transparency_index)) {
+            this.errorfmt("[Image Resource] Transparency index length {} is invalid",
+                          length);
+            return false;
+        }
+
+        if (!this.read_bige<i16>(this.m_transparency_index))
+            return false;
+        if (this.m_transparency_index < 0 || this.m_transparency_index >= 256) {
+            this.errorfmt("[Image Resource] Transparency index {} is out of range",
+                     this.m_transparency_index);
+            return false;
+        }
+
+        this.m_has_transparency_index = true;
+        return true;
+    }
+
+    //Exif data 1
+    bool load_resource_1058(u32 length)
+    {
+        if (length > 10 * 1024 * 1024) {
+            if (OIIO::get_int_attribute("imageinput:strict")) {
+                this.errorfmt(
+                    "Implausibly large Exif profile ({} bytes), presumed corrupted file\n",
+                    length);
+                return false;
+            } else {
+                // non-strict mode: skip the probable corruption, but no error
+                return true;
+            }
+        }
+        std::String data(length, 0);
+        if (!this.ioread(&data[0], length))
+            return false;
+
+        if (!decode_exif(data, this.m_composite_attribs)
+            || !decode_exif(data, this.m_common_attribs)) {
+            this.errorfmt("Could not decode Exif");
+            return false;
+        }
+        return true;
+    }
+
+    //Exif data 3
+    bool load_resource_1059(u32 length)
+    {
+        //FIXME(dewyatt): untested, I don't have any images with this resource
+        return this.load_resource_1058(length);
+    }
+
+    //XMP metadata
+    bool load_resource_1060(u32 length)
+    {
+        if (length > 10 * 1024 * 1024) {
+            if (OIIO::get_int_attribute("imageinput:strict")) {
+                this.errorfmt(
+                    "Implausibly large XMP profile ({} bytes), presumed corrupted file\n",
+                    length);
+                return false;
+            } else {
+                // non-strict mode: skip the probable corruption, but no error
+                return true;
+            }
+        }
+        std::String data(length, 0);
+        if (!this.ioread(&data[0], length))
+            return false;
+
+        // Store the XMP data for the composite and all other subimages
+        if (!decode_xmp(data, this.m_composite_attribs)
+            || !decode_xmp(data, this.m_common_attribs)) {
+            this.errorfmt("Failed to decode XMP data");
+            return false;
+        }
+        return true;
+    }
+
+    //Pixel Aspect Ratio
+    bool load_resource_1064(u32)
+    {
+        u32 version;
+        if (!this.read_bige<u32>(version))
+            return false;
+
+        if (version != 1 && version != 2) {
+            this.errorfmt("[Image Resource] [Pixel Aspect Ratio] Unrecognized version");
+            return false;
+        }
+        f64 aspect_ratio;
+        if (!this.read_bige<f64>(aspect_ratio))
+            return false;
+
+        // FIXME(dewyatt): loss of precision?
+        this.common_attribute("PixelAspectRatio", (f32)aspect_ratio);
+        return true;
+    }
+
+    //Load thumbnail resource, used for resources 1033 and 1036
+    bool load_resource_thumbnail(u32 length, bool isBGR)
+    {
+        enum ThumbnailFormat { kJpegRGB = 1, kRawRGB = 0 };
+
+        u32 format;
+        u32 width, height;
+        u32 widthbytes;
+        u32 total_size;
+        u32 compressed_size;
+        u16 bpp;
+        u16 planes;
+        u32 jpeg_length = length - 28;
+
+        bool ok = this.read_bige<u32>(format) && this.read_bige<u32>(width)
+                  && this.read_bige<u32>(height) && this.read_bige<u32>(widthbytes)
+                  && this.read_bige<u32>(total_size)
+                  && this.read_bige<u32>(compressed_size)
+                  && this.read_bige<u16>(bpp) && this.read_bige<u16>(planes);
+        if (!ok)
+            return false;
+
+        // Sanity checks
+        // Strutil::print("thumb h {} w {} bpp {} planes {} format {} widthbytes {} total_size {}\n",
+        //                height, width, bpp, planes, format, widthbytes, total_size);
+        if (bpp != 8 && bpp != 24) {
+            this.errorfmt(
+                "Thumbnail JPEG is {} bpp, not supported or possibly corrupt file",
+                bpp);
+            return false;
+        }
+        if ((bpp / 8) * width > widthbytes || (bpp / 8) * width + 3 < widthbytes) {
+            this.errorfmt("Corrupt thumbnail: {}w * {}bpp does not match {} width bytes",
+                          width, bpp, widthbytes);
+            return false;
+        }
+        if (widthbytes * height * planes != total_size) {
+            this.errorfmt(
+                "Corrupt thumbnail: {}w * {}h * {}bpp does not match {} total_size",
+                width, height, bpp, total_size);
+            return false;
+        }
+
+        // We only support kJpegRGB since I don't have any test images with
+        // kRawRGB
+        if (format != kJpegRGB || bpp != 24 || planes != 1) {
+            this.errorfmt(
+                "[Image Resource] [JPEG Thumbnail] invalid or unsupported format");
+            return false;
+        }
+
+        std::String jpeg_data(jpeg_length, '\0');
+        if (!this.ioread(&jpeg_data[0], jpeg_length))
+            return false;
+
+        // Create an IOMemReader that references the thumbnail JPEG blob and read
+        // it with an ImageInput, into the memory owned by an ImageBuf.
+        Filesystem::IOMemReader thumbblob(jpeg_data.data(), jpeg_length);
+        this.m_thumbnail.clear();
+        auto imgin = ImageInput::open("thumbnail.jpg", nullptr, &thumbblob);
+        if (imgin) {
+            ImageSpec spec = imgin->spec(0);
+            this.m_thumbnail.reset(spec, InitializePixels::No);
+            ok = imgin->read_image(0, 0, 0, this.m_thumbnail.spec().nchannels,
+                                   this.m_thumbnail.spec().format,
+                                   this.m_thumbnail.localpixels());
+            imgin.reset();
+        } else {
+            this.errorfmt("Failed to open thumbnail");
+            return false;
+        }
+        if (!ok) {
+            this.errorfmt("Failed to read thumbnail: {}", this.m_thumbnail.geterror());
+            this.m_thumbnail.clear();
+            return false;
+        }
+
+        // Set these attributes for the merged composite only (subimage 0)
+        this.composite_attribute("thumbnail_width", (i32)this.m_thumbnail.spec().width);
+        this.composite_attribute("thumbnail_height", (i32)this.m_thumbnail.spec().height);
+        this.composite_attribute("thumbnail_nchannels",
+                                 (i32)this.m_thumbnail.spec().nchannels);
+        if (isBGR)
+            this.m_thumbnail = ImageBufAlgo::channels(this.m_thumbnail, 3, { 2, 1, 0 });
+        return true;
+    }
+
+    //Layers
+    bool load_layers()
+    {
+        bool ok = true;
+        if (this.m_header.version == 1)
+            ok &= this.read_bige<u32>(this.m_layer_mask_info.length);
+        else
+            ok &= this.read_bige<u64>(this.m_layer_mask_info.length);
+
+        this.m_layer_mask_info.begin = this.iotell();
+        this.m_layer_mask_info.end = this.m_layer_mask_info.begin + this.m_layer_mask_info.length;
+        if (!ok)
+            return false;
+
+        if (!this.m_layer_mask_info.length)
+            return true;
+
+        LayerMaskInfo::LayerInfo& layer_info = this.m_layer_mask_info.layer_info;
+        if (this.m_header.version == 1)
+            ok &= this.read_bige<u32>(layer_info.length);
+        else
+            ok &= this.read_bige<u64>(layer_info.length);
+
+        layer_info.begin = this.iotell();
+        layer_info.end   = layer_info.begin + layer_info.length;
+        if (!ok)
+            return false;
+
+        // There is 3 cases where this could be empty:
+        // - 16-bit files store this data in the Lr16 tagged block
+        // - 32-bit files store this data in the Lr32 tagged block
+        // - Single layer files may optimize this section away and instead
+        //   store the data on the merged image data section
+        if (!layer_info.length)
+            return true;
+
+        ok &= this.read_bige<i16>(layer_info.layer_count);
+        if (layer_info.layer_count < 0) {
+            this.m_image_data.transparency = true;
+            if (layer_info.layer_count == -32768)
+                return false;  // will overflow when negated
+            layer_info.layer_count = -layer_info.layer_count;
+        }
+        this.m_layers.resize(layer_info.layer_count);
+        for (i16 layer_nbr = 0; layer_nbr < layer_info.layer_count;
+             ++layer_nbr) {
+            Layer& layer = this.m_layers[layer_nbr];
+            if (!this.load_layer(layer))
+                return false;
+        }
+        for (i16 layer_nbr = 0; layer_nbr < layer_info.layer_count;
+             ++layer_nbr) {
+            Layer& layer = this.m_layers[layer_nbr];
+            if (!this.load_layer_channels(layer))
+                return false;
+        }
+        return ok;
+    }
+
+    bool load_layer(Layer& layer)
+    {
+        bool ok = true;
+        ok &= this.read_bige<i32>(layer.top);
+        ok &= this.read_bige<i32>(layer.left);
+        ok &= this.read_bige<i32>(layer.bottom);
+        ok &= this.read_bige<i32>(layer.right);
+        ok &= this.read_bige<u16>(layer.channel_count);
+        if (!ok)
+            return false;
+
+        // The rectangle coordinates are signed 32-bit (a layer may have negative
+        // offsets). Widen to int64 before subtracting: a plain int32 subtraction
+        // can overflow (undefined behavior) on corrupt files with extreme values.
+        // The absolute difference of two int32 always fits in uint32.
+        i64 w    = i64(layer.right) - i64(layer.left);
+        i64 h    = i64(layer.bottom) - i64(layer.top);
+        layer.width  = u32(w < 0 ? -w : w);
+        layer.height = u32(h < 0 ? -h : h);
+        // Tolerate empty rectangles, but still enforce upper size limits.
+        if (!this.validate_resolution("Layer Record", std::max(layer.width, 1u),
+                                 std::max(layer.height, 1u)))
+            return false;
+        layer.channel_info.resize(layer.channel_count);
+        for (u16 channel = 0; channel < layer.channel_count; channel++) {
+            ChannelInfo& channel_info = layer.channel_info[channel];
+            ok &= this.read_bige<i16>(channel_info.channel_id);
+            if (this.m_header.version == 1)
+                ok &= this.read_bige<u32>(channel_info.data_length);
+            else
+                ok &= this.read_bige<u64>(channel_info.data_length);
+
+            layer.channel_id_map[channel_info.channel_id] = &channel_info;
+        }
+        char bm_signature[4];
+        ok &= this.ioread(bm_signature, 4);
+        if (!ok)
+            return false;
+
+        if (std::memcmp(bm_signature, "8BIM", 4) != 0) {
+            this.errorfmt("[Layer Record] Invalid blend mode signature");
+            return false;
+        }
+        ok &= this.ioread(layer.bm_key, 4);
+        ok &= this.read_bige<u8>(layer.opacity);
+        ok &= this.read_bige<u8>(layer.clipping);
+        ok &= this.read_bige<u8>(layer.flags);
+        // skip filler
+        ok &= this.ioseek(1, SEEK_CUR);
+        ok &= this.read_bige<u32>(layer.extra_length);
+        u32 extra_remaining = layer.extra_length;
+        // layer mask data length
+        u32 lmd_length;
+        ok &= this.read_bige<u32>(lmd_length);
+        if (!ok)
+            return false;
+
+        if (lmd_length > 0) {
+            auto lmd_start = this.iotell();
+            auto lmd_end   = lmd_start + lmd_length;
+
+            if (lmd_length >= 4 * 4 + 1 * 2) {
+                ok &= this.read_bige<i32>(layer.mask_data.top);
+                ok &= this.read_bige<i32>(layer.mask_data.left);
+                ok &= this.read_bige<i32>(layer.mask_data.bottom);
+                ok &= this.read_bige<i32>(layer.mask_data.right);
+                ok &= this.read_bige<u8>(layer.mask_data.default_color);
+                ok &= this.read_bige<u8>(layer.mask_data.flags);
+            }
+
+            // skip mask parameters
+            // skip "real" fields
+
+            ok &= this.ioseek(lmd_end);
+            if (!ok)
+                return false;
+        }
+        extra_remaining -= (lmd_length + 4);
+
+        // layer blending ranges length
+        u32 lbr_length = 0;
+        ok &= this.read_bige<u32>(lbr_length);
+        // skip block
+        ok &= this.ioseek(lbr_length, SEEK_CUR);
+        extra_remaining -= (lbr_length + 4);
+        if (!ok)
+            return false;
+
+        i32 b = 0;
+        if (!this.read_pascal_string(layer.name, 4, &b))
+            return false;
+        extra_remaining -= b;
+        while (ok && extra_remaining >= 12) {
+            layer.additional_info.emplace_back();
+            Layer::AdditionalInfo& info = layer.additional_info.back();
+
+            char signature[4];
+            ok &= this.ioread(signature, 4);
+            ok &= this.ioread(info.key, 4);
+            if (std::memcmp(signature, "8BIM", 4) != 0
+                && std::memcmp(signature, "8B64", 4) != 0) {
+                this.errorfmt("[Additional Layer Info] invalid signature");
+                return false;
+            }
+            extra_remaining -= 8;
+            if (this.m_header.version == 2 && this.is_additional_info_psb(info.key)) {
+                ok &= this.read_bige<u64>(info.length);
+                extra_remaining -= 8;
+            } else {
+                ok &= this.read_bige<u32>(info.length);
+                extra_remaining -= 4;
+            }
+            ok &= this.ioseek(info.length, SEEK_CUR);
+            extra_remaining -= info.length;
+        }
+        return ok;
+    }
+
+    bool load_layer_channels(Layer& layer)
+    {
+        for (u16 channel = 0; channel < layer.channel_count; ++channel) {
+            ChannelInfo& channel_info = layer.channel_info[channel];
+            if (!this.load_layer_channel(layer, channel_info))
+                return false;
+        }
+        return true;
+    }
+
+    bool load_layer_channel(Layer& layer, ChannelInfo& channel_info)
+    {
+        i64 start_pos = this.iotell();
+        if (channel_info.data_length >= 2) {
+            if (!this.read_bige<u16>(channel_info.compression))
+                return false;
+        }
+        // No data at all or just compression
+        if (channel_info.data_length <= 2)
+            return true;
+
+        // A channel's stored data, including the 2 byte compression tag already
+        // read, cannot extend past the end of the file. Compare unsigned: for PSB
+        // the length is 64 bits and a corrupt value would wrap negative if cast.
+        i64 file_size = this.ioproxy() ? this.ioproxy()->size() : 0;
+        i64 remaining = file_size - start_pos;
+        if (remaining < 0 || channel_info.data_length > u64(remaining)) {
+            this.errorfmt("[Layer Channel] data length {} exceeds remaining file size",
+                          channel_info.data_length);
+            return false;
+        }
+
+        // Empty layers are not exposed as images, but their channels may still
+        // contain RLE row counts or ZIP data. Masks have independent dimensions.
+        if (layer.empty() && channel_info.channel_id != ChannelID_LayerMask)
+            return this.ioseek(start_pos + channel_info.data_length);
+
+        // Use mask_data size when channel_id is -2
+        u32 width, height;
+        if (channel_info.channel_id == ChannelID_LayerMask) {
+            // Widen to int64 before subtracting: a plain int32 subtraction can
+            // overflow (undefined behavior) on corrupt files with extreme
+            // values. The absolute difference of two int32 always fits in
+            // uint32.
+            i64 w = i64(layer.mask_data.right)
+                        - i64(layer.mask_data.left);
+            i64 h = i64(layer.mask_data.bottom)
+                        - i64(layer.mask_data.top);
+            width  = u32(w < 0 ? -w : w);
+            height = u32(h < 0 ? -h : h);
+        } else {
+            width  = layer.width;
+            height = layer.height;
+        }
+        if (!this.validate_resolution("layer_channel", width, height))
+            return false;
+        channel_info.width  = width;
+        channel_info.height = height;
+
+        channel_info.data_pos = this.iotell();
+        channel_info.row_pos.resize(height);
+        channel_info.row_length = (width * this.m_header.depth + 7) / 8;
+
+        bool ok = true;
+        switch (channel_info.compression) {
+        case Compression_Raw:
+            if (height) {
+                channel_info.row_pos[0] = channel_info.data_pos;
+                for (u32 i = 1; i < height; ++i)
+                    channel_info.row_pos[i] = channel_info.row_pos[i - 1]
+                                              + channel_info.row_length;
+            }
+            channel_info.data_length = channel_info.row_length * height;
+
+            if (!this.ioseek(channel_info.data_length, SEEK_CUR))
+                return false;
+        case Compression_RLE:
+            // RLE lengths are stored before the channel data
+            if (!this.read_rle_lengths(height, channel_info.rle_lengths))
+                return false;
+
+            // channel data is located after the RLE lengths
+            channel_info.data_pos = this.iotell();
+            // subtract the RLE lengths read above
+            channel_info.data_length = channel_info.data_length
+                                       - (channel_info.data_pos - start_pos);
+            if (height) {
+                channel_info.row_pos[0] = channel_info.data_pos;
+                for (u32 i = 1; i < height; ++i)
+                    channel_info.row_pos[i] = channel_info.row_pos[i - 1]
+                                              + channel_info.rle_lengths[i - 1];
+            }
+
+            if (!this.ioseek(channel_info.data_length, SEEK_CUR))
+                return false;
+        case Compression_ZIP: {
+            // We subtract the compression marker from the data length
+            channel_info.data_length -= 2;
+
+            // Unlike with raw and rle compression we cannot access each scanline
+            // randomly so we parse the data up-front and store it
+            std::Vector<char> compressed_data(channel_info.data_length);
+            channel_info.decompressed_data = std::Vector<char>(
+                width * height * (this.m_header.depth / 8));
+
+            if (!this.ioseek(channel_info.data_pos))
+                return false;
+            if (!this.ioread(compressed_data.data(), channel_info.data_length))
+                return false;
+
+            ok = this.decompress_zip(compressed_data, channel_info.decompressed_data);
+        }
+        case Compression_ZIP_Predict: {
+            // We subtract the compression marker from the data length
+            channel_info.data_length -= 2;
+
+            // Unlike with raw and rle compression we cannot access each scanline
+            // randomly so we parse the data up-front and store it
+            std::Vector<char> compressed_data(channel_info.data_length);
+            channel_info.decompressed_data = std::Vector<char>(
+                width * height * (this.m_header.depth / 8));
+
+            if (!this.ioseek(channel_info.data_pos))
+                return false;
+            if (!this.ioread(compressed_data.data(), channel_info.data_length))
+                return false;
+
+            ok = this.decompress_zip_prediction(compressed_data,
+                                                channel_info.decompressed_data, width,
+                                                height);
+        }
+        default:
+            this.errorfmt("[Layer Channel] unsupported compression {}",
+                          channel_info.compression);
+            return false;
+        }
+        if (!ok)
+            this.errorfmt("Error during layer decompression. Possible corrupt file?");
+        return ok;
+    }
+
+    bool read_rle_lengths(u32 height, std::Vector<u32>& rle_lengths)
+    {
+        rle_lengths.resize(height);
+        bool ok = true;
+        for (u32 row = 0; row < height && ok; ++row) {
+            if (this.m_header.version == 1)
+                ok &= this.read_bige<u16>(rle_lengths[row]);
+            else
+                ok &= this.read_bige<u32>(rle_lengths[row]);
+        }
+        return ok;
+    }
+
+    //Global Mask Info
+    bool load_global_mask_info()
+    {
+        if (!this.m_layer_mask_info.length)
+            return true;
+
+        bool ok            = this.ioseek(this.m_layer_mask_info.layer_info.end);
+        u64 remaining = this.m_layer_mask_info.end - this.iotell();
+        u32 length;
+
+        // This section should be at least 17 bytes, but some files lack
+        // global mask info and additional layer info, not covered in the spec.
+        // More modern photoshop files appear to omit this section entirely.
+        // We leave this code here though in case we want to deal with older photoshop files
+        // although it is not currently used anywhere else
+        if (remaining < 17) {
+            return this.ioseek(this.m_layer_mask_info.end);
+        }
+
+        ok &= this.read_bige<u32>(length);
+        i64 start = this.iotell();
+        i64 end   = start + length;  // NOSONAR
+        if (!ok)
+            return false;
+
+        // this can be empty
+        if (!length)
+            return true;
+
+        ok &= this.read_bige<u16>(this.m_global_mask_info.overlay_color_space);
+        for (i32 i = 0; i < 4; ++i)
+            ok &= this.read_bige<u16>(this.m_global_mask_info.color_components[i]);
+
+        ok &= this.read_bige<u16>(this.m_global_mask_info.opacity);
+        ok &= this.read_bige<i16>(this.m_global_mask_info.kind);
+        ok &= this.ioseek(end);
+        return ok;
+    }
+
+    //Global Additional Layer Info
+    bool load_global_additional()
+    {
+        if (!this.m_layer_mask_info.length)
+            return true;
+
+        char signature[4];
+        char key[4];
+        u64 length    = 0;
+        u64 remaining = this.m_layer_mask_info.length
+                             - (this.iotell() - this.m_layer_mask_info.begin);
+        bool ok = true;
+        while (ok && remaining >= 12) {
+            if (!this.ioread(signature, 4))
+                return false;
+
+            // the spec supports 8BIM, and 8B64 (presumably for psb support)
+            if (std::memcmp(signature, "8BIM", 4) != 0
+                && std::memcmp(signature, "8B64", 4) != 0) {
+                this.errorfmt("[Global Additional Layer Info] invalid signature");
+                return false;
+            }
+            if (!this.ioread(key, 4))
+                return false;
+
+            remaining -= 8;
+            if (this.m_header.version == 2 && this.is_additional_info_psb(key)) {
+                ok &= this.read_bige<u64>(length);
+                remaining -= 8;
+            } else {
+                ok &= this.read_bige<u32>(length);
+                remaining -= 4;
+            }
+            // Long story short these are aligned to 4 bytes but that is not
+            // included in the stored length and the specs do not mention it.
+
+            // Load 16 and 32-bit layer data
+            if (std::memcmp(key, "Lr16", 4) == 0
+                || std::memcmp(key, "Lr32", 4) == 0) {
+                u64 begin_offset = this.iotell();
+                ok &= this.load_layers_16_32(length);
+                u64 size = this.iotell() - begin_offset;
+                remaining -= size;
+            } else {
+                // round up to multiple of 4
+                length = (length + 3) & ~3;
+                remaining -= length;
+                // skip it for now
+                ok &= this.ioseek(length, SEEK_CUR);
+            }
+        }
+        // finished with the layer and mask information section, seek to the end
+        ok &= this.ioseek(this.m_layer_mask_info.end);
+        return ok;
+    }
+
+    //Layers for 16- and 32-bit documents
+    bool load_layers_16_32(u64 length)
+    {
+        // Notice that, bar the reading of the length marker, reading this section is identical to
+        // the normal layer info section
+        bool ok = true;
+
+        if (length == 0)
+            return false;
+
+        LayerMaskInfo::LayerInfo& layer_info = this.m_layer_mask_info.layer_info;
+        // The layer info length must have been 0 in the actual layer info section
+        ((__builtin_expect(bool(layer_info.length == 0), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "psdinput.cpp", 1971, "load_layers_16_32", "layer_info.length == 0"), (void)0));
+        layer_info.length = length;
+
+        u64 begin = this.iotell();
+
+        // We read the layer info as we would usually since the section is exactly the same
+        ok &= this.read_bige<i16>(layer_info.layer_count);
+        if (layer_info.layer_count < 0) {
+            this.m_image_data.transparency = true;
+            if (layer_info.layer_count == -32768)
+                return false;  // will overflow when negated
+            layer_info.layer_count = -layer_info.layer_count;
+        }
+        this.m_layers.resize(layer_info.layer_count);
+        for (i16 layer_nbr = 0; layer_nbr < layer_info.layer_count;
+             ++layer_nbr) {
+            Layer& layer = this.m_layers[layer_nbr];
+            if (!this.load_layer(layer))
+                return false;
+        }
+        for (i16 layer_nbr = 0; layer_nbr < layer_info.layer_count;
+             ++layer_nbr) {
+            Layer& layer = this.m_layers[layer_nbr];
+            if (!this.load_layer_channels(layer))
+                return false;
+        }
+
+        // This section, like the other tagged blocks are padded to 4 bytes
+        u64 length_read = this.iotell() - begin;
+        i64 remaining    = (((length_read + 3) / 4) * 4) - length_read;
+        ((__builtin_expect(bool(remaining >= 0), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "psdinput.cpp", 2001, "load_layers_16_32", "remaining >= 0"), (void)0));
+        ((__builtin_expect(bool(remaining < 4), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "psdinput.cpp", 2002, "load_layers_16_32", "remaining < 4"), (void)0));
+        this.ioseek(remaining, SEEK_CUR);
+
+        return ok;
+    }
+
+    //Image Data Section
+    bool load_image_data()
+    {
+        u16 compression;
+        u32 row_length = (this.m_header.width * this.m_header.depth + 7) / 8;
+        i16 id          = 0;
+        if (!this.read_bige<u16>(compression))
+            return false;
+
+        if (compression != Compression_Raw && compression != Compression_RLE) {
+            this.errorfmt("[Image Data Section] unsupported compression {:d}",
+                          compression);
+            return false;
+        }
+        // Validate that the file has enough channels for its color mode.
+        // mode_channel_count gives the minimum channels required; if the layer
+        // info section indicated transparency, we need one more channel.
+        {
+            i32 required = (this.m_header.color_mode <= ColorMode_Lab)
+                               ? (i32)This::mode_channel_count[this.m_header.color_mode]
+                               : 0;
+            if (this.m_image_data.transparency)
+                required++;
+            if (this.m_header.channel_count < required) {
+                this.errorfmt(
+                    "[Image Data Section] channel count {} is too few for color mode {}",
+                    this.m_header.channel_count, this.m_header.color_mode);
+                return false;
+            }
+        }
+        this.m_image_data.channel_info.resize(this.m_header.channel_count);
+        // setup some generic properties and read any RLE lengths
+        // Image Data Section has RLE lengths for all channels stored first
+        for (ChannelInfo& channel_info : this.m_image_data.channel_info) {
+            channel_info.width       = this.m_header.width;
+            channel_info.height      = this.m_header.height;
+            channel_info.compression = compression;
+            channel_info.channel_id  = id++;
+            channel_info.data_length = row_length * this.m_header.height;
+            if (compression == Compression_RLE) {
+                if (!this.read_rle_lengths(this.m_header.height, channel_info.rle_lengths))
+                    return false;
+            }
+        }
+        bool ok = true;
+        for (ChannelInfo& channel_info : this.m_image_data.channel_info) {
+            channel_info.row_pos.resize(this.m_header.height);
+            channel_info.data_pos   = this.iotell();
+            channel_info.row_length = (this.m_header.width * this.m_header.depth + 7) / 8;
+            switch (compression) {
+            case Compression_Raw:
+                channel_info.row_pos[0] = channel_info.data_pos;
+                for (u32 i = 1; i < this.m_header.height; ++i)
+                    channel_info.row_pos[i] = channel_info.row_pos[i - 1]
+                                              + row_length;
+
+                ok &= this.ioseek(channel_info.row_pos.back() + row_length);
+            case Compression_RLE:
+                channel_info.row_pos[0] = channel_info.data_pos;
+                for (u32 i = 1; i < this.m_header.height; ++i)
+                    channel_info.row_pos[i] = channel_info.row_pos[i - 1]
+                                              + channel_info.rle_lengths[i - 1];
+
+                ok &= this.ioseek(channel_info.row_pos.back()
+                                  + channel_info.rle_lengths.back());
+            }
+        }
+        return ok;
+    }
+
+    void set_type_desc()
+    {
+        switch (this.m_header.depth) {
+        case 1, 8: this.m_type_desc = TypeDesc::UINT8;
+        case 16: this.m_type_desc = TypeDesc::UINT16;
+        case 32: this.m_type_desc = TypeDesc::FLOAT;
+        };
+    }
+
+    //Setup m_specs and m_channels
+    bool setup()
+    {
+        // raw_channel_count is the number of channels in the file
+        // spec_channel_count is what we will report to OIIO client
+        i32 raw_channel_count, spec_channel_count;
+        if (this.m_header.color_mode == ColorMode_Multichannel) {
+            spec_channel_count = raw_channel_count = this.m_header.channel_count;
+        } else {
+            raw_channel_count = This::mode_channel_count[this.m_header.color_mode];
+            spec_channel_count
+                = this.m_WantRaw ? raw_channel_count
+                            : (this.m_header.color_mode == ColorMode_Grayscale ? 1 : 3);
+            if (this.m_image_data.transparency) {
+                spec_channel_count++;
+                raw_channel_count++;
+            } else if (this.m_header.color_mode == ColorMode_Indexed
+                            && this.m_has_transparency_index) {
+                spec_channel_count++;
+            }
+        }
+
+        // Composite spec
+        this.m_specs.emplace_back(this.m_header.width, this.m_header.height, spec_channel_count,
+                             this.m_type_desc);
+        ImageSpec& spec    = this.m_specs.back();
+        spec.extra_attribs = this.m_composite_attribs.extra_attribs;
+        if (this.m_WantRaw)
+            this.fill_channel_names(spec, this.m_image_data.transparency);
+        if (spec.alpha_channel != -1)
+            if (this.m_keep_unassociated_alpha)
+                spec.attribute("oiio:UnassociatedAlpha", 1);
+
+        // Composite channels
+        this.m_channels.reserve(this.m_layers.size() + 1);
+        this.m_channels.resize(1);
+        this.m_channels[0].reserve(raw_channel_count);
+        for (i32 i = 0; i < raw_channel_count; ++i)
+            this.m_channels[0].push_back(&this.m_image_data.channel_info[i]);
+
+        for (Layer& layer : this.m_layers) {
+            if (layer.empty())
+                continue;
+            spec_channel_count = this.m_WantRaw ? This::mode_channel_count[this.m_header.color_mode]
+                                           : 3;
+            raw_channel_count  = This::mode_channel_count[this.m_header.color_mode];
+            bool transparency  = (bool)layer.channel_id_map.count(
+                ChannelID_Transparency);
+            if (transparency) {
+                spec_channel_count++;
+                raw_channel_count++;
+            }
+            this.m_specs.emplace_back(layer.width, layer.height, spec_channel_count,
+                                 this.m_type_desc);
+            ImageSpec& spec    = this.m_specs.back();
+            spec.x             = layer.left;
+            spec.y             = layer.top;
+            spec.extra_attribs = this.m_common_attribs.extra_attribs;
+            if (this.m_WantRaw)
+                this.fill_channel_names(spec, transparency);
+            if (spec.alpha_channel != -1)
+                if (this.m_keep_unassociated_alpha)
+                    spec.attribute("oiio:UnassociatedAlpha", 1);
+
+            this.m_channels.resize(this.m_channels.size() + 1);
+            std::Vector<ChannelInfo*>& channels = this.m_channels.back();
+            channels.reserve(raw_channel_count);
+            for (u32 i = 0; i < This::mode_channel_count[this.m_header.color_mode];
+                 ++i)
+                channels.push_back(layer.channel_id_map[i]);
+
+            if (transparency)
+                channels.push_back(layer.channel_id_map[ChannelID_Transparency]);
+            if (layer.name.size())
+                spec.attribute("oiio:subimagename", layer.name);
+        }
+
+        this.m_subimage_count = i32(this.m_specs.size());
+        return true;
+    }
+
+    void fill_channel_names(ImageSpec& spec, bool transparency)
+    {
+        spec.channelnames.clear();
+        if (this.m_header.color_mode == ColorMode_Multichannel) {
+            spec.default_channel_names();
+        } else {
+            for (u32 i = 0; i < This::mode_channel_count[this.m_header.color_mode];
+                 ++i)
+                spec.channelnames.emplace_back(
+                    This::mode_channel_names[this.m_header.color_mode][i]);
+            if (transparency)
+                spec.channelnames.emplace_back("A");
+        }
+    }
+
+    //Read a row of channel data
+    bool read_channel_row(ChannelInfo& channel_info, u32 row, char* data)
+    {
+        if (row >= channel_info.row_pos.size()) {
+            this.errorfmt("Reading channel row out of range ({}, should be < {})", row,
+                          channel_info.row_pos.size());
+            return false;
+        }
+
+        switch (channel_info.compression) {
+        case Compression_Raw:
+            if (!this.ioseek(channel_info.row_pos[row]))
+                return false;
+            if (!this.ioread(data, channel_info.row_length))
+                return false;
+
+            if (!bigendian()) {
+                switch (this.m_header.depth) {
+                case 16: swap_endian((u16*)data, channel_info.width);
+                case 32: swap_endian((u32*)data, channel_info.width);
+                }
+            }
+        case Compression_RLE: {
+            if (!this.ioseek(channel_info.row_pos[row]))
+                return false;
+            u32 rle_length = channel_info.rle_lengths[row];
+            char* rle_buffer;
+            usize rle_buffer___size = usize(rle_length);
+            std::UniqueArray<char> rle_buffer___heap;
+            if (rle_buffer___size * sizeof(char) <= (1 << 16))
+            {
+              rle_buffer = (([&] { assert(rle_buffer___size < (1<<20)); }()), (rle_buffer___size) != 0 ? ((char*)__builtin_alloca((rle_buffer___size) * sizeof(char))) : nullptr);
+            }
+            else
+            {
+              rle_buffer___heap.reset(new char[rle_buffer___size]);
+              rle_buffer = rle_buffer___heap.get();
+            };
+            if (!this.ioread(rle_buffer, rle_length)
+                || !this.decompress_packbits(rle_buffer, data, rle_length,
+                                             channel_info.row_length))
+                return false;
+        }
+        case Compression_ZIP: {
+            ((__builtin_expect(bool(channel_info.decompressed_data.size()
+                        == static_cast<u64>(channel_info.width)
+                               * channel_info.height * (this.m_header.depth / 8)), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "psdinput.cpp", 2219, "read_channel_row", "channel_info.decompressed_data.size() == static_cast<uint64_t>(channel_info.width) * channel_info.height * (m_header.depth / 8)"), (void)0));
+            // We simply copy over the row into destination
+            u64 row_index = static_cast<u64>(row) * channel_info.width
+                                 * (this.m_header.depth / 8);
+            std::memcpy(data, channel_info.decompressed_data.data() + row_index,
+                        channel_info.row_length);
+        }
+        case Compression_ZIP_Predict: {
+            ((__builtin_expect(bool(channel_info.decompressed_data.size()
+                        == static_cast<u64>(channel_info.width)
+                               * channel_info.height * (this.m_header.depth / 8)), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "psdinput.cpp", 2229, "read_channel_row", "channel_info.decompressed_data.size() == static_cast<uint64_t>(channel_info.width) * channel_info.height * (m_header.depth / 8)"), (void)0));
+            // We simply copy over the row into destination
+            u64 row_index = static_cast<u64>(row) * channel_info.width
+                                 * (this.m_header.depth / 8);
+            std::memcpy(data, channel_info.decompressed_data.data() + row_index,
+                        channel_info.row_length);
+        }
+        }
+
+        return true;
+    }
+
+    // Interleave channels (RRRGGGBBB -> RGBRGBRGB) while copying from
+    // channel_buffers[0..nchans-1] to dst.
+    template<typename T>
+    static bool
+    interleave_row(T* dst, cspan<std::Vector<u8>> channel_buffers,
+                   i32 width, i32 nchans);
+
+    // Convert the channel data to RGB
+    bool indexed_to_rgb(span<u8> dst, cspan<u8> src,
+                        i32 width) const
+    {
+        ((__builtin_expect(bool(src.size() && dst.size()), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "psdinput.cpp", 2272, "indexed_to_rgb", "src.size() && dst.size()"), (void)0));
+        // The color table is 768 bytes which is 256 * 3 channels (always RGB)
+        const auto& table(this.m_color_data.data);
+        if (src.size() < span_size_t(width))
+            return false;
+        if (this.m_has_transparency_index) {
+            if (dst.size() < span_size_t(width) * 4)
+                return false;
+            for (i32 i = 0; i < width; ++i) {
+                i32 index = src[i];
+                if (index == this.m_transparency_index) {
+                    dst[4 * i + 0] = 0;
+                    dst[4 * i + 1] = 0;
+                    dst[4 * i + 2] = 0;
+                    dst[4 * i + 3] = 0;
+                } else {
+                    dst[4 * i + 0] = table[index];        // R
+                    dst[4 * i + 1] = table[index + 256];  // G
+                    dst[4 * i + 2] = table[index + 512];  // B
+                    dst[4 * i + 3] = 0xff;                // A
+                }
+            }
+        } else {
+            if (dst.size() < span_size_t(width) * 3)
+                return false;
+            for (i32 i = 0; i < width; ++i) {
+                i32 index      = src[i];
+                dst[3 * i + 0] = table[index];        // R
+                dst[3 * i + 1] = table[index + 256];  // G
+                dst[3 * i + 2] = table[index + 512];  // B
+            }
+        }
+        return true;
+    }
+
+    bool bitmap_to_rgb(span<u8> dst, cspan<u8> src,
+                       i32 width) const
+    {
+        for (i32 i = 0; i < width; ++i) {
+            i32 byte             = i / 8;
+            i32 bit              = 7 - i % 8;
+            u8 result = (src[byte] & (1 << bit)) ? 0 : 0xff;
+            dst[i * 3 + 0]       = result;
+            dst[i * 3 + 1]       = result;
+            dst[i * 3 + 2]       = result;
+        }
+        return true;
+    }
+
+    // Convert from photoshop native alpha to
+    // associated/premultiplied
+    template<class T>
+    __attribute__((no_sanitize("undefined"))) void
+    removeBackground(T* data, i32 size, i32 nchannels, i32 alpha_channel,
+                     const f32* background) const
+    {
+        // RGB = CompRGB - (1 - alpha) * Background;
+        f32 scale = std::Limits<T>::is_integer
+                          ? 1.0f / f32(std::Limits<T>::max())
+                          : 1.0f;
+        for (; size; --size, data += nchannels)
+            for (i32 c = 0; c < nchannels; c++)
+                if (c != alpha_channel) {
+                    f32 alpha = data[alpha_channel] * scale;
+                    f32 f     = data[c];
+                    f32 value = f
+                                  - (((1.0f - alpha) * background[c]) / scale);
+                    if (std::Limits<T>::is_integer) {
+                        if (value < 0.0f)
+                            value = 0.0f;
+                        else if (value > f32(std::Limits<T>::max()))
+                            value = f32(std::Limits<T>::max());
+                    }
+                    data[c] = T(value);
+                }
+    }
+
+    template<class T>
+    static void unassociateAlpha(T* data, i32 size, i32 nchannels,
+                                 i32 alpha_channel, const f32* background)
+    {
+        // RGB = (CompRGB - (1 - alpha) * Background) / alpha
+        f32 scale = std::Limits<T>::is_integer
+                          ? 1.0f / f32(std::Limits<T>::max())
+                          : 1.0f;
+
+        for (; size; --size, data += nchannels)
+            for (i32 c = 0; c < nchannels; c++)
+                if (c != alpha_channel) {
+                    f32 alpha = data[alpha_channel] * scale;
+                    f32 f     = data[c];
+                    if (alpha > 0.0f)
+                        data[c] = T(
+                            (f - (((1.0f - alpha) * background[c]) / scale))
+                            / alpha);
+                    else
+                        data[c] = 0;
+                }
+    }
+
+    template<class T>
+    static void associateAlpha(T* data, i32 size, i32 nchannels,
+                               i32 alpha_channel)
+    {
+        f32 scale = std::Limits<T>::is_integer
+                          ? 1.0f / f32(std::Limits<T>::max())
+                          : 1.0f;
+        for (; size; --size, data += nchannels)
+            for (i32 c = 0; c < nchannels; c++)
+                if (c != alpha_channel) {
+                    f32 f = data[c];
+                    data[c] = T(f * (data[alpha_channel] * scale));
+                }
+    }
+
+    void background_to_assocalpha(i32 n, void* data, i32 nchannels,
+                                  i32 alpha_channel, TypeDesc format) const
+    {
+        switch (format.basetype) {
+        case TypeDesc::UINT8:
+            this.removeBackground((u8*)data, n, nchannels, alpha_channel,
+                             this.m_background_color);
+        case TypeDesc::UINT16:
+            this.removeBackground((u16*)data, n, nchannels, alpha_channel,
+                             this.m_background_color);
+        case TypeDesc::UINT32:
+            this.removeBackground((unsigned long*)data, n, nchannels, alpha_channel,
+                             this.m_background_color);
+        case TypeDesc::FLOAT:
+            this.removeBackground((f32*)data, n, nchannels, alpha_channel,
+                             this.m_background_color);
+        default:
+        }
+    }
+
+    void background_to_unassalpha(i32 n, void* data, i32 nchannels,
+                                  i32 alpha_channel, TypeDesc format) const
+    {
+        switch (format.basetype) {
+        case TypeDesc::UINT8:
+            This::unassociateAlpha((u8*)data, n, nchannels, alpha_channel,
+                                   this.m_background_color);
+        case TypeDesc::UINT16:
+            This::unassociateAlpha((u16*)data, n, nchannels, alpha_channel,
+                                   this.m_background_color);
+        case TypeDesc::UINT32:
+            This::unassociateAlpha((unsigned long*)data, n, nchannels, alpha_channel,
+                                   this.m_background_color);
+        case TypeDesc::FLOAT:
+            This::unassociateAlpha((f32*)data, n, nchannels, alpha_channel,
+                                   this.m_background_color);
+        default:
+        }
+    }
+
+    void unassalpha_to_assocalpha(i32 n, void* data, i32 nchannels,
+                                  i32 alpha_channel, TypeDesc format) const
+    {
+        switch (format.basetype) {
+        case TypeDesc::UINT8:
+            This::associateAlpha((u8*)data, n, nchannels, alpha_channel);
+        case TypeDesc::UINT16:
+            This::associateAlpha((u16*)data, n, nchannels, alpha_channel);
+        case TypeDesc::UINT32:
+            This::associateAlpha((unsigned long*)data, n, nchannels, alpha_channel);
+        case TypeDesc::FLOAT:
+            This::associateAlpha((f32*)data, n, nchannels, alpha_channel);
+        default:
+        }
+    }
+
+    template<typename T>
+    static void cmyk_to_rgb(i32 n, cspan<T> cmyk, usize cmyk_stride,
+                            span<T> rgb, usize rgb_stride)
+    {
+        ((void)sizeof(usize(n) * cmyk_stride <= std::size(cmyk)));
+        ((void)sizeof(usize(n) * rgb_stride <= std::size(rgb)));
+        for (i32 i = 0; i < n; ++i) {
+            f32 C = convert_type<T, f32>(cmyk[i * cmyk_stride + 0]);
+            f32 M = convert_type<T, f32>(cmyk[i * cmyk_stride + 1]);
+            f32 Y = convert_type<T, f32>(cmyk[i * cmyk_stride + 2]);
+            f32 K = convert_type<T, f32>(cmyk[i * cmyk_stride + 3]);
+            // But this gives the right results????? WTF?
+            // Is it because it's subtractive and PhotoShop records it
+            // as MAX-val?
+            f32 R = C * (K);
+            f32 G = M * (K);
+            f32 B = Y * (K);
+            rgb[i * rgb_stride + 0] = convert_type<f32, T>(R);
+            rgb[i * rgb_stride + 1] = convert_type<f32, T>(G);
+            rgb[i * rgb_stride + 2] = convert_type<f32, T>(B);
+
+            if (cmyk_stride == 5 && rgb_stride == 4) {
+                rgb[i * rgb_stride + 3] = convert_type<f32, T>(
+                    cmyk[i * cmyk_stride + 4]);
+            }
+        }
+    }
+
+    //This may be a bit inefficient but I think it's worth the convenience.
+    //This takes care of things like reading a 32-bit BE into a 64-bit LE.
+    template<typename TStorage, typename TVariable>
+    bool read_bige(TVariable& value)
+    {
+        TStorage buffer;
+        if (!this.ioread((char*)&buffer, sizeof(buffer)))
+            return false;
+        if (!bigendian())
+            swap_endian(&buffer);
+        value = buffer;
+        return true;
+    }
+
+    bool read_pascal_string(std::String& s, u16 mod_padding,
+                            i32* bytes_read = nullptr)
+    {
+        if (bytes_read)
+            *bytes_read = 0;
+        i32 bytes = 0;
+        s.clear();
+        u8 length;
+        if (!this.ioread((char*)&length, 1))
+            return false;
+        bytes = 1;
+        if (length == 0) {
+            if (this.ioseek(mod_padding - 1, SEEK_CUR))
+                bytes += mod_padding - 1;
+            else
+                return false;
+        } else {
+            s.resize(length);
+            if (!this.ioread(&s[0], length))
+                return false;
+            bytes += length;
+            if (mod_padding > 0) {
+                for (i32 padded_length = length + 1;
+                     padded_length % mod_padding != 0; padded_length++) {
+                    if (!this.ioseek(1, SEEK_CUR))
+                        return false;
+                    bytes++;
+                }
+            }
+        }
+        if (bytes_read)
+            *bytes_read = bytes;
+        return true;
+    }
+
+    // Swap a planar bytespan representing the bytes of a float vector to its
+    // interleaved byte order. This is per scanline
+    void float_planar_to_interleaved(span<char> data, usize width,
+                                     usize height)
+    {
+        std::Vector<char> buffer(data.size());
+
+        // Shuffle from planar 1111... 2222... 3333... 4444... byte order to 1234 1234 1234 1234...
+        for (u64 y = 0; y < height; ++y) {
+            for (u64 x = 0; x < width; ++x) {
+                u64 rowIndex = y * width * sizeof(f32);
+
+                buffer[rowIndex + x * sizeof(f32) + 0] = data[rowIndex + x];
+                buffer[rowIndex + x * sizeof(f32) + 1]
+                    = data[rowIndex + width + x];
+                buffer[rowIndex + x * sizeof(f32) + 2]
+                    = data[rowIndex + width * 2 + x];
+                buffer[rowIndex + x * sizeof(f32) + 3]
+                    = data[rowIndex + width * 3 + x];
+            }
+        }
+        std::memcpy(data.data(), buffer.data(), buffer.size());
+    }
+
+    // All the compression modes known to photoshop
+    bool decompress_packbits(const char* src, char* dst, u32 packed_length,
+                             u32 unpacked_length)
+    {
+        i32 src_remaining = packed_length;
+        i32 dst_remaining = unpacked_length;
+        i16 header;
+        i32 length;
+
+        char* dst_start = dst;
+        while (src_remaining > 0 && dst_remaining > 0) {
+            header = *reinterpret_cast<const i8*>(src);
+            src++;
+            src_remaining--;
+
+            if (header == 128)
+                continue;
+            else if (header >= 0) {
+                // (1 + n) literal bytes
+                length = 1 + header;
+                src_remaining -= length;
+                dst_remaining -= length;
+                if (src_remaining < 0 || dst_remaining < 0) {
+                    this.errorfmt(
+                        "unable to decode packbits (case 1, literal bytes: src_rem={}, dst_rem={}, len={})",
+                        src_remaining, dst_remaining, length);
+                    return false;
+                }
+
+                std::memcpy(dst, src, length);
+                src += length;
+                dst += length;
+            } else {
+                // repeat byte (1 - n) times
+                length = 1 - header;
+                src_remaining--;
+                dst_remaining -= length;
+                if (src_remaining < 0 || dst_remaining < 0) {
+                    this.errorfmt(
+                        "unable to decode packbits (case 2, repeating byte: src_rem={}, dst_rem={}, len={})",
+                        src_remaining, dst_remaining, length);
+                    return false;
+                }
+
+                std::memset(dst, *src, length);
+                src++;
+                dst += length;
+            }
+        }
+
+        if (!bigendian()) {
+            switch (this.m_header.depth) {
+            case 16: swap_endian((u16*)dst_start, this.m_spec.width);
+            case 32: swap_endian((u32*)dst_start, this.m_spec.width);
+            }
+        }
+
+        return true;
+    }
+
+    bool decompress_zip(span<char> src, span<char> dest)
+    {
+        z_stream stream {};
+        stream.zalloc    = nullptr;
+        stream.zfree     = nullptr;
+        stream.opaque    = nullptr;
+        stream.avail_in  = src.size();
+        stream.next_in   = (Bytef*)src.data();
+        stream.avail_out = dest.size();
+        stream.next_out  = (Bytef*)dest.data();
+
+        if (inflateInit_((&stream), ZLIB_VERSION, (i32)sizeof(z_stream)) != Z_OK) {
+            this.errorfmt(
+                "zip compression inflate init failed with: src_size={}, dst_size={} {}",
+                src.size(), dest.size(), stream.msg ? stream.msg : "");
+            return false;
+        }
+
+        bool ok = true;
+        if (inflate(&stream, Z_FINISH) != Z_STREAM_END) {
+            this.errorfmt(
+                "unable to decode zip compressed data: src_size={}, dst_size={} {}",
+                src.size(), dest.size(), stream.msg ? stream.msg : "");
+            ok = false;
+        }
+
+        // Note: call inflateEnd even if ok == false, because we need to clean up.
+        if (inflateEnd(&stream) != Z_OK) {
+            if (ok)  // message only if this was the first error
+                this.errorfmt(
+                    "zip compression inflate cleanup failed with: src_size={}, dst_size={} {}",
+                    src.size(), dest.size(), stream.msg ? stream.msg : "");
+            ok = false;
+        }
+
+        return ok;
+    }
+
+    bool decompress_zip_prediction(span<char> src, span<char> dest,
+                                   const u32 width, const u32 height)
+    {
+        ((__builtin_expect(bool(width * height * (this.m_header.depth / 8) == dest.size()), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "psdinput.cpp", 2509, "decompress_zip_prediction", "width * height * (m_header.depth / 8) == dest.size()"), (void)0));
+        bool ok = true;
+        // Decompress into dest first and then apply the prediction decoding
+        // on dest
+        ok &= this.decompress_zip(src, dest);
+
+        switch (this.m_header.depth) {
+        case 8:
+            if ((height - 1) * width + (width - 1) >= dest.size())
+                return false;  // going to exceed the dest bounds
+            for (u64 y = 0; y < height; ++y) {
+                // Index x beginning at one since we look behind to calculate
+                // the offset
+                for (u64 x = 1; x < width; ++x) {
+                    dest[y * width + x] += dest[y * width + x - 1];
+                };
+            };
+        case 16: {
+            // 16-bit data requires endian swapping at this point already for the
+            // prediction decoding to work correctly
+            span<u16> destView(reinterpret_cast<u16*>(dest.data()),
+                               dest.size() / 2);
+            if ((height - 1) * width + (width - 1) >= destView.size())
+                return false;  // going to exceed the dest bounds
+            if (!bigendian())
+                byteswap_span(destView);
+
+            for (u64 y = 0; y < height; ++y) {
+                // Index x beginning at one since we look behind to calculate
+                // the offset
+                for (u64 x = 1; x < width; ++x) {
+                    destView[y * width + x] += destView[y * width + x - 1];
+                };
+            };
+        }
+        case 32: {
+            // 32-bit files actually have the float bytes stored in planar fashion on disk
+            // which are then prediction encoded. Thus we first decode the bytes itself
+            u64 index = 0;
+            for (u64 y = 0; y < height; ++y) {
+                ++index;
+                for (u64 x = 1; x < (width * sizeof(f32)); ++x) {
+                    if (index >= dest.size())
+                        return false;  // going to exceed the dest bounds
+                    u8 value = dest[index] + dest[index - 1];
+                    dest[index]   = value;
+                    ++index;
+                }
+            }
+
+            // We now shuffle the byte order back into place from planar to interleaved
+            this.float_planar_to_interleaved(dest, width, height);
+
+            // Finally we byteswap if necessary
+            if (!bigendian())
+                byteswap_span(
+                    span<u32>(reinterpret_cast<u32*>(dest.data()),
+                              dest.size() / 4));
+        }
+        default:
+            this.errorfmt("Unknown bitdepth: {} encountered", this.m_header.depth);
+            return false;
+        }
+
+        return ok;
+    }
+
+    // These are AdditionalInfo entries that, for PSBs, have an 8-byte length
+    static const char* additional_info_psb[];
+    static const u32 additional_info_psb_count;
+
+    bool is_additional_info_psb(const char* key)
+    {
+        for (u32 i = 0; i < This::additional_info_psb_count; ++i)
+            if (std::memcmp(This::additional_info_psb[i], key, 4) == 0)
+                return true;
+
+        return false;
+    }
+
+    // Channel names and counts for each color mode
+    static const char* mode_channel_names[][4];
+    static const u32 mode_channel_count[];
+
+    // Some attributes may apply to only the merged composite.
+    // Others may apply to all subimages.
+    // These functions are intended to be used by image resource loaders.
+    //
+    // Add an attribute to the composite image spec
+    template<typename T>
+    void composite_attribute(const std::String& name, const T& value) { this.m_composite_attribs.attribute(name, value); }
+
+    // Add an attribute to the composite image spec
+    template<typename T>
+    void composite_attribute(const std::String& name, const TypeDesc& type,
+                             const T& value) { this.m_composite_attribs.attribute(name, type, value); }
+
+    // Add an attribute to the composite image spec and common image spec
+    template<typename T>
+    void common_attribute(const std::String& name, const T& value)
+    {
+        this.m_composite_attribs.attribute(name, value);
+        this.m_common_attribs.attribute(name, value);
+    }
+
+    // Add an attribute to the composite image spec and common image spec
+    template<typename T>
+    void common_attribute(const std::String& name, const TypeDesc& type,
+                          const T& value)
+    {
+        this.m_composite_attribs.attribute(name, type, value);
+        this.m_common_attribs.attribute(name, type, value);
+    }
+};
+
+// Image resource loaders
+// To add an image resource loader, do the following:
+// 1) Add ADD_LOADER(<ResourceID>) below
+// 2) Add a method in PSDInput:
+//    bool load_resource_<ResourceID> (uint32_t length);
+const PSDInput::ResourceLoader PSDInput::resource_loaders[]
+    = { { 1005, [](PSDInput* input, u32 length) { return input->load_resource_1005(length); } }, { 1006, [](PSDInput* input, u32 length) { return input->load_resource_1006(length); } }, { 1010, [](PSDInput* input, u32 length) { return input->load_resource_1010(length); } }, { 1033, [](PSDInput* input, u32 length) { return input->load_resource_1033(length); } },
+        { 1036, [](PSDInput* input, u32 length) { return input->load_resource_1036(length); } }, { 1039, [](PSDInput* input, u32 length) { return input->load_resource_1039(length); } }, { 1047, [](PSDInput* input, u32 length) { return input->load_resource_1047(length); } }, { 1058, [](PSDInput* input, u32 length) { return input->load_resource_1058(length); } },
+        { 1059, [](PSDInput* input, u32 length) { return input->load_resource_1059(length); } }, { 1060, [](PSDInput* input, u32 length) { return input->load_resource_1060(length); } }, { 1064, [](PSDInput* input, u32 length) { return input->load_resource_1064(length); } } };
+
+const char* PSDInput::additional_info_psb[]
+    = { "LMsk", "Lr16", "Lr32", "Layr", "Mt16", "Mt32", "Mtrn", "Alph",
+        "FMsk", "lnk2", "FEid", "FXid", "PxSD", "cinf", "lnkE", "pths" };
+
+const u32 PSDInput::additional_info_psb_count
+    = sizeof(This::additional_info_psb) / sizeof(This::additional_info_psb[0]);
+
+const char* PSDInput::mode_channel_names[][4] = {
+    { "A" }, { "I" }, { "I" }, { "R", "G", "B" }, { "C", "M", "Y", "K" }, {},
+    {},      {},      {},      { "L", "a", "b" }
+};
+
+const u32 PSDInput::mode_channel_count[] = { 1, 1, 1, 3, 4,
+                                             0, 0, 0, 0, 3 };
+
+// Obligatory material to make this a recognizable imageio plugin:
+
+__attribute__((visibility("default"))) ImageInput*
+psd_input_imageio_create() { return new PSDInput; }
+
+__attribute__((visibility("default"))) i32 psd_imageio_version = OIIO_PLUGIN_VERSION;
+
+__attribute__((visibility("default"))) const char*
+psd_imageio_library_version() { return nullptr; }
+
+__attribute__((visibility("default"))) const char* psd_input_extensions[] = { "psd", "pdd", "psb",
+                                                                              nullptr };
+
+template<typename T>
+bool
+PSDInput::interleave_row(T* dst,
+                         cspan<std::Vector<u8>> channel_buffers,
+                         i32 width, i32 nchans)
+{
+    if (!dst || width < 0 || nchans < 0
+        || span_size_t(channel_buffers.size()) < usize(nchans))
+        return false;
+
+    const u64 row_bytes = u64(width) * sizeof(T);
+    for (i32 c = 0; c < nchans; ++c) {
+        if (channel_buffers[c].size() < row_bytes)
+            return false;
+        const T* cbuf = reinterpret_cast<const T*>(channel_buffers[c].data());
+        for (i32 x = 0; x < width; ++x)
+            dst[nchans * x + c] = cbuf[x];
+    }
+    return true;
+}
+} }

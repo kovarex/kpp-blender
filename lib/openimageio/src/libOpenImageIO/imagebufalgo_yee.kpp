@@ -1,0 +1,287 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+/// \file
+/// Implementation of ImageBufAlgo algorithms.
+
+private using Imath::Color3f;
+
+template<class T>
+inline Imath::Vec3<T>
+powf(const Imath::Vec3<T>& x, f32 y) { return Imath::Vec3<T>(powf(x[0], y), powf(x[1], y), powf(x[2], y)); }
+
+namespace OpenImageIO { inline namespace v3_1 {
+private const auto PYRAMID_MAX_LEVELS = 8;
+
+private class GaussianPyramid {
+public:
+    GaussianPyramid() = delete;
+
+    implicit GaussianPyramid(ImageBuf& image)
+    {
+        this.level[0].swap(image);  // swallow the source as the top level
+        ImageBuf kernel = ImageBufAlgo::make_kernel("gaussian", 5, 5);
+        for (i32 i = 1; i < PYRAMID_MAX_LEVELS; ++i)
+            ImageBufAlgo::convolve(this.level[i], this.level[i - 1], kernel);
+    }
+
+    ~GaussianPyramid() {}
+
+    f32 value(i32 x, i32 y, i32 lev) const
+    {
+        if (lev >= PYRAMID_MAX_LEVELS)
+            return 0.0f;
+        else
+            return this.level[lev].getchannel(x, y, 0, 0);
+    }
+
+private:
+    ImageBuf level[PYRAMID_MAX_LEVELS];
+};
+
+// Adobe RGB (1998) with reference white D65 -> XYZ
+// matrix is from http://www.brucelindbloom.com/
+private inline Color3f
+AdobeRGBToXYZ_color(const Color3f& rgb)
+{
+    return Color3f(rgb.x * 0.576700f + rgb.y * 0.185556f + rgb.z * 0.188212f,
+                   rgb.x * 0.297361f + rgb.y * 0.627355f + rgb.z * 0.0752847f,
+                   rgb.x * 0.0270328f + rgb.y * 0.0706879f + rgb.z * 0.991248f);
+}
+
+private bool
+AdobeRGBToXYZ(ImageBuf& A, ROI roi, i32 nthreads)
+{
+    ImageBufAlgo::parallel_image(roi, nthreads, [&](ROI roi) {
+        for (ImageBuf::Iterator<f32> a(A, roi); !a.done(); ++a) {
+            Color3f rgb(a[0], a[1], a[2]);
+            Color3f XYZ = AdobeRGBToXYZ_color(rgb);
+            a[0]        = XYZ.x;
+            a[1]        = XYZ.y;
+            a[2]        = XYZ.z;
+        }
+    });
+    return true;
+}
+
+/// Convert a color in XYZ space to LAB space.
+///
+private inline Color3f
+XYZToLAB_color(const Color3f& xyz)
+{
+    // Reference white point
+    static const f32 white[3] = { 0.576700f + 0.185556f + 0.188212f,
+                                  0.297361f + 0.627355f + 0.0752847f,
+                                  0.0270328f + 0.0706879f + 0.991248f };
+    const f32 epsilon         = 216.0f / 24389.0f;
+    const f32 kappa           = 24389.0f / 27.0f;
+
+    f32 r[3] = { xyz.x / white[0], xyz.y / white[1], xyz.z / white[2] };
+    f32 f[3];
+    for (i32 i = 0; i < 3; i++) {
+        f32 ri = r[i];  // NOSONAR
+        if (ri > epsilon)
+            f[i] = fast_cbrt(ri);  // powf(ri, 1.0f / 3.0f);
+        else
+            f[i] = (kappa * ri + 16.0f) / 116.0f;
+    }
+    return Color3f(116.0f * f[1] - 16.0f,    // L
+                   500.0f * (f[0] - f[1]),   // A
+                   200.0f * (f[1] - f[2]));  // B
+}
+
+private bool
+XYZToLAB(ImageBuf& A, ROI roi, i32 nthreads)
+{
+    ImageBufAlgo::parallel_image(roi, nthreads, [&](ROI roi) {
+        for (ImageBuf::Iterator<f32> a(A, roi); !a.done(); ++a) {
+            Color3f XYZ(a[0], a[1], a[2]);
+            Color3f LAB = XYZToLAB_color(XYZ);
+            a[0]        = LAB.x;
+            a[1]        = LAB.y;
+            a[2]        = LAB.z;
+        }
+    });
+    return true;
+}
+
+// Contrast sensitivity function (Barten SPIE 1989)
+private f32
+contrast_sensitivity(f32 cyclesperdegree, f32 luminance)
+{
+    f32 a = 440.0f * powf((1.0f + 0.7f / luminance), -0.2f);
+    f32 b = 0.3f * powf((1.0f + 100.0f / luminance), 0.15f);
+    return a * cyclesperdegree * expf(-b * cyclesperdegree)
+           * sqrtf(1.0f + 0.06f * expf(b * cyclesperdegree));
+}
+
+// Visual Masking Function from Daly 1993
+private inline f32
+mask(f32 contrast)
+{
+    f32 a = powf(392.498f * contrast, 0.7f);
+    f32 b = powf(0.0153f * a, 4.0f);
+    return powf(1.0f + b, 0.25f);
+}
+
+// Given the adaptation luminance, this function returns the
+// threshold of visibility in cd per m^2
+// TVI means Threshold vs Intensity function
+// This version comes from Ward Larson Siggraph 1997
+private f32
+tvi(f32 adaptation_luminance)
+{
+    // returns the threshold luminance given the adaptation luminance
+    // units are candelas per meter squared
+    f32 r;
+    f32 log_a = log10f(adaptation_luminance);
+    if (log_a < -3.94f)
+        r = -2.86f;
+    else if (log_a < -1.44f)
+        r = powf(0.405f * log_a + 1.6f, 2.18f) - 2.86f;
+    else if (log_a < -0.0184f)
+        r = log_a - 0.395f;
+    else if (log_a < 1.9f)
+        r = powf(0.249f * log_a + 0.65f, 2.7f) - 0.72f;
+    else
+        r = log_a - 1.255f;
+    return powf(10.0f, r);
+}
+
+  // namespace
+
+i32
+ImageBufAlgo::compare_Yee(const ImageBuf& img0, const ImageBuf& img1,
+                          CompareResults& result, f32 luminance = 100, f32 fov = 45,
+                          ROI roi = {}, i32 nthreads = 0)
+{
+    if (!roi.defined())
+        roi = roi_union(get_roi(img0.spec()), get_roi(img1.spec()));
+    roi.chend = std::max(roi.chend, roi.chbegin + 3);  // max of 3 channels
+
+    result.maxerror = 0;
+    result.maxx = 0, result.maxy = 0, result.maxz = 0, result.maxc = 0;
+    result.nfail = 0, result.nwarn = 0;
+
+    i32 nscanlines = roi.height() * roi.depth();
+
+    bool luminanceOnly = false;
+
+    // assuming colorspaces are in Adobe RGB (1998), convert to LAB
+
+    // paste() to copy of up to 3 channels, converting to float, and
+    // ending up with a 0-origin image.  End up with an LAB image in
+    // aLAB, and a luminance image in aLum.
+    ImageSpec spec(roi.width(), roi.height(), 3 /*chans*/, TypeDesc::FLOAT);
+    ImageBuf aLAB(spec);
+    ImageBufAlgo::paste(aLAB, 0, 0, 0, 0, img0, roi, nthreads);
+    AdobeRGBToXYZ(aLAB, ROI::All(), nthreads);  // contains XYZ now
+    ImageBuf aLum;
+    ImageBufAlgo::channels(aLum, aLAB, 1, { 1 } /* channelorder */);
+    ImageBufAlgo::mul(aLum, aLum, luminance, ROI::All(), nthreads);
+    XYZToLAB(aLAB, ROI::All(), nthreads);  // now it's LAB
+
+    // Same thing for img1/bLAB/bLum
+    ImageBuf bLAB(spec);
+    ImageBufAlgo::paste(bLAB, 0, 0, 0, 0, img1, roi, nthreads);
+    AdobeRGBToXYZ(bLAB, ROI::All(), nthreads);  // contains XYZ now
+    ImageBuf bLum;
+    ImageBufAlgo::channels(bLum, bLAB, 1, { 1 } /* channelorder */);
+    ImageBufAlgo::mul(bLum, bLum, luminance, ROI::All(), nthreads);
+    XYZToLAB(bLAB, ROI::All(), nthreads);  // now it's LAB
+
+    // Construct Gaussian pyramids (not really pyramids, because they all
+    // have the same resolution, but really just a bunch of successively
+    // more blurred images).
+    GaussianPyramid la(aLum);
+    GaussianPyramid lb(bLum);
+
+    f32 num_one_degree_pixels = (f32)(2 * tan(fov * 0.5 * 3.14159265358979323846 / 180) * 180
+                                      / 3.14159265358979323846);
+    f32 pixels_per_degree     = roi.width() / num_one_degree_pixels;
+
+    u32 adaptation_level = 0;
+    for (i32 i = 0, npixels = 1;
+         i < PYRAMID_MAX_LEVELS && npixels <= num_one_degree_pixels;
+         ++i, npixels *= 2)
+        adaptation_level = i;
+
+    f32 cpd[PYRAMID_MAX_LEVELS];
+    cpd[0] = 0.5f * pixels_per_degree;
+    for (i32 i = 1; i < PYRAMID_MAX_LEVELS; ++i)
+        cpd[i] = 0.5f * cpd[i - 1];
+    f32 csf_max = contrast_sensitivity(3.248f, 100.0f);
+
+    f32 F_freq[PYRAMID_MAX_LEVELS - 2];
+    for (i32 i = 0; i < PYRAMID_MAX_LEVELS - 2; ++i)
+        F_freq[i] = csf_max / contrast_sensitivity(cpd[i], 100.0f);
+
+    for (i32 y = 0; y < nscanlines; ++y) {
+        for (i32 x = 0; x < roi.width(); ++x) {
+            f32 contrast[PYRAMID_MAX_LEVELS - 2];
+            f32 sum_contrast = 0;
+            for (i32 i = 0; i < PYRAMID_MAX_LEVELS - 2; i++) {
+                f32 n1 = fabsf(la.value(x, y, i) - la.value(x, y, i + 1));
+                f32 n2 = fabsf(lb.value(x, y, i) - lb.value(x, y, i + 1));
+                f32 numerator   = std::max(n1, n2);
+                f32 d1          = fabsf(la.value(x, y, i + 2));
+                f32 d2          = fabsf(lb.value(x, y, i + 2));
+                f32 denominator = std::max(std::max(d1, d2), 1.0e-5f);
+                contrast[i]       = numerator / denominator;
+                sum_contrast += contrast[i];
+            }
+            if (sum_contrast < 1e-5)
+                sum_contrast = 1e-5f;
+            f32 F_mask[PYRAMID_MAX_LEVELS - 2];
+            f32 adapt = la.value(x, y, adaptation_level)
+                          + lb.value(x, y, adaptation_level);
+            adapt *= 0.5f;
+            if (adapt < 1e-5)
+                adapt = 1e-5f;
+            for (i32 i = 0; i < PYRAMID_MAX_LEVELS - 2; i++)
+                F_mask[i] = mask(contrast[i]
+                                 * contrast_sensitivity(cpd[i], adapt));
+            f32 factor = 0;
+            for (i32 i = 0; i < PYRAMID_MAX_LEVELS - 2; i++)
+                factor += contrast[i] * F_freq[i] * F_mask[i] / sum_contrast;
+            factor      = OIIO::clamp(factor, 1.0f, 10.0f);
+            f32 delta = fabsf(la.value(x, y, 0) - lb.value(x, y, 0));
+            bool pass   = true;
+            // pure luminance test
+            delta /= tvi(adapt);
+            if (delta > factor) {
+                pass = false;
+            } else if (!luminanceOnly) {
+                // CIE delta E test with modifications
+                f32 color_scale = 1.0f;
+                // ramp down the color test in scotopic regions
+                if (adapt < 10.0f) {
+                    color_scale = 1.0f - (10.0f - color_scale) / 10.0f;
+                    color_scale = color_scale * color_scale;
+                }
+                f32 da = aLAB.getchannel(x, y, 0, 1)
+                           - bLAB.getchannel(x, y, 0, 1);  // diff in A
+                f32 db = aLAB.getchannel(x, y, 0, 2)
+                           - bLAB.getchannel(x, y, 0, 2);  // diff in B
+                da    = da * da;
+                db    = db * db;
+                delta = (da + db) * color_scale;
+                if (delta > factor)
+                    pass = false;
+            }
+            if (!pass) {
+                ++result.nfail;
+                if (factor > result.maxerror) {
+                    result.maxerror = factor;
+                    result.maxx     = x;
+                    result.maxy     = y;
+                    //                    result.maxz = z;
+                }
+            }
+        }
+    }
+
+    return result.nfail;
+}
+} }

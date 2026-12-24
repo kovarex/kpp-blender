@@ -1,0 +1,312 @@
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup edsculpt
+ */
+
+namespace blender::ed::sculpt_paint::brushes {
+inline namespace smooth_mask_cc {
+private struct LocalData {
+  Vector<float3> positions;
+  Vector<f32> factors;
+  Vector<f32> distances;
+  Vector<i32> neighbor_offsets;
+  Vector<i32> neighbor_data;
+  Vector<f32> masks;
+  Vector<f32> new_masks;
+};
+
+/* TODO: Extract this and the similarly named smooth.cc function
+ * to a common location. */
+private Vector<f32> iteration_strengths(const f32 strength)
+{
+  constexpr i32 max_iterations = 4;
+
+  assert(strength >= 0.0f, "The smooth brush expects a non-negative strength to behave properly");
+  const f32 clamped_strength = std::min(strength, 1.0f);
+
+  const i32 count = i32(clamped_strength * max_iterations);
+  const f32 last = max_iterations * (clamped_strength - f32(count) / max_iterations);
+  Vector<f32> result;
+  result.append_n_times(1.0f, count);
+  result.append(last);
+  return result;
+}
+
+private void apply_masks_faces(const Depsgraph &depsgraph,
+                               const Brush &brush,
+                               const Span<float3> positions_eval,
+                               const Span<float3> vert_normals,
+                               const Span<bool> hide_vert,
+                               const bke::pbvh::MeshNode &node,
+                               const f32 strength,
+                               Object &object,
+                               LocalData &tls,
+                               const Span<f32> mask_averages,
+                               MutableSpan<f32> mask)
+{
+  SculptSession &ss = *object.runtime->sculpt_session;
+  const StrokeCache &cache = *ss.cache;
+
+  const Span<i32> verts = node.verts();
+
+  tls.factors.resize(verts.size());
+  const MutableSpan<f32> factors = tls.factors;
+  fill_factor_from_hide(hide_vert, verts, factors);
+  filter_region_clip_factors(ss, positions_eval, verts, factors);
+  if (brush.flag & BRUSH_FRONTFACE) {
+    calc_front_face(cache.view_normal_symm, vert_normals, verts, factors);
+  }
+
+  tls.distances.resize(verts.size());
+  const MutableSpan<f32> distances = tls.distances;
+  calc_brush_distances(
+      ss, positions_eval, verts, eBrushFalloffShape(brush.falloff_shape), distances);
+  filter_distances_with_radius(cache.radius, distances, factors);
+  apply_hardness_to_distances(cache, distances);
+  calc_brush_strength_factors(cache, brush, distances, factors);
+
+  auto_mask::calc_vert_factors(
+      depsgraph, object, ss.cache->automasking.get(), node, verts, factors);
+
+  scale_factors(factors, strength);
+
+  calc_brush_texture_factors(PaintMode::Sculpt, ss, brush, positions_eval, verts, factors);
+
+  tls.new_masks.resize(verts.size());
+  const MutableSpan<f32> new_masks = tls.new_masks;
+  gather_data_mesh(mask.as_span(), verts, new_masks);
+
+  mask::mix_new_masks(mask_averages, factors, new_masks);
+  mask::clamp_mask(new_masks);
+
+  scatter_data_mesh(new_masks.as_span(), verts, mask);
+}
+
+private void do_smooth_brush_mesh(const Depsgraph &depsgraph,
+                                  const Brush &brush,
+                                  Object &object,
+                                  const IndexMask &node_mask,
+                                  const f32 brush_strength)
+{
+  bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(object);
+  MutableSpan<bke::pbvh::MeshNode> nodes = pbvh.nodes<bke::pbvh::MeshNode>();
+  Mesh &mesh = *id_cast<Mesh *>(object.data);
+  const OffsetIndices faces = mesh.faces();
+  const Span<i32> corner_verts = mesh.corner_verts();
+  const GroupedSpan<i32> vert_to_face_map = mesh.vert_to_face_map();
+  const bke::AttributeAccessor attributes = mesh.attributes();
+  const VArraySpan hide_poly = *attributes.lookup<bool>(".hide_poly", bke::AttrDomain::Face);
+
+  const Span<float3> positions_eval = bke::pbvh::vert_positions_eval(depsgraph, object);
+  const Span<float3> vert_normals = bke::pbvh::vert_normals_eval(depsgraph, object);
+
+  Array<i32> node_vert_offset_data;
+  OffsetIndices node_vert_offsets = create_node_vert_offsets(
+      nodes, node_mask, node_vert_offset_data);
+  Array<f32> new_masks(node_vert_offsets.total_size());
+
+  bke::MutableAttributeAccessor write_attributes = mesh.attributes_for_write();
+
+  bke::SpanAttributeWriter<f32> mask = write_attributes.lookup_for_write_span<f32>(
+      ".sculpt_mask");
+  const VArraySpan hide_vert = *attributes.lookup<bool>(".hide_vert", bke::AttrDomain::Point);
+
+  threading::EnumerableThreadSpecific<LocalData> all_tls;
+  for (const f32 strength : iteration_strengths(brush_strength)) {
+    /* Calculate new masks into a separate array to avoid non-threadsafe access of values from
+     * neighboring nodes. */
+    node_mask.foreach_index(
+        [&](const i32 i, const i32 pos) {
+          LocalData &tls = all_tls.local();
+          const GroupedSpan<i32> neighbors = calc_vert_neighbors(faces,
+                                                                 corner_verts,
+                                                                 vert_to_face_map,
+                                                                 hide_poly,
+                                                                 nodes[i].verts(),
+                                                                 tls.neighbor_offsets,
+                                                                 tls.neighbor_data);
+          smooth::neighbor_data_average_mesh(
+              mask.span.as_span(),
+              neighbors,
+              new_masks.as_mutable_span().slice(node_vert_offsets[pos]));
+        },
+        exec_mode::grain_size(1));
+
+    node_mask.foreach_index(
+        [&](const i32 i, const i32 pos) {
+          LocalData &tls = all_tls.local();
+          apply_masks_faces(depsgraph,
+                            brush,
+                            positions_eval,
+                            vert_normals,
+                            hide_vert,
+                            nodes[i],
+                            strength,
+                            object,
+                            tls,
+                            new_masks.as_span().slice(node_vert_offsets[pos]),
+                            mask.span);
+        },
+        exec_mode::grain_size(1));
+  }
+  bke::pbvh::update_mask_mesh(mesh, node_mask, pbvh);
+  pbvh.tag_masks_changed(node_mask);
+  mask.finish();
+}
+
+private void calc_grids(const Depsgraph &depsgraph,
+                        Object &object,
+                        const Brush &brush,
+                        const f32 strength,
+                        const bke::pbvh::GridsNode &node,
+                        LocalData &tls)
+{
+  SculptSession &ss = *object.runtime->sculpt_session;
+  const StrokeCache &cache = *ss.cache;
+  SubdivCCG &subdiv_ccg = *ss.subdiv_ccg;
+
+  const Span<i32> grids = node.grids();
+  const MutableSpan positions = gather_grids_positions(subdiv_ccg, grids, tls.positions);
+
+  tls.factors.resize(positions.size());
+  const MutableSpan<f32> factors = tls.factors;
+  fill_factor_from_hide(subdiv_ccg, grids, factors);
+  filter_region_clip_factors(ss, positions, factors);
+  if (brush.flag & BRUSH_FRONTFACE) {
+    calc_front_face(cache.view_normal_symm, subdiv_ccg, grids, factors);
+  }
+
+  tls.distances.resize(positions.size());
+  const MutableSpan<f32> distances = tls.distances;
+  calc_brush_distances(ss, positions, eBrushFalloffShape(brush.falloff_shape), distances);
+  filter_distances_with_radius(cache.radius, distances, factors);
+  apply_hardness_to_distances(cache, distances);
+  calc_brush_strength_factors(cache, brush, distances, factors);
+
+  if (ss.cache->automasking) {
+    auto_mask::calc_grids_factors(
+        depsgraph, object, cache.automasking.get(), node, grids, factors);
+  }
+
+  scale_factors(factors, strength);
+
+  calc_brush_texture_factors(PaintMode::Sculpt, ss, brush, positions, factors);
+
+  tls.masks.resize(positions.size());
+  const MutableSpan<f32> masks = tls.masks;
+  mask::gather_mask_grids(subdiv_ccg, grids, masks);
+
+  tls.new_masks.resize(positions.size());
+  const MutableSpan<f32> new_masks = tls.new_masks;
+  smooth::average_data_grids(subdiv_ccg, subdiv_ccg.masks.as_span(), grids, new_masks);
+
+  mask::mix_new_masks(new_masks, factors, masks);
+  mask::clamp_mask(masks);
+
+  mask::scatter_mask_grids(masks, subdiv_ccg, grids);
+}
+
+private void calc_bmesh(const Depsgraph &depsgraph,
+                        Object &object,
+                        const i32 mask_offset,
+                        const Brush &brush,
+                        const f32 strength,
+                        bke::pbvh::BMeshNode &node,
+                        LocalData &tls)
+{
+  SculptSession &ss = *object.runtime->sculpt_session;
+  const StrokeCache &cache = *ss.cache;
+
+  const Set<BMVert *, 0> &verts = BKE_pbvh_bmesh_node_unique_verts(&node);
+
+  const MutableSpan positions = gather_bmesh_positions(verts, tls.positions);
+
+  tls.factors.resize(verts.size());
+  const MutableSpan<f32> factors = tls.factors;
+  fill_factor_from_hide(verts, factors);
+  filter_region_clip_factors(ss, positions, factors);
+  if (brush.flag & BRUSH_FRONTFACE) {
+    calc_front_face(cache.view_normal_symm, verts, factors);
+  }
+
+  tls.distances.resize(verts.size());
+  const MutableSpan<f32> distances = tls.distances;
+  calc_brush_distances(ss, positions, eBrushFalloffShape(brush.falloff_shape), distances);
+  filter_distances_with_radius(cache.radius, distances, factors);
+  apply_hardness_to_distances(cache, distances);
+  calc_brush_strength_factors(cache, brush, distances, factors);
+
+  if (ss.cache->automasking) {
+    auto_mask::calc_vert_factors(depsgraph, object, cache.automasking.get(), node, verts, factors);
+  }
+
+  scale_factors(factors, strength);
+
+  calc_brush_texture_factors(PaintMode::Sculpt, ss, brush, positions, factors);
+
+  tls.masks.resize(verts.size());
+  const MutableSpan<f32> masks = tls.masks;
+  mask::gather_mask_bmesh(*ss.bm, verts, masks);
+
+  tls.new_masks.resize(verts.size());
+  const MutableSpan<f32> new_masks = tls.new_masks;
+  mask::average_neighbor_mask_bmesh(mask_offset, verts, new_masks);
+
+  mask::mix_new_masks(new_masks, factors, masks);
+  mask::clamp_mask(masks);
+
+  mask::scatter_mask_bmesh(masks, *ss.bm, verts);
+}
+}  // namespace smooth_mask_cc
+
+void do_smooth_mask_brush(const Depsgraph &depsgraph,
+                          const Sculpt &sd,
+                          Object &object,
+                          const IndexMask &node_mask,
+                          f32 brush_strength)
+{
+  SculptSession &ss = *object.runtime->sculpt_session;
+  bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(object);
+  const Brush &brush = *BKE_paint_brush_for_read(&sd.paint);
+  boundary::ensure_boundary_info(object);
+  switch (pbvh.type()) {
+    case bke::pbvh::Type::Mesh: {
+      do_smooth_brush_mesh(depsgraph, brush, object, node_mask, brush_strength);
+    }
+    case bke::pbvh::Type::Grids: {
+      threading::EnumerableThreadSpecific<LocalData> all_tls;
+      for (const f32 strength : iteration_strengths(brush_strength)) {
+        MutableSpan<bke::pbvh::GridsNode> nodes = pbvh.nodes<bke::pbvh::GridsNode>();
+        node_mask.foreach_index(
+            [&](const i32 i) {
+              LocalData &tls = all_tls.local();
+              calc_grids(depsgraph, object, brush, strength, nodes[i], tls);
+            },
+            exec_mode::grain_size(1));
+      }
+      bke::pbvh::update_mask_grids(*ss.subdiv_ccg, node_mask, pbvh);
+      pbvh.tag_masks_changed(node_mask);
+    }
+    case bke::pbvh::Type::BMesh: {
+      threading::EnumerableThreadSpecific<LocalData> all_tls;
+      vert_random_access_ensure(object);
+      const i32 mask_offset = CustomData_get_offset_named(
+          &ss.bm->vdata, CD_PROP_FLOAT, ".sculpt_mask");
+      for (const f32 strength : iteration_strengths(brush_strength)) {
+        MutableSpan<bke::pbvh::BMeshNode> nodes = pbvh.nodes<bke::pbvh::BMeshNode>();
+        node_mask.foreach_index(
+            [&](const i32 i) {
+              LocalData &tls = all_tls.local();
+              calc_bmesh(depsgraph, object, mask_offset, brush, strength, nodes[i], tls);
+            },
+            exec_mode::grain_size(1));
+      }
+      bke::pbvh::update_mask_bmesh(*ss.bm, node_mask, pbvh);
+      pbvh.tag_masks_changed(node_mask);
+    }
+  }
+}
+}  // namespace blender::ed::sculpt_paint::brushes

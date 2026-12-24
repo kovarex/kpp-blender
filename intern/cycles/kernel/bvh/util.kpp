@@ -1,0 +1,290 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+const auto CURVE_SHADOW_TRANSPARENCY_CUTOFF = 0.001f;
+
+namespace ccl {
+inline __attribute__((always_inline)) bool intersection_ray_valid(const  Ray *ray)
+{
+  /* NOTE: Due to some vectorization code  non-finite origin point might
+   * cause lots of false-positive intersections which will overflow traversal
+   * stack.
+   * This code is a quick way to perform early output, to avoid crashes in
+   * such cases.
+   * From production scenes so far it seems it's enough to test first element
+   * only.
+   * Scene intersection may also called with empty rays for conditional trace
+   * calls that evaluate to false, so filter those out.
+   */
+  return isfinite_safe(ray->P.x) && isfinite_safe(ray->D.x) && len_squared(ray->D) != 0.0f &&
+         ray->tmin < ray->tmax;
+}
+
+/* Offset intersection distance by the smallest possible amount, to skip
+ * intersections at this distance. This works in cases where the ray start
+ * position is unchanged and only tmin is updated, since for self
+ * intersection we'll be comparing against the exact same distances.
+ *
+ * Always returns normalized floating point value. */
+inline __attribute__((always_inline)) f32 intersection_t_offset(const f32 t)
+{
+  /* This is a simplified version of `nextafterf(t, FLT_MAX)`, only dealing with
+   * non-negative and finite t. */
+  assert(t >= 0.0f && isfinite_safe(t));
+
+  /* Special handling of zero, which also includes handling of denormal values:
+   * always return smallest normalized value. If a denormalized zero is returned
+   * it will cause false-positive intersection detection with a distance of 0.
+   *
+   * The check relies on the fact that comparison of denormal values with zero
+   * returns true. */
+  if (t == 0.0f) {
+    /* The exact bit value of this should be 0x1p-126, but hex floating point values notation is
+     * not available in CUDA/OptiX. */
+    return FLT_MIN;
+  }
+
+  const u32 bits = __float_as_uint(t) + 1;
+  const f32 result = __uint_as_float(bits);
+
+  /* Assert that the calculated value is indeed considered to be offset from the
+   * original value. */
+  assert(result > t);
+
+  return result;
+}
+
+/* Ray offset to avoid self intersection.
+ *
+ * This function can be used to compute a modified ray start position for rays
+ * leaving from a surface. This is from:
+ * "A Fast and Robust Method for Avoiding Self-Intersection"
+ * Ray Tracing Gems, chapter 6.
+ */
+inline __attribute__((always_inline)) float3 ray_offset(const float3 P, const float3 Ng)
+{
+  const f32 int_scale = 256.0f;
+  const int3 of_i = make_int3(
+      (i32)(int_scale * Ng.x), (i32)(int_scale * Ng.y), (i32)(int_scale * Ng.z));
+
+  const float3 p_i = make_float3(
+      __int_as_float(__float_as_int(P.x) + ((P.x < 0) ? -of_i.x : of_i.x)),
+      __int_as_float(__float_as_int(P.y) + ((P.y < 0) ? -of_i.y : of_i.y)),
+      __int_as_float(__float_as_int(P.z) + ((P.z < 0) ? -of_i.z : of_i.z)));
+  const f32 origin = 1.0f / 32.0f;
+  const f32 float_scale = 1.0f / 65536.0f;
+  return make_float3(fabsf(P.x) < origin ? P.x + float_scale * Ng.x : p_i.x,
+                     fabsf(P.y) < origin ? P.y + float_scale * Ng.y : p_i.y,
+                     fabsf(P.z) < origin ? P.z + float_scale * Ng.z : p_i.z);
+}
+
+inline i32 intersections_compare(const void *a, const void *b)
+{
+  const Intersection *isect_a = (const Intersection *)a;
+  const Intersection *isect_b = (const Intersection *)b;
+
+  if (isect_a->t < isect_b->t) {
+    return -1;
+  }
+  if (isect_a->t > isect_b->t) {
+    return 1;
+  }
+  return 0;
+}
+
+/* For subsurface scattering, only sorting a small amount of intersections
+ * so bubble sort is fine for CPU and GPU. */
+inline __attribute__((always_inline)) void sort_intersections_and_normals( Intersection *hits,
+                                                       float3 *Ng,
+                                                      uint num_hits)
+{
+  bool swapped;
+  do {
+    swapped = false;
+    for (uint j = 0; j < num_hits - 1; ++j) {
+      if (hits[j].t > hits[j + 1].t) {
+        Intersection tmp_hit = hits[j];
+        float3 tmp_Ng = Ng[j];
+        hits[j] = hits[j + 1];
+        Ng[j] = Ng[j + 1];
+        hits[j + 1] = tmp_hit;
+        Ng[j + 1] = tmp_Ng;
+        swapped = true;
+      }
+    }
+    --num_hits;
+  } while (swapped);
+}
+
+/* Utility to quickly get flags from an intersection. */
+
+inline __attribute__((always_inline)) i32 intersection_get_shader_flags(KernelGlobals kg,
+                                                                               const i32 prim,
+                                                                               const i32 type)
+{
+  i32 shader = 0;
+
+  if (type & PRIMITIVE_TRIANGLE) {
+    shader = (kg->tri_shader.fetch(prim));
+  }
+  else if (type & PRIMITIVE_ANY_POINT) {
+    shader = (kg->points_shader.fetch(prim));
+  }
+  else if (type & PRIMITIVE_CURVE) {
+    shader = (kg->curves.fetch(prim)).shader_id;
+  }
+
+  return (kg->shaders.fetch((shader & SHADER_MASK))).flags;
+}
+
+inline __attribute__((always_inline)) i32 intersection_get_shader_from_isect_prim(KernelGlobals kg,
+                                                                                         const i32 prim,
+                                                                                         const i32 isect_type)
+{
+  i32 shader = 0;
+
+  if (isect_type & PRIMITIVE_TRIANGLE) {
+    shader = (kg->tri_shader.fetch(prim));
+  }
+  else if (isect_type & PRIMITIVE_ANY_POINT) {
+    shader = (kg->points_shader.fetch(prim));
+  }
+  else if (isect_type & PRIMITIVE_CURVE) {
+    shader = (kg->curves.fetch(prim)).shader_id;
+  }
+
+  return shader & SHADER_MASK;
+}
+
+inline __attribute__((always_inline)) i32 intersection_get_shader(
+    KernelGlobals kg, const  Intersection *__restrict isect)
+{
+  return intersection_get_shader_from_isect_prim(kg, isect->prim, isect->type);
+}
+
+inline __attribute__((always_inline)) uint
+intersection_get_object_flags(KernelGlobals kg, const  Intersection *__restrict isect)
+{
+  return (kg->object_flag.fetch(isect->object));
+}
+
+/* TODO: find a better (faster) solution for this. Maybe store offset per object for
+ * attributes needed in intersection? */
+inline __attribute__((always_inline)) i32 intersection_find_attribute(KernelGlobals kg,
+                                                                             const i32 object,
+                                                                             const uint id)
+{
+  uint attr_offset = (kg->objects.fetch(object)).attribute_map_offset;
+  AttributeMap attr_map = (kg->attributes_map.fetch(attr_offset));
+
+  while (attr_map.id != id) {
+    if (__builtin_expect(!!(attr_map.id == ATTR_STD_NONE), 0)) {
+      if (__builtin_expect(!!(attr_map.element == 0), 0)) {
+        return (i32)ATTR_STD_NOT_FOUND;
+      }
+      /* Chain jump to a different part of the table. */
+      attr_offset = attr_map.offset;
+    }
+    else {
+      attr_offset += ATTR_PRIM_TYPES;
+    }
+    attr_map = (kg->attributes_map.fetch(attr_offset));
+  }
+
+  /* return result */
+  return (attr_map.element == ATTR_ELEMENT_NONE) ? (i32)ATTR_STD_NOT_FOUND : attr_map.offset;
+}
+
+/* Transparent Shadows */
+
+/* Cut-off value to stop transparent shadow tracing when practically opaque. */
+
+inline __attribute__((always_inline)) float3 intersection_curve_shadow_transparency(
+    KernelGlobals kg, const i32 object, const i32 prim, const i32 type, const f32 u)
+{
+  /* Find attribute. */
+  const i32 offset = intersection_find_attribute(kg, object, ATTR_STD_SHADOW_TRANSPARENCY);
+  if (offset == ATTR_STD_NOT_FOUND) {
+    /* If no shadow transparency attribute, assume opaque. */
+    return zero_float3();
+  }
+
+  /* Interpolate transparency between curve keys. */
+  const KernelCurve kcurve = (kg->curves.fetch(prim));
+  const i32 k0 = kcurve.first_key + (type >> PRIMITIVE_NUM_BITS);
+  const i32 k1 = k0 + 1;
+
+  const f32 f0_encoded = (kg->attributes_float.fetch(offset + k0));
+  const f32 f1_encoded = (kg->attributes_float.fetch(offset + k1));
+
+  const float3 f0 = rgbe_to_rgb(RGBE(f0_encoded));
+  const float3 f1 = rgbe_to_rgb(RGBE(f1_encoded));
+
+  return (1.0f - u) * f0 + u * f1;
+}
+
+inline __attribute__((always_inline)) bool intersection_skip_self(const  RaySelfPrimitives &self,
+                                                                         const i32 object,
+                                                                         const i32 prim)
+{
+  return (self.prim == prim) && (self.object == object);
+}
+
+inline __attribute__((always_inline)) bool intersection_skip_self_shadow(const  RaySelfPrimitives &self,
+                                                                                const i32 object,
+                                                                                const i32 prim)
+{
+  return ((self.prim == prim) && (self.object == object)) ||
+         ((self.light_prim == prim) && (self.light_object == object));
+}
+
+inline __attribute__((always_inline)) bool intersection_skip_self_local(const  RaySelfPrimitives &self,
+                                                                               const i32 prim) { return (self.prim == prim); }
+
+inline __attribute__((always_inline)) u64
+ray_get_shadow_set_membership(KernelGlobals kg, const  RaySelfPrimitives &self)
+{
+  if (self.light_object != OBJECT_NONE) {
+    return (kg->objects.fetch(self.light_object)).shadow_set_membership;
+  }
+
+  return (~u64(0));
+}
+
+inline __attribute__((always_inline)) bool intersection_skip_shadow_link(KernelGlobals kg,
+                                                                                const  RaySelfPrimitives &self,
+                                                                                const i32 isect_object)
+{
+  if (!((kg->data).kernel_features & KERNEL_FEATURE_SHADOW_LINKING)) {
+    return false;
+  }
+
+  const u64 set_membership = ray_get_shadow_set_membership(kg, self);
+  if (set_membership == (~u64(0))) {
+    return false;
+  }
+
+  const uint blocker_set = (kg->objects.fetch(isect_object)).blocker_shadow_set;
+  return ((u64(1) << u64(blocker_set)) & set_membership) == 0;
+}
+
+/* Check whether an intersection denoted by its object and primitive is to be skipped due to it
+ * being already recoded.
+ * The situation when primitive is already recoded happens when BVH spatial splits are used. */
+inline __attribute__((always_inline)) bool intersection_skip_shadow_already_recoded(IntegratorShadowState state,
+                                                                                           const i32 object,
+                                                                                           const i32 prim,
+                                                                                           const uint num_hits)
+{
+  const uint num_recorded_hits = min(num_hits, INTEGRATOR_SHADOW_ISECT_SIZE);
+  for (uint i = 0; i < num_recorded_hits; ++i) {
+    const i32 isect_object = ((state)->shadow_isect[i].object);
+    const i32 isect_prim = ((state)->shadow_isect[i].prim);
+    if (object == isect_object && prim == isect_prim) {
+      return true;
+    }
+  }
+  return false;
+}
+}

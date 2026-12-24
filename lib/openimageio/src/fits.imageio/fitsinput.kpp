@@ -1,0 +1,415 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+namespace OpenImageIO { inline namespace v3_1 {
+// Obligatory material to make this a recognizable imageio plugin
+
+__attribute__((visibility("default"))) i32 fits_imageio_version = OIIO_PLUGIN_VERSION;
+
+__attribute__((visibility("default"))) const char*
+fits_imageio_library_version() { return nullptr; }
+
+__attribute__((visibility("default"))) ImageInput*
+fits_input_imageio_create() { return new FitsInput; }
+
+__attribute__((visibility("default"))) const char* fits_input_extensions[] = { "fits", nullptr };
+
+bool
+FitsInput::valid_file(const std::String& filename) const
+{
+    FILE* fd = Filesystem::fopen(filename, "rb");
+    if (!fd)
+        return false;
+
+    char magic[6] = { 0 };
+    bool ok = (fread(magic, 1, 6, fd) == 6) && !strncmp(magic, "SIMPLE", 6);
+
+    fclose(fd);
+    return ok;
+}
+
+bool
+FitsInput::open(const std::String& name, ImageSpec& spec)
+{
+    // saving 'name' for later use
+    this.m_filename = name;
+
+    // checking if the file exists and can be opened in READ mode
+    this.m_fd = Filesystem::fopen(this.m_filename, "rb");
+    if (!this.m_fd) {
+        this.errorfmt("Could not open file \"{}\"", this.m_filename);
+        return false;
+    }
+
+    // checking if the file is FITS file
+    char magic[6] = { 0 };
+    if (fread(magic, 1, 6, this.m_fd) != 6 || strncmp(magic, "SIMPLE", 6)) {
+        this.errorfmt("{} isn't a FITS file", this.m_filename);
+        this.close();
+        return false;
+    }
+    // moving back to the start of the file
+    fseek(this.m_fd, 0, SEEK_SET);
+
+    this.subimage_search();
+
+    if (!this.set_spec_info())
+        return false;
+
+    spec = this.m_spec;
+    return true;
+};
+
+bool
+FitsInput::read_native_scanline(i32 subimage, i32 miplevel, i32 y, i32 /*z*/,
+                                void* data)
+{
+    lock_guard lock(this);
+    if (!this.seek_subimage(subimage, miplevel))
+        return false;
+
+    // we return true just to support 0x0 images
+    if (!this.m_naxes)
+        return true;
+
+    std::Vector<u8> data_tmp(this.m_spec.scanline_bytes());
+    long scanline_off = (this.m_spec.height - y) * this.m_spec.scanline_bytes();
+    fseek(this.m_fd, scanline_off, SEEK_CUR);
+    usize n = fread(&data_tmp[0], 1, this.m_spec.scanline_bytes(), this.m_fd);
+    if (n != this.m_spec.scanline_bytes()) {
+        if (feof(this.m_fd))
+            this.errorfmt("Hit end of file unexpectedly (offset={}, scanline {})",
+                          ftell(this.m_fd), y);
+        else
+            this.errorfmt("read error");
+        return false;  // Read failed
+    }
+
+    // in FITS image data is stored in big-endian so we have to switch to
+    // little-endian on little-endian machines
+    if (littleendian()) {
+        if (this.m_spec.format == TypeDesc::USHORT
+                 || this.m_spec.format == TypeDesc::SHORT)
+            swap_endian((u16*)&data_tmp[0],
+                        data_tmp.size() / sizeof(u16));
+        else if (this.m_spec.format == TypeDesc::UINT
+                      || this.m_spec.format == TypeDesc::INT)
+            swap_endian((u32*)&data_tmp[0],
+                        data_tmp.size() / sizeof(u32));
+        else if (this.m_spec.format == TypeDesc::FLOAT)
+            swap_endian((f32*)&data_tmp[0], data_tmp.size() / sizeof(f32));
+        else if (this.m_spec.format == TypeDesc::DOUBLE)
+            swap_endian((f64*)&data_tmp[0],
+                        data_tmp.size() / sizeof(f64));
+    }
+
+    memcpy(data, &data_tmp[0], data_tmp.size());
+
+    // after reading scanline we set file pointer to the start of image data
+    fsetpos(this.m_fd, &this.m_filepos);
+    return true;
+};
+
+bool
+FitsInput::seek_subimage(i32 subimage, i32 miplevel)
+{
+    if (miplevel != 0)
+        return false;
+    if (subimage < 0 || subimage >= (i32)this.m_subimages.size())
+        return false;
+
+    if (subimage == this.m_cur_subimage) {
+        return true;
+    }
+
+    // setting file pointer to the beginning of IMAGE extension
+    this.m_cur_subimage = subimage;
+    fseek(this.m_fd, this.m_subimages[this.m_cur_subimage].offset, SEEK_SET);
+
+    if (!this.set_spec_info())
+        return false;
+
+    return true;
+}
+
+bool
+FitsInput::set_spec_info()
+{
+    this.keys.clear();
+    // FITS spec doesn't say anything about color space or
+    // number of channels, so we read all images as if they
+    // all were one-channel images
+    this.m_spec = ImageSpec(0, 0, 1, TypeDesc::UNKNOWN);
+
+    // reading info about current subimage
+    if (!this.read_fits_header())
+        return false;
+
+    // now we can get the current position in the file
+    // this is the start of the image data
+    // we will need it in the read_native_scanline method
+    fgetpos(this.m_fd, &this.m_filepos);
+
+    if (this.m_bitpix == 8)
+        this.m_spec.set_format(TypeDesc::UCHAR);
+    else if (this.m_bitpix == 16)
+        this.m_spec.set_format(TypeDesc::SHORT);
+    else if (this.m_bitpix == 32)
+        this.m_spec.set_format(TypeDesc::INT);
+    else if (this.m_bitpix == -32)
+        this.m_spec.set_format(TypeDesc::FLOAT);
+    else if (this.m_bitpix == -64)
+        this.m_spec.set_format(TypeDesc::DOUBLE);
+    return true;
+}
+
+bool
+FitsInput::close(void)
+{
+    if (this.m_fd)
+        fclose(this.m_fd);
+    this.init();
+    return true;
+}
+
+bool
+FitsInput::read_fits_header(void)
+{
+    // Arbitrary limit to the number of header blocks in a file before we
+    // conclude that it's a corrupted file. There are FITS files that *could*
+    // have more headers, but there is no real limit, so we just pick one.
+    // Somebody will let us know if they ever encounter a real world file that
+    // intentionally exceeds this.
+    constexpr i32 max_blocks = 10000;
+
+    for (i32 h = 0; h < max_blocks; ++h) {
+        std::String fits_header(HEADER_SIZE, 0);
+
+        // we read whole header at once
+        if (fread(&fits_header[0], 1, HEADER_SIZE, this.m_fd) != HEADER_SIZE) {
+            if (feof(this.m_fd))
+                this.errorfmt("Hit end of file unexpectedly (offset={})",
+                              ftell(this.m_fd));
+            else
+                this.errorfmt("read error");
+            return false;  // Read failed
+        }
+
+        bool found_end = false;
+        for (i32 i = 0; i < CARDS_PER_HEADER; ++i) {
+            std::String card(CARD_SIZE, 0);
+            // reading card number i
+            memcpy(&card[0], &fits_header[i * CARD_SIZE], CARD_SIZE);
+
+            std::String keyname, value;
+            fits_pvt::unpack_card(card, keyname, value);
+
+            // END means that this is end of the FITS header
+            // we can now add to the ImageSpec COMMENT, HISTORY and HIERARCH keys
+            if (keyname == "END") {
+                // removing white spaces that we use to separate lines of comments
+                // from the end ot the string
+                this.m_comment  = this.m_comment.substr(0,
+                                              this.m_comment.size() - this.m_sep.size());
+                this.m_history  = this.m_history.substr(0,
+                                              this.m_history.size() - this.m_sep.size());
+                this.m_hierarch = this.m_hierarch.substr(0, this.m_hierarch.size()
+                                                      - this.m_sep.size());
+                this.add_to_spec("Comment", this.m_comment);
+                this.add_to_spec("History", this.m_history);
+                this.add_to_spec("Hierarch", this.m_hierarch);
+                found_end = true;
+                break;
+            }
+
+            if (keyname == "SIMPLE" || keyname == "XTENSION")
+                continue;
+
+            // setting up some important fields
+            // m_bitpix - format of the data (eg. bpp)
+            // m_naxes - number of axes
+            // width, height and depth of the image
+            if (keyname == "BITPIX") {
+                this.m_bitpix = Strutil::stoi(&card[10]);
+                continue;
+            }
+            if (keyname == "NAXIS") {
+                this.m_naxes = Strutil::stoi(&card[10]);
+                this.m_naxis.resize(this.m_naxes);
+                continue;
+            }
+            if (Strutil::starts_with(keyname, "NAXIS")) {
+                i32 i = Strutil::stoi(keyname.substr(5));
+                if (i > 0 && i <= this.m_naxes)
+                    this.m_naxis[i - 1] = Strutil::stoi(&card[10]);
+                continue;
+            }
+            if (keyname == "ORIENTAT") {
+                this.add_to_spec("Orientation", value);
+                continue;
+            }
+            if (keyname == "DATE") {
+                this.add_to_spec("DateTime", this.convert_date(value));
+                continue;
+            }
+            if (keyname == "COMMENT") {
+                this.m_comment << (value + this.m_sep);
+                continue;
+            }
+            if (keyname == "HISTORY") {
+                this.m_history << (value + this.m_sep);
+                continue;
+            }
+            if (keyname == "HIERARCH") {
+                this.m_hierarch << (value + this.m_sep);
+                continue;
+            }
+
+            Strutil::to_lower(keyname);  // make lower case
+            if (keyname.size() >= 1)
+                keyname[0] = toupper(keyname[0]);
+            this.add_to_spec(keyname, value);
+        }
+
+        // Fix up dimensions
+        while (this.m_naxes > 1 && this.m_naxis[this.m_naxes - 1] == 1) {
+            --this.m_naxes;
+        }
+        if (this.m_naxes < 0 || this.m_naxes > 4) {
+            this.errorfmt("Number of data axes {} not supported", this.m_naxes);
+            return false;
+        }
+        this.m_spec.nchannels = 1;
+        this.m_spec.depth     = 1;
+        if (this.m_naxes == 0 || this.m_naxis[0] == 0) {
+            this.m_spec.width = this.m_spec.height = 0;
+        } else if (this.m_naxes == 1) {
+            this.m_spec.width  = this.m_naxis[0];
+            this.m_spec.height = 1;
+        } else if (this.m_naxes == 2) {
+            this.m_spec.width  = this.m_naxis[0];
+            this.m_spec.height = this.m_naxis[1];
+        } else if (this.m_naxes == 3 && this.m_naxis[0] <= 4) {
+            // 3D, small number of most-rapidly changing dimension: color image?
+            this.m_spec.nchannels = this.m_naxis[0];
+            this.m_spec.width     = this.m_naxis[1];
+            this.m_spec.height    = this.m_naxis[2];
+        } else if (this.m_naxes == 3) {
+            // 3D, large number of most-rapidly changing dimension: volume?
+            this.m_spec.width  = this.m_naxis[0];
+            this.m_spec.height = this.m_naxis[1];
+            this.m_spec.depth  = this.m_naxis[2];
+        } else if (this.m_naxes == 4) {
+            // 4D... volume + color?
+            this.m_spec.nchannels = this.m_naxis[0];
+            this.m_spec.width     = this.m_naxis[1];
+            this.m_spec.height    = this.m_naxis[2];
+            this.m_spec.depth     = this.m_naxis[3];
+        } else {
+            this.errorfmt("Don't know now to read {}-channel FITS image", this.m_naxes);
+            return false;
+        }
+        this.m_spec.full_width  = this.m_spec.width;
+        this.m_spec.full_height = this.m_spec.height;
+        this.m_spec.full_depth  = this.m_spec.depth;
+
+        this.m_spec.attribute("oiio:subimages", (i32)this.m_subimages.size());
+
+        // if (m_spec.width < 1 || m_spec.height < 1 || m_spec.depth < 1 ||
+        //     m_spec.nchannels < 1) {
+        //     errorfmt("Don't know now to read empty (0 pixel) FITS image");
+        //     return false;
+        // }
+
+        // if we didn't found END keyword in current header, we read next one
+        if (found_end)
+            return true;
+    }
+
+    this.errorfmt("No END keyword found after reading {} header blocks", max_blocks);
+    return false;  // Never found the end
+}
+
+void
+FitsInput::add_to_spec(const std::String& keyname, const std::String& value)
+{
+    // we don't add empty keys (or keys with empty values) to ImageSpec
+    if (!keyname.size() || !value.size())
+        return;
+
+    // COMMENT, HISTORY, HIERARCH and DATE keywords we save AS-IS
+    bool speckey = (keyname == "Comment" || keyname == "History"
+                    || keyname == "Hierarch");
+    if (speckey || keyname == "DateTime") {
+        this.m_spec.attribute(keyname, value);
+        return;
+    }
+
+    // converting string to float or integer
+    bool isNumSign = (value[0] == '+' || value[0] == '-' || value[0] == '.');
+    if (isdigit(value[0]) || isNumSign) {
+        f32 val = Strutil::stof(value);
+        if (val == (i32)val)
+            this.m_spec.attribute(keyname, (i32)val);
+        else
+            this.m_spec.attribute(keyname, val);
+    } else
+        this.m_spec.attribute(keyname, value);
+}
+
+void
+FitsInput::subimage_search()
+{
+    // saving position of the file, just for safe)
+    fpos_t fpos;
+    fgetpos(this.m_fd, &fpos);
+
+    // starting reading headers from the beginning of the file
+    fseek(this.m_fd, 0, SEEK_SET);
+
+    // we search for subimages by reading whole header and checking if it
+    // starts by "SIMPLE" keyword (primary header is always image header)
+    // or by "XTENSION= 'IMAGE   '" (it is image extensions)
+    std::String hdu(HEADER_SIZE, 0);
+    usize offset = 0;
+    while (fread(&hdu[0], 1, HEADER_SIZE, this.m_fd) == HEADER_SIZE) {
+        if (!strncmp(&hdu[0], "SIMPLE", 6)
+            || !strncmp(&hdu[0], "XTENSION= 'IMAGE   '", 20)) {
+            fits_pvt::Subimage newSub;
+            newSub.number = this.m_subimages.size();
+            newSub.offset = offset;
+            this.m_subimages.push_back(newSub);
+        }
+        offset += HEADER_SIZE;
+    }
+    fsetpos(this.m_fd, &fpos);
+}
+
+std::String
+FitsInput::convert_date(const std::String& date)
+{
+    using Strutil::stoi;
+    std::String ndate;
+    if (date[4] == '-') {
+        // YYYY-MM-DDThh:mm:ss convention is used since 1 January 2000
+        ndate = Strutil::fmt::format("{:04d}:{:02d}:{:02d}", stoi(&date[0]),
+                                     stoi(&date[5]), stoi(&date[8]));
+        if (date.size() >= 11 && date[10] == 'T')
+            ndate << Strutil::fmt::format(" {:02d}:{:02d}:{:02d}",
+                                          stoi(&date[11]), stoi(&date[14]),
+                                          stoi(&date[17]));
+        return ndate;
+    }
+
+    if (date[2] == '/') {
+        // DD/MM/YY convention was used before 1 January 2000
+        ndate = Strutil::fmt::format("19{:02d}:{:02d}:{:02d} 00:00:00",
+                                     stoi(&date[6]), stoi(&date[3]),
+                                     stoi(&date[0]));
+        return ndate;
+    }
+    // unrecognized format
+    return date;
+}
+} }

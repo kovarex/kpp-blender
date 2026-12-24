@@ -1,0 +1,553 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bmesh
+ */
+
+namespace blender {
+/**
+ * \param use_snap_center: Snap verts onto the plane.
+ * \param use_tag: Only bisect tagged edges and faces.
+ * Tagged vertices are also handled (needed for loose vertices),
+ * vertices used by tagged edges are tagged too.
+ * \param oflag_center: Operator flag, enabled for geometry on the axis (existing and created)
+ */
+}  // namespace blender
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bmesh
+ *
+ * Cut the geometry in half using a plane.
+ *
+ * \par Implementation
+ * This simply works by splitting tagged edges who's verts span either side of
+ * the plane, then splitting faces along their dividing verts.
+ * The only complex case is when a ngon spans the axis multiple times,
+ * in this case we need to do some extra checks to correctly bisect the ngon.
+ * see: #bm_face_bisect_verts
+ */
+
+namespace blender {
+/* -------------------------------------------------------------------- */
+/** \name Math Functions
+ * \{ */
+
+private i16 plane_point_test_v3(const f32 plane[4],
+                                const f32 co[3],
+                                const f32 eps,
+                                  f32 *r_depth)
+{
+  const f32 f = plane_point_side_v3(plane, co);
+  *r_depth = f;
+
+  if (f <= -eps) {
+    return -1;
+  }
+  if (f >= eps) {
+    return 1;
+  }
+  return 0;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name BMesh Element Accessors
+ *
+ * Wrappers to hide internal data-structure abuse,
+ * later we may want to move this into some hash lookup
+ * to a separate struct, but for now we can store in #BMesh data.
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name BMesh Flag Accessors
+ *
+ * Hide flag access
+ * (for more readable code since same flag is used differently for vert/edge-face).
+ * \{ */
+
+/** Enable when vertex is in the center and its faces have been added to the stack. */
+private inline __attribute__((always_inline)) __attribute__((__unused__)) void vert_is_center_enable(BMVert *v)
+{
+  _bm_elem_flag_enable(&(v)->head, BM_ELEM_TAG);
+}
+
+private inline __attribute__((always_inline)) __attribute__((__unused__)) void vert_is_center_disable(BMVert *v)
+{
+  _bm_elem_flag_disable(&(v)->head, BM_ELEM_TAG);
+}
+
+private inline __attribute__((always_inline)) __attribute__((__unused__)) bool vert_is_center_test(BMVert *v)
+{
+  return (_bm_elem_flag_test(&(v)->head, BM_ELEM_TAG) != 0);
+}
+
+private inline __attribute__((always_inline)) __attribute__((__unused__)) bool vert_pair_adjacent_in_orig_face(BMVert *v_a, BMVert *v_b, const uint f_len_orig)
+{
+  const uint delta = uint(std::abs(i32(/* The verts index within a face (temp var) */ (*((uint *)(&(v_a)->no[2])))) - i32(/* The verts index within a face (temp var) */ (*((uint *)(&(v_b)->no[2]))))));
+  return (((delta) == (1)) || ((delta) == (uint(f_len_orig - 1))));
+}
+
+/** Enable when the edge can be cut. */
+private inline __attribute__((always_inline)) __attribute__((__unused__)) void edge_is_cut_enable(BMEdge *e)
+{
+  _bm_elem_flag_enable(&(e)->head, BM_ELEM_TAG);
+}
+
+private inline __attribute__((always_inline)) __attribute__((__unused__)) void edge_is_cut_disable(BMEdge *e)
+{
+  _bm_elem_flag_disable(&(e)->head, BM_ELEM_TAG);
+}
+
+private inline __attribute__((always_inline)) __attribute__((__unused__)) bool edge_is_cut_test(BMEdge *e)
+{
+  return (_bm_elem_flag_test(&(e)->head, BM_ELEM_TAG) != 0);
+}
+
+/** Enable when the faces are added to the stack. */
+private inline __attribute__((always_inline)) __attribute__((__unused__)) void face_in_stack_enable(BMFace *f)
+{
+  _bm_elem_flag_disable(&(f)->head, BM_ELEM_TAG);
+}
+
+private inline __attribute__((always_inline)) __attribute__((__unused__)) void face_in_stack_disable(BMFace *f)
+{
+  _bm_elem_flag_enable(&(f)->head, BM_ELEM_TAG);
+}
+
+private inline __attribute__((always_inline)) __attribute__((__unused__)) bool face_in_stack_test(BMFace *f)
+{
+  return (_bm_elem_flag_test(&(f)->head, BM_ELEM_TAG) == 0);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name BMesh Face Bisect
+ * \{ */
+
+private void bm_face_bisect_verts(
+    BMesh *bm, BMFace *f, const f32 plane[4], const i16 oflag_center, const i16 oflag_new)
+{
+  /* Unlikely more than 2 verts are needed. */
+  const uint f_len_orig = uint(f->len);
+  Array<BMVert *, BM_DEFAULT_NGON_STACK_SIZE> vert_split_arr_buf(f_len_orig);
+  BMVert **vert_split_arr = vert_split_arr_buf.data();
+  u32 _vert_split_arr_index, _vert_split_arr_num_alloc;
+  BMLoop *l_iter, *l_first;
+  bool use_dirs[3] = {false, false, false};
+  bool is_inside = false;
+  /* True when the face contains one or more edges with both it's vertices on the plane.
+   * When set, centered loops are walked over to check if they need to be skipped. */
+  bool face_has_center_edge = false;
+
+  ((void)vert_split_arr, (void)((_vert_split_arr_index) = 0), (void)((_vert_split_arr_num_alloc) = (u32)(f_len_orig)));
+
+  l_first = ((f)->l_first);
+
+  /* Add plane-aligned verts to the stack and check we have verts from both sides in this face
+   * (that the face doesn't only have boundary verts on the plane for eg). */
+  l_iter = l_first;
+  do {
+    if (vert_is_center_test(l_iter->v)) {
+      assert(((i16 *)(&(l_iter->v)->head.index))[0] /* Direction -1/0/1 */ == 0);
+
+      /* If both are -1 or 1, or both are zero: don't flip 'inside' var while walking. */
+      ((i16 *)(&(l_iter->v)->head.index))[1] /* Skip Vert 0/1 */ = ((((i16 *)(&(l_iter->prev->v)->head.index))[0] /* Direction -1/0/1 */ ^ ((i16 *)(&(l_iter->next->v)->head.index))[0] /* Direction -1/0/1 */) ==
+                                                                      0);
+
+      ((void)vert_split_arr, (([&] { assert((_vert_split_arr_index) + (1) <= _vert_split_arr_num_alloc); }())), ((vert_split_arr)[(_vert_split_arr_index)++] = (l_iter->v)));
+
+      if (face_has_center_edge == false) {
+        if (vert_is_center_test(l_iter->prev->v)) {
+          face_has_center_edge = true;
+        }
+      }
+    }
+    use_dirs[((i16 *)(&(l_iter->v)->head.index))[0] /* Direction -1/0/1 */ + 1] = true;
+  } while ((l_iter = l_iter->next) != l_first);
+
+  if ((((void)vert_split_arr, (_vert_split_arr_index)) > 1) && (use_dirs[0] && use_dirs[2])) {
+    if (((void)vert_split_arr, (_vert_split_arr_index)) == 2) [[likely]] {
+      BMLoop *l_new;
+      BMLoop *l_a, *l_b;
+
+      l_a = BM_face_vert_share_loop(f, vert_split_arr[0]);
+      l_b = BM_face_vert_share_loop(f, vert_split_arr[1]);
+
+      /* Common case, just cut the face once. */
+      BM_face_split(bm, f, l_a, l_b, &l_new, nullptr, true);
+      if (l_new) {
+        if (oflag_center | oflag_new) {
+          _bmo_elem_flag_enable(bm, ((void)0, (BMEdge_OFlag *)l_new->e)->oflags, oflag_center | oflag_new);
+        }
+        if (oflag_new) {
+          _bmo_elem_flag_enable(bm, ((void)0, (BMFace_OFlag *)l_new->f)->oflags, oflag_new);
+        }
+      }
+    }
+    else {
+      /* Less common case, _complicated_ we need to calculate how to do multiple cuts. */
+
+      uint i = 0;
+
+      /* ---- */
+      /* Check contiguous spans of centered vertices (skipping when necessary). */
+      if (face_has_center_edge) {
+        /* Loop indices need to be set for adjacency checks. */
+        l_iter = l_first;
+        do {
+          /* The verts index within a face (temp var) */ (*((uint *)(&(l_iter->v)->no[2]))) = i++;
+        } while ((l_iter = l_iter->next) != l_first);
+
+        /* Start out on a non-centered vertex so a span of centered vertices can be looped over
+         * without having to scan backwards as well as forwards. */
+        BMLoop *l_first_non_center = l_first;
+        while (vert_is_center_test(l_first_non_center->v)) {
+          l_first_non_center = l_first_non_center->next;
+        }
+
+        l_iter = l_first_non_center;
+        do {
+          if (((i16 *)(&(l_iter->v)->head.index))[1] /* Skip Vert 0/1 */) {
+            continue;
+          }
+          /* No need to check the previous as the iteration starts on a non-centered vertex. */
+          if (!(vert_is_center_test(l_iter->v) && vert_is_center_test(l_iter->next->v))) {
+            continue;
+          }
+
+          /* Walk over the next loops as long as they are centered. */
+          BMLoop *l_prev = l_iter->prev;
+          BMLoop *l_next = l_iter->next->next;
+          /* No need to scan the previous vertices,
+           * these will have been dealt with in previous steps. */
+          assert(!vert_is_center_test(l_prev->v));
+          while (vert_is_center_test(l_next->v)) {
+            l_next = l_next->next;
+          }
+
+          /* Skip all vertices when the edges connected to the beginning/end
+           * of the range are on a different side of the bisecting plane. */
+          if (!(((i16 *)(&(l_prev->v)->head.index))[0] /* Direction -1/0/1 */ ^ ((i16 *)(&(l_next->v)->head.index))[0] /* Direction -1/0/1 */)) {
+            assert(!vert_is_center_test(l_prev->v));
+            l_iter = l_prev->next;
+            while (l_iter != l_next) {
+              assert(vert_is_center_test(l_iter->v));
+              ((i16 *)(&(l_iter->v)->head.index))[1] /* Skip Vert 0/1 */ = true;
+              l_iter = l_iter->next;
+            }
+          }
+          /* Step over the span already handled, even if skip wasn't set. */
+          l_iter = l_next->prev;
+        } while ((l_iter = l_iter->next) != l_first_non_center);
+      }
+
+      Array<BMFace *, BM_DEFAULT_NGON_STACK_SIZE> face_split_arr_buf(((void)vert_split_arr, (_vert_split_arr_index)));
+      BMFace **face_split_arr = face_split_arr_buf.data();
+      u32 _face_split_arr_index, _face_split_arr_num_alloc;
+
+      f32 sort_dir[3];
+
+      /* ---- */
+      /* Calculate the direction to sort verts in the face intersecting the plane */
+
+      /* The exact direction isn't important, vertices just need to be sorted across the face.
+       * (`sort_dir` could be flipped either way). */
+      assert(BM_face_is_normal_valid(f));
+      cross_v3_v3v3(sort_dir, f->no, plane);
+      if (normalize_v3(sort_dir) == 0.0f) [[unlikely]] {
+        /* find any 2 verts and get their direction */
+        for (i = 0; i < ((void)vert_split_arr, (_vert_split_arr_index)); i++) {
+          if (!equals_v3v3(vert_split_arr[0]->co, vert_split_arr[i]->co)) {
+            sub_v3_v3v3(sort_dir, vert_split_arr[0]->co, vert_split_arr[i]->co);
+            normalize_v3(sort_dir);
+          }
+        }
+        if (i == ((void)vert_split_arr, (_vert_split_arr_index))) [[unlikely]] {
+          /* Ok, we can't do anything useful here,
+           * face has no area or so, bail out, this is highly unlikely but not impossible. */
+          goto finally;
+        }
+      }
+
+      /* ---- */
+      /* Sort the verts across the face from one side to another. */
+      for (i = 0; i < ((void)vert_split_arr, (_vert_split_arr_index)); i++) {
+        BMVert *v = vert_split_arr[i];
+        ((v)->no[1]) /* Temp value for sorting. */ = dot_v3v3(sort_dir, v->co);
+      }
+
+      std::sort(
+          vert_split_arr,
+          vert_split_arr + ((void)vert_split_arr, (_vert_split_arr_index)),
+          [](BMVert *v_a, BMVert *v_b) { return ((v_a)->no[1]) /* Temp value for sorting. */ < ((v_b)->no[1]) /* Temp value for sorting. */; });
+
+      /* ---- */
+      /* Split the face across sorted splits. */
+
+      /* NOTE: we don't know which face gets which splits,
+       * so at the moment we have to search all faces for the vert pair,
+       * while not all that nice, typically there are < 5 resulting faces,
+       * so its not _that_ bad. */
+
+      ((void)face_split_arr, (void)((_face_split_arr_index) = 0), (void)((_face_split_arr_num_alloc) = (u32)(((void)vert_split_arr, (_vert_split_arr_index)))));
+      ((void)face_split_arr, (([&] { assert((_face_split_arr_index) + (1) <= _face_split_arr_num_alloc); }())), ((face_split_arr)[(_face_split_arr_index)++] = (f)));
+
+      for (i = 0; i < ((void)vert_split_arr, (_vert_split_arr_index)) - 1; i++) {
+        BMVert *v_a = vert_split_arr[i];
+        BMVert *v_b = vert_split_arr[i + 1];
+
+        if (face_has_center_edge) {
+          if (vert_pair_adjacent_in_orig_face(v_a, v_b, f_len_orig)) {
+            continue;
+          }
+        }
+
+        if (!((i16 *)(&(v_a)->head.index))[1] /* Skip Vert 0/1 */) {
+          is_inside = !is_inside;
+        }
+
+        if (is_inside) {
+          BMLoop *l_a, *l_b;
+          bool found = false;
+          uint j;
+
+          for (j = 0; j < ((void)face_split_arr, (_face_split_arr_index)); j++) {
+            /* It would be nice to avoid loop lookup here,
+             * but we need to know which face the verts are in. */
+            if ((l_a = BM_face_vert_share_loop(face_split_arr[j], v_a)) &&
+                (l_b = BM_face_vert_share_loop(face_split_arr[j], v_b)))
+            {
+              found = true;
+              break;
+            }
+          }
+
+          /* Ideally won't happen, but it can for self-intersecting faces. */
+          // BLI_assert(found == true);
+
+          /* In fact this simple test is good enough, test if the loops are adjacent. */
+          if (found && !BM_loop_is_adjacent(l_a, l_b)) {
+            BMLoop *l_new;
+            BMFace *f_tmp;
+            f_tmp = BM_face_split(bm, face_split_arr[j], l_a, l_b, &l_new, nullptr, true);
+
+            if (l_new) {
+              if (oflag_center | oflag_new) {
+                _bmo_elem_flag_enable(bm, ((void)0, (BMEdge_OFlag *)l_new->e)->oflags, oflag_center | oflag_new);
+              }
+              if (oflag_new) {
+                _bmo_elem_flag_enable(bm, ((void)0, (BMFace_OFlag *)l_new->f)->oflags, oflag_new);
+              }
+            }
+
+            if (f_tmp) {
+              if (f_tmp != face_split_arr[j]) {
+                ((void)face_split_arr, (([&] { assert((_face_split_arr_index) + (1) <= _face_split_arr_num_alloc); }())), ((face_split_arr)[(_face_split_arr_index)++] = (f_tmp)));
+                assert(((void)face_split_arr, (_face_split_arr_index)) <= ((void)vert_split_arr, (_vert_split_arr_index)));
+              }
+            }
+          }
+        }
+        else {
+          // printf("no intersect\n");
+        }
+      }
+    }
+  }
+
+finally:
+  (void)vert_split_arr;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Public BMesh Bisect Function
+ * \{ */
+
+void BM_mesh_bisect_plane(BMesh *bm,
+                          const f32 plane[4],
+                          const bool use_snap_center,
+                          const bool use_tag,
+                          const i16 oflag_center,
+                          const i16 oflag_new,
+                          const f32 eps)
+{
+  uint einput_len;
+  uint i;
+  BMEdge **edges_arr = MEM_new_array_uninitialized<BMEdge *>(usize(bm->totedge), "BM_mesh_bisect_plane");
+
+  LinkNode *face_stack; BLI_mempool *face_stack_pool_; BMFace * face_stack_type_;
+
+  BMVert *v;
+  BMFace *f;
+
+  BMIter iter;
+
+  /* Needed when `use_snap_center` moves vertices. */
+  Set<BMFace *> faces_deferred_normal_update;
+
+  if (use_tag) {
+    /* Build tagged edge array. */
+    BMEdge *e;
+    einput_len = 0;
+
+    /* Keep vertex tags set by the caller (needed for loose vertices),
+     * edge tags are flushed to their vertices below. */
+    for (((void)0), *((void **)&e) = ((void)0, BM_iter_new(&iter, bm, BM_EDGES_OF_MESH, nullptr)), i = 0; e; ((void)0), *((void **)&e) = BM_iter_step(&iter), (i)++) {
+      if (edge_is_cut_test(e)) {
+        edges_arr[einput_len++] = e;
+
+        /* Flush edge tags to verts. */
+        _bm_elem_flag_enable(&(e->v1)->head, BM_ELEM_TAG);
+        _bm_elem_flag_enable(&(e->v2)->head, BM_ELEM_TAG);
+      }
+    }
+
+    /* Face tags are set by caller. */
+  }
+  else {
+    BMEdge *e;
+    einput_len = uint(bm->totedge);
+    for (((void)0), *((void **)&e) = ((void)0, BM_iter_new(&iter, bm, BM_EDGES_OF_MESH, nullptr)), i = 0; e; ((void)0), *((void **)&e) = BM_iter_step(&iter), (i)++) {
+      edge_is_cut_enable(e);
+      edges_arr[i] = e;
+    }
+
+    for (((void)0), *((void **)&f) = ((void)0, BM_iter_new(&iter, bm, BM_FACES_OF_MESH, nullptr)); f; ((void)0), *((void **)&f) = BM_iter_step(&iter)) {
+      face_in_stack_disable(f);
+    }
+  }
+
+  for (((void)0), *((void **)&v) = ((void)0, BM_iter_new(&iter, bm, BM_VERTS_OF_MESH, nullptr)); v; ((void)0), *((void **)&v) = BM_iter_step(&iter)) {
+    if (use_tag && !_bm_elem_flag_test(&(v)->head, BM_ELEM_TAG)) {
+      vert_is_center_disable(v);
+
+      /* These should never be accessed. */
+      ((i16 *)(&(v)->head.index))[0] /* Direction -1/0/1 */ = 0;
+      ((v)->no[0]) /* Distance from the plane. */ = 0.0f;
+
+      continue;
+    }
+
+    vert_is_center_disable(v);
+    ((i16 *)(&(v)->head.index))[0] /* Direction -1/0/1 */ = plane_point_test_v3(plane, v->co, eps, &((v)->no[0]) /* Distance from the plane. */);
+
+    if (((i16 *)(&(v)->head.index))[0] /* Direction -1/0/1 */ == 0) {
+      if (oflag_center) {
+        _bmo_elem_flag_enable(bm, ((void)0, (BMVert_OFlag *)v)->oflags, oflag_center);
+      }
+      if (use_snap_center) {
+        f32 co_center[3];
+        closest_to_plane_v3(co_center, plane, v->co);
+        if (!equals_v3v3(co_center, v->co)) {
+          copy_v3_v3(v->co, co_center);
+          BMIter itersub;
+          for (((void)0), *((void **)&f) = ((void)0, BM_iter_new(&itersub, nullptr, BM_FACES_OF_VERT, v)); f; ((void)0), *((void **)&f) = BM_iter_step(&itersub)) {
+            faces_deferred_normal_update.add(f);
+          }
+        }
+      }
+    }
+  }
+
+  for (BMFace *f_iter : faces_deferred_normal_update) {
+    BM_face_normal_update(f_iter);
+  }
+
+  /* Store a stack of faces to be evaluated for splitting. */
+  { face_stack = nullptr; face_stack_pool_ = BLI_mempool_create(sizeof(LinkNode), 0, 64, BLI_MEMPOOL_NOP); } (void)0;
+
+  for (i = 0; i < einput_len; i++) {
+    /* We could check `edge_is_cut_test(e)` but there is no point. */
+    BMEdge *e = edges_arr[i];
+    const i32 side[2] = {((i16 *)(&(e->v1)->head.index))[0] /* Direction -1/0/1 */, ((i16 *)(&(e->v2)->head.index))[0] /* Direction -1/0/1 */};
+    const f32 dist[2] = {((e->v1)->no[0]) /* Distance from the plane. */, ((e->v2)->no[0]) /* Distance from the plane. */};
+
+    if (side[0] && side[1] && (side[0] != side[1])) {
+      const f32 e_fac = dist[0] / (dist[0] - dist[1]);
+      BMVert *v_new;
+
+      if (e->l) {
+        BMLoop *l_iter, *l_first;
+        l_iter = l_first = e->l;
+        do {
+          if (!face_in_stack_test(l_iter->f)) {
+            face_in_stack_enable(l_iter->f);
+            (((void)(((decltype(face_stack_type_))0) != (0 ? (l_iter->f) : ((decltype(face_stack_type_))0)))), BLI_linklist_prepend_pool(&(face_stack), l_iter->f, face_stack_pool_));
+          }
+        } while ((l_iter = l_iter->radial_next) != l_first);
+      }
+
+      {
+        BMEdge *e_new;
+        v_new = BM_edge_split(bm, e, e->v1, &e_new, e_fac);
+        if (oflag_new) {
+          _bmo_elem_flag_enable(bm, ((void)0, (BMEdge_OFlag *)e_new)->oflags, oflag_new);
+        }
+      }
+
+      vert_is_center_enable(v_new);
+      if (oflag_new | oflag_center) {
+        _bmo_elem_flag_enable(bm, ((void)0, (BMVert_OFlag *)v_new)->oflags, oflag_new | oflag_center);
+      }
+
+      ((i16 *)(&(v_new)->head.index))[0] /* Direction -1/0/1 */ = 0;
+      ((v_new)->no[0]) /* Distance from the plane. */ = 0.0f;
+    }
+    else if (side[0] == 0 || side[1] == 0) {
+      /* Check if either edge verts are aligned,
+       * if so - tag and push all faces that use it into the stack. */
+      uint j;
+      for (((void)0), *((void **)&v) = ((void)0, BM_iter_new(&iter, nullptr, BM_VERTS_OF_EDGE, e)), j = 0; v; ((void)0), *((void **)&v) = BM_iter_step(&iter), (j)++) {
+        if (side[j] == 0) {
+          if (vert_is_center_test(v) == 0) {
+            BMIter itersub;
+            BMLoop *l_iter;
+
+            vert_is_center_enable(v);
+
+            for (((void)0), *((void **)&l_iter) = ((void)0, BM_iter_new(&itersub, nullptr, BM_LOOPS_OF_VERT, v)); l_iter; ((void)0), *((void **)&l_iter) = BM_iter_step(&itersub)) {
+              if (!face_in_stack_test(l_iter->f)) {
+                face_in_stack_enable(l_iter->f);
+                (((void)(((decltype(face_stack_type_))0) != (0 ? (l_iter->f) : ((decltype(face_stack_type_))0)))), BLI_linklist_prepend_pool(&(face_stack), l_iter->f, face_stack_pool_));
+              }
+            }
+          }
+        }
+      }
+
+      /* If both verts are on the center - tag it. */
+      if (oflag_center) {
+        if (side[0] == 0 && side[1] == 0) {
+          _bmo_elem_flag_enable(bm, ((void)0, (BMEdge_OFlag *)e)->oflags, oflag_center);
+        }
+      }
+    }
+  }
+
+  MEM_delete(edges_arr);
+
+  while ((f = (decltype(face_stack_type_))(face_stack ? BLI_linklist_pop_pool(&(face_stack), face_stack_pool_) : nullptr))) {
+    bm_face_bisect_verts(bm, f, plane, oflag_center, oflag_new);
+  }
+
+  /* Caused by access macros: #BM_VERT_DIR, #BM_VERT_SKIP. */
+  bm->elem_index_dirty |= BM_VERT;
+
+  /* Now we have all faces to split in the stack. */
+  { BLI_mempool_destroy(face_stack_pool_); face_stack_pool_ = nullptr; (void)face_stack_pool_; face_stack = nullptr; (void)face_stack; (void)&(face_stack_type_); } (void)0;
+}
+
+/** \} */
+}  // namespace blender

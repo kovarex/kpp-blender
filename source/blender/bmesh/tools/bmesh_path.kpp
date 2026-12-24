@@ -1,0 +1,586 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bmesh
+ */
+
+namespace blender {
+struct BMCalcPathParams {
+  uint use_topology_distance : 1;
+  uint use_step_face : 1;
+};
+}  // namespace blender
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup bmesh
+ *
+ * Find a path between 2 elements.
+ *
+ * \note All 3 functions are similar, changes to one most likely apply to another.
+ */
+
+namespace blender {
+private const auto COST_INIT_MAX = FLT_MAX;
+
+/* -------------------------------------------------------------------- */
+/** \name Generic Helpers
+ * \{ */
+
+/**
+ * Use skip options when we want to start measuring from a boundary.
+ */
+private f32 step_cost_3_v3_ex(
+    const f32 v1[3], const f32 v2[3], const f32 v3[3], bool skip_12, bool skip_23)
+{
+  f32 d1[3], d2[3];
+
+  /* The cost is based on the simple sum of the length of the two edges. */
+  sub_v3_v3v3(d1, v2, v1);
+  sub_v3_v3v3(d2, v3, v2);
+  const f32 cost_12 = normalize_v3(d1);
+  const f32 cost_23 = normalize_v3(d2);
+  const f32 cost = ((skip_12 ? 0.0f : cost_12) + (skip_23 ? 0.0f : cost_23));
+
+  /* But is biased to give higher values to sharp turns, so that it will take paths with
+   * fewer "turns" when selecting between equal-weighted paths between the two edges. */
+  return cost * (1.0f + 0.5f * (2.0f - sqrtf(fabsf(dot_v3v3(d1, d2)))));
+}
+
+private f32 step_cost_3_v3(const f32 v1[3], const f32 v2[3], const f32 v3[3])
+{
+  return step_cost_3_v3_ex(v1, v2, v3, false, false);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name BM_mesh_calc_path_vert
+ * \{ */
+
+private void verttag_add_adjacent(HeapSimple *heap,
+                                  BMVert *v_a,
+                                  BMVert **verts_prev,
+                                  f32 *cost,
+                                  const BMCalcPathParams *params)
+{
+  const i32 v_a_index = _bm_elem_index_get(&(v_a)->head);
+
+  {
+    BMIter eiter;
+    BMEdge *e;
+    /* Loop over faces of face, but do so by first looping over loops. */
+    for (((void)0), *((void **)&e) = ((void)0, BM_iter_new(&eiter, nullptr, BM_EDGES_OF_VERT, v_a)); e; ((void)0), *((void **)&e) = BM_iter_step(&eiter)) {
+      BMVert *v_b = BM_edge_other_vert(e, v_a);
+      if (!_bm_elem_flag_test(&(v_b)->head, BM_ELEM_TAG)) {
+        /* We know 'v_b' is not visited, check it out! */
+        const i32 v_b_index = _bm_elem_index_get(&(v_b)->head);
+        const f32 cost_cut = params->use_topology_distance ? 1.0f : len_v3v3(v_a->co, v_b->co);
+        const f32 cost_new = cost[v_a_index] + cost_cut;
+
+        if (cost[v_b_index] > cost_new) {
+          cost[v_b_index] = cost_new;
+          verts_prev[v_b_index] = v_a;
+          BLI_heapsimple_insert(heap, cost_new, v_b);
+        }
+      }
+    }
+  }
+
+  if (params->use_step_face) {
+    BMIter liter;
+    BMLoop *l;
+    /* Loop over faces of face, but do so by first looping over loops. */
+    for (((void)0), *((void **)&l) = ((void)0, BM_iter_new(&liter, nullptr, BM_LOOPS_OF_VERT, v_a)); l; ((void)0), *((void **)&l) = BM_iter_step(&liter)) {
+      if (l->f->len > 3) {
+        /* Skip loops on adjacent edges. */
+        BMLoop *l_iter = l->next->next;
+        do {
+          BMVert *v_b = l_iter->v;
+          if (!_bm_elem_flag_test(&(v_b)->head, BM_ELEM_TAG)) {
+            /* We know 'v_b' is not visited, check it out! */
+            const i32 v_b_index = _bm_elem_index_get(&(v_b)->head);
+            const f32 cost_cut = params->use_topology_distance ? 1.0f :
+                                                                   len_v3v3(v_a->co, v_b->co);
+            const f32 cost_new = cost[v_a_index] + cost_cut;
+
+            if (cost[v_b_index] > cost_new) {
+              cost[v_b_index] = cost_new;
+              verts_prev[v_b_index] = v_a;
+              BLI_heapsimple_insert(heap, cost_new, v_b);
+            }
+          }
+        } while ((l_iter = l_iter->next) != l->prev);
+      }
+    }
+  }
+}
+
+LinkNode *BM_mesh_calc_path_vert(BMesh *bm,
+                                 BMVert *v_src,
+                                 BMVert *v_dst,
+                                 const BMCalcPathParams *params,
+                                 bool (*filter_fn)(BMVert *, void *user_data),
+                                 void *user_data)
+{
+  LinkNode *path = nullptr;
+  /* #BM_ELEM_TAG flag is used to store visited edges. */
+  BMVert *v;
+  BMIter viter;
+  HeapSimple *heap;
+  f32 *cost;
+  BMVert **verts_prev;
+  i32 i, totvert;
+
+  /* NOTE: would pass #BM_EDGE except we are looping over all faces anyway. */
+  // BM_mesh_elem_index_ensure(bm, BM_VERT /* | BM_EDGE */); // NOT NEEDED FOR FACETAG
+
+  for (((void)0), *((void **)&v) = ((void)0, BM_iter_new(&viter, bm, BM_VERTS_OF_MESH, nullptr)), i = 0; v; ((void)0), *((void **)&v) = BM_iter_step(&viter), (i)++) {
+    _bm_elem_flag_set(&(v)->head, BM_ELEM_TAG, !filter_fn(v, user_data));
+    _bm_elem_index_set(&(v)->head, i); /* set_inline */
+  }
+  bm->elem_index_dirty &= ~BM_VERT;
+
+  /* Allocate. */
+  totvert = bm->totvert;
+  verts_prev = MEM_new_array_zeroed<BMVert *>(totvert, "BM_mesh_calc_path_vert");
+  cost = MEM_new_array_uninitialized<f32>(totvert, "BM_mesh_calc_path_vert");
+
+  std::fillN(cost, totvert, COST_INIT_MAX);
+
+  /*
+   * Arrays are now filled as follows:
+   *
+   * As the search continues, `verts_prev[n]` will be the previous verts on the shortest
+   * path found so far to face `n`. #BM_ELEM_TAG is used to tag elements we have visited,
+   * `cost[n]` will contain the length of the shortest
+   * path to face n found so far, Finally, heap is a priority heap which is built on the
+   * the same data as the cost array, but inverted: it is a work-list of faces prioritized
+   * by the shortest path found so far to the face.
+   */
+
+  /* Regular dijkstra shortest path, but over faces instead of vertices. */
+  heap = BLI_heapsimple_new();
+  BLI_heapsimple_insert(heap, 0.0f, v_src);
+  cost[_bm_elem_index_get(&(v_src)->head)] = 0.0f;
+
+  while (!BLI_heapsimple_is_empty(heap)) {
+    v = static_cast<BMVert *>(BLI_heapsimple_pop_min(heap));
+
+    if (v == v_dst) {
+      break;
+    }
+
+    if (!_bm_elem_flag_test(&(v)->head, BM_ELEM_TAG)) {
+      _bm_elem_flag_enable(&(v)->head, BM_ELEM_TAG);
+      verttag_add_adjacent(heap, v, verts_prev, cost, params);
+    }
+  }
+
+  if (v == v_dst) {
+    do {
+      BLI_linklist_prepend(&path, v);
+    } while ((v = verts_prev[_bm_elem_index_get(&(v)->head)]));
+  }
+
+  MEM_delete(verts_prev);
+  MEM_delete(cost);
+  BLI_heapsimple_free(heap, nullptr);
+
+  return path;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name BM_mesh_calc_path_edge
+ * \{ */
+
+private f32 edgetag_cut_cost_vert(BMEdge *e_a, BMEdge *e_b, BMVert *v)
+{
+  BMVert *v1 = BM_edge_other_vert(e_a, v);
+  BMVert *v2 = BM_edge_other_vert(e_b, v);
+  return step_cost_3_v3(v1->co, v->co, v2->co);
+}
+
+private f32 edgetag_cut_cost_face(BMEdge *e_a, BMEdge *e_b, BMFace *f)
+{
+  f32 e_a_cent[3], e_b_cent[3], f_cent[3];
+
+  mid_v3_v3v3(e_a_cent, e_a->v1->co, e_a->v1->co);
+  mid_v3_v3v3(e_b_cent, e_b->v1->co, e_b->v1->co);
+
+  BM_face_calc_center_median_weighted(f, f_cent);
+
+  return step_cost_3_v3(e_a_cent, e_b_cent, f_cent);
+}
+
+private void edgetag_add_adjacent(HeapSimple *heap,
+                                  BMEdge *e_a,
+                                  BMEdge **edges_prev,
+                                  f32 *cost,
+                                  const BMCalcPathParams *params)
+{
+  const i32 e_a_index = _bm_elem_index_get(&(e_a)->head);
+
+  /* Unlike vert/face, stepping faces disables scanning connected edges
+   * and only steps over faces (selecting a ring of edges instead of a loop). */
+  if (params->use_step_face == false || e_a->l == nullptr) {
+    BMIter viter;
+    BMVert *v;
+
+    BMIter eiter;
+    BMEdge *e_b;
+
+    for (((void)0), *((void **)&v) = ((void)0, BM_iter_new(&viter, nullptr, BM_VERTS_OF_EDGE, e_a)); v; ((void)0), *((void **)&v) = BM_iter_step(&viter)) {
+      /* Don't walk over previous vertex. */
+      if ((edges_prev[e_a_index]) && BM_vert_in_edge(edges_prev[e_a_index], v)) {
+        continue;
+      }
+
+      for (((void)0), *((void **)&e_b) = ((void)0, BM_iter_new(&eiter, nullptr, BM_EDGES_OF_VERT, v)); e_b; ((void)0), *((void **)&e_b) = BM_iter_step(&eiter)) {
+        if (!_bm_elem_flag_test(&(e_b)->head, BM_ELEM_TAG) &&
+            /* Prevent the path overlapping itself in rare cases, see: #137456. */
+            !_bm_elem_flag_test(&(BM_edge_other_vert(e_b, v))->head, BM_ELEM_TAG))
+        {
+          /* We know 'e_b' is not visited, check it out! */
+          const i32 e_b_index = _bm_elem_index_get(&(e_b)->head);
+          const f32 cost_cut = params->use_topology_distance ?
+                                     1.0f :
+                                     edgetag_cut_cost_vert(e_a, e_b, v);
+          const f32 cost_new = cost[e_a_index] + cost_cut;
+
+          if (cost[e_b_index] > cost_new) {
+            cost[e_b_index] = cost_new;
+            edges_prev[e_b_index] = e_a;
+            BLI_heapsimple_insert(heap, cost_new, e_b);
+          }
+        }
+      }
+    }
+  }
+  else {
+    BMLoop *l_first, *l_iter;
+
+    l_iter = l_first = e_a->l;
+    do {
+      BMLoop *l_cycle_iter, *l_cycle_end;
+
+      l_cycle_iter = l_iter->next;
+      l_cycle_end = l_iter;
+
+/* Good, but we need to allow this otherwise paths may fail to connect at all. */
+
+      do {
+        BMEdge *e_b = l_cycle_iter->e;
+        if (!_bm_elem_flag_test(&(e_b)->head, BM_ELEM_TAG)) {
+          /* We know 'e_b' is not visited, check it out! */
+          const i32 e_b_index = _bm_elem_index_get(&(e_b)->head);
+          const f32 cost_cut = params->use_topology_distance ?
+                                     1.0f :
+                                     edgetag_cut_cost_face(e_a, e_b, l_iter->f);
+          const f32 cost_new = cost[e_a_index] + cost_cut;
+
+          if (cost[e_b_index] > cost_new) {
+            cost[e_b_index] = cost_new;
+            edges_prev[e_b_index] = e_a;
+            BLI_heapsimple_insert(heap, cost_new, e_b);
+          }
+        }
+      } while ((l_cycle_iter = l_cycle_iter->next) != l_cycle_end);
+    } while ((l_iter = l_iter->radial_next) != l_first);
+  }
+}
+
+LinkNode *BM_mesh_calc_path_edge(BMesh *bm,
+                                 BMEdge *e_src,
+                                 BMEdge *e_dst,
+                                 const BMCalcPathParams *params,
+                                 bool (*filter_fn)(BMEdge *, void *user_data),
+                                 void *user_data)
+{
+  LinkNode *path = nullptr;
+  /* #BM_ELEM_TAG flag is used to store visited edges. */
+  BMIter iter;
+  HeapSimple *heap;
+  f32 *cost;
+  BMEdge **edges_prev;
+  i32 i, totedge;
+
+  {
+    BMVert *v;
+    for (((void)0), *((void **)&v) = ((void)0, BM_iter_new(&iter, bm, BM_VERTS_OF_MESH, nullptr)), i = 0; v; ((void)0), *((void **)&v) = BM_iter_step(&iter), (i)++) {
+      _bm_elem_flag_disable(&(v)->head, BM_ELEM_TAG);
+      _bm_elem_index_set(&(v)->head, i); /* set_inline */
+    }
+    bm->elem_index_dirty &= ~BM_VERT;
+  }
+
+  {
+    BMEdge *e;
+    for (((void)0), *((void **)&e) = ((void)0, BM_iter_new(&iter, bm, BM_EDGES_OF_MESH, nullptr)), i = 0; e; ((void)0), *((void **)&e) = BM_iter_step(&iter), (i)++) {
+      _bm_elem_flag_set(&(e)->head, BM_ELEM_TAG, !filter_fn(e, user_data));
+      _bm_elem_index_set(&(e)->head, i); /* set_inline */
+    }
+    bm->elem_index_dirty &= ~BM_EDGE;
+  }
+
+  /* Allocate. */
+  totedge = bm->totedge;
+  edges_prev = MEM_new_array_zeroed<BMEdge *>(totedge, "BM_mesh_calc_path_edge");
+  cost = MEM_new_array_uninitialized<f32>(totedge, "BM_mesh_calc_path_edge");
+
+  std::fillN(cost, totedge, COST_INIT_MAX);
+
+  /*
+   * Arrays are now filled as follows:
+   *
+   * As the search continues, `edges_prev[n]` will be the previous edge on the shortest
+   * path found so far to edge `n`. #BM_ELEM_TAG is used to tag elements we have visited,
+   * `cost[n]` will contain the length of the shortest
+   * path to edge n found so far, Finally, heap is a priority heap which is built on the
+   * the same data as the cost array, but inverted: it is a work-list of edges prioritized
+   * by the shortest path found so far to the edge.
+   */
+
+  /* Regular dijkstra shortest path, but over edges instead of vertices. */
+  heap = BLI_heapsimple_new();
+  BLI_heapsimple_insert(heap, 0.0f, e_src);
+  cost[_bm_elem_index_get(&(e_src)->head)] = 0.0f;
+
+  BMEdge *e = nullptr;
+  while (!BLI_heapsimple_is_empty(heap)) {
+    e = static_cast<BMEdge *>(BLI_heapsimple_pop_min(heap));
+
+    if (e == e_dst) {
+      break;
+    }
+
+    if (!_bm_elem_flag_test(&(e)->head, BM_ELEM_TAG)) {
+      _bm_elem_flag_enable(&(e)->head, BM_ELEM_TAG);
+
+      /* Prevent the path overlapping itself in rare cases, see: #137456. */
+      _bm_elem_flag_enable(&(e->v1)->head, BM_ELEM_TAG);
+      _bm_elem_flag_enable(&(e->v2)->head, BM_ELEM_TAG);
+
+      edgetag_add_adjacent(heap, e, edges_prev, cost, params);
+    }
+  }
+
+  if (e == e_dst) {
+    do {
+      BLI_linklist_prepend(&path, e);
+    } while ((e = edges_prev[_bm_elem_index_get(&(e)->head)]));
+  }
+
+  MEM_delete(edges_prev);
+  MEM_delete(cost);
+  BLI_heapsimple_free(heap, nullptr);
+
+  return path;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name BM_mesh_calc_path_face
+ * \{ */
+
+private f32 facetag_cut_cost_edge(BMFace *f_a,
+                                  BMFace *f_b,
+                                  BMEdge *e,
+                                  const void *const f_endpoints[2])
+{
+  f32 f_a_cent[3];
+  f32 f_b_cent[3];
+  f32 e_cent[3];
+
+  BM_face_calc_center_median_weighted(f_a, f_a_cent);
+  BM_face_calc_center_median_weighted(f_b, f_b_cent);
+  /* For triangle fans it gives better results to pick a point on the edge. */
+  {
+    f32 ix_e[3], ix_f[3];
+    isect_line_line_v3(e->v1->co, e->v2->co, f_a_cent, f_b_cent, ix_e, ix_f);
+    const f32 factor = line_point_factor_v3(ix_e, e->v1->co, e->v2->co);
+    if (factor < 0.0f) {
+      copy_v3_v3(e_cent, e->v1->co);
+    }
+    else if (factor > 1.0f) {
+      copy_v3_v3(e_cent, e->v2->co);
+    }
+    else {
+      copy_v3_v3(e_cent, ix_e);
+    }
+  }
+
+  return step_cost_3_v3_ex(
+      f_a_cent, e_cent, f_b_cent, (f_a == f_endpoints[0]), (f_b == f_endpoints[1]));
+}
+
+private f32 facetag_cut_cost_vert(BMFace *f_a,
+                                  BMFace *f_b,
+                                  BMVert *v,
+                                  const void *const f_endpoints[2])
+{
+  f32 f_a_cent[3];
+  f32 f_b_cent[3];
+
+  BM_face_calc_center_median_weighted(f_a, f_a_cent);
+  BM_face_calc_center_median_weighted(f_b, f_b_cent);
+
+  return step_cost_3_v3_ex(
+      f_a_cent, v->co, f_b_cent, (f_a == f_endpoints[0]), (f_b == f_endpoints[1]));
+}
+
+private void facetag_add_adjacent(HeapSimple *heap,
+                                  BMFace *f_a,
+                                  BMFace **faces_prev,
+                                  f32 *cost,
+                                  const void *const f_endpoints[2],
+                                  const BMCalcPathParams *params)
+{
+  const i32 f_a_index = _bm_elem_index_get(&(f_a)->head);
+
+  /* Loop over faces of face, but do so by first looping over loops. */
+  {
+    BMIter liter;
+    BMLoop *l_a;
+
+    for (((void)0), *((void **)&l_a) = ((void)0, BM_iter_new(&liter, nullptr, BM_LOOPS_OF_FACE, f_a)); l_a; ((void)0), *((void **)&l_a) = BM_iter_step(&liter)) {
+      BMLoop *l_first, *l_iter;
+
+      l_iter = l_first = l_a;
+      do {
+        BMFace *f_b = l_iter->f;
+        if (!_bm_elem_flag_test(&(f_b)->head, BM_ELEM_TAG)) {
+          /* We know 'f_b' is not visited, check it out! */
+          const i32 f_b_index = _bm_elem_index_get(&(f_b)->head);
+          const f32 cost_cut = params->use_topology_distance ?
+                                     1.0f :
+                                     facetag_cut_cost_edge(f_a, f_b, l_iter->e, f_endpoints);
+          const f32 cost_new = cost[f_a_index] + cost_cut;
+
+          if (cost[f_b_index] > cost_new) {
+            cost[f_b_index] = cost_new;
+            faces_prev[f_b_index] = f_a;
+            BLI_heapsimple_insert(heap, cost_new, f_b);
+          }
+        }
+      } while ((l_iter = l_iter->radial_next) != l_first);
+    }
+  }
+
+  if (params->use_step_face) {
+    BMIter liter;
+    BMLoop *l_a;
+
+    for (((void)0), *((void **)&l_a) = ((void)0, BM_iter_new(&liter, nullptr, BM_LOOPS_OF_FACE, f_a)); l_a; ((void)0), *((void **)&l_a) = BM_iter_step(&liter)) {
+      BMIter litersub;
+      BMLoop *l_b;
+      for (((void)0), *((void **)&l_b) = ((void)0, BM_iter_new(&litersub, nullptr, BM_LOOPS_OF_VERT, l_a->v)); l_b; ((void)0), *((void **)&l_b) = BM_iter_step(&litersub)) {
+        if ((l_a != l_b) && !BM_loop_share_edge_check(l_a, l_b)) {
+          BMFace *f_b = l_b->f;
+          if (!_bm_elem_flag_test(&(f_b)->head, BM_ELEM_TAG)) {
+            /* We know 'f_b' is not visited, check it out! */
+            const i32 f_b_index = _bm_elem_index_get(&(f_b)->head);
+            const f32 cost_cut = params->use_topology_distance ?
+                                       1.0f :
+                                       facetag_cut_cost_vert(f_a, f_b, l_a->v, f_endpoints);
+            const f32 cost_new = cost[f_a_index] + cost_cut;
+
+            if (cost[f_b_index] > cost_new) {
+              cost[f_b_index] = cost_new;
+              faces_prev[f_b_index] = f_a;
+              BLI_heapsimple_insert(heap, cost_new, f_b);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+LinkNode *BM_mesh_calc_path_face(BMesh *bm,
+                                 BMFace *f_src,
+                                 BMFace *f_dst,
+                                 const BMCalcPathParams *params,
+                                 bool (*filter_fn)(BMFace *, void *user_data),
+                                 void *user_data)
+{
+  LinkNode *path = nullptr;
+  /* #BM_ELEM_TAG flag is used to store visited edges. */
+  BMFace *f;
+  BMIter fiter;
+  HeapSimple *heap;
+  f32 *cost;
+  BMFace **faces_prev;
+  i32 i, totface;
+
+  /* Start measuring face path at the face edges, ignoring their centers. */
+  const void *const f_endpoints[2] = {f_src, f_dst};
+
+  /* NOTE: would pass #BM_EDGE except we are looping over all faces anyway. */
+  // BM_mesh_elem_index_ensure(bm, BM_VERT /* | BM_EDGE */); // NOT NEEDED FOR FACETAG
+
+  for (((void)0), *((void **)&f) = ((void)0, BM_iter_new(&fiter, bm, BM_FACES_OF_MESH, nullptr)), i = 0; f; ((void)0), *((void **)&f) = BM_iter_step(&fiter), (i)++) {
+    _bm_elem_flag_set(&(f)->head, BM_ELEM_TAG, !filter_fn(f, user_data));
+    _bm_elem_index_set(&(f)->head, i); /* set_inline */
+  }
+  bm->elem_index_dirty &= ~BM_FACE;
+
+  /* Allocate. */
+  totface = bm->totface;
+  faces_prev = MEM_new_array_zeroed<BMFace *>(totface, "BM_mesh_calc_path_face");
+  cost = MEM_new_array_uninitialized<f32>(totface, "BM_mesh_calc_path_face");
+
+  std::fillN(cost, totface, COST_INIT_MAX);
+
+  /*
+   * Arrays are now filled as follows:
+   *
+   * As the search continues, `faces_prev[n]` will be the previous face on the shortest
+   * path found so far to face `n`. #BM_ELEM_TAG is used to tag elements we have visited,
+   * `cost[n]` will contain the length of the shortest
+   * path to face n found so far, Finally, heap is a priority heap which is built on the
+   * the same data as the cost array, but inverted: it is a work-list of faces prioritized
+   * by the shortest path found so far to the face.
+   */
+
+  /* Regular dijkstra shortest path, but over faces instead of vertices. */
+  heap = BLI_heapsimple_new();
+  BLI_heapsimple_insert(heap, 0.0f, f_src);
+  cost[_bm_elem_index_get(&(f_src)->head)] = 0.0f;
+
+  while (!BLI_heapsimple_is_empty(heap)) {
+    f = static_cast<BMFace *>(BLI_heapsimple_pop_min(heap));
+
+    if (f == f_dst) {
+      break;
+    }
+
+    if (!_bm_elem_flag_test(&(f)->head, BM_ELEM_TAG)) {
+      _bm_elem_flag_enable(&(f)->head, BM_ELEM_TAG);
+      facetag_add_adjacent(heap, f, faces_prev, cost, f_endpoints, params);
+    }
+  }
+
+  if (f == f_dst) {
+    do {
+      BLI_linklist_prepend(&path, f);
+    } while ((f = faces_prev[_bm_elem_index_get(&(f)->head)]));
+  }
+
+  MEM_delete(faces_prev);
+  MEM_delete(cost);
+  BLI_heapsimple_free(heap, nullptr);
+
+  return path;
+}
+
+/** \} */
+}  // namespace blender

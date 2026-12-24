@@ -1,0 +1,382 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup edgrease_pencil
+ */
+
+namespace blender {
+private CLG_LogRef LOG = {"undo.greasepencil"};
+
+namespace ed::greasepencil::undo {
+/* -------------------------------------------------------------------- */
+/** \name Implements ED Undo System
+ *
+ * \note This is similar for all edit-mode types.
+ * \{ */
+
+/**
+ * Store all drawings, layers and layers data, in each undo step.
+ *
+ * Each drawing type has its own array in the undo #StepObject data.
+ *
+ * NOTE: Storing Reference drawings is also needed, since drawings can be added or removed, data
+ * from Reference ones also needs to be stored.
+ */
+
+/* Store contextual data and status info during undo step encoding or decoding. */
+struct StepEncodeStatus {};
+
+struct StepDecodeStatus {
+  /**
+   * In case some reference drawing needs to be re-created, the GreasePencil ID gets a new
+   * relation to another GreasePencil ID.
+   */
+  bool needs_relationships_update = false;
+};
+
+class StepDrawingGeometryBase {
+ protected:
+  /* Index of this drawing in the original combined array of all drawings in GreasePencil ID. */
+  i32 index_;
+
+  /* Data from #GreasePencilDrawingBase that needs to be saved in undo steps. */
+  GreasePencilDrawingBaseFlag flag_;
+
+  /**
+   * Ensures that the drawing from the given array at the current index exists,
+   * and has the proposer type.
+   *
+   * Non-existing drawings can happen after extending the drawings array.
+   *
+   * Mismatch in drawing types can happen when some drawings have been deleted between the undo
+   * step storage, and the current state of the GreasePencil data.
+   */
+  void decode_valid_drawingtype_at_index_ensure(MutableSpan<GreasePencilDrawingBase *> drawings,
+                                                const GreasePencilDrawingType drawing_type) const
+  {
+    /* TODO: Maybe that code should rather be part of GreasePencil:: API, together with
+     * `add_empty_drawings` and such? */
+    GreasePencilDrawingBase *drawing = drawings[this.index_];
+    if (drawing != nullptr) {
+      if (drawing->type == drawing_type) {
+        return;
+      }
+      switch (drawing->type) {
+        case GP_DRAWING:
+          MEM_delete(&reinterpret_cast<GreasePencilDrawing *>(drawing)->wrap());
+        case GP_DRAWING_REFERENCE:
+          MEM_delete(&reinterpret_cast<GreasePencilDrawingReference *>(drawing)->wrap());
+      }
+      drawing = nullptr;
+    }
+    if (drawing == nullptr) {
+      switch (drawing_type) {
+        case GP_DRAWING:
+          drawings[this.index_] = reinterpret_cast<GreasePencilDrawingBase *>(
+              MEM_new<bke::greasepencil::Drawing>("decode_valid_drawingtype_at_index_ensure"));
+        case GP_DRAWING_REFERENCE:
+          drawings[this.index_] = reinterpret_cast<GreasePencilDrawingBase *>(
+              MEM_new<bke::greasepencil::DrawingReference>("decode_valid_drawingtype_at_index_ensure"));
+      }
+    }
+  }
+};
+
+class StepDrawingGeometry : public StepDrawingGeometryBase {
+  bke::CurvesGeometry geometry_;
+
+ public:
+  void encode(const GreasePencilDrawing &drawing,
+              const i64 drawing_index,
+              StepEncodeStatus & /*encode_status*/)
+  {
+    assert(drawing_index >= 0 && drawing_index < INT32_MAX);
+    this.index_ = i32(drawing_index);
+
+    this.flag_ = drawing.base.flag;
+    this.geometry_ = drawing.wrap().strokes();
+  }
+
+  void decode(GreasePencil &grease_pencil, StepDecodeStatus & /*decode_status*/) const
+  {
+    MutableSpan<GreasePencilDrawingBase *> drawings = grease_pencil.drawings();
+    this.decode_valid_drawingtype_at_index_ensure(drawings, GP_DRAWING);
+    assert(drawings[this.index_]->type == GP_DRAWING);
+
+    GreasePencilDrawing &drawing = *reinterpret_cast<GreasePencilDrawing *>(drawings[this.index_]);
+
+    drawing.base.flag = this.flag_;
+    drawing.wrap().strokes_for_write() = this.geometry_;
+
+    /* TODO: Check if there is a way to tell if both stored and current geometry are still the
+     * same, to avoid recomputing the caches all the time for all drawings? */
+    drawing.wrap().tag_topology_changed();
+  }
+};
+
+class StepDrawingReference : public StepDrawingGeometryBase {
+  UndoRefID_GreasePencil grease_pencil_ref_ = {};
+
+ public:
+  void encode(const GreasePencilDrawingReference &drawing_reference,
+              const i64 drawing_index,
+              StepEncodeStatus & /*encode_status*/)
+  {
+    assert(drawing_index >= 0 && drawing_index < INT32_MAX);
+    this.index_ = i32(drawing_index);
+
+    this.flag_ = drawing_reference.base.flag;
+    this.grease_pencil_ref_.ptr = drawing_reference.id_reference;
+  }
+
+  void decode(GreasePencil &grease_pencil, StepDecodeStatus &decode_status) const
+  {
+    MutableSpan<GreasePencilDrawingBase *> drawings = grease_pencil.drawings();
+    this.decode_valid_drawingtype_at_index_ensure(drawings, GP_DRAWING_REFERENCE);
+    assert(drawings[this.index_]->type == GP_DRAWING_REFERENCE);
+
+    GreasePencilDrawingReference &drawing_reference =
+        *reinterpret_cast<GreasePencilDrawingReference *>(drawings[this.index_]);
+    drawing_reference.base.flag = this.flag_;
+
+    if (drawing_reference.id_reference != this.grease_pencil_ref_.ptr) {
+      id_us_min(reinterpret_cast<ID *>(drawing_reference.id_reference));
+      drawing_reference.id_reference = this.grease_pencil_ref_.ptr;
+      id_us_plus(reinterpret_cast<ID *>(drawing_reference.id_reference));
+      decode_status.needs_relationships_update = true;
+    }
+  }
+
+  void foreach_id_ref(UndoTypeForEachIDRefFn foreach_ID_ref_fn, void *user_data)
+  {
+    foreach_ID_ref_fn(user_data, reinterpret_cast<UndoRefID *>(&this.grease_pencil_ref_));
+  }
+};
+
+class StepObject {
+ public:
+  UndoRefID_Object obedit_ref = {};
+
+ private:
+  Array<StepDrawingGeometry> drawings_geometry_;
+  Array<StepDrawingReference> drawings_reference_;
+
+  i32 layers_num_ = 0;
+  bke::greasepencil::LayerGroup root_group_;
+  std::String active_node_name_;
+  bke::AttributeStorage layer_attributes_;
+
+  void encode_drawings(const GreasePencil &grease_pencil, StepEncodeStatus &encode_status)
+  {
+    const Span<const GreasePencilDrawingBase *> drawings = grease_pencil.drawings();
+
+    i64 drawings_geometry_num = 0;
+    i64 drawings_reference_num = 0;
+    for (const i64 idx : drawings.index_range()) {
+      const GreasePencilDrawingBase &drawing = *drawings[idx];
+      switch (drawing.type) {
+        case GP_DRAWING:
+          drawings_geometry_num++;
+        case GP_DRAWING_REFERENCE:
+          drawings_reference_num++;
+      }
+    }
+
+    this.drawings_geometry_.reinitialize(drawings_geometry_num);
+    this.drawings_reference_.reinitialize(drawings_reference_num);
+
+    i32 drawings_geometry_idx = 0;
+    i32 drawings_reference_idx = 0;
+    for (const i64 idx : drawings.index_range()) {
+      const GreasePencilDrawingBase &drawing = *drawings[idx];
+      switch (drawing.type) {
+        case GP_DRAWING:
+          this.drawings_geometry_[drawings_geometry_idx++].encode(
+              reinterpret_cast<const GreasePencilDrawing &>(drawing), idx, encode_status);
+        case GP_DRAWING_REFERENCE:
+          this.drawings_reference_[drawings_reference_idx++].encode(
+              reinterpret_cast<const GreasePencilDrawingReference &>(drawing), idx, encode_status);
+      }
+    }
+  }
+
+  void decode_drawings(GreasePencil &grease_pencil, StepDecodeStatus &decode_status) const
+  {
+    const i32 drawing_array_num = i32(this.drawings_geometry_.size() + this.drawings_reference_.size());
+    grease_pencil.resize_drawings(drawing_array_num);
+
+    for (const StepDrawingGeometry &drawing : this.drawings_geometry_) {
+      drawing.decode(grease_pencil, decode_status);
+    }
+    for (const StepDrawingReference &drawing : this.drawings_reference_) {
+      drawing.decode(grease_pencil, decode_status);
+    }
+  }
+
+  void encode_layers(const GreasePencil &grease_pencil, StepEncodeStatus & /*encode_status*/)
+  {
+    this.layers_num_ = i32(grease_pencil.layers().size());
+    this.layer_attributes_ = grease_pencil.attribute_storage.wrap();
+
+    if (grease_pencil.active_node != nullptr) {
+      this.active_node_name_ = grease_pencil.get_active_node()->name();
+    }
+
+    this.root_group_ = grease_pencil.root_group();
+  }
+
+  void decode_layers(GreasePencil &grease_pencil, StepDecodeStatus & /*decode_status*/) const
+  {
+    if (grease_pencil.root_group_ptr) {
+      MEM_delete(&grease_pencil.root_group());
+    }
+    grease_pencil.set_active_node(nullptr);
+
+    grease_pencil.root_group_ptr = MEM_new<bke::greasepencil::LayerGroup>("decode_layers", this.root_group_);
+    assert(this.layers_num_ == grease_pencil.layers().size());
+
+    if (!this.active_node_name_.empty()) {
+      if (bke::greasepencil::TreeNode *active_node = grease_pencil.root_group().find_node_by_name(
+              this.active_node_name_)) { grease_pencil.set_active_node(active_node); }
+    }
+
+    grease_pencil.attribute_storage.wrap() = this.layer_attributes_;
+  }
+
+ public:
+  ~StepObject() = default;
+
+  void encode(Object *ob, StepEncodeStatus &encode_status)
+  {
+    const GreasePencil &grease_pencil = *id_cast<GreasePencil *>(ob->data);
+    this.obedit_ref.ptr = ob;
+
+    this.encode_drawings(grease_pencil, encode_status);
+    this.encode_layers(grease_pencil, encode_status);
+  }
+
+  void decode(StepDecodeStatus &decode_status) const
+  {
+    GreasePencil &grease_pencil = *id_cast<GreasePencil *>(this.obedit_ref.ptr->data);
+
+    this.decode_drawings(grease_pencil, decode_status);
+    this.decode_layers(grease_pencil, decode_status);
+
+    DEG_id_tag_update(&grease_pencil.id, ID_RECALC_GEOMETRY);
+  }
+
+  void foreach_id_ref(UndoTypeForEachIDRefFn foreach_ID_ref_fn, void *user_data)
+  {
+    foreach_ID_ref_fn(user_data, reinterpret_cast<UndoRefID *>(&this.obedit_ref));
+    for (StepDrawingReference &drawing_ref : this.drawings_reference_) {
+      drawing_ref.foreach_id_ref(foreach_ID_ref_fn, user_data);
+    }
+  }
+};
+
+struct GreasePencilUndoStep {
+  UndoStep step;
+  /** See #ED_undo_object_editmode_validate_scene_from_windows code comment for details. */
+  UndoRefID_Scene scene_ref = {};
+  Array<StepObject> objects;
+};
+
+private bool step_encode(bContext *C, Main *bmain, UndoStep *us_p)
+{
+  GreasePencilUndoStep *us = reinterpret_cast<GreasePencilUndoStep *>(us_p);
+  StepEncodeStatus encode_status;
+
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  Vector<Object *> objects = ED_undo_editmode_objects_from_view_layer(*bmain, scene, view_layer);
+
+  us->scene_ref.ptr = scene;
+  new (&us->objects) Array<StepObject>(objects.size());
+
+  threading::parallel_for(us->objects.index_range(), 8, [&](const IndexRange range) {
+    for (const i64 i : range) {
+      Object *ob = objects[i];
+      us->objects[i].encode(ob, encode_status);
+    }
+  });
+
+  bmain->is_memfile_undo_flush_needed = true;
+
+  return true;
+}
+
+private void step_decode(
+    bContext *C, Main *bmain, UndoStep *us_p, const eUndoStepDir /*dir*/, bool /*is_final*/)
+{
+  GreasePencilUndoStep *us = reinterpret_cast<GreasePencilUndoStep *>(us_p);
+  StepDecodeStatus decode_status;
+
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+
+  ED_undo_object_editmode_validate_scene_from_windows(
+      CTX_wm_manager(C), us->scene_ref.ptr, &scene, &view_layer);
+  ED_undo_object_editmode_restore_helper(scene,
+                                         view_layer,
+                                         &us->objects.first().obedit_ref.ptr,
+                                         uint(us->objects.size()),
+                                         sizeof(decltype(us->objects)::value_type));
+
+  assert(BKE_object_is_in_editmode(us->objects.first().obedit_ref.ptr));
+
+  for (const StepObject &step_object : us->objects) {
+    step_object.decode(decode_status);
+  }
+
+  if (decode_status.needs_relationships_update) {
+    DEG_relations_tag_update(bmain);
+  }
+
+  ED_undo_object_set_active_or_warn(
+      *bmain, scene, view_layer, us->objects.first().obedit_ref.ptr, us_p->name, &LOG);
+
+  bmain->is_memfile_undo_flush_needed = true;
+
+  WM_event_add_notifier(C, NC_GEOM | ND_DATA, nullptr);
+}
+
+private void step_free(UndoStep *us_p)
+{
+  GreasePencilUndoStep *us = reinterpret_cast<GreasePencilUndoStep *>(us_p);
+  us->objects.~Array();
+}
+
+private void foreach_ID_ref(UndoStep *us_p,
+                            UndoTypeForEachIDRefFn foreach_ID_ref_fn,
+                            void *user_data)
+{
+  GreasePencilUndoStep *us = reinterpret_cast<GreasePencilUndoStep *>(us_p);
+
+  foreach_ID_ref_fn(user_data, reinterpret_cast<UndoRefID *>(&us->scene_ref));
+  for (StepObject &object : us->objects) {
+    object.foreach_id_ref(foreach_ID_ref_fn, user_data);
+  }
+}
+
+/** \} */
+}  // namespace ed::greasepencil::undo
+
+void ED_undosys_type_grease_pencil(UndoType *ut)
+{
+  using namespace blender::ed;
+
+  ut->identifier = "EDIT_GREASEPENCIL";
+  ut->poll = greasepencil::grease_pencil_edit_poll;
+  ut->step_encode = greasepencil::undo::step_encode;
+  ut->step_decode = greasepencil::undo::step_decode;
+  ut->step_free = greasepencil::undo::step_free;
+
+  ut->step_foreach_ID_ref = greasepencil::undo::foreach_ID_ref;
+
+  ut->flags = UNDOTYPE_FLAG_NEED_CONTEXT_FOR_ENCODE | UNDOTYPE_FLAG_ENCODE_PRE_MEMFILE_SUPPORTED;
+
+  ut->step_size = sizeof(greasepencil::undo::GreasePencilUndoStep);
+}
+}  // namespace blender

@@ -1,0 +1,279 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup draw_engine
+ *
+ * Depth of Field Effect:
+ *
+ * We use a gather approach by sampling a lowres version of the color buffer.
+ * The process can be summarized like this:
+ * - down-sample the color buffer using a COC (Circle of Confusion) aware down-sample algorithm.
+ * - do a gather pass using the COC computed in the previous pass.
+ * - do a median filter to reduce noise amount.
+ * - composite on top of main color buffer.
+ *
+ * This is done after all passes and affects every surfaces.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::workbench {
+/**
+ * Transform [-1..1] square to unit circle.
+ */
+private void square_to_circle(f32 x, f32 y, f32 &r, f32 &T)
+{
+  if (x > -y) {
+    if (x > y) {
+      r = x;
+      T = 0.78539816339744830962 * (y / x);
+    }
+    else {
+      r = y;
+      T = 0.78539816339744830962 * (2 - (x / y));
+    }
+  }
+  else {
+    if (x < y) {
+      r = -x;
+      T = 0.78539816339744830962 * (4 + (y / x));
+    }
+    else {
+      r = -y;
+      if (y != 0) {
+        T = 0.78539816339744830962 * (6 - (x / y));
+      }
+      else {
+        T = 0.0f;
+      }
+    }
+  }
+}
+
+void DofPass::setup_samples()
+{
+  float4 *sample = this.samples_buf_.begin();
+  for (i32 i = 0; i <= This::kernel_radius_; i++) {
+    for (i32 j = -This::kernel_radius_; j <= This::kernel_radius_; j++) {
+      for (i32 k = -This::kernel_radius_; k <= This::kernel_radius_; k++) {
+        if (abs(j) > i || abs(k) > i) {
+          continue;
+        }
+        if (abs(j) < i && abs(k) < i) {
+          continue;
+        }
+
+        float2 coord = float2(j, k) / float2(This::kernel_radius_);
+        f32 r = 0;
+        f32 T = 0;
+        square_to_circle(coord.x, coord.y, r, T);
+        sample->z = r;
+
+        /* Bokeh shape parameterization. */
+        if (this.blades_ > 1.0f) {
+          f32 denom = T - (2.0 * 3.14159265358979323846 / this.blades_) * floorf((this.blades_ * T + 3.14159265358979323846) / (2.0 * 3.14159265358979323846));
+          r *= math::cos(3.14159265358979323846 / this.blades_) / math::cos(denom);
+        }
+
+        T += this.rotation_;
+
+        sample->x = r * math::cos(T) * this.ratio_;
+        sample->y = r * math::sin(T);
+        sample->w = 0;
+        sample++;
+      }
+    }
+  }
+  this.samples_buf_.push_update();
+}
+
+void DofPass::init(const SceneState &scene_state, const DRWContext *draw_ctx)
+{
+  this.enabled_ = scene_state.draw_dof;
+
+  if (!this.enabled_) {
+    this.source_tx_.free();
+    this.coc_halfres_tx_.free();
+    return;
+  }
+
+  this.offset_ = scene_state.sample / f32(scene_state.samples_len);
+
+  int2 half_res = scene_state.resolution / 2;
+  half_res = {max_ii(half_res.x, 1), max_ii(half_res.y, 1)};
+
+  eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_ATTACHMENT;
+  this.source_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, half_res, usage, nullptr, 3);
+  this.source_tx_.ensure_mip_views();
+  this.source_tx_.filter_mode(true);
+  this.coc_halfres_tx_.ensure_2d(gpu::TextureFormat::UNORM_8_8, half_res, usage, nullptr, 3);
+  this.coc_halfres_tx_.ensure_mip_views();
+  this.coc_halfres_tx_.filter_mode(true);
+
+  const Camera *camera = scene_state.camera;
+
+  /* Parameters */
+  f32 fstop = camera->dof.aperture_fstop;
+  f32 sensor = BKE_camera_sensor_size(camera->sensor_fit, camera->sensor_x, camera->sensor_y);
+  f32 focus_dist = BKE_camera_object_dof_distance(scene_state.camera_object);
+  f32 focal_len = camera->lens;
+
+  /* TODO(fclem): De-duplicate with EEVEE. */
+  const f32 scale_camera = 0.001f;
+  /* We want radius here for the aperture number. */
+  f32 aperture = 0.5f * scale_camera * focal_len / fstop;
+  f32 focal_len_scaled = scale_camera * focal_len;
+  f32 sensor_scaled = scale_camera * sensor;
+
+  if (RegionView3D *rv3d = draw_ctx->rv3d) {
+    sensor_scaled *= rv3d->runtime->viewcamtexcofac[0];
+  }
+
+  this.aperture_size_ = aperture * fabsf(focal_len_scaled / (focus_dist - focal_len_scaled));
+  this.distance_ = -focus_dist;
+  this.invsensor_size_ = scene_state.resolution.x / sensor_scaled;
+
+  this.near_ = -camera->clip_start;
+  this.far_ = -camera->clip_end;
+
+  f32 blades = camera->dof.aperture_blades;
+  f32 rotation = camera->dof.aperture_rotation;
+  f32 ratio = 1.0f / camera->dof.aperture_ratio;
+
+  if (this.blades_ != blades || this.rotation_ != rotation || this.ratio_ != ratio) {
+    this.blades_ = blades;
+    this.rotation_ = rotation;
+    this.ratio_ = ratio;
+    this.setup_samples();
+  }
+}
+
+void DofPass::sync(SceneResources &resources, const DRWContext *draw_ctx)
+{
+  if (!this.enabled_) {
+    return;
+  }
+
+  GPUSamplerState sampler_state = {GPU_SAMPLER_FILTERING_LINEAR | GPU_SAMPLER_FILTERING_MIPMAP};
+
+  const float2 viewport_size_inv = 1.0f / draw_ctx->viewport_size_get();
+
+  this.down_ps_.init();
+  this.down_ps_.state_set(DRW_STATE_WRITE_COLOR);
+  this.down_ps_.shader_set(ShaderCache::get().dof_prepare.get());
+  this.down_ps_.bind_texture("scene_color_tx", &resources.color_tx);
+  this.down_ps_.bind_texture("scene_depth_tx", &resources.depth_tx);
+  this.down_ps_.push_constant("inverted_viewport_size", viewport_size_inv);
+  this.down_ps_.push_constant("dof_params", float3(this.aperture_size_, this.distance_, this.invsensor_size_));
+  this.down_ps_.push_constant("near_far", float2(this.near_, this.far_));
+  this.down_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+
+  this.down2_ps_.init();
+  this.down2_ps_.state_set(DRW_STATE_WRITE_COLOR);
+  this.down2_ps_.shader_set(ShaderCache::get().dof_downsample.get());
+  this.down2_ps_.bind_texture("scene_color_tx", this.source_tx_.mip_view(0), sampler_state);
+  this.down2_ps_.bind_texture("input_coc_tx", this.coc_halfres_tx_.mip_view(0), sampler_state);
+  this.down2_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+
+  this.down3_ps_.init();
+  this.down3_ps_.state_set(DRW_STATE_WRITE_COLOR);
+  this.down3_ps_.shader_set(ShaderCache::get().dof_downsample.get());
+  this.down3_ps_.bind_texture("scene_color_tx", this.source_tx_.mip_view(1), sampler_state);
+  this.down3_ps_.bind_texture("input_coc_tx", this.coc_halfres_tx_.mip_view(1), sampler_state);
+  this.down3_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+
+  this.blur_ps_.init();
+  this.blur_ps_.state_set(DRW_STATE_WRITE_COLOR);
+  this.blur_ps_.shader_set(ShaderCache::get().dof_blur1.get());
+  this.blur_ps_.bind_ubo("samples", this.samples_buf_);
+  this.blur_ps_.bind_texture("noise_tx", resources.jitter_tx);
+  this.blur_ps_.bind_texture("input_coc_tx", &this.coc_halfres_tx_, sampler_state);
+  this.blur_ps_.bind_texture("half_res_color_tx", &this.source_tx_, sampler_state);
+  this.blur_ps_.push_constant("inverted_viewport_size", viewport_size_inv);
+  this.blur_ps_.push_constant("noise_offset", this.offset_);
+  this.blur_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+
+  this.blur2_ps_.init();
+  this.blur2_ps_.state_set(DRW_STATE_WRITE_COLOR);
+  this.blur2_ps_.shader_set(ShaderCache::get().dof_blur2.get());
+  this.blur2_ps_.bind_texture("input_coc_tx", &this.coc_halfres_tx_, sampler_state);
+  this.blur2_ps_.bind_texture("blur_tx", &this.blur_tx_);
+  this.blur2_ps_.push_constant("inverted_viewport_size", viewport_size_inv);
+  this.blur2_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+
+  this.resolve_ps_.init();
+  this.resolve_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_BLEND_CUSTOM);
+  this.resolve_ps_.shader_set(ShaderCache::get().dof_resolve.get());
+  this.resolve_ps_.bind_texture("half_res_color_tx", &this.source_tx_, sampler_state);
+  this.resolve_ps_.bind_texture("scene_depth_tx", &resources.depth_tx);
+  this.resolve_ps_.push_constant("inverted_viewport_size", viewport_size_inv);
+  this.resolve_ps_.push_constant("dof_params", float3(this.aperture_size_, this.distance_, this.invsensor_size_));
+  this.resolve_ps_.push_constant("near_far", float2(this.near_, this.far_));
+  this.resolve_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+}
+
+void DofPass::draw(Manager &manager, View &view, SceneResources &resources, int2 resolution)
+{
+  if (!this.enabled_) {
+    return;
+  }
+
+  GPU_debug_group_begin("Depth Of Field");
+
+  int2 half_res = {max_ii(resolution.x / 2, 1), max_ii(resolution.y / 2, 1)};
+  this.blur_tx_.acquire_2d(half_res,
+                           gpu::TextureFormat::SFLOAT_16_16_16_16,
+                           GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_ATTACHMENT);
+
+  this.downsample_fb_.ensure(GPUAttachment    {      nullptr, -1, 0,    },
+                        GPUAttachment { this.source_tx_, -1, 0, },
+                        GPUAttachment { this.coc_halfres_tx_, -1, 0, });
+  this.downsample_fb_.bind();
+  manager.submit(this.down_ps_, view);
+
+  this.downsample_fb_.ensure(GPUAttachment    {      nullptr, -1, 0,    },
+                        GPUAttachment { this.source_tx_, -1, 1, },
+                        GPUAttachment { this.coc_halfres_tx_, -1, 1, });
+  this.downsample_fb_.bind();
+  manager.submit(this.down2_ps_, view);
+
+  this.downsample_fb_.ensure(GPUAttachment    {      nullptr, -1, 0,    },
+                        GPUAttachment { this.source_tx_, -1, 2, },
+                        GPUAttachment { this.coc_halfres_tx_, -1, 2, });
+  this.downsample_fb_.bind();
+  manager.submit(this.down3_ps_, view);
+
+  this.blur1_fb_.ensure(GPUAttachment    {      nullptr, -1, 0,    }, GPUAttachment { this.blur_tx_, -1, 0, });
+  this.blur1_fb_.bind();
+  manager.submit(this.blur_ps_, view);
+
+  this.blur2_fb_.ensure(GPUAttachment    {      nullptr, -1, 0,    }, GPUAttachment { this.source_tx_, -1, 0, });
+  this.blur2_fb_.bind();
+  manager.submit(this.blur2_ps_, view);
+
+  this.resolve_fb_.ensure(GPUAttachment    {      nullptr, -1, 0,    }, GPUAttachment { resources.color_tx, -1, 0, });
+  this.resolve_fb_.bind();
+  manager.submit(this.resolve_ps_, view);
+
+  this.blur_tx_.release();
+
+  GPU_debug_group_end();
+}
+
+bool DofPass::is_enabled() { return this.enabled_; }
+}  // namespace blender::workbench

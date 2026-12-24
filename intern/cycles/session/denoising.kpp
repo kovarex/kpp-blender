@@ -1,0 +1,808 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/* TODO(sergey): Make it explicit and clear when something is a denoiser, its pipeline or
+ * parameters. Currently it is an annoying mixture of terms used interchangeably. */
+
+private using namespace OIIO;
+
+namespace ccl {
+/* Denoiser pipeline */
+
+class DenoiserPipeline {
+ public:
+  DenoiserPipeline() = delete;
+
+  DenoiserPipeline(DeviceInfo &denoiser_device_info, const DenoiseParams &params)
+  {
+    /* Initialize task scheduler. */
+    TaskScheduler::init();
+
+    /* Initialize device. */
+    this.device = Device::create(denoiser_device_info, this.stats, this.profiler, true);
+    this.device->load_kernels(KERNEL_FEATURE_DENOISING);
+
+    vector<DeviceInfo> cpu_devices;
+    device_cpu_info(cpu_devices);
+    this.cpu_device = device_cpu_create(cpu_devices[0], this.device->stats, this.device->profiler, true);
+
+    this.denoiser = Denoiser::create(this.device.get(), this.cpu_device.get(), params, GraphicsInteropDevice());
+    if (this.denoiser) {
+      this.denoiser->load_kernels(nullptr);
+    }
+  }
+
+  ~DenoiserPipeline()
+  {
+    this.denoiser.reset();
+    this.device.reset();
+    TaskScheduler::exit();
+  }
+
+  bool run()
+  {
+    assert(this.input.size() == this.output.size());
+
+    const i32 num_frames = this.output.size();
+
+    if (!this.denoiser) {
+      this.error = "Failed to create denoiser";
+      return false;
+    }
+
+    for (i32 frame = 0; frame < num_frames; frame++) {
+      /* Skip empty output paths. */
+      if (this.output[frame].empty()) {
+        continue;
+      }
+
+      /* Execute task. */
+      DenoiseTask task(this.device.get(), &this, frame);
+      if (!task.load()) {
+        this.error = task.error;
+        return false;
+      }
+
+      if (!task.exec()) {
+        this.error = task.error;
+        return false;
+      }
+
+      if (!task.save()) {
+        this.error = task.error;
+        return false;
+      }
+
+      task.free();
+    }
+
+    return true;
+  }
+
+  /* Error message after running, in case of failure. */
+  std::String error;
+
+  /* Sequential list of frame filepaths to denoise. */
+  vector<std::String> input;
+  /* Sequential list of frame filepaths to write result to. Empty entries
+   * are skipped, so only a subset of the sequence can be denoised while
+   * taking into account all input frames. */
+  vector<std::String> output;
+
+ protected:
+  friend class DenoiseTask;
+
+  Stats stats;
+  Profiler profiler;
+  std::UniquePtr<Device> device;
+  std::UniquePtr<Device> cpu_device;
+  std::UniquePtr<Denoiser> denoiser;
+};
+
+/* Denoise Image Layer */
+
+struct DenoiseImageLayer {
+  std::String name;
+  /* All channels belonging to this DenoiseImageLayer. */
+  vector<std::String> channels;
+  /* Layer to image channel mapping. */
+  vector<i32> layer_to_image_channel;
+
+  /* Sample amount that was used for rendering this layer. */
+  i32 samples;
+
+  /* Device input channel will be copied from image channel input_to_image_channel[i]. */
+  vector<i32> input_to_image_channel;
+
+  /* Write i-th channel of the processing output to output_to_image_channel[i]-th channel of the
+   * file. */
+  vector<i32> output_to_image_channel;
+
+  /* output_to_image_channel of the previous frame, if used. */
+  vector<i32> previous_output_to_image_channel;
+
+  /* Detect whether this layer contains a full set of channels and set up the offsets accordingly.
+   */
+  bool detect_denoising_channels()
+  {
+    /* Map device input to image channels. */
+    this.input_to_image_channel.clear();
+    this.input_to_image_channel.resize(INPUT_NUM_CHANNELS, -1);
+
+    for (const ChannelMapping &mapping : input_channels()) {
+      const vector<std::String>::iterator i = find(this.channels.begin(), this.channels.end(), mapping.name);
+      if (i == this.channels.end()) {
+        return false;
+      }
+
+      const usize input_channel = mapping.channel;
+      const usize layer_channel = i - this.channels.begin();
+      this.input_to_image_channel[input_channel] = this.layer_to_image_channel[layer_channel];
+    }
+
+    /* Map device output to image channels. */
+    this.output_to_image_channel.clear();
+    this.output_to_image_channel.resize(OUTPUT_NUM_CHANNELS, -1);
+
+    for (const ChannelMapping &mapping : output_channels()) {
+      const vector<std::String>::iterator i = find(this.channels.begin(), this.channels.end(), mapping.name);
+      if (i == this.channels.end()) {
+        return false;
+      }
+
+      const usize output_channel = mapping.channel;
+      const usize layer_channel = i - this.channels.begin();
+      this.output_to_image_channel[output_channel] = this.layer_to_image_channel[layer_channel];
+    }
+
+    /* Check that all buffer channels are correctly set. */
+    for (i32 i = 0; i < INPUT_NUM_CHANNELS; i++) {
+      assert(this.input_to_image_channel[i] >= 0);
+    }
+    for (i32 i = 0; i < OUTPUT_NUM_CHANNELS; i++) {
+      assert(this.output_to_image_channel[i] >= 0);
+    }
+
+    return true;
+  }
+
+  /* Map the channels of a secondary frame to the channels that are required for processing,
+   * fill neighbor_input_to_image_channel if all are present or return false if a channel are
+   * missing. */
+  bool match_channels(const std::Vector<std::String> &channelnames,
+                      const std::Vector<std::String> &neighbor_channelnames)
+  {
+    vector<i32> &mapping = this.previous_output_to_image_channel;
+
+    assert(mapping.empty());
+    mapping.resize(this.output_to_image_channel.size(), -1);
+
+    for (i32 i = 0; i < this.output_to_image_channel.size(); i++) {
+      const std::String &channel = channelnames[this.output_to_image_channel[i]];
+      const std::Vector<std::String>::const_iterator frame_channel = find(
+          neighbor_channelnames.begin(), neighbor_channelnames.end(), channel);
+
+      if (frame_channel == neighbor_channelnames.end()) {
+        return false;
+      }
+
+      mapping[i] = frame_channel - neighbor_channelnames.begin();
+    }
+
+    return true;
+  }
+};
+
+/* Denoise Image Data */
+
+class DenoiseImage {
+ public:
+  DenoiseImage()
+  {
+    this.width = 0;
+    this.height = 0;
+    this.num_channels = 0;
+    this.samples = 0;
+  }
+
+  ~DenoiseImage() { this.free(); }
+
+  /* Dimensions */
+  i32 width, height, num_channels;
+
+  /* Samples */
+  i32 samples;
+
+  /* Pixel buffer with interleaved channels. */
+  array<f32> pixels;
+
+  /* Image file handles */
+  ImageSpec in_spec;
+  std::UniquePtr<ImageInput> in_previous;
+
+  /* Render layers */
+  vector<DenoiseImageLayer> layers;
+
+  void free()
+  {
+    this.close_input();
+    this.pixels.clear();
+  }
+
+  /* Open the input image, parse its channels, open the output image and allocate the output
+   * buffer. */
+  bool load(const std::String &in_filepath, std::String &error)
+  {
+    if (!Filesystem::is_regular(in_filepath)) {
+      error = "Couldn't find file: " + in_filepath;
+      return false;
+    }
+
+    std::UniquePtr<ImageInput> in(ImageInput::open(in_filepath));
+    if (!in) {
+      error = "Couldn't open file: " + in_filepath;
+      return false;
+    }
+
+    this.in_spec = in->spec();
+    this.width = this.in_spec.width;
+    this.height = this.in_spec.height;
+
+    if (!this.read_pixels(in.get())) {
+      error = "Failed to read image: " + in_filepath;
+      return false;
+    }
+
+    if (!this.parse_channels(this.in_spec, error)) {
+      return false;
+    }
+
+    if (this.layers.empty()) {
+      error = "Could not find a render layer containing denoising data and motion vector passes";
+      return false;
+    }
+
+    return true;
+  }
+
+  /* Load neighboring frames. */
+  bool load_previous(const std::String &filepath, std::String &error)
+  {
+    if (!Filesystem::is_regular(filepath)) {
+      error = "Couldn't find neighbor frame: " + filepath;
+      return false;
+    }
+
+    std::UniquePtr<ImageInput> in_neighbor(ImageInput::open(filepath));
+    if (!in_neighbor) {
+      error = "Couldn't open neighbor frame: " + filepath;
+      return false;
+    }
+
+    const ImageSpec &neighbor_spec = in_neighbor->spec();
+    if (neighbor_spec.width != this.width || neighbor_spec.height != this.height) {
+      error = "Neighbor frame has different dimensions: " + filepath;
+      return false;
+    }
+
+    for (DenoiseImageLayer &layer : this.layers) {
+      if (!layer.match_channels(this.in_spec.channelnames, neighbor_spec.channelnames)) {
+        error = "Neighbor frame misses denoising data passes: " + filepath;
+        return false;
+      }
+    }
+
+    this.in_previous = std::move(in_neighbor);
+
+    return true;
+  }
+
+  /* Load subset of pixels from file buffer into input buffer, as needed for denoising
+   * on the device. Channels are reshuffled following the provided mapping. */
+  void read_pixels(const DenoiseImageLayer &layer,
+                   const BufferParams &params,
+                   f32 *input_pixels)
+  {
+    /* Pixels from center file have already been loaded into pixels.
+     * We copy a subset into the device input buffer with channels reshuffled. */
+    const i32 *input_to_image_channel = layer.input_to_image_channel.data();
+
+    for (i32 i = 0; i < this.width * this.height; i++) {
+      for (i32 j = 0; j < 3; ++j) {
+        const i32 offset = params.get_pass_offset(PASS_COMBINED);
+        const i32 image_channel = input_to_image_channel[INPUT_NOISY_IMAGE + j];
+        input_pixels[i * params.pass_stride + offset + j] =
+            this.pixels[((usize)i) * this.num_channels + image_channel];
+      }
+      for (i32 j = 0; j < 3; ++j) {
+        const i32 offset = params.get_pass_offset(PASS_DENOISING_NORMAL);
+        const i32 image_channel = input_to_image_channel[INPUT_DENOISING_NORMAL + j];
+        input_pixels[i * params.pass_stride + offset + j] =
+            this.pixels[((usize)i) * this.num_channels + image_channel];
+      }
+      for (i32 j = 0; j < 3; ++j) {
+        const i32 offset = params.get_pass_offset(PASS_DENOISING_ALBEDO);
+        const i32 image_channel = input_to_image_channel[INPUT_DENOISING_ALBEDO + j];
+        input_pixels[i * params.pass_stride + offset + j] =
+            this.pixels[((usize)i) * this.num_channels + image_channel];
+      }
+      for (i32 j = 0; j < 4; ++j) {
+        const i32 offset = params.get_pass_offset(PASS_MOTION);
+        const i32 image_channel = input_to_image_channel[INPUT_MOTION + j];
+        input_pixels[i * params.pass_stride + offset + j] =
+            this.pixels[((usize)i) * this.num_channels + image_channel];
+      }
+    }
+  }
+
+  bool read_previous_pixels(const DenoiseImageLayer &layer,
+                            const BufferParams &params,
+                            f32 *input_pixels)
+  {
+    /* Load pixels from neighboring frames, and copy them into device buffer
+     * with channels reshuffled. */
+    const usize num_pixels = (usize)this.width * (usize)this.height;
+    const i32 num_channels = this.in_previous->spec().nchannels;
+
+    array<f32> neighbor_pixels(num_pixels * num_channels);
+
+    if (!this.in_previous->read_image(0, 0, 0, num_channels, TypeDesc::FLOAT, neighbor_pixels.data())) {
+      return false;
+    }
+
+    const i32 *output_to_image_channel = layer.previous_output_to_image_channel.data();
+
+    for (i32 i = 0; i < this.width * this.height; i++) {
+      for (i32 j = 0; j < 3; ++j) {
+        const i32 offset = params.get_pass_offset(PASS_DENOISING_PREVIOUS);
+        const i32 image_channel = output_to_image_channel[j];
+        input_pixels[i * params.pass_stride + offset + j] =
+            neighbor_pixels[((usize)i) * num_channels + image_channel];
+      }
+    }
+
+    return true;
+  }
+
+  bool save_output(const std::String &out_filepath, std::String &error)
+  {
+    /* Save image with identical dimensions, channels and metadata. */
+    ImageSpec out_spec = this.in_spec;
+
+    /* Ensure that the output frame contains sample information even if the input didn't. */
+    for (i32 i = 0; i < this.layers.size(); i++) {
+      const std::String name = "cycles." + this.layers[i].name + ".samples";
+      if (!out_spec.find_attribute(name, TypeDesc::STRING)) {
+        out_spec.attribute(name, TypeDesc::STRING, string_printf("%d", this.layers[i].samples));
+      }
+    }
+
+    /* We don't need input anymore at this point, and will possibly
+     * overwrite the same file. */
+    this.close_input();
+
+    /* Write to temporary file path, so we denoise images in place and don't
+     * risk destroying files when something goes wrong in file saving. */
+    const std::String extension = OIIO::Filesystem::extension(out_filepath);
+    const std::String unique_name = ".denoise-tmp-" + OIIO::Filesystem::unique_path();
+    const std::String tmp_filepath = out_filepath + unique_name + extension;
+    std::UniquePtr<ImageOutput> out(ImageOutput::create(tmp_filepath));
+
+    if (!out) {
+      error = "Failed to open temporary file " + tmp_filepath + " for writing";
+      return false;
+    }
+
+    /* Open temporary file and write image buffers. */
+    if (!out->open(tmp_filepath, out_spec)) {
+      error = "Failed to open file " + tmp_filepath + " for writing: " + out->geterror();
+      return false;
+    }
+
+    bool ok = true;
+    if (!out->write_image(TypeDesc::FLOAT, this.pixels.data())) {
+      error = "Failed to write to file " + tmp_filepath + ": " + out->geterror();
+      ok = false;
+    }
+
+    if (!out->close()) {
+      error = "Failed to save to file " + tmp_filepath + ": " + out->geterror();
+      ok = false;
+    }
+
+    out.reset();
+
+    /* Copy temporary file to output filepath. */
+    std::String rename_error;
+    if (ok && !OIIO::Filesystem::rename(tmp_filepath, out_filepath, rename_error)) {
+      error = "Failed to move denoised image to " + out_filepath + ": " + rename_error;
+      ok = false;
+    }
+
+    if (!ok) {
+      OIIO::Filesystem::remove(tmp_filepath);
+    }
+
+    return ok;
+  }
+
+ protected:
+  /* Parse input file channels, separate them into DenoiseImageLayers,
+   * detect DenoiseImageLayers with full channel sets,
+   * fill layers and set up the output channels and passthrough map. */
+  bool parse_channels(const ImageSpec &in_spec, std::String &error)
+  {
+    const std::Vector<std::String> &channels = in_spec.channelnames;
+    const ParamValue *multiview = in_spec.find_attribute("multiView");
+    const bool multiview_channels = (multiview && multiview->type().basetype == TypeDesc::STRING &&
+                                     multiview->type().arraylen >= 2);
+
+    this.layers.clear();
+
+    /* Loop over all the channels in the file, parse their name and sort them
+     * by RenderLayer.
+     * Channels that can't be parsed are directly passed through to the output. */
+    std::Map<std::String, DenoiseImageLayer> file_layers;
+    for (i32 i = 0; i < channels.size(); i++) {
+      std::String layer;
+      std::String pass;
+      std::String channel;
+      if (parse_channel_name(channels[i], layer, pass, channel, multiview_channels)) {
+        file_layers[layer].channels.push_back(pass + "." + channel);
+        file_layers[layer].layer_to_image_channel.push_back(i);
+      }
+    }
+
+    /* Loop over all detected RenderLayers, check whether they contain a full set of input channels.
+     * Any channels that won't be processed internally are also passed through. */
+    for (std::Map<std::String, DenoiseImageLayer>::iterator i = file_layers.begin(); i != file_layers.end();
+         ++i)
+    {
+      const std::String &name = i->first;
+      DenoiseImageLayer &layer = i->second;
+
+      /* Check for full pass set. */
+      if (!layer.detect_denoising_channels()) {
+        continue;
+      }
+
+      layer.name = name;
+      layer.samples = this.samples;
+
+      /* If the sample value isn't set yet, check if there is a layer-specific one in the input file.
+       */
+      if (layer.samples < 1) {
+        const std::String sample_string = in_spec.get_string_attribute("cycles." + name + ".samples", "");
+        if (!sample_string.empty()) {
+          if (!sscanf(sample_string.c_str(), "%d", &layer.samples)) {
+            error = "Failed to parse samples metadata: " + sample_string;
+            return false;
+          }
+        }
+      }
+
+      if (layer.samples < 1) {
+        error = string_printf(
+            "No sample number specified in the file for layer %s or on the command line",
+            name.c_str());
+        return false;
+      }
+
+      this.layers.push_back(layer);
+    }
+
+    return true;
+  }
+
+  /* Read pixels from an open ImageInput into the pixels buffer.
+   * Updates in_spec, num_channels, and pixels. */
+  bool read_pixels(ImageInput *in)
+  {
+    /* For multi-part EXR each subimage contains a pass, so we'll read them all. */
+    const i32 num_subimages = this.in_spec.get_int_attribute("oiio:subimages", 1);
+    vector<std::String> channelnames;
+    vector<i32> num_channels_subimage;
+    for (i32 s = 0; s < num_subimages; s++) {
+      const ImageSpec spec = in->spec(s);
+      num_channels_subimage.push_back(spec.nchannels);
+      for (const std::String &name : spec.channelnames) {
+        channelnames.push_back(name);
+      }
+    }
+
+    this.num_channels = i32(channelnames.size());
+    this.pixels.resize(usize(this.width) * usize(this.height) * this.num_channels);
+
+    /* Read all channels from each subimage. */
+    const i64 xstride = i64(this.num_channels) * sizeof(f32);
+    usize channel_offset = 0;
+    for (usize s = 0; s < num_channels_subimage.size(); s++) {
+      if (!in->read_image(s,
+                          0,
+                          0,
+                          num_channels_subimage[s],
+                          TypeDesc::FLOAT,
+                          this.pixels.data() + channel_offset,
+                          xstride)) { return false; }
+      channel_offset += num_channels_subimage[s];
+    }
+
+    /* Update in_spec to reflect the flattened channel list for use in parse_channels. */
+    in->seek_subimage(0, 0);
+    this.in_spec.channelnames = channelnames;
+    this.in_spec.nchannels = this.num_channels;
+    this.in_spec.channelformats.clear();
+    this.in_spec.format = TypeDesc::FLOAT;
+
+    return true;
+  }
+
+  void close_input() { this.in_previous.reset(); }
+};
+
+/* Denoise Task */
+
+class DenoiseTask {
+ public:
+  DenoiseTask() = delete;
+
+  DenoiseTask(Device *device, DenoiserPipeline *denoiser, const i32 frame)
+      : denoiser(denoiser), device(device), frame(frame), current_layer(0), buffers(device)
+  {
+  }
+
+  ~DenoiseTask() { this.free(); }
+
+  /* Task stages */
+  bool load()
+  {
+    const std::String center_filepath = this.denoiser->input[this.frame];
+    if (!this.image.load(center_filepath, this.error)) {
+      return false;
+    }
+
+    /* Use previous frame output as input for subsequent frames. */
+    if (this.frame > 0 && !this.image.load_previous(this.denoiser->output[this.frame - 1], this.error)) {
+      return false;
+    }
+
+    if (this.image.layers.empty()) {
+      this.error = "No image layers found to denoise in " + center_filepath;
+      return false;
+    }
+
+    /* Enable temporal denoising for frames after the first (which will use the output from the
+     * previous frames). */
+    DenoiseParams params = this.denoiser->denoiser->get_params();
+    params.temporally_stable = this.frame > 0;
+    this.denoiser->denoiser->set_params(params);
+
+    /* Allocate device buffer. */
+    unique_ptr_vector<Pass> passes;
+    add_pass(passes, PassType::PASS_COMBINED);
+    add_pass(passes, PassType::PASS_DENOISING_ALBEDO);
+    add_pass(passes, PassType::PASS_DENOISING_NORMAL);
+    add_pass(passes, PassType::PASS_MOTION);
+    add_pass(passes, PassType::PASS_DENOISING_PREVIOUS);
+    add_pass(passes, PassType::PASS_COMBINED, PassMode::DENOISED);
+
+    BufferParams buffer_params;
+    buffer_params.width = this.image.width;
+    buffer_params.height = this.image.height;
+    buffer_params.full_x = 0;
+    buffer_params.full_y = 0;
+    buffer_params.full_width = this.image.width;
+    buffer_params.full_height = this.image.height;
+    buffer_params.update_passes(passes);
+
+    passes.clear();
+
+    this.buffers.reset(buffer_params);
+
+    /* Read pixels for first layer. */
+    this.current_layer = 0;
+    if (!this.load_input_pixels(this.current_layer)) {
+      return false;
+    }
+
+    return true;
+  }
+
+  bool exec()
+  {
+    for (this.current_layer = 0; this.current_layer < this.image.layers.size(); this.current_layer++) {
+      /* Read pixels for secondary layers, first was already loaded. */
+      if (this.current_layer > 0) {
+        if (!this.load_input_pixels(this.current_layer)) {
+          return false;
+        }
+      }
+
+      /* Run task on device. */
+      this.denoiser->denoiser->denoise_buffer(this.buffers.params, this.buffers.params, &this.buffers, 1, true);
+
+      /* Copy denoised pixels from device. */
+      this.buffers.buffer.copy_from_device();
+
+      f32 *result = this.buffers.buffer.data();
+      f32 *out = this.image.pixels.data();
+
+      const DenoiseImageLayer &layer = this.image.layers[this.current_layer];
+      const i32 *output_to_image_channel = layer.output_to_image_channel.data();
+
+      for (i32 y = 0; y < this.image.height; y++) {
+        for (i32 x = 0; x < this.image.width; x++, result += this.buffers.params.pass_stride) {
+          for (i32 j = 0; j < OUTPUT_NUM_CHANNELS; j++) {
+            const i32 offset = this.buffers.params.get_pass_offset(PASS_COMBINED, PassMode::DENOISED);
+            const i32 image_channel = output_to_image_channel[j];
+            out[this.image.num_channels * x + image_channel] = result[offset + j];
+          }
+        }
+        out += this.image.num_channels * this.image.width;
+      }
+    }
+
+    return true;
+  }
+
+  bool save()
+  {
+    const bool ok = this.image.save_output(this.denoiser->output[this.frame], this.error);
+    this.free();
+    return ok;
+  }
+
+  void free()
+  {
+    this.image.free();
+    this.buffers.buffer.free();
+  }
+
+  std::String error;
+
+ protected:
+  /* Denoiser parameters and device */
+  DenoiserPipeline *denoiser;
+  Device *device;
+
+  /* Frame number to be denoised */
+  i32 frame;
+
+  /* Image file data */
+  DenoiseImage image;
+  i32 current_layer;
+
+  RenderBuffers buffers;
+
+  /* Task handling */
+  bool load_input_pixels(const i32 layer)
+  {
+    /* Load center image */
+    const DenoiseImageLayer &image_layer = this.image.layers[layer];
+
+    f32 *buffer_data = this.buffers.buffer.data();
+    this.image.read_pixels(image_layer, this.buffers.params, buffer_data);
+
+    /* Load previous image */
+    if (this.frame > 0 && !this.image.read_previous_pixels(image_layer, this.buffers.params, buffer_data)) {
+      this.error = "Failed to read neighbor frame pixels";
+      return false;
+    }
+
+    /* Copy to device */
+    this.buffers.buffer.copy_to_device();
+
+    return true;
+  }
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Utility Functions */
+
+/* Splits in at its last dot, setting suffix to the part after the dot and in to the part before
+ * it. Returns whether a dot was found. */
+private bool split_last_dot(std::String &in, std::String &suffix)
+{
+  const usize pos = in.rfind(".");
+  if (pos == std::String::npos) {
+    return false;
+  }
+  suffix = in.substr(pos + 1);
+  in = in.substr(0, pos);
+  return true;
+}
+
+/* Separate channel names as generated by Blender.
+ * If views is true:
+ *   Inputs are expected in the form RenderLayer.Pass.View.Channel, sets renderlayer to
+ *   "RenderLayer.View" Otherwise: Inputs are expected in the form RenderLayer.Pass.Channel */
+private bool parse_channel_name(
+    std::String name, std::String &renderlayer, std::String &pass, std::String &channel, bool multiview_channels)
+{
+  if (!split_last_dot(name, channel)) {
+    return false;
+  }
+  std::String view;
+  if (multiview_channels && !split_last_dot(name, view)) {
+    return false;
+  }
+  if (!split_last_dot(name, pass)) {
+    return false;
+  }
+  renderlayer = name;
+
+  if (multiview_channels) {
+    renderlayer << "." + view;
+  }
+
+  return true;
+}
+
+/* Channel Mapping */
+
+struct ChannelMapping {
+  i32 channel;
+  std::String name;
+};
+
+private void fill_mapping(vector<ChannelMapping> &map, i32 pos, std::String name, std::String channels)
+{
+  for (const char *chan = channels.c_str(); *chan; chan++) {
+    map.push_back(ccl::ChannelMapping{pos++, name + "." + *chan});
+  }
+}
+
+private const i32 INPUT_NUM_CHANNELS = 13;
+private const i32 INPUT_NOISY_IMAGE = 0;
+private const i32 INPUT_DENOISING_NORMAL = 3;
+private const i32 INPUT_DENOISING_ALBEDO = 6;
+private const i32 INPUT_MOTION = 9;
+
+private vector<ChannelMapping> input_channels()
+{
+  vector<ChannelMapping> map;
+  fill_mapping(map, INPUT_NOISY_IMAGE, "Combined", "RGB");
+  fill_mapping(map, INPUT_DENOISING_NORMAL, "Denoising Normal", "XYZ");
+  fill_mapping(map, INPUT_DENOISING_ALBEDO, "Denoising Albedo", "RGB");
+  fill_mapping(map, INPUT_MOTION, "Vector", "XYZW");
+  return map;
+}
+
+private const i32 OUTPUT_NUM_CHANNELS = 3;
+
+private vector<ChannelMapping> output_channels()
+{
+  vector<ChannelMapping> map;
+  fill_mapping(map, 0, "Combined", "RGB");
+  return map;
+}
+
+/* Render-layer Handling. */
+
+/* Denoise Task */
+
+/* Denoiser Operations */
+
+/* Task stages */
+
+private void add_pass(unique_ptr_vector<Pass> &passes,
+                      PassType type,
+                      PassMode mode = PassMode::NOISY)
+{
+  std::UniquePtr<Pass> pass = std::makeUnique<Pass>();
+  pass->set_type(type);
+  pass->set_mode(mode);
+
+  passes.push_back(std::move(pass));
+}
+
+/* Denoise Image Storage */
+
+/* File pattern handling and outer loop over frames */
+}

@@ -1,0 +1,926 @@
+/* SPDX-FileCopyrightText: 2009-2021 Intel Corporation
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Adapted from Embree with modifications. */
+
+const auto CURVE_NUM_BEZIER_SUBDIVISIONS = 3;
+const auto CURVE_NUM_BEZIER_SUBDIVISIONS_UNSTABLE = (CURVE_NUM_BEZIER_SUBDIVISIONS + 1);
+const auto CURVE_NUM_BEZIER_STEPS = 2;
+const auto CURVE_NUM_JACOBIAN_ITERATIONS = 5;
+
+namespace ccl {
+/* Curve primitive intersection functions.
+ *
+ * The code here was adapted from curve_intersector_sweep.h in Embree, to get
+ * an exact match between Embree CPU ray-tracing and our GPU ray-tracing. */
+
+// NOLINTBEGIN
+// NOLINTEND
+
+/* Catmull-rom curve evaluation. */
+
+inline __attribute__((always_inline)) float4 catmull_rom_basis_eval(const float4 curve[4], f32 u)
+{
+  const f32 t = u;
+  const f32 s = 1.0f - u;
+  const f32 n0 = -t * s * s;
+  const f32 n1 = 2.0f + t * t * (3.0f * t - 5.0f);
+  const f32 n2 = 2.0f + s * s * (3.0f * s - 5.0f);
+  const f32 n3 = -s * t * t;
+  return 0.5f * (curve[0] * n0 + curve[1] * n1 + curve[2] * n2 + curve[3] * n3);
+}
+
+inline __attribute__((always_inline)) float4 catmull_rom_basis_derivative(const float4 curve[4], f32 u)
+{
+  const f32 t = u;
+  const f32 s = 1.0f - u;
+  const f32 n0 = -s * s + 2.0f * s * t;
+  const f32 n1 = 2.0f * t * (3.0f * t - 5.0f) + 3.0f * t * t;
+  const f32 n2 = 2.0f * s * (3.0f * t + 2.0f) - 3.0f * s * s;
+  const f32 n3 = -2.0f * s * t + t * t;
+  return 0.5f * (curve[0] * n0 + curve[1] * n1 + curve[2] * n2 + curve[3] * n3);
+}
+
+inline __attribute__((always_inline)) float4 catmull_rom_basis_derivative2(const float4 curve[4], f32 u)
+{
+  const f32 t = u;
+  const f32 n0 = -3.0f * t + 2.0f;
+  const f32 n1 = 9.0f * t - 5.0f;
+  const f32 n2 = -9.0f * t + 4.0f;
+  const f32 n3 = 3.0f * t - 1.0f;
+  return (curve[0] * n0 + curve[1] * n1 + curve[2] * n2 + curve[3] * n3);
+}
+
+/* Thick Curve */
+
+inline __attribute__((always_inline)) float3 dnormalize(const float3 p, const float3 dp)
+{
+  const f32 pp = dot(p, p);
+  const f32 pdp = dot(p, dp);
+  return (pp * dp - pdp * p) / (pp * sqrtf(pp));
+}
+
+inline __attribute__((always_inline)) f32 sqr_point_to_line_distance(const float3 PmQ0, const float3 Q1mQ0)
+{
+  const float3 N = cross(PmQ0, Q1mQ0);
+  const float3 D = Q1mQ0;
+  return dot(N, N) / dot(D, D);
+}
+
+inline __attribute__((always_inline)) bool cylinder_intersect(const float3 cylinder_start,
+                                                                     const float3 cylinder_end,
+                                                                     const f32 cylinder_radius,
+                                                                     const float3 ray_D,
+                                           float2 *t_o,
+                                           f32 *u0_o,
+                                           float3 *Ng0_o,
+                                           f32 *u1_o,
+                                           float3 *Ng1_o)
+{
+  /* Calculate quadratic equation to solve. */
+  const f32 rl = 1.0f / len(cylinder_end - cylinder_start);
+  const float3 P0 = cylinder_start;
+  const float3 dP = (cylinder_end - cylinder_start) * rl;
+  const float3 O = -P0;
+  const float3 dO = ray_D;
+
+  const f32 dOdO = dot(dO, dO);
+  const f32 OdO = dot(dO, O);
+  const f32 OO = dot(O, O);
+  const f32 dOz = dot(dP, dO);
+  const f32 Oz = dot(dP, O);
+
+  const f32 A = dOdO - sqr(dOz);
+  const f32 B = 2.0f * (OdO - dOz * Oz);
+  const f32 C = OO - sqr(Oz) - sqr(cylinder_radius);
+
+  /* We miss the cylinder if determinant is smaller than zero. */
+  const f32 D = B * B - 4.0f * A * C;
+  if (!(D >= 0.0f)) {
+    *t_o = make_float2(FLT_MAX, -FLT_MAX);
+    return false;
+  }
+
+  /* Special case for rays that are parallel to the cylinder. */
+  const f32 eps = 16.0f * FLT_EPSILON * max(fabsf(dOdO), fabsf(sqr(dOz)));
+  if (fabsf(A) < eps) {
+    if (C <= 0.0f) {
+      *t_o = make_float2(-FLT_MAX, FLT_MAX);
+      return true;
+    }
+    *t_o = make_float2(-FLT_MAX, FLT_MAX);
+    return false;
+  }
+
+  /* Standard case for rays that are not parallel to the cylinder. */
+  const f32 Q = sqrtf(D);
+  const f32 rcp_2A = 1.0f / (2.0f * A);
+  const f32 t0 = (-B - Q) * rcp_2A;
+  const f32 t1 = (-B + Q) * rcp_2A;
+
+  /* Calculates u and Ng for near hit. */
+  {
+    *u0_o = (t0 * dOz + Oz) * rl;
+    const float3 Pr = t0 * ray_D;
+    const float3 Pl = (*u0_o) * (cylinder_end - cylinder_start) + cylinder_start;
+    *Ng0_o = Pr - Pl;
+  }
+
+  /* Calculates u and Ng for far hit. */
+  {
+    *u1_o = (t1 * dOz + Oz) * rl;
+    const float3 Pr = t1 * ray_D;
+    const float3 Pl = (*u1_o) * (cylinder_end - cylinder_start) + cylinder_start;
+    *Ng1_o = Pr - Pl;
+  }
+
+  *t_o = make_float2(t0, t1);
+
+  return true;
+}
+
+inline __attribute__((always_inline)) float2 half_plane_intersect(const float3 P, const float3 N, const float3 ray_D)
+{
+  const float3 O = -P;
+  const float3 D = ray_D;
+  const f32 ON = dot(O, N);
+  const f32 DN = dot(D, N);
+  const f32 min_rcp_input = 1e-18f;
+  const bool eps = fabsf(DN) < min_rcp_input;
+  const f32 t = -ON / DN;
+  const f32 lower = (eps || DN < 0.0f) ? -FLT_MAX : t;
+  const f32 upper = (eps || DN > 0.0f) ? FLT_MAX : t;
+  return make_float2(lower, upper);
+}
+
+inline bool curve_intersect_iterative(const float3 ray_D,
+                                             const f32 ray_tmin,
+                                           f32 *ray_tmax,
+                                          const f32 dt,
+                                          const float4 curve[4],
+                                          f32 u,
+                                          f32 t,
+                                          const bool use_backfacing,
+                                           Intersection *isect)
+{
+  const f32 length_ray_D = len(ray_D);
+
+  /* Error of curve evaluations is proportional to largest coordinate. */
+  const float4 box_min = min(min(curve[0], curve[1]), min(curve[2], curve[3]));
+  const float4 box_max = max(min(curve[0], curve[1]), max(curve[2], curve[3]));
+  const float4 box_abs = max(fabs(box_min), fabs(box_max));
+  const f32 P_err = 16.0f * FLT_EPSILON *
+                      max(box_abs.x, max(box_abs.y, max(box_abs.z, box_abs.w)));
+  const f32 radius_max = box_max.w;
+
+  for (i32 i = 0; i < CURVE_NUM_JACOBIAN_ITERATIONS; i++) {
+    const float3 Q = ray_D * t;
+    const float3 dQdt = ray_D;
+    const f32 Q_err = 16.0f * FLT_EPSILON * length_ray_D * t;
+
+    const float4 P4 = catmull_rom_basis_eval(curve, u);
+    const float4 dPdu4 = catmull_rom_basis_derivative(curve, u);
+
+    const float3 P = make_float3(P4);
+    const float3 dPdu = make_float3(dPdu4);
+    const f32 radius = P4.w;
+    const f32 dradiusdu = dPdu4.w;
+
+    const float3 ddPdu = make_float3(catmull_rom_basis_derivative2(curve, u));
+
+    const float3 R = Q - P;
+    const f32 len_R = len(R);
+    const f32 R_err = max(Q_err, P_err);
+    const float3 dRdu = -dPdu;
+    const float3 dRdt = dQdt;
+
+    const float3 T = normalize(dPdu);
+    const float3 dTdu = dnormalize(dPdu, ddPdu);
+    const f32 cos_err = P_err / len(dPdu);
+
+    const f32 f = dot(R, T);
+    const f32 f_err = len_R * P_err + R_err + cos_err * (1.0f + len_R);
+    const f32 dfdu = dot(dRdu, T) + dot(R, dTdu);
+    const f32 dfdt = dot(dRdt, T);
+
+    const f32 K = dot(R, R) - sqr(f);
+    const f32 dKdu = (dot(R, dRdu) - f * dfdu);
+    const f32 dKdt = (dot(R, dRdt) - f * dfdt);
+    const f32 rsqrt_K = inversesqrtf(K);
+
+    const f32 g = sqrtf(K) - radius;
+    const f32 g_err = R_err + f_err + 16.0f * FLT_EPSILON * radius_max;
+    const f32 dgdu = dKdu * rsqrt_K - dradiusdu;
+    const f32 dgdt = dKdt * rsqrt_K;
+
+    const f32 invdet = 1.0f / (dfdu * dgdt - dgdu * dfdt);
+    u -= (dgdt * f - dfdt * g) * invdet;
+    t -= (-dgdu * f + dfdu * g) * invdet;
+
+    if (fabsf(f) < f_err && fabsf(g) < g_err) {
+      t += dt;
+      if (!(t >= ray_tmin && t <= *ray_tmax)) {
+        return false; /* Rejects NaNs */
+      }
+      if (!(u >= 0.0f && u <= 1.0f)) {
+        return false; /* Rejects NaNs */
+      }
+
+      /* Back-face culling. */
+      const float3 R = normalize(Q - P);
+      const float3 U = dradiusdu * R + dPdu;
+      const float3 V = cross(dPdu, R);
+      const float3 Ng = cross(V, U);
+      if (!use_backfacing && dot(ray_D, Ng) > 0.0f) {
+        return false;
+      }
+
+      /* Record intersection. */
+      *ray_tmax = t;
+      isect->t = t;
+      isect->u = u;
+      isect->v = 0.0f;
+
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool curve_intersect_recursive(const float3 ray_P,
+                                             const float3 ray_D,
+                                             const f32 ray_tmin,
+                                             f32 ray_tmax,
+                                             float4 curve[4],
+                                           Intersection *isect)
+{
+  /* Move ray closer to make intersection stable. */
+  const float3 center = make_float3(0.25f * (curve[0] + curve[1] + curve[2] + curve[3]));
+  const f32 dt = dot(center - ray_P, ray_D) / dot(ray_D, ray_D);
+  const float3 ref = ray_P + ray_D * dt;
+  const float4 ref4 = make_float4(ref, 0.0f);
+  curve[0] -= ref4;
+  curve[1] -= ref4;
+  curve[2] -= ref4;
+  curve[3] -= ref4;
+
+  const bool use_backfacing = false;
+  const f32 step_size = 1.0f / (f32)(CURVE_NUM_BEZIER_STEPS);
+
+  i32 depth = 0;
+
+  /* todo: optimize stack for GPU somehow? Possibly some bitflags are enough, and
+   * u0/u1 can be derived from the depth. */
+  struct {
+    f32 u0, u1;
+    i32 i;
+  } stack[CURVE_NUM_BEZIER_SUBDIVISIONS_UNSTABLE];
+
+  bool found = false;
+
+  f32 u0 = 0.0f;
+  f32 u1 = 1.0f;
+  i32 i = 0;
+
+  while (true) {
+    for (; i < CURVE_NUM_BEZIER_STEPS; i++) {
+      const f32 step = i * step_size;
+
+      /* Subdivide curve. */
+      const f32 dscale = (u1 - u0) * (1.0f / 3.0f) * step_size;
+      const f32 vu0 = mix(u0, u1, step);
+      const f32 vu1 = mix(u0, u1, step + step_size);
+
+      const float4 P0 = catmull_rom_basis_eval(curve, vu0);
+      const float4 dP0du = dscale * catmull_rom_basis_derivative(curve, vu0);
+      const float4 P3 = catmull_rom_basis_eval(curve, vu1);
+      const float4 dP3du = dscale * catmull_rom_basis_derivative(curve, vu1);
+
+      const float4 P1 = P0 + dP0du;
+      const float4 P2 = P3 - dP3du;
+
+      /* Calculate bounding cylinders. */
+      const f32 rr1 = sqr_point_to_line_distance(make_float3(dP0du), make_float3(P3 - P0));
+      const f32 rr2 = sqr_point_to_line_distance(make_float3(dP3du), make_float3(P3 - P0));
+      const f32 maxr12 = sqrtf(max(rr1, rr2));
+      const f32 one_plus_ulp = 1.0f + 2.0f * FLT_EPSILON;
+      const f32 one_minus_ulp = 1.0f - 2.0f * FLT_EPSILON;
+      f32 r_outer = max(max(P0.w, P1.w), max(P2.w, P3.w)) + maxr12;
+      f32 r_inner = min(min(P0.w, P1.w), min(P2.w, P3.w)) - maxr12;
+      r_outer = one_plus_ulp * r_outer;
+      r_inner = max(0.0f, one_minus_ulp * r_inner);
+      bool valid = true;
+
+      /* Intersect with outer cylinder. */
+      float2 tc_outer;
+      f32 u_outer0;
+      f32 u_outer1;
+      float3 Ng_outer0;
+      float3 Ng_outer1;
+      valid = cylinder_intersect(make_float3(P0),
+                                 make_float3(P3),
+                                 r_outer,
+                                 ray_D,
+                                 &tc_outer,
+                                 &u_outer0,
+                                 &Ng_outer0,
+                                 &u_outer1,
+                                 &Ng_outer1);
+      if (!valid) {
+        continue;
+      }
+
+      /* Intersect with cap-planes. */
+      float2 tp = make_float2(ray_tmin - dt, ray_tmax - dt);
+      tp = make_float2(max(tp.x, tc_outer.x), min(tp.y, tc_outer.y));
+      const float2 h0 = half_plane_intersect(make_float3(P0), make_float3(dP0du), ray_D);
+      tp = make_float2(max(tp.x, h0.x), min(tp.y, h0.y));
+      const float2 h1 = half_plane_intersect(make_float3(P3), -make_float3(dP3du), ray_D);
+      tp = make_float2(max(tp.x, h1.x), min(tp.y, h1.y));
+      valid = tp.x <= tp.y;
+      if (!valid) {
+        continue;
+      }
+
+      /* Clamp and correct u parameter. */
+      u_outer0 = clamp(u_outer0, 0.0f, 1.0f);
+      u_outer1 = clamp(u_outer1, 0.0f, 1.0f);
+      u_outer0 = mix(u0, u1, (step + u_outer0) * (1.0f / (f32)(CURVE_NUM_BEZIER_STEPS + 1)));
+      u_outer1 = mix(u0, u1, (step + u_outer1) * (1.0f / (f32)(CURVE_NUM_BEZIER_STEPS + 1)));
+
+      /* Intersect with inner cylinder. */
+      float2 tc_inner;
+      f32 u_inner0;
+      f32 u_inner1;
+      float3 Ng_inner0;
+      float3 Ng_inner1;
+      const bool valid_inner = cylinder_intersect(make_float3(P0),
+                                                  make_float3(P3),
+                                                  r_inner,
+                                                  ray_D,
+                                                  &tc_inner,
+                                                  &u_inner0,
+                                                  &Ng_inner0,
+                                                  &u_inner1,
+                                                  &Ng_inner1);
+
+      /* At the unstable area we subdivide deeper. */
+      /* On the GPU appears to be a little faster if always enabled. */
+      (void)valid_inner;
+
+      const bool unstable0 = true;
+      const bool unstable1 = true;
+
+      /* Subtract the inner interval from the current hit interval. */
+      const f32 eps = 0.001f;
+      const float2 tp0 = make_float2(tp.x, min(tp.y, tc_inner.x));
+      const float2 tp1 = make_float2(max(tp.x, tc_inner.y), tp.y);
+      /* The X component should be less than the Y component for a valid intersection,
+       * but due to precision issues, the X component can sometimes be greater than
+       * Y by a small amount, leading to missing intersections. */
+      const bool valid0 = valid && ((tp0.x - tp0.y) < eps);
+      const bool valid1 = valid && ((tp1.x - tp1.y) < eps);
+      if (!(valid0 || valid1)) {
+        continue;
+      }
+
+      /* Process one or two hits. */
+      bool recurse = false;
+      if (valid0) {
+        const i32 termDepth = unstable0 ? CURVE_NUM_BEZIER_SUBDIVISIONS_UNSTABLE :
+                                          CURVE_NUM_BEZIER_SUBDIVISIONS;
+        if (depth >= termDepth) {
+          found |= curve_intersect_iterative(
+              ray_D, ray_tmin, &ray_tmax, dt, curve, u_outer0, tp0.x, use_backfacing, isect);
+        }
+        else {
+          recurse = true;
+        }
+      }
+
+      const f32 t1 = tp1.x + dt;
+      if (valid1 && (t1 >= ray_tmin && t1 <= ray_tmax)) {
+        const i32 termDepth = unstable1 ? CURVE_NUM_BEZIER_SUBDIVISIONS_UNSTABLE :
+                                          CURVE_NUM_BEZIER_SUBDIVISIONS;
+        if (depth >= termDepth) {
+          found |= curve_intersect_iterative(
+              ray_D, ray_tmin, &ray_tmax, dt, curve, u_outer1, tp1.y, use_backfacing, isect);
+        }
+        else {
+          recurse = true;
+        }
+      }
+
+      if (recurse) {
+        stack[depth].u0 = u0;
+        stack[depth].u1 = u1;
+        stack[depth].i = i + 1;
+        depth++;
+
+        u0 = vu0;
+        u1 = vu1;
+        i = -1;
+      }
+    }
+
+    if (depth > 0) {
+      depth--;
+      u0 = stack[depth].u0;
+      u1 = stack[depth].u1;
+      i = stack[depth].i;
+    }
+    else {
+      break;
+    }
+  }
+
+  return found;
+}
+
+/* Ribbons */
+
+inline __attribute__((always_inline)) bool cylinder_culling_test(const float2 p1, const float2 p2, const f32 r)
+{
+  /* Performs culling against a cylinder. */
+  const float2 dp = p2 - p1;
+  const f32 num = dp.x * p1.y - dp.y * p1.x;
+  const f32 den2 = dot(dp, dp);
+  return num * num <= r * r * den2;
+}
+
+/**
+ * Intersects a ray with a quad with back-face culling
+ * enabled. The quad v0,v1,v2,v3 is split into two triangles
+ * v0,v1,v3 and v2,v3,v1. The edge v1,v2 decides which of the two
+ * triangles gets intersected.
+ */
+inline __attribute__((always_inline)) bool ribbon_intersect_quad(const f32 ray_tmin,
+                                                                        const f32 ray_tmax,
+                                                                        const float3 quad_v0,
+                                                                        const float3 quad_v1,
+                                                                        const float3 quad_v2,
+                                                                        const float3 quad_v3,
+                                              f32 *u_o,
+                                              f32 *v_o,
+                                              f32 *t_o)
+{
+  /* Calculate vertices relative to ray origin? */
+  const float3 O = make_float3(0.0f, 0.0f, 0.0f);
+  const float3 D = make_float3(0.0f, 0.0f, 1.0f);
+  const float3 va = quad_v0 - O;
+  const float3 vb = quad_v1 - O;
+  const float3 vc = quad_v2 - O;
+  const float3 vd = quad_v3 - O;
+
+  const float3 edb = vb - vd;
+  const f32 WW = dot(cross(vd, edb), D);
+  const float3 v0 = (WW <= 0.0f) ? va : vc;
+  const float3 v1 = (WW <= 0.0f) ? vb : vd;
+  const float3 v2 = (WW <= 0.0f) ? vd : vb;
+
+  /* Calculate edges? */
+  const float3 e0 = v2 - v0;
+  const float3 e1 = v0 - v1;
+
+  /* perform edge tests */
+  const f32 U = dot(cross(v0, e0), D);
+  const f32 V = dot(cross(v1, e1), D);
+  if (!(max(U, V) <= 0.0f)) {
+    return false;
+  }
+
+  /* Calculate geometry normal and denominator? */
+  const float3 Ng = cross(e1, e0);
+  const f32 den = dot(Ng, D);
+  const f32 rcpDen = 1.0f / den;
+
+  /* Perform depth test? */
+  const f32 t = rcpDen * dot(v0, Ng);
+  if (!(t >= ray_tmin && t <= ray_tmax)) {
+    return false;
+  }
+
+  /* Avoid division by 0? */
+  if (!(den != 0.0f)) {
+    return false;
+  }
+
+  /* Update hit information? */
+  *t_o = t;
+  *u_o = U * rcpDen;
+  *v_o = V * rcpDen;
+  *u_o = (WW <= 0.0f) ? *u_o : 1.0f - *u_o;
+  *v_o = (WW <= 0.0f) ? *v_o : 1.0f - *v_o;
+  return true;
+}
+
+inline __attribute__((always_inline)) void ribbon_ray_space(const float3 ray_D,
+                                                                   const f32 ray_D_invlen,
+                                                                   float3 ray_space[3])
+{
+  const float3 D = ray_D * ray_D_invlen;
+  const float3 dx0 = make_float3(0, D.z, -D.y);
+  const float3 dx1 = make_float3(-D.z, 0, D.x);
+  ray_space[0] = normalize(dot(dx0, dx0) > dot(dx1, dx1) ? dx0 : dx1);
+  ray_space[1] = normalize(cross(D, ray_space[0]));
+  ray_space[2] = D * ray_D_invlen;
+}
+
+inline __attribute__((always_inline)) float4 ribbon_to_ray_space(const float3 ray_space[3],
+                                                                        const float3 ray_org,
+                                                                        const float4 P4)
+{
+  const float3 P = make_float3(P4) - ray_org;
+  return make_float4(dot(ray_space[0], P), dot(ray_space[1], P), dot(ray_space[2], P), P4.w);
+}
+
+inline __attribute__((always_inline)) bool ribbon_intersect(const float3 ray_org,
+                                                                   const float3 ray_D,
+                                                                   const f32 ray_tmin,
+                                                                   f32 ray_tmax,
+                                                                   const i32 N,
+                                                                   float4 curve[4],
+                                         Intersection *isect)
+{
+  /* Transform control points into ray space. */
+  const f32 ray_D_invlen = 1.0f / len(ray_D);
+  float3 ray_space[3];
+  ribbon_ray_space(ray_D, ray_D_invlen, ray_space);
+
+  curve[0] = ribbon_to_ray_space(ray_space, ray_org, curve[0]);
+  curve[1] = ribbon_to_ray_space(ray_space, ray_org, curve[1]);
+  curve[2] = ribbon_to_ray_space(ray_space, ray_org, curve[2]);
+  curve[3] = ribbon_to_ray_space(ray_space, ray_org, curve[3]);
+
+  const float4 mx = max(max(fabs(curve[0]), fabs(curve[1])), max(fabs(curve[2]), fabs(curve[3])));
+  const f32 eps = 4.0f * FLT_EPSILON * max(max(mx.x, mx.y), max(mx.z, mx.w));
+  const f32 step_size = 1.0f / (f32)N;
+
+  /* Evaluate first point and radius scaled normal direction. */
+  float4 p0 = catmull_rom_basis_eval(curve, 0.0f);
+  float3 dp0dt = make_float3(catmull_rom_basis_derivative(curve, 0.0f));
+  if (reduce_max(fabs(dp0dt)) < eps) {
+    const float4 p1 = catmull_rom_basis_eval(curve, step_size);
+    dp0dt = make_float3(p1 - p0);
+  }
+  float3 wn0 = normalize(make_float3(dp0dt.y, -dp0dt.x, 0.0f)) * p0.w;
+
+  /* Evaluate the bezier curve. */
+  for (i32 i = 0; i < N; i++) {
+    const f32 u = i * step_size;
+    const float4 p1 = catmull_rom_basis_eval(curve, u + step_size);
+    const bool valid = cylinder_culling_test(
+        make_float2(p0.x, p0.y), make_float2(p1.x, p1.y), max(p0.w, p1.w));
+
+    /* Evaluate next point. */
+    float3 dp1dt = make_float3(catmull_rom_basis_derivative(curve, u + step_size));
+    dp1dt = (reduce_max(fabs(dp1dt)) < eps) ? make_float3(p1 - p0) : dp1dt;
+    const float3 wn1 = normalize(make_float3(dp1dt.y, -dp1dt.x, 0.0f)) * p1.w;
+
+    if (valid) {
+      /* Construct quad coordinates. */
+      const float3 lp0 = make_float3(p0) + wn0;
+      const float3 lp1 = make_float3(p1) + wn1;
+      const float3 up0 = make_float3(p0) - wn0;
+      const float3 up1 = make_float3(p1) - wn1;
+
+      /* Intersect quad. */
+      f32 vu;
+      f32 vv;
+      f32 vt;
+      bool valid0 = ribbon_intersect_quad(ray_tmin, ray_tmax, lp0, lp1, up1, up0, &vu, &vv, &vt);
+
+      if (valid0) {
+        /* ignore self intersections */
+        const f32 avoidance_factor = 2.0f;
+        if (avoidance_factor != 0.0f) {
+          const f32 r = mix(p0.w, p1.w, vu);
+          valid0 = vt > avoidance_factor * r * ray_D_invlen;
+        }
+
+        if (valid0) {
+          vv = 2.0f * vv - 1.0f;
+
+          /* Record intersection. */
+          ray_tmax = vt;
+          isect->t = vt;
+          isect->u = u + vu * step_size;
+          isect->v = vv;
+          return true;
+        }
+      }
+    }
+
+    /* Store point for next step. */
+    p0 = p1;
+    wn0 = wn1;
+  }
+  return false;
+}
+
+/* Linear curve evaluation. */
+
+inline __attribute__((always_inline)) float4 linear_basis_eval(const float4 curve[4], f32 u)
+{
+  return mix(curve[1], curve[2], u);
+}
+
+inline __attribute__((always_inline)) float4 linear_basis_derivative(const float4 curve[4], f32) { return curve[2] - curve[1]; }
+
+/* Linear Thick Curve */
+
+inline __attribute__((always_inline)) bool cone_sphere_intersect(const float4 curve[4],
+                                                                        const float3 ray_D,
+                                              f32 *t_o,
+                                              f32 *u_o,
+                                              float3 *Ng_o)
+{
+  /* Calculate quadratic equation to solve. */
+  const f32 r0 = curve[1].w;
+  const f32 r1 = curve[2].w;
+  const f32 dr = r1 - r0;
+  const f32 r0dr = r0 * dr;
+
+  const float3 P0 = make_float3(curve[1]);
+  const float3 P1 = make_float3(curve[2]);
+  const float3 dP = P1 - P0;
+  const float3 O = -P0;
+  const float3 dO = ray_D;
+
+  const f32 dOdO = dot(dO, dO);
+  const f32 OdO = dot(dO, O);
+  const f32 OO = dot(O, O);
+  const f32 dOz = dot(dP, dO);
+  const f32 Oz = dot(dP, O);
+
+  const f32 dPdP = dot(dP, dP);
+  const f32 yp = Oz + r0dr;
+  const f32 g = dPdP - sqr(dr);
+
+  const f32 A = g * dOdO - sqr(dOz);
+  const f32 B = 2.0f * (g * OdO - dOz * yp);
+  const f32 C = g * OO - sqr(Oz) - sqr(r0) * dPdP - 2.0f * r0dr * Oz;
+
+  /* We miss the cone if determinant is smaller than zero. */
+  const f32 D = B * B - 4.0f * A * C;
+  if (!(D >= 0.0f)) {
+    *t_o = FLT_MAX;
+    return false;
+  }
+
+  /* Special case for rays that are parallel to the cone. */
+  const f32 eps = 1e-18f;
+  if (fabsf(A) < eps) {
+    *t_o = -FLT_MAX;
+    return false;
+  }
+
+  /* Standard case for rays that are not parallel to the cone. */
+  const f32 Q = sqrtf(D);
+  const f32 rcp_2A = 1.0f / (2.0f * A);
+  const f32 t0 = (-B - Q) * rcp_2A;
+  const f32 y0 = yp + t0 * dOz;
+
+  f32 t = FLT_MAX;
+
+  /* Calculates u and Ng for near hit. */
+  if ((y0 > -FLT_EPSILON) && (y0 <= g) && (g > 0.0f)) {
+    t = t0;
+    *u_o = clamp(y0 / g, 0.0f, 1.0f);
+    const float3 Pr = O + t0 * dO;
+    const float3 Pl = (*u_o) * dP;
+    *Ng_o = Pr - Pl;
+  }
+
+  /* Intersect ending sphere. */
+  {
+    const float3 O1 = -P1;
+    const f32 O1dO = dot(O1, dO);
+    const f32 h2 = sqr(O1dO) - dOdO * (dot(O1, O1) - sqr(r1));
+    if (h2 >= 0.0f) {
+      const f32 rhs1 = sqrt(h2);
+
+      /* Clip away near hit if it is inside next cone segment. */
+      const f32 t_sph1 = (-O1dO - rhs1) * (1.0f / dOdO);
+
+      const f32 r2 = curve[3].w;
+      const float3 P2 = make_float3(curve[3]);
+      const f32 y2 = dot((t_sph1 * dO) - P1, (P2 - P1));
+      const f32 cap2 = -(r1 * (r2 - r1));
+
+      if ((t_sph1 <= t) && (yp + t_sph1 * dOz) > g && !(y2 > cap2)) {
+        t = t_sph1;
+        *u_o = 1.0f;
+        *Ng_o = t * dO - P1;
+      }
+    }
+  }
+
+  /* Intersect start sphere. */
+  if (isequal(curve[0], curve[1])) {
+    const f32 h2 = sqr(OdO) - dOdO * (dot(O, O) - sqr(r0));
+    if (h2 >= 0.0f) {
+      const f32 rhs1 = sqrt(h2);
+
+      /* Clip away near hit if it is inside next cone segment. */
+      const f32 t_sph0 = (-OdO - rhs1) * (1.0f / dOdO);
+
+      if ((t_sph0 <= t) && (yp + t_sph0 * dOz) < 0) {
+        t = t_sph0;
+        *u_o = 0.0f;
+        *Ng_o = t * dO - P0;
+      }
+    }
+  }
+
+  *t_o = t;
+
+  return t != FLT_MAX;
+}
+
+inline bool linear_curve_intersect(const float3 ray_P,
+                                          const float3 ray_D,
+                                          const f32 ray_tmin,
+                                          f32 ray_tmax,
+                                          float4 curve[4],
+                                        Intersection *isect)
+{
+  /* Move ray closer to make intersection stable. */
+  const float3 center = make_float3(0.5f * (curve[1] + curve[2]));
+  const f32 dt = dot(center - ray_P, ray_D) / dot(ray_D, ray_D);
+  const float3 ref = ray_P + ray_D * dt;
+  const float4 ref4 = make_float4(ref, 0.0f);
+  curve[0] -= ref4;
+  curve[1] -= ref4;
+  curve[2] -= ref4;
+  curve[3] -= ref4;
+
+  /* Intersect with cone sphere. */
+  f32 t;
+  f32 u;
+  float3 Ng;
+  if (!cone_sphere_intersect(curve, ray_D, &t, &u, &Ng)) {
+    return false;
+  }
+
+  t += dt;
+
+  if (!(t >= ray_tmin && t <= ray_tmax)) {
+    return false; /* Rejects NaNs */
+  }
+
+  /* Record intersection. */
+  isect->t = t;
+  isect->u = u;
+  isect->v = 0.0f;
+
+  return true;
+}
+
+inline __attribute__((always_inline)) bool curve_intersect(KernelGlobals kg,
+                                             Intersection *isect,
+                                            const float3 ray_P,
+                                            const float3 ray_D,
+                                            const f32 tmin,
+                                            const f32 tmax,
+                                            const i32 object,
+                                            const i32 prim,
+                                            const f32 time,
+                                            const i32 type)
+{
+  const bool is_motion = (type & PRIMITIVE_MOTION);
+
+  const KernelCurve kcurve = (kg->curves.fetch(prim));
+
+  const i32 k0 = kcurve.first_key + (type >> PRIMITIVE_NUM_BITS);
+  const i32 k1 = k0 + 1;
+  const i32 ka = max(k0 - 1, kcurve.first_key);
+  const i32 kb = min(k1 + 1, kcurve.first_key + kcurve.num_keys - 1);
+
+  float4 curve[4];
+  if (!is_motion) {
+    const i32 position_offset = (kg->objects.fetch(object)).position_offset;
+    curve[0] = (kg->curve_keys.fetch(position_offset + ka));
+    curve[1] = (kg->curve_keys.fetch(position_offset + k0));
+    curve[2] = (kg->curve_keys.fetch(position_offset + k1));
+    curve[3] = (kg->curve_keys.fetch(position_offset + kb));
+  }
+  else {
+    motion_curve_keys(kg, object, time, ka, k0, k1, kb, curve);
+  }
+
+  switch (type & PRIMITIVE_CURVE) {
+    case PRIMITIVE_CURVE_RIBBON: {
+      /* todo: adaptive number of subdivisions could help performance here. */
+      const i32 subdivisions = (kg->data).bvh.curve_subdivisions;
+      if (ribbon_intersect(ray_P, ray_D, tmin, tmax, subdivisions, curve, isect)) {
+        isect->prim = prim;
+        isect->object = object;
+        isect->type = type;
+        return true;
+      }
+    }
+    case PRIMITIVE_CURVE_THICK: {
+      if (curve_intersect_recursive(ray_P, ray_D, tmin, tmax, curve, isect)) {
+        isect->prim = prim;
+        isect->object = object;
+        isect->type = type;
+        return true;
+      }
+    }
+    case PRIMITIVE_CURVE_THICK_LINEAR: {
+      if (linear_curve_intersect(ray_P, ray_D, tmin, tmax, curve, isect)) {
+        isect->prim = prim;
+        isect->object = object;
+        isect->type = type;
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+inline __attribute__((always_inline)) void curve_shader_setup(KernelGlobals kg,
+                                           ShaderData *sd,
+                                          float3 P,
+                                          float3 D,
+                                          f32 t,
+                                          const i32 isect_prim)
+{
+  if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+    const Transform tfm = object_get_inverse_transform(kg, sd);
+
+    P = transform_point(&tfm, P);
+    D = transform_direction(&tfm, D * t);
+    D = safe_normalize_len(D, &t);
+  }
+
+  const KernelCurve kcurve = (kg->curves.fetch(isect_prim));
+
+  const i32 k0 = kcurve.first_key + (sd->type >> PRIMITIVE_NUM_BITS);
+  const i32 k1 = k0 + 1;
+  const i32 ka = max(k0 - 1, kcurve.first_key);
+  const i32 kb = min(k1 + 1, kcurve.first_key + kcurve.num_keys - 1);
+
+  float4 P_curve[4];
+
+  if (!(sd->type & PRIMITIVE_MOTION)) {
+    const i32 position_offset = (kg->objects.fetch(sd->object)).position_offset;
+    P_curve[0] = (kg->curve_keys.fetch(position_offset + ka));
+    P_curve[1] = (kg->curve_keys.fetch(position_offset + k0));
+    P_curve[2] = (kg->curve_keys.fetch(position_offset + k1));
+    P_curve[3] = (kg->curve_keys.fetch(position_offset + kb));
+  }
+  else {
+    motion_curve_keys(kg, sd->object, sd->time, ka, k0, k1, kb, P_curve);
+  }
+
+  P = P + D * t;
+
+  const float4 dPdu4 = (sd->type & PRIMITIVE_CURVE) == PRIMITIVE_CURVE_THICK_LINEAR ?
+                           linear_basis_derivative(P_curve, sd->u) :
+                           catmull_rom_basis_derivative(P_curve, sd->u);
+  const float3 dPdu = make_float3(dPdu4);
+
+  if ((sd->type & PRIMITIVE_CURVE) == PRIMITIVE_CURVE_RIBBON) {
+    /* Rounded smooth normals for ribbons, to approximate thick curve shape. */
+    const float3 tangent = normalize(dPdu);
+    const float3 bitangent = normalize(cross(tangent, -D));
+    const f32 sine = sd->v;
+    const f32 cosine = cos_from_sin(sine);
+
+    sd->N = normalize(sine * bitangent - cosine * normalize(cross(tangent, bitangent)));
+  }
+  else {
+    /* Thick curves, compute normal using direction from inside the curve.
+     * This could be optimized by recording the normal in the intersection,
+     * however for Optix this would go beyond the size of the payload. */
+    /* NOTE: It is possible that P will be the same as P_inside (precision issues, or very small
+     * radius). In this case use the view direction to approximate the normal. */
+    const float3 P_inside = (sd->type & PRIMITIVE_CURVE) == PRIMITIVE_CURVE_THICK_LINEAR ?
+                                make_float3(linear_basis_eval(P_curve, sd->u)) :
+                                make_float3(catmull_rom_basis_eval(P_curve, sd->u));
+    const float3 N = (!isequal(P, P_inside)) ? normalize(P - P_inside) : -sd->wi;
+
+    sd->N = N;
+    sd->v = 0.0f;
+  }
+
+  /* dPdu/dPdv */
+  sd->dPdu = dPdu;
+
+  /* Convert to world space. */
+  if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+    object_position_transform(kg, sd, &P);
+    object_normal_transform(kg, sd, &sd->N);
+    object_dir_transform(kg, sd, &sd->dPdu);
+  }
+
+  sd->P = P;
+  sd->Ng = ((sd->type & PRIMITIVE_CURVE) == PRIMITIVE_CURVE_RIBBON) ? sd->wi : sd->N;
+  sd->dPdv = cross(sd->dPdu, sd->Ng);
+  sd->shader = (kg->curves.fetch(sd->prim)).shader_id;
+}
+}

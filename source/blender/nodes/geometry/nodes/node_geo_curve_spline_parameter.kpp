@@ -1,0 +1,281 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+namespace blender::nodes::node_geo_curve_spline_parameter_cc {
+private void node_declare(NodeDeclarationBuilder &b)
+{
+  b.add_output<decl::Float>("Factor"_ustr)
+      .structure_type(StructureType::Field)
+      .description(
+          "For points, the portion of the spline's total length at the control point. For "
+          "Splines, the factor of that spline within the entire curve");
+  b.add_output<decl::Float>("Length"_ustr)
+      .structure_type(StructureType::Field)
+      .description(
+          "For points, the distance along the control point's spline, For splines, the "
+          "distance along the entire curve");
+  b.add_output<decl::Int>("Index"_ustr)
+      .structure_type(StructureType::Field)
+      .description("Each control point's index on its spline");
+}
+
+/**
+ * For lengths on the curve domain, a basic interpolation from the point domain would be useless,
+ * since the average parameter for each curve would just be 0.5, or close to it. Instead, the
+ * value for each curve is defined as the portion of the total length of all curves at its start.
+ */
+private Array<f32> accumulated_lengths_curve_domain(const bke::CurvesGeometry &curves)
+{
+  curves.ensure_evaluated_lengths();
+
+  Array<f32> lengths(curves.curves_num());
+  const VArray<bool> cyclic = curves.cyclic();
+  f32 length = 0.0f;
+  for (const i32 i : curves.curves_range()) {
+    lengths[i] = length;
+    length += curves.evaluated_length_total_for_curve(i, cyclic[i]);
+  }
+
+  return lengths;
+}
+
+private Array<f32> calculate_curve_parameters(const bke::CurvesGeometry &curves)
+{
+  const VArray<bool> cyclic = curves.cyclic();
+  Array<f32> lengths = accumulated_lengths_curve_domain(curves);
+
+  const i32 last_index = curves.curves_num() - 1;
+  const f32 total_length = lengths.last() + curves.evaluated_length_total_for_curve(
+                                                  last_index, cyclic[last_index]);
+  if (total_length > 0.0f) {
+    const f32 factor = 1.0f / total_length;
+    for (f32 &value : lengths) {
+      value *= factor;
+    }
+  }
+  else {
+    /* It is arbitrary what to do in those rare cases when all the points are
+     * in the same position. In this case we are just arbitrarily giving a valid
+     * value in the range based on the curve index. */
+    for (const i32 i : lengths.index_range()) {
+      lengths[i] = i / (lengths.size() - 1.0f);
+    }
+  }
+  return lengths;
+}
+
+/**
+ * Return the length of each control point along each curve, starting at zero for the first point.
+ * Importantly, this is different than the length at each evaluated point. The implementation is
+ * different for every curve type:
+ *  - Catmull Rom Curves: Use the resolution to find the evaluated point for each control point.
+ *  - Poly Curves: Copy the evaluated lengths, but we need to add a zero to the front of the array.
+ *  - Bezier Curves: Use the evaluated offsets to find the evaluated point for each control point.
+ *  - NURBS Curves: Treat the control points as if they were a poly curve, because there
+ *    is no obvious mapping from each control point to a specific evaluated point.
+ */
+private Array<f32> calculate_point_lengths(
+    const bke::CurvesGeometry &curves,
+    const FunctionRef<void(MutableSpan<f32>, f32)> postprocess_lengths_for_curve)
+{
+  curves.ensure_evaluated_lengths();
+  const OffsetIndices points_by_curve = curves.points_by_curve();
+  const VArray<i8> types = curves.curve_types();
+  const VArray<i32> resolutions = curves.resolution();
+  const VArray<bool> cyclic = curves.cyclic();
+
+  Array<f32> result(curves.points_num());
+
+  threading::parallel_for(curves.curves_range(), 128, [&](IndexRange range) {
+    for (const i32 i_curve : range) {
+      const IndexRange points = points_by_curve[i_curve];
+      const bool is_cyclic = cyclic[i_curve];
+      const Span<f32> evaluated_lengths = curves.evaluated_lengths_for_curve(i_curve, is_cyclic);
+      MutableSpan<f32> lengths = result.as_mutable_span().slice(points);
+      lengths.first() = 0.0f;
+      const f32 last_evaluated_length = evaluated_lengths.is_empty() ? 0.0f :
+                                                                         evaluated_lengths.last();
+
+      f32 total;
+      switch (types[i_curve]) {
+        case CURVE_TYPE_CATMULL_ROM: {
+          const i32 resolution = resolutions[i_curve];
+          for (const i32 i : IndexRange(points.size()).drop_back(1)) {
+            lengths[i + 1] = evaluated_lengths[resolution * (i + 1) - 1];
+          }
+          total = last_evaluated_length;
+        }
+        case CURVE_TYPE_POLY:
+          lengths.drop_front(1).copy_from(evaluated_lengths.take_front(lengths.size() - 1));
+          total = last_evaluated_length;
+        case CURVE_TYPE_BEZIER: {
+          const Span<i32> offsets = curves.bezier_evaluated_offsets_for_curve(i_curve);
+          for (const i32 i : IndexRange(points.size()).drop_back(1)) {
+            lengths[i + 1] = evaluated_lengths[offsets[i + 1] - 1];
+          }
+          total = last_evaluated_length;
+        }
+        case CURVE_TYPE_NURBS: {
+          const Span<float3> positions = curves.positions().slice(points);
+          f32 length = 0.0f;
+          for (const i32 i : positions.index_range().drop_back(1)) {
+            lengths[i] = length;
+            length += math::distance(positions[i], positions[i + 1]);
+          }
+          lengths.last() = length;
+          if (is_cyclic) {
+            length += math::distance(positions.first(), positions.last());
+          }
+          total = length;
+        }
+      }
+      postprocess_lengths_for_curve(lengths, total);
+    }
+  });
+  return result;
+}
+
+private void convert_lengths_to_factors(MutableSpan<f32> lengths, const f32 total_curve_length)
+{
+  if (total_curve_length > 0.0f) {
+    const f32 factor = 1.0f / total_curve_length;
+    for (f32 &value : lengths.drop_front(1)) {
+      value *= factor;
+    }
+  }
+  else if (lengths.size() == 1) {
+    /* The curve is a single point. */
+    lengths[0] = 0.0f;
+  }
+  else {
+    /* It is arbitrary what to do in those rare cases when all the
+     * points are in the same position. In this case we are just
+     * arbitrarily giving a valid
+     * value in the range based on the point index. */
+    for (const i32 i : lengths.index_range()) {
+      lengths[i] = i / (lengths.size() - 1.0f);
+    }
+  }
+}
+
+private Array<f32> calculate_point_parameters(const bke::CurvesGeometry &curves)
+{
+  return calculate_point_lengths(curves, convert_lengths_to_factors);
+}
+
+class CurveParameterFieldInput final : public bke::CurvesFieldInput {
+ public:
+  CurveParameterFieldInput()
+      : bke::CurvesFieldInput(CPPType::get<f32>(), "Spline Parameter node")
+  {
+  }
+
+  GVArray get_varray_for_context(const bke::CurvesGeometry &curves,
+                                 const AttrDomain domain,
+                                 const IndexMask & /*mask*/) const final
+  {
+    switch (domain) {
+      case AttrDomain::Point:
+        return VArray<f32>::from_container(calculate_point_parameters(curves));
+      case AttrDomain::Curve:
+        return VArray<f32>::from_container(calculate_curve_parameters(curves));
+      default:
+        { _BLI_assert_unreachable_print("node_geo_curve_spline_parameter.cc", 195, "get_varray_for_context"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+        return {};
+    }
+  }
+
+  void hash_unique(UniqueHashBytes &hash, fn::FieldHashDeep & /*deep_hash_cache*/) const override
+  {
+    static constexpr i8 id = 0;
+    hash.add(&id);
+  }
+};
+
+class CurveLengthParameterFieldInput final : public bke::CurvesFieldInput {
+ public:
+  CurveLengthParameterFieldInput()
+      : bke::CurvesFieldInput(CPPType::get<f32>(), "Curve Length node")
+  {
+  }
+
+  GVArray get_varray_for_context(const bke::CurvesGeometry &curves,
+                                 const AttrDomain domain,
+                                 const IndexMask & /*mask*/) const final
+  {
+    switch (domain) {
+      case AttrDomain::Point:
+        return VArray<f32>::from_container(calculate_point_lengths(
+            curves, [](MutableSpan<f32> /*lengths*/, const f32 /*total*/) {}));
+      case AttrDomain::Curve:
+        return VArray<f32>::from_container(accumulated_lengths_curve_domain(curves));
+      default:
+        { _BLI_assert_unreachable_print("node_geo_curve_spline_parameter.cc", 225, "get_varray_for_context"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+        return {};
+    }
+  }
+
+  void hash_unique(UniqueHashBytes &hash, fn::FieldHashDeep & /*deep_hash_cache*/) const override
+  {
+    static constexpr i8 id = 0;
+    hash.add(&id);
+  }
+};
+
+class IndexOnSplineFieldInput final : public bke::CurvesFieldInput {
+ public:
+  IndexOnSplineFieldInput() : bke::CurvesFieldInput(CPPType::get<i32>(), "Spline Index") {}
+
+  GVArray get_varray_for_context(const bke::CurvesGeometry &curves,
+                                 const AttrDomain domain,
+                                 const IndexMask & /*mask*/) const final
+  {
+    if (domain != AttrDomain::Point) {
+      return {};
+    }
+    Array<i32> result(curves.points_num());
+    const OffsetIndices points_by_curve = curves.points_by_curve();
+    threading::parallel_for(curves.curves_range(), 1024, [&](IndexRange range) {
+      for (const i32 i_curve : range) {
+        MutableSpan<i32> indices = result.as_mutable_span().slice(points_by_curve[i_curve]);
+        array_utils::fill_index_range(indices);
+      }
+    });
+    return VArray<i32>::from_container(std::move(result));
+  }
+
+  void hash_unique(UniqueHashBytes &hash, fn::FieldHashDeep & /*deep_hash_cache*/) const override
+  {
+    static constexpr i8 id = 0;
+    hash.add(&id);
+  }
+
+  std::Optional<AttrDomain> preferred_domain(const bke::CurvesGeometry & /*curves*/) const final
+  {
+    return AttrDomain::Point;
+  }
+};
+
+private void node_geo_exec(GeoNodeExecParams params)
+{
+  params.set_output("Factor"_ustr, Field<f32>::from_input<CurveParameterFieldInput>());
+  params.set_output("Length"_ustr, Field<f32>::from_input<CurveLengthParameterFieldInput>());
+  params.set_output("Index"_ustr, Field<i32>::from_input<IndexOnSplineFieldInput>());
+}
+
+private void node_register()
+{
+  static bke::bNodeType ntype;
+  geo_node_type_base(&ntype, "GeometryNodeSplineParameter"_ustr, GEO_NODE_CURVE_SPLINE_PARAMETER);
+  ntype.ui_name = "Spline Parameter";
+  ntype.ui_description = "Retrieve how far along each spline a control point is";
+  ntype.enum_name_legacy = "SPLINE_PARAMETER";
+  ntype.nclass = NODE_CLASS_INPUT;
+  ntype.geometry_node_execute = node_geo_exec;
+  ntype.declare = node_declare;
+  bke::node_register_type(ntype);
+}
+
+void node_register_discover(); void node_register_discover() { node_register(); }
+}  // namespace blender::nodes::node_geo_curve_spline_parameter_cc

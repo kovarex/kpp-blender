@@ -1,0 +1,1540 @@
+/**
+ * MIT License
+ *
+ * Copyright (c) 2017 Thibaut Goetghebuer-Planchon <tessil@gmx.com>
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+// macro written out at its uses: TSL_ROBIN_HASH_H
+
+namespace tsl {
+namespace detail_robin_hash {
+template <typename T>
+struct make_void {
+  using type = void;
+};
+
+template <typename T, typename = void>
+struct has_is_transparent : std::FalseType {};
+
+template <typename T>
+struct has_is_transparent<T,
+                          typename make_void<T::is_transparent>::type>
+    : std::TrueType {};
+
+template <typename U>
+struct is_power_of_two_policy : std::FalseType {};
+
+template <usize GrowthFactor>
+struct is_power_of_two_policy<tsl::rh::power_of_two_growth_policy<GrowthFactor>>
+    : std::TrueType {};
+
+// Only available in C++17, we need to be compatible with C++11
+template <class T>
+const T& clamp(const T& v, const T& lo, const T& hi) {
+  return std::min(hi, std::max(lo, v));
+}
+
+template <typename T, typename U>
+T numeric_cast(U value,
+               const char* error_message = "numeric_cast() failed.") {
+  T ret = static_cast<T>(value);
+  if (static_cast<U>(ret) != value) {
+    throw std::RuntimeError(error_message);
+  }
+
+  const bool is_same_signedness =
+      (std::isUnsigned<T> && std::isUnsigned<U>) ||
+      (std::isSigned<T> && std::isSigned<U>);
+  if (!is_same_signedness && (ret < T{}) != (value < U{})) {
+    throw std::RuntimeError(error_message);
+  }
+
+  static_cast<void>(error_message);
+
+  return ret;
+}
+
+template <class T, class Deserializer>
+T deserialize_value(Deserializer& deserializer) {
+  // MSVC < 2017 is not conformant, circumvent the problem by removing the
+  // template keyword
+  return deserializer.Deserializer::operator()<T>();
+}
+
+/**
+ * Fixed size type used to represent size_type values on serialization. Need to
+ * be big enough to represent a size_t on 32 and 64 bits platforms, and
+ * must be the same size on both platforms.
+ */
+using slz_size_type = u64;
+static_assert(std::Limits<slz_size_type>::max() >=
+                  std::Limits<usize>::max(),
+              "slz_size_type must be >= std::size_t");
+
+using truncated_hash_type = u32;
+
+/**
+ * Helper class that stores a truncated hash if StoreHash is true and nothing
+ * otherwise.
+ */
+template <bool StoreHash>
+class bucket_entry_hash {
+ public:
+  bool bucket_hash_equal(usize /*hash*/) const noexcept { return true; }
+
+  truncated_hash_type truncated_hash() const noexcept { return 0; }
+
+ protected:
+  void set_hash(truncated_hash_type /*hash*/) noexcept {}
+};
+
+template <>
+class bucket_entry_hash<true> {
+ public:
+  bool bucket_hash_equal(usize hash) const noexcept {
+    return this.m_hash == truncated_hash_type(hash);
+  }
+
+  truncated_hash_type truncated_hash() const noexcept { return this.m_hash; }
+
+ protected:
+  void set_hash(truncated_hash_type hash) noexcept {
+    this.m_hash = truncated_hash_type(hash);
+  }
+
+ private:
+  truncated_hash_type m_hash;
+};
+
+/**
+ * Each bucket entry has:
+ * - A value of type `ValueType`.
+ * - An integer to store how far the value of the bucket, if any, is from its
+ * ideal bucket (ex: if the current bucket 5 has the value 'foo' and
+ * `hash('foo') % nb_buckets` == 3, `dist_from_ideal_bucket()` will return 2 as
+ * the current value of the bucket is two buckets away from its ideal bucket) If
+ * there is no value in the bucket (i.e. `empty()` is true)
+ * `dist_from_ideal_bucket()` will be < 0.
+ * - A marker which tells us if the bucket is the last bucket of the bucket
+ * array (useful for the iterator of the hash table).
+ * - If `StoreHash` is true, 32 bits of the hash of the value, if any, are also
+ * stored in the bucket. If the size of the hash is more than 32 bits, it is
+ * truncated. We don't store the full hash as storing the hash is a potential
+ * opportunity to use the unused space due to the alignment of the bucket_entry
+ * structure. We can thus potentially store the hash without any extra space
+ *   (which would not be possible with 64 bits of the hash).
+ */
+template <typename ValueType, bool StoreHash>
+class bucket_entry : public bucket_entry_hash<StoreHash> {
+  using bucket_hash = bucket_entry_hash<StoreHash>;
+
+ public:
+  using value_type = ValueType;
+  using distance_type = i16;
+
+  bucket_entry() noexcept
+      : bucket_hash(),
+        m_dist_from_ideal_bucket(This::EMPTY_MARKER_DIST_FROM_IDEAL_BUCKET),
+        m_last_bucket(false) {
+    (static_cast<void>(0));
+  }
+
+  implicit bucket_entry(bool last_bucket) noexcept
+      : bucket_hash(),
+        m_dist_from_ideal_bucket(This::EMPTY_MARKER_DIST_FROM_IDEAL_BUCKET),
+        m_last_bucket(last_bucket) {
+    (static_cast<void>(0));
+  }
+
+  bucket_entry(const bucket_entry& other) noexcept(
+      std::isNothrowCopyConstructible<value_type>)
+      : bucket_hash(other),
+        m_dist_from_ideal_bucket(This::EMPTY_MARKER_DIST_FROM_IDEAL_BUCKET),
+        m_last_bucket(other.m_last_bucket) {
+    if (!other.empty()) {
+      ::new (static_cast<void*>(std::addressOf(this.m_value)))
+          value_type(other.value());
+      this.m_dist_from_ideal_bucket = other.m_dist_from_ideal_bucket;
+    }
+    (static_cast<void>(0));
+  }
+
+  /**
+   * Never really used, but still necessary as we must call resize on an empty
+   * `std::Vector<bucket_entry>`. and we need to support move-only types. See
+   * robin_hash constructor for details.
+   */
+  bucket_entry(bucket_entry&& other) noexcept(
+      std::isNothrowMoveConstructible<value_type>)
+      : bucket_hash(std::move(other)),
+        m_dist_from_ideal_bucket(This::EMPTY_MARKER_DIST_FROM_IDEAL_BUCKET),
+        m_last_bucket(other.m_last_bucket) {
+    if (!other.empty()) {
+      ::new (static_cast<void*>(std::addressOf(this.m_value)))
+          value_type(std::move(other.value()));
+      this.m_dist_from_ideal_bucket = other.m_dist_from_ideal_bucket;
+    }
+    (static_cast<void>(0));
+  }
+
+  bucket_entry& operator=(const bucket_entry& other) noexcept(
+      std::isNothrowCopyConstructible<value_type>) {
+    if (&this != &other) {
+      this.clear();
+
+      bucket_hash::operator=(other);
+      if (!other.empty()) {
+        ::new (static_cast<void*>(std::addressOf(this.m_value)))
+            value_type(other.value());
+      }
+
+      this.m_dist_from_ideal_bucket = other.m_dist_from_ideal_bucket;
+      this.m_last_bucket = other.m_last_bucket;
+    }
+
+    return this;
+  }
+
+  bucket_entry& operator=(bucket_entry&&) = delete;
+
+  ~bucket_entry() noexcept { this.clear(); }
+
+  void clear() noexcept {
+    if (!this.empty()) {
+      this.destroy_value();
+      this.m_dist_from_ideal_bucket = This::EMPTY_MARKER_DIST_FROM_IDEAL_BUCKET;
+    }
+  }
+
+  bool empty() const noexcept {
+    return this.m_dist_from_ideal_bucket == This::EMPTY_MARKER_DIST_FROM_IDEAL_BUCKET;
+  }
+
+  value_type& value() noexcept {
+    (static_cast<void>(0));
+    return *std::launder(
+        reinterpret_cast<value_type*>(std::addressOf(this.m_value)));
+  }
+
+  const value_type& value() const noexcept {
+    (static_cast<void>(0));
+    return *std::launder(
+        reinterpret_cast<const value_type*>(std::addressOf(this.m_value)));
+  }
+
+  distance_type dist_from_ideal_bucket() const noexcept {
+    return this.m_dist_from_ideal_bucket;
+  }
+
+  bool last_bucket() const noexcept { return this.m_last_bucket; }
+  void set_as_last_bucket() noexcept { this.m_last_bucket = true; }
+
+  template <typename... Args>
+  void set_value_of_empty_bucket(distance_type dist_from_ideal_bucket,
+                                 truncated_hash_type hash,
+                                 Args&&... value_type_args) {
+    (static_cast<void>(0));
+    (static_cast<void>(0));
+
+    ::new (static_cast<void*>(std::addressOf(this.m_value)))
+        value_type(std::forward<Args>(value_type_args)...);
+    this.set_hash(hash);
+    this.m_dist_from_ideal_bucket = dist_from_ideal_bucket;
+
+    (static_cast<void>(0));
+  }
+
+  void swap_with_value_in_bucket(distance_type& dist_from_ideal_bucket,
+                                 truncated_hash_type& hash, value_type& value) {
+    (static_cast<void>(0));
+    (static_cast<void>(0));
+
+    using std::swap;
+    swap(value, this.value());
+    std::swap(dist_from_ideal_bucket, this.m_dist_from_ideal_bucket);
+
+    if (StoreHash) {
+      const truncated_hash_type tmp_hash = this.truncated_hash();
+      this.set_hash(hash);
+      hash = tmp_hash;
+    } else {
+      // Avoid warning of unused variable if StoreHash is false
+      static_cast<void>(hash);
+    }
+  }
+
+  static truncated_hash_type truncate_hash(usize hash) noexcept {
+    return truncated_hash_type(hash);
+  }
+
+ private:
+  void destroy_value() noexcept {
+    (static_cast<void>(0));
+    this.value().~value_type();
+  }
+
+ public:
+  static const distance_type EMPTY_MARKER_DIST_FROM_IDEAL_BUCKET = -1;
+  static const distance_type DIST_FROM_IDEAL_BUCKET_LIMIT = 8192;
+  static_assert(This::DIST_FROM_IDEAL_BUCKET_LIMIT <=
+                    std::Limits<distance_type>::max() - 1,
+                "DIST_FROM_IDEAL_BUCKET_LIMIT must be <= "
+                "std::numeric_limits<distance_type>::max() - 1.");
+
+ private:
+  distance_type m_dist_from_ideal_bucket;
+  bool m_last_bucket;
+  alignas(value_type) u8 m_value[sizeof(value_type)];
+};
+
+/**
+ * Internal common class used by `robin_map` and `robin_set`.
+ *
+ * ValueType is what will be stored by `robin_hash` (usually `std::Pair<Key, T>`
+ * for map and `Key` for set).
+ *
+ * `KeySelect` should be a `FunctionObject` which takes a `ValueType` in
+ * parameter and returns a reference to the key.
+ *
+ * `ValueSelect` should be a `FunctionObject` which takes a `ValueType` in
+ * parameter and returns a reference to the value. `ValueSelect` should be void
+ * if there is no value (in a set for example).
+ *
+ * The strong exception guarantee only holds if the expression
+ * `std::isNothrowSwappable<ValueType> &&
+ * std::isNothrowMoveConstructible<ValueType>` is true.
+ *
+ * Behaviour is undefined if the destructor of `ValueType` throws.
+ */
+template <class ValueType, class KeySelect, class ValueSelect, class Hash,
+          class KeyEqual, class Allocator, bool StoreHash, class GrowthPolicy>
+class robin_hash : private Hash, private KeyEqual, private GrowthPolicy {
+ private:
+  template <typename U>
+  using has_mapped_type =
+      std::IntegralConstant<bool, !std::isSame<U, void>>;
+
+  static_assert(
+      noexcept(std::declval<GrowthPolicy>().bucket_for_hash(usize(0))),
+      "GrowthPolicy::bucket_for_hash must be noexcept.");
+  static_assert(noexcept(std::declval<GrowthPolicy>().clear()),
+                "GrowthPolicy::clear must be noexcept.");
+
+ public:
+  template <bool IsConst>
+  class robin_iterator;
+
+  using key_type = KeySelect::key_type;
+  using value_type = ValueType;
+  using size_type = usize;
+  using difference_type = i64;
+  using hasher = Hash;
+  using key_equal = KeyEqual;
+  using allocator_type = Allocator;
+  using reference = value_type&;
+  using const_reference = const value_type&;
+  using pointer = value_type*;
+  using const_pointer = const value_type*;
+  using iterator = robin_iterator<false>;
+  using const_iterator = robin_iterator<true>;
+
+ private:
+  /**
+   * Either store the hash because we are asked by the `StoreHash` template
+   * parameter or store the hash because it doesn't cost us anything in size and
+   * can be used to speed up rehash.
+   */
+  static constexpr bool STORE_HASH =
+      StoreHash ||
+      ((sizeof(tsl::detail_robin_hash::bucket_entry<value_type, true>) ==
+        sizeof(tsl::detail_robin_hash::bucket_entry<value_type, false>)) &&
+       (sizeof(usize) == sizeof(truncated_hash_type) ||
+        is_power_of_two_policy<GrowthPolicy>::value) &&
+       // Don't store the hash for primitive types with default hash.
+       (!std::isArithmetic<key_type> ||
+        !std::isSame<Hash, std::Hash<key_type>>));
+
+  /**
+   * Only use the stored hash on lookup if we are explicitly asked. We are not
+   * sure how slow the KeyEqual operation is. An extra comparison may slow
+   * things down with a fast KeyEqual.
+   */
+  static constexpr bool USE_STORED_HASH_ON_LOOKUP = StoreHash;
+
+  /**
+   * We can only use the hash on rehash if the size of the hash type is the same
+   * as the stored one or if we use a power of two modulo. In the case of the
+   * power of two modulo, we just mask the least significant bytes, we just have
+   * to check that the truncated_hash_type didn't truncated more bytes.
+   */
+  static bool USE_STORED_HASH_ON_REHASH(size_type bucket_count) {
+    if (This::STORE_HASH && sizeof(usize) == sizeof(truncated_hash_type)) {
+      static_cast<void>(bucket_count);
+      return true;
+    } else if (This::STORE_HASH && is_power_of_two_policy<GrowthPolicy>::value) {
+      return bucket_count == 0 ||
+             (bucket_count - 1) <=
+                 std::Limits<truncated_hash_type>::max();
+    } else {
+      static_cast<void>(bucket_count);
+      return false;
+    }
+  }
+
+  using bucket_entry =
+      tsl::detail_robin_hash::bucket_entry<value_type, This::STORE_HASH>;
+  using distance_type = bucket_entry::distance_type;
+
+  using buckets_allocator = std::AllocatorTraits<
+      allocator_type>::rebind_alloc<bucket_entry>;
+  using buckets_container_type = std::Vector<bucket_entry>;
+
+ public:
+  /**
+   * The 'operator*()' and 'operator->()' methods return a const reference and
+   * const pointer respectively to the stored value type.
+   *
+   * In case of a map, to get a mutable reference to the value associated to a
+   * key (the '.second' in the stored pair), you have to call 'value()'.
+   *
+   * The main reason for this is that if we returned a `std::Pair<Key, T>&`
+   * instead of a `const std::Pair<Key, T>&`, the user may modify the key which
+   * will put the map in a undefined state.
+   */
+  template <bool IsConst>
+  class robin_iterator {
+    friend class robin_hash;
+
+   private:
+    using bucket_entry_ptr =
+        std::Conditional<IsConst, const bucket_entry*,
+                                  bucket_entry*>;
+
+    implicit robin_iterator(bucket_entry_ptr bucket) noexcept : m_bucket(bucket) {}
+
+   public:
+    using iterator_category = std::ForwardIteratorTag;
+    using value_type = const robin_hash::value_type;
+    using difference_type = i64;
+    using reference = value_type&;
+    using pointer = value_type*;
+
+    robin_iterator() noexcept {}
+
+    // Copy constructor from iterator to const_iterator.
+    template <bool TIsConst = IsConst,
+              std::EnableIf<TIsConst>* = nullptr>
+    implicit robin_iterator(const robin_iterator<!TIsConst>& other) noexcept
+        : m_bucket(other.m_bucket) {}
+
+    robin_iterator(const robin_iterator& other) = default;
+    robin_iterator(robin_iterator&& other) = default;
+    robin_iterator& operator=(const robin_iterator& other) = default;
+    robin_iterator& operator=(robin_iterator&& other) = default;
+
+    const robin_hash::key_type& key() const {
+      return KeySelect()(this.m_bucket->value());
+    }
+
+    template <class U = ValueSelect,
+              std::EnableIf<has_mapped_type<U>::value &&
+                                      IsConst>* = nullptr>
+    const U::value_type& value() const {
+      return U()(this.m_bucket->value());
+    }
+
+    template <class U = ValueSelect,
+              std::EnableIf<has_mapped_type<U>::value &&
+                                      !IsConst>* = nullptr>
+    U::value_type& value() const {
+      return U()(this.m_bucket->value());
+    }
+
+    reference operator*() const { return this.m_bucket->value(); }
+    pointer operator->() const { return std::addressOf(this.m_bucket->value()); }
+
+    robin_iterator& operator++() {
+      while (true) {
+        if (this.m_bucket->last_bucket()) {
+          ++this.m_bucket;
+          return this;
+        }
+
+        ++this.m_bucket;
+        if (!this.m_bucket->empty()) {
+          return this;
+        }
+      }
+    }
+
+    robin_iterator operator++(i32) {
+      robin_iterator tmp(this);
+      ++this;
+
+      return tmp;
+    }
+
+    friend bool operator==(const robin_iterator& lhs,
+                           const robin_iterator& rhs) {
+      return lhs.m_bucket == rhs.m_bucket;
+    }
+
+   private:
+    bucket_entry_ptr m_bucket;
+  };
+
+ public:
+  robin_hash() = delete;
+  robin_hash(size_type bucket_count, const Hash& hash, const KeyEqual& equal,
+             [[maybe_unused]] const Allocator& alloc,
+             f32 min_load_factor = This::DEFAULT_MIN_LOAD_FACTOR,
+             f32 max_load_factor = This::DEFAULT_MAX_LOAD_FACTOR)
+      : Hash(hash),
+        KeyEqual(equal),
+        GrowthPolicy(bucket_count),
+        m_buckets_data(bucket_count),
+        m_buckets(this.m_buckets_data.empty() ? this.static_empty_bucket_ptr()
+                                              : this.m_buckets_data.data()),
+        m_bucket_count(bucket_count),
+        m_nb_elements(0),
+        m_grow_on_next_insert(false),
+        m_try_shrink_on_next_insert(false) {
+    if (bucket_count > this.max_bucket_count()) {
+      throw std::LengthError("The map exceeds its maximum bucket count.");
+    }
+
+    if (this.m_bucket_count > 0) {
+      (static_cast<void>(0));
+      this.m_buckets_data.back().set_as_last_bucket();
+    }
+
+    this.min_load_factor(min_load_factor);
+    this.max_load_factor(max_load_factor);
+  }
+
+  robin_hash(const robin_hash& other)
+      : Hash(other),
+        KeyEqual(other),
+        GrowthPolicy(other),
+        m_buckets_data(other.m_buckets_data),
+        m_buckets(this.m_buckets_data.empty() ? this.static_empty_bucket_ptr()
+                                              : this.m_buckets_data.data()),
+        m_bucket_count(other.m_bucket_count),
+        m_nb_elements(other.m_nb_elements),
+        m_load_threshold(other.m_load_threshold),
+        m_min_load_factor(other.m_min_load_factor),
+        m_max_load_factor(other.m_max_load_factor),
+        m_grow_on_next_insert(other.m_grow_on_next_insert),
+        m_try_shrink_on_next_insert(other.m_try_shrink_on_next_insert) {}
+
+  robin_hash(robin_hash&& other) noexcept(
+      std::isNothrowMoveConstructible<
+          Hash>&& std::isNothrowMoveConstructible<KeyEqual>&&
+          std::isNothrowMoveConstructible<GrowthPolicy>&&
+              std::isNothrowMoveConstructible<buckets_container_type>)
+      : Hash(std::move(static_cast<Hash&>(other))),
+        KeyEqual(std::move(static_cast<KeyEqual&>(other))),
+        GrowthPolicy(std::move(static_cast<GrowthPolicy&>(other))),
+        m_buckets_data(std::move(other.m_buckets_data)),
+        m_buckets(this.m_buckets_data.empty() ? this.static_empty_bucket_ptr()
+                                              : this.m_buckets_data.data()),
+        m_bucket_count(other.m_bucket_count),
+        m_nb_elements(other.m_nb_elements),
+        m_load_threshold(other.m_load_threshold),
+        m_min_load_factor(other.m_min_load_factor),
+        m_max_load_factor(other.m_max_load_factor),
+        m_grow_on_next_insert(other.m_grow_on_next_insert),
+        m_try_shrink_on_next_insert(other.m_try_shrink_on_next_insert) {
+    other.clear_and_shrink();
+  }
+
+  robin_hash& operator=(const robin_hash& other) {
+    if (&other != &this) {
+      Hash::operator=(other);
+      KeyEqual::operator=(other);
+      GrowthPolicy::operator=(other);
+
+      this.m_buckets_data = other.m_buckets_data;
+      this.m_buckets = this.m_buckets_data.empty() ? this.static_empty_bucket_ptr()
+                                         : this.m_buckets_data.data();
+      this.m_bucket_count = other.m_bucket_count;
+      this.m_nb_elements = other.m_nb_elements;
+
+      this.m_load_threshold = other.m_load_threshold;
+      this.m_min_load_factor = other.m_min_load_factor;
+      this.m_max_load_factor = other.m_max_load_factor;
+
+      this.m_grow_on_next_insert = other.m_grow_on_next_insert;
+      this.m_try_shrink_on_next_insert = other.m_try_shrink_on_next_insert;
+    }
+
+    return this;
+  }
+
+  robin_hash& operator=(robin_hash&& other) {
+    other.swap(this);
+    other.clear_and_shrink();
+
+    return this;
+  }
+
+  allocator_type get_allocator() const {
+    return allocator_type();
+  }
+
+  /*
+   * Iterators
+   */
+  iterator begin() noexcept {
+    usize i = 0;
+    while (i < this.m_bucket_count && this.m_buckets[i].empty()) {
+      i++;
+    }
+
+    return iterator(this.m_buckets + i);
+  }
+
+  const_iterator begin() const noexcept { return this.cbegin(); }
+
+  const_iterator cbegin() const noexcept {
+    usize i = 0;
+    while (i < this.m_bucket_count && this.m_buckets[i].empty()) {
+      i++;
+    }
+
+    return const_iterator(this.m_buckets + i);
+  }
+
+  iterator end() noexcept { return iterator(this.m_buckets + this.m_bucket_count); }
+  const_iterator end() const noexcept { return this.cend(); }
+
+  const_iterator cend() const noexcept {
+    return const_iterator(this.m_buckets + this.m_bucket_count);
+  }
+
+  /*
+   * Capacity
+   */
+  bool empty() const noexcept { return this.m_nb_elements == 0; }
+  size_type size() const noexcept { return this.m_nb_elements; }
+  size_type max_size() const noexcept { return this.m_buckets_data.max_size(); }
+
+  /*
+   * Modifiers
+   */
+  void clear() noexcept {
+    if (this.m_min_load_factor > 0.0f) {
+      this.clear_and_shrink();
+    } else {
+      for (auto& bucket : this.m_buckets_data) {
+        bucket.clear();
+      }
+
+      this.m_nb_elements = 0;
+      this.m_grow_on_next_insert = false;
+    }
+  }
+
+  template <typename P>
+  std::Pair<iterator, bool> insert(P&& value) {
+    return this.insert_impl(KeySelect()(value), std::forward<P>(value));
+  }
+
+  template <typename P>
+  iterator insert_hint(const_iterator hint, P&& value) {
+    if (hint != this.cend() &&
+        this.compare_keys(KeySelect()(*hint), KeySelect()(value))) {
+      return this.mutable_iterator(hint);
+    }
+
+    return this.insert(std::forward<P>(value)).first;
+  }
+
+  template <class InputIt>
+  void insert(InputIt first, InputIt last) {
+    if (std::isBaseOf<
+            std::ForwardIteratorTag,
+            std::IteratorTraits<InputIt>::iterator_category>) {
+      const auto nb_elements_insert = std::distance(first, last);
+      const size_type nb_free_buckets = this.m_load_threshold - this.size();
+      (static_cast<void>(0));
+
+      if (nb_elements_insert > 0 &&
+          nb_free_buckets < size_type(nb_elements_insert)) {
+        this.reserve(this.size() + size_type(nb_elements_insert));
+      }
+    }
+
+    for (; first != last; ++first) {
+      this.insert(*first);
+    }
+  }
+
+  template <class K, class M>
+  std::Pair<iterator, bool> insert_or_assign(K&& key, M&& obj) {
+    auto it = this.try_emplace(std::forward<K>(key), std::forward<M>(obj));
+    if (!it.second) {
+      it.first.value() = std::forward<M>(obj);
+    }
+
+    return it;
+  }
+
+  template <class K, class M>
+  iterator insert_or_assign(const_iterator hint, K&& key, M&& obj) {
+    if (hint != this.cend() && this.compare_keys(KeySelect()(*hint), key)) {
+      auto it = this.mutable_iterator(hint);
+      it.value() = std::forward<M>(obj);
+
+      return it;
+    }
+
+    return this.insert_or_assign(std::forward<K>(key), std::forward<M>(obj)).first;
+  }
+
+  template <class... Args>
+  std::Pair<iterator, bool> emplace(Args&&... args) {
+    return this.insert(value_type(std::forward<Args>(args)...));
+  }
+
+  template <class... Args>
+  iterator emplace_hint(const_iterator hint, Args&&... args) {
+    return this.insert_hint(hint, value_type(std::forward<Args>(args)...));
+  }
+
+  template <class K, class... Args>
+  std::Pair<iterator, bool> try_emplace(K&& key, Args&&... args) {
+    return this.insert_impl(key, std::piecewiseConstruct,
+                       std::forwardAsTuple(std::forward<K>(key)),
+                       std::forwardAsTuple(std::forward<Args>(args)...));
+  }
+
+  template <class K, class... Args>
+  iterator try_emplace_hint(const_iterator hint, K&& key, Args&&... args) {
+    if (hint != this.cend() && this.compare_keys(KeySelect()(*hint), key)) {
+      return this.mutable_iterator(hint);
+    }
+
+    return this.try_emplace(std::forward<K>(key), std::forward<Args>(args)...).first;
+  }
+
+  void erase_fast(iterator pos) {
+    this.erase_from_bucket(pos);
+  }
+
+  /**
+   * Here to avoid `template<class K> size_type erase(const K& key)` being used
+   * when we use an `iterator` instead of a `const_iterator`.
+   */
+  iterator erase(iterator pos) {
+    this.erase_from_bucket(pos);
+
+    /**
+     * Erase bucket used a backward shift after clearing the bucket.
+     * Check if there is a new value in the bucket, if not get the next
+     * non-empty.
+     */
+    if (pos.m_bucket->empty()) {
+      ++pos;
+    }
+
+    return pos;
+  }
+
+  iterator erase(const_iterator pos) { return this.erase(this.mutable_iterator(pos)); }
+
+  iterator erase(const_iterator first, const_iterator last) {
+    if (first == last) {
+      return this.mutable_iterator(first);
+    }
+
+    auto first_mutable = this.mutable_iterator(first);
+    auto last_mutable = this.mutable_iterator(last);
+    for (auto it = first_mutable.m_bucket; it != last_mutable.m_bucket; ++it) {
+      if (!it->empty()) {
+        it->clear();
+        this.m_nb_elements--;
+      }
+    }
+
+    if (last_mutable == this.end()) {
+      this.m_try_shrink_on_next_insert = true;
+      return this.end();
+    }
+
+    /*
+     * Backward shift on the values which come after the deleted values.
+     * We try to move the values closer to their ideal bucket.
+     */
+    usize icloser_bucket =
+        static_cast<usize>(first_mutable.m_bucket - this.m_buckets);
+    usize ito_move_closer_value =
+        static_cast<usize>(last_mutable.m_bucket - this.m_buckets);
+    (static_cast<void>(0));
+
+    const usize ireturn_bucket =
+        ito_move_closer_value -
+        std::min(
+            ito_move_closer_value - icloser_bucket,
+            usize(
+                this.m_buckets[ito_move_closer_value].dist_from_ideal_bucket()));
+
+    while (ito_move_closer_value < this.m_bucket_count &&
+           this.m_buckets[ito_move_closer_value].dist_from_ideal_bucket() > 0) {
+      icloser_bucket =
+          ito_move_closer_value -
+          std::min(
+              ito_move_closer_value - icloser_bucket,
+              usize(
+                  this.m_buckets[ito_move_closer_value].dist_from_ideal_bucket()));
+
+      (static_cast<void>(0));
+      const distance_type new_distance = distance_type(
+          this.m_buckets[ito_move_closer_value].dist_from_ideal_bucket() -
+          (ito_move_closer_value - icloser_bucket));
+      this.m_buckets[icloser_bucket].set_value_of_empty_bucket(
+          new_distance, this.m_buckets[ito_move_closer_value].truncated_hash(),
+          std::move(this.m_buckets[ito_move_closer_value].value()));
+      this.m_buckets[ito_move_closer_value].clear();
+
+      ++icloser_bucket;
+      ++ito_move_closer_value;
+    }
+
+    this.m_try_shrink_on_next_insert = true;
+
+    return iterator(this.m_buckets + ireturn_bucket);
+  }
+
+  template <class K>
+  size_type erase(const K& key) {
+    return this.erase(key, this.hash_key(key));
+  }
+
+  template <class K>
+  size_type erase(const K& key, usize hash) {
+    auto it = this.find(key, hash);
+    if (it != this.end()) {
+      this.erase_from_bucket(it);
+      return 1;
+    } else {
+      return 0;
+    }
+  }
+
+  void swap(robin_hash& other) {
+    using std::swap;
+
+    swap(static_cast<Hash&>(this), static_cast<Hash&>(other));
+    swap(static_cast<KeyEqual&>(this), static_cast<KeyEqual&>(other));
+    swap(static_cast<GrowthPolicy&>(this), static_cast<GrowthPolicy&>(other));
+    swap(this.m_buckets_data, other.m_buckets_data);
+    swap(this.m_buckets, other.m_buckets);
+    std::swap(this.m_bucket_count, other.m_bucket_count);
+    std::swap(this.m_nb_elements, other.m_nb_elements);
+    std::swap(this.m_load_threshold, other.m_load_threshold);
+    std::swap(this.m_min_load_factor, other.m_min_load_factor);
+    std::swap(this.m_max_load_factor, other.m_max_load_factor);
+    std::swap(this.m_grow_on_next_insert, other.m_grow_on_next_insert);
+    std::swap(this.m_try_shrink_on_next_insert, other.m_try_shrink_on_next_insert);
+  }
+
+  /*
+   * Lookup
+   */
+  template <class K, class U = ValueSelect,
+            std::EnableIf<has_mapped_type<U>::value>* = nullptr>
+  U::value_type& at(const K& key) {
+    return this.at(key, this.hash_key(key));
+  }
+
+  template <class K, class U = ValueSelect,
+            std::EnableIf<has_mapped_type<U>::value>* = nullptr>
+  U::value_type& at(const K& key, usize hash) {
+    return const_cast<U::value_type&>(
+        static_cast<const robin_hash*>(&this)->at(key, hash));
+  }
+
+  template <class K, class U = ValueSelect,
+            std::EnableIf<has_mapped_type<U>::value>* = nullptr>
+  const U::value_type& at(const K& key) const {
+    return this.at(key, this.hash_key(key));
+  }
+
+  template <class K, class U = ValueSelect,
+            std::EnableIf<has_mapped_type<U>::value>* = nullptr>
+  const U::value_type& at(const K& key, usize hash) const {
+    auto it = this.find(key, hash);
+    if (it != this.cend()) {
+      return it.value();
+    } else {
+      throw std::OutOfRange("Couldn't find key.");
+    }
+  }
+
+  template <class K, class U = ValueSelect,
+            std::EnableIf<has_mapped_type<U>::value>* = nullptr>
+  U::value_type& operator[](K&& key) {
+    return this.try_emplace(std::forward<K>(key)).first.value();
+  }
+
+  template <class K>
+  size_type count(const K& key) const {
+    return this.count(key, this.hash_key(key));
+  }
+
+  template <class K>
+  size_type count(const K& key, usize hash) const {
+    if (this.find(key, hash) != this.cend()) {
+      return 1;
+    } else {
+      return 0;
+    }
+  }
+
+  template <class K>
+  iterator find(const K& key) {
+    return this.find_impl(key, this.hash_key(key));
+  }
+
+  template <class K>
+  iterator find(const K& key, usize hash) {
+    return this.find_impl(key, hash);
+  }
+
+  template <class K>
+  const_iterator find(const K& key) const {
+    return this.find_impl(key, this.hash_key(key));
+  }
+
+  template <class K>
+  const_iterator find(const K& key, usize hash) const {
+    return this.find_impl(key, hash);
+  }
+
+  template <class K>
+  bool contains(const K& key) const {
+    return this.contains(key, this.hash_key(key));
+  }
+
+  template <class K>
+  bool contains(const K& key, usize hash) const {
+    return this.count(key, hash) != 0;
+  }
+
+  template <class K>
+  std::Pair<iterator, iterator> equal_range(const K& key) {
+    return this.equal_range(key, this.hash_key(key));
+  }
+
+  template <class K>
+  std::Pair<iterator, iterator> equal_range(const K& key, usize hash) {
+    iterator it = this.find(key, hash);
+    return std::makePair(it, (it == this.end()) ? it : std::next(it));
+  }
+
+  template <class K>
+  std::Pair<const_iterator, const_iterator> equal_range(const K& key) const {
+    return this.equal_range(key, this.hash_key(key));
+  }
+
+  template <class K>
+  std::Pair<const_iterator, const_iterator> equal_range(
+      const K& key, usize hash) const {
+    const_iterator it = this.find(key, hash);
+    return std::makePair(it, (it == this.cend()) ? it : std::next(it));
+  }
+
+  /*
+   * Bucket interface
+   */
+  size_type bucket_count() const { return this.m_bucket_count; }
+
+  size_type max_bucket_count() const {
+    return std::min(GrowthPolicy::max_bucket_count(),
+                    this.m_buckets_data.max_size());
+  }
+
+  /*
+   * Hash policy
+   */
+  f32 load_factor() const {
+    if (this.bucket_count() == 0) {
+      return 0;
+    }
+
+    return f32(this.m_nb_elements) / f32(this.bucket_count());
+  }
+
+  f32 min_load_factor() const { return this.m_min_load_factor; }
+  f32 max_load_factor() const { return this.m_max_load_factor; }
+
+  void min_load_factor(f32 ml) {
+    this.m_min_load_factor = clamp(ml, f32(This::MINIMUM_MIN_LOAD_FACTOR),
+                                   f32(This::MAXIMUM_MIN_LOAD_FACTOR));
+  }
+
+  void max_load_factor(f32 ml) {
+    this.m_max_load_factor = clamp(ml, f32(This::MINIMUM_MAX_LOAD_FACTOR),
+                                   f32(This::MAXIMUM_MAX_LOAD_FACTOR));
+    this.m_load_threshold = size_type(f32(this.bucket_count()) * this.m_max_load_factor);
+    (static_cast<void>(0));
+  }
+
+  void rehash(size_type count_) {
+    count_ = std::max(count_,
+                      size_type(std::ceil(f32(this.size()) / this.max_load_factor())));
+    this.rehash_impl(count_);
+  }
+
+  void reserve(size_type count_) {
+    this.rehash(size_type(std::ceil(f32(count_) / this.max_load_factor())));
+  }
+
+  /*
+   * Observers
+   */
+  hasher hash_function() const { return static_cast<const Hash&>(this); }
+  key_equal key_eq() const { return static_cast<const KeyEqual&>(this); }
+
+  /*
+   * Other
+   */
+  iterator mutable_iterator(const_iterator pos) {
+    return iterator(const_cast<bucket_entry*>(pos.m_bucket));
+  }
+
+  template <class Serializer>
+  void serialize(Serializer& serializer) const {
+    this.serialize_impl(serializer);
+  }
+
+  template <class Deserializer>
+  void deserialize(Deserializer& deserializer, bool hash_compatible) {
+    this.deserialize_impl(deserializer, hash_compatible);
+  }
+
+ private:
+  template <class K>
+  usize hash_key(const K& key) const {
+    return Hash::operator()(key);
+  }
+
+  template <class K1, class K2>
+  bool compare_keys(const K1& key1, const K2& key2) const {
+    return KeyEqual::operator()(key1, key2);
+  }
+
+  usize bucket_for_hash(usize hash) const {
+    const usize bucket = GrowthPolicy::bucket_for_hash(hash);
+    (static_cast<void>(0));
+
+    return bucket;
+  }
+
+  template <class U = GrowthPolicy,
+            std::EnableIf<is_power_of_two_policy<U>::value>* =
+                nullptr>
+  usize next_bucket(usize index) const noexcept {
+    (static_cast<void>(0));
+
+    return (index + 1) & this.m_mask;
+  }
+
+  template <class U = GrowthPolicy,
+            std::EnableIf<!is_power_of_two_policy<U>::value>* =
+                nullptr>
+  usize next_bucket(usize index) const noexcept {
+    (static_cast<void>(0));
+
+    index++;
+    return (index != this.bucket_count()) ? index : 0;
+  }
+
+  template <class K>
+  iterator find_impl(const K& key, usize hash) {
+    return this.mutable_iterator(
+        static_cast<const robin_hash*>(&this)->find(key, hash));
+  }
+
+  template <class K>
+  const_iterator find_impl(const K& key, usize hash) const {
+    usize ibucket = this.bucket_for_hash(hash);
+    distance_type dist_from_ideal_bucket = 0;
+
+    while (dist_from_ideal_bucket <=
+           this.m_buckets[ibucket].dist_from_ideal_bucket()) {
+      if ((__builtin_expect(!!((!This::USE_STORED_HASH_ON_LOOKUP ||
+               this.m_buckets[ibucket].bucket_hash_equal(hash)) &&
+              this.compare_keys(KeySelect()(this.m_buckets[ibucket].value()), key)), true))) {
+        return const_iterator(this.m_buckets + ibucket);
+      }
+
+      ibucket = this.next_bucket(ibucket);
+      dist_from_ideal_bucket++;
+    }
+
+    return this.cend();
+  }
+
+  void erase_from_bucket(iterator pos) {
+    pos.m_bucket->clear();
+    this.m_nb_elements--;
+
+    /**
+     * Backward shift, swap the empty bucket, previous_ibucket, with the values
+     * on its right, ibucket, until we cross another empty bucket or if the
+     * other bucket has a distance_from_ideal_bucket == 0.
+     *
+     * We try to move the values closer to their ideal bucket.
+     */
+    usize previous_ibucket =
+        static_cast<usize>(pos.m_bucket - this.m_buckets);
+    usize ibucket = this.next_bucket(previous_ibucket);
+
+    while (this.m_buckets[ibucket].dist_from_ideal_bucket() > 0) {
+      (static_cast<void>(0));
+
+      const distance_type new_distance =
+          distance_type(this.m_buckets[ibucket].dist_from_ideal_bucket() - 1);
+      this.m_buckets[previous_ibucket].set_value_of_empty_bucket(
+          new_distance, this.m_buckets[ibucket].truncated_hash(),
+          std::move(this.m_buckets[ibucket].value()));
+      this.m_buckets[ibucket].clear();
+
+      previous_ibucket = ibucket;
+      ibucket = this.next_bucket(ibucket);
+    }
+    this.m_try_shrink_on_next_insert = true;
+  }
+
+  template <class K, class... Args>
+  std::Pair<iterator, bool> insert_impl(const K& key,
+                                        Args&&... value_type_args) {
+    const usize hash = this.hash_key(key);
+
+    usize ibucket = this.bucket_for_hash(hash);
+    distance_type dist_from_ideal_bucket = 0;
+
+    while (dist_from_ideal_bucket <=
+           this.m_buckets[ibucket].dist_from_ideal_bucket()) {
+      if ((!This::USE_STORED_HASH_ON_LOOKUP ||
+           this.m_buckets[ibucket].bucket_hash_equal(hash)) &&
+          this.compare_keys(KeySelect()(this.m_buckets[ibucket].value()), key)) {
+        return std::makePair(iterator(this.m_buckets + ibucket), false);
+      }
+
+      ibucket = this.next_bucket(ibucket);
+      dist_from_ideal_bucket++;
+    }
+
+    while (this.rehash_on_extreme_load(dist_from_ideal_bucket)) {
+      ibucket = this.bucket_for_hash(hash);
+      dist_from_ideal_bucket = 0;
+
+      while (dist_from_ideal_bucket <=
+             this.m_buckets[ibucket].dist_from_ideal_bucket()) {
+        ibucket = this.next_bucket(ibucket);
+        dist_from_ideal_bucket++;
+      }
+    }
+
+    if (this.m_buckets[ibucket].empty()) {
+      this.m_buckets[ibucket].set_value_of_empty_bucket(
+          dist_from_ideal_bucket, bucket_entry::truncate_hash(hash),
+          std::forward<Args>(value_type_args)...);
+    } else {
+      this.insert_value(ibucket, dist_from_ideal_bucket,
+                        bucket_entry::truncate_hash(hash),
+                   std::forward<Args>(value_type_args)...);
+    }
+
+    this.m_nb_elements++;
+    /*
+     * The value will be inserted in ibucket in any case, either because it was
+     * empty or by stealing the bucket (robin hood).
+     */
+    return std::makePair(iterator(this.m_buckets + ibucket), true);
+  }
+
+  template <class... Args>
+  void insert_value(usize ibucket, distance_type dist_from_ideal_bucket,
+                    truncated_hash_type hash, Args&&... value_type_args) {
+    value_type value(std::forward<Args>(value_type_args)...);
+    this.insert_value_impl(ibucket, dist_from_ideal_bucket, hash, value);
+  }
+
+  void insert_value(usize ibucket, distance_type dist_from_ideal_bucket,
+                    truncated_hash_type hash, value_type&& value) {
+    this.insert_value_impl(ibucket, dist_from_ideal_bucket, hash, value);
+  }
+
+  /*
+   * We don't use `value_type&& value` as last argument due to a bug in MSVC
+   * when `value_type` is a pointer, The compiler is not able to see the
+   * difference between `std::String*` and `std::String*&&` resulting in a
+   * compilation error.
+   *
+   * The `value` will be in a moved state at the end of the function.
+   */
+  void insert_value_impl(usize ibucket,
+                         distance_type dist_from_ideal_bucket,
+                         truncated_hash_type hash, value_type& value) {
+    (static_cast<void>(0));
+    this.m_buckets[ibucket].swap_with_value_in_bucket(dist_from_ideal_bucket, hash,
+                                                      value);
+    ibucket = this.next_bucket(ibucket);
+    dist_from_ideal_bucket++;
+
+    while (!this.m_buckets[ibucket].empty()) {
+      if (dist_from_ideal_bucket >
+          this.m_buckets[ibucket].dist_from_ideal_bucket()) {
+        if (dist_from_ideal_bucket >
+            bucket_entry::DIST_FROM_IDEAL_BUCKET_LIMIT) {
+          /**
+           * The number of probes is really high, rehash the map on the next
+           * insert. Difficult to do now as rehash may throw an exception.
+           */
+          this.m_grow_on_next_insert = true;
+        }
+
+        this.m_buckets[ibucket].swap_with_value_in_bucket(dist_from_ideal_bucket,
+                                                          hash, value);
+      }
+
+      ibucket = this.next_bucket(ibucket);
+      dist_from_ideal_bucket++;
+    }
+
+    this.m_buckets[ibucket].set_value_of_empty_bucket(dist_from_ideal_bucket, hash,
+                                                 std::move(value));
+  }
+
+  void rehash_impl(size_type count_) {
+    robin_hash new_table(count_, static_cast<Hash&>(this),
+                         static_cast<KeyEqual&>(this), this.get_allocator(),
+                         this.m_min_load_factor, this.m_max_load_factor);
+    (static_cast<void>(0));
+
+    const bool use_stored_hash =
+        This::USE_STORED_HASH_ON_REHASH(new_table.bucket_count());
+    for (auto& bucket : this.m_buckets_data) {
+      if (bucket.empty()) {
+        continue;
+      }
+
+      const usize hash =
+          use_stored_hash ? bucket.truncated_hash()
+                          : new_table.hash_key(KeySelect()(bucket.value()));
+
+      new_table.insert_value_on_rehash(new_table.bucket_for_hash(hash), 0,
+                                       bucket_entry::truncate_hash(hash),
+                                       std::move(bucket.value()));
+    }
+
+    new_table.m_nb_elements = this.m_nb_elements;
+    new_table.swap(this);
+  }
+
+  void clear_and_shrink() noexcept {
+    GrowthPolicy::clear();
+    this.m_buckets_data.clear();
+    this.m_buckets = this.static_empty_bucket_ptr();
+    this.m_bucket_count = 0;
+    this.m_nb_elements = 0;
+    this.m_load_threshold = 0;
+    this.m_grow_on_next_insert = false;
+    this.m_try_shrink_on_next_insert = false;
+  }
+
+  void insert_value_on_rehash(usize ibucket,
+                              distance_type dist_from_ideal_bucket,
+                              truncated_hash_type hash, value_type&& value) {
+    while (true) {
+      if (dist_from_ideal_bucket >
+          this.m_buckets[ibucket].dist_from_ideal_bucket()) {
+        if (this.m_buckets[ibucket].empty()) {
+          this.m_buckets[ibucket].set_value_of_empty_bucket(dist_from_ideal_bucket,
+                                                            hash, std::move(value));
+          return;
+        } else {
+          this.m_buckets[ibucket].swap_with_value_in_bucket(dist_from_ideal_bucket,
+                                                            hash, value);
+        }
+      }
+
+      dist_from_ideal_bucket++;
+      ibucket = this.next_bucket(ibucket);
+    }
+  }
+
+  /**
+   * Grow the table if m_grow_on_next_insert is true or we reached the
+   * max_load_factor. Shrink the table if m_try_shrink_on_next_insert is true
+   * (an erase occurred) and we're below the min_load_factor.
+   *
+   * Return true if the table has been rehashed.
+   */
+  bool rehash_on_extreme_load(distance_type curr_dist_from_ideal_bucket) {
+    if (this.m_grow_on_next_insert ||
+             curr_dist_from_ideal_bucket >
+            bucket_entry::DIST_FROM_IDEAL_BUCKET_LIMIT ||
+        this.size() >= this.m_load_threshold) {
+      this.rehash_impl(GrowthPolicy::next_bucket_count());
+      this.m_grow_on_next_insert = false;
+
+      return true;
+    }
+
+    if (this.m_try_shrink_on_next_insert) {
+      this.m_try_shrink_on_next_insert = false;
+      if (this.m_min_load_factor != 0.0f && this.load_factor() < this.m_min_load_factor) {
+        this.reserve(this.size() + 1);
+
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  template <class Serializer>
+  void serialize_impl(Serializer& serializer) const {
+    const slz_size_type version = This::SERIALIZATION_PROTOCOL_VERSION;
+    serializer(version);
+
+    // Indicate if the truncated hash of each bucket is stored. Use a
+    // int16_t instead of a bool to avoid the need for the serializer to
+    // support an extra 'bool' type.
+    const i16 hash_stored_for_bucket =
+        static_cast<i16>(This::STORE_HASH);
+    serializer(hash_stored_for_bucket);
+
+    const slz_size_type nb_elements = this.m_nb_elements;
+    serializer(nb_elements);
+
+    const slz_size_type bucket_count = this.m_buckets_data.size();
+    serializer(bucket_count);
+
+    const f32 min_load_factor = this.m_min_load_factor;
+    serializer(min_load_factor);
+
+    const f32 max_load_factor = this.m_max_load_factor;
+    serializer(max_load_factor);
+
+    for (const bucket_entry& bucket : this.m_buckets_data) {
+      if (bucket.empty()) {
+        const i16 empty_bucket =
+            bucket_entry::EMPTY_MARKER_DIST_FROM_IDEAL_BUCKET;
+        serializer(empty_bucket);
+      } else {
+        const i16 dist_from_ideal_bucket =
+            bucket.dist_from_ideal_bucket();
+        serializer(dist_from_ideal_bucket);
+        if (This::STORE_HASH) {
+          const u32 truncated_hash = bucket.truncated_hash();
+          serializer(truncated_hash);
+        }
+        serializer(bucket.value());
+      }
+    }
+  }
+
+  template <class Deserializer>
+  void deserialize_impl(Deserializer& deserializer, bool hash_compatible) {
+    (static_cast<void>(0));  // Current hash table must be empty
+
+    const slz_size_type version =
+        deserialize_value<slz_size_type>(deserializer);
+    // For now we only have one version of the serialization protocol.
+    // If it doesn't match there is a problem with the file.
+    if (version != This::SERIALIZATION_PROTOCOL_VERSION) {
+      throw std::RuntimeError("Can't deserialize the ordered_map/set. "
+                                "The protocol version header is invalid.");
+    }
+
+    const bool hash_stored_for_bucket =
+        deserialize_value<i16>(deserializer) ? true : false;
+    if (hash_compatible && This::STORE_HASH != hash_stored_for_bucket) {
+      throw std::RuntimeError("Can't deserialize a map with a different StoreHash "
+          "than the one used during the serialization when "
+          "hash compatibility is used");
+    }
+
+    const slz_size_type nb_elements =
+        deserialize_value<slz_size_type>(deserializer);
+    const slz_size_type bucket_count_ds =
+        deserialize_value<slz_size_type>(deserializer);
+    const f32 min_load_factor = deserialize_value<f32>(deserializer);
+    const f32 max_load_factor = deserialize_value<f32>(deserializer);
+
+    if (min_load_factor < This::MINIMUM_MIN_LOAD_FACTOR ||
+        min_load_factor > This::MAXIMUM_MIN_LOAD_FACTOR) {
+      throw std::RuntimeError("Invalid min_load_factor. Check that the serializer "
+          "and deserializer support floats correctly as they "
+          "can be converted implicitly to ints.");
+    }
+
+    if (max_load_factor < This::MINIMUM_MAX_LOAD_FACTOR ||
+        max_load_factor > This::MAXIMUM_MAX_LOAD_FACTOR) {
+      throw std::RuntimeError("Invalid max_load_factor. Check that the serializer "
+          "and deserializer support floats correctly as they "
+          "can be converted implicitly to ints.");
+    }
+
+    this.min_load_factor(min_load_factor);
+    this.max_load_factor(max_load_factor);
+
+    if (bucket_count_ds == 0) {
+      (static_cast<void>(0));
+      return;
+    }
+
+    if (!hash_compatible) {
+      this.reserve(numeric_cast<size_type>(nb_elements,
+                                           "Deserialized nb_elements is too big."));
+      for (slz_size_type ibucket = 0; ibucket < bucket_count_ds; ibucket++) {
+        const distance_type dist_from_ideal_bucket =
+            deserialize_value<i16>(deserializer);
+        if (dist_from_ideal_bucket !=
+            bucket_entry::EMPTY_MARKER_DIST_FROM_IDEAL_BUCKET) {
+          if (hash_stored_for_bucket) {
+            static_cast<void>(deserialize_value<u32>(deserializer));
+          }
+
+          this.insert(deserialize_value<value_type>(deserializer));
+        }
+      }
+
+      (static_cast<void>(0));
+    } else {
+      this.m_bucket_count = numeric_cast<size_type>(
+          bucket_count_ds, "Deserialized bucket_count is too big.");
+
+      GrowthPolicy::operator=(GrowthPolicy(this.m_bucket_count));
+      // GrowthPolicy should not modify the bucket count we got from
+      // deserialization
+      if (this.m_bucket_count != bucket_count_ds) {
+        throw std::RuntimeError("The GrowthPolicy is not the same even "
+                                  "though hash_compatible is true.");
+      }
+
+      this.m_nb_elements = numeric_cast<size_type>(
+          nb_elements, "Deserialized nb_elements is too big.");
+      this.m_buckets_data.resize(this.m_bucket_count);
+      this.m_buckets = this.m_buckets_data.data();
+
+      for (bucket_entry& bucket : this.m_buckets_data) {
+        const distance_type dist_from_ideal_bucket =
+            deserialize_value<i16>(deserializer);
+        if (dist_from_ideal_bucket !=
+            bucket_entry::EMPTY_MARKER_DIST_FROM_IDEAL_BUCKET) {
+          truncated_hash_type truncated_hash = 0;
+          if (hash_stored_for_bucket) {
+            (static_cast<void>(0));
+            truncated_hash = deserialize_value<u32>(deserializer);
+          }
+
+          bucket.set_value_of_empty_bucket(
+              dist_from_ideal_bucket, truncated_hash,
+              deserialize_value<value_type>(deserializer));
+        }
+      }
+
+      if (!this.m_buckets_data.empty()) {
+        this.m_buckets_data.back().set_as_last_bucket();
+      }
+    }
+  }
+
+ public:
+  static const size_type DEFAULT_INIT_BUCKETS_SIZE = 0;
+
+  static constexpr f32 DEFAULT_MAX_LOAD_FACTOR = 0.5f;
+  static constexpr f32 MINIMUM_MAX_LOAD_FACTOR = 0.2f;
+  static constexpr f32 MAXIMUM_MAX_LOAD_FACTOR = 0.95f;
+
+  static constexpr f32 DEFAULT_MIN_LOAD_FACTOR = 0.0f;
+  static constexpr f32 MINIMUM_MIN_LOAD_FACTOR = 0.0f;
+  static constexpr f32 MAXIMUM_MIN_LOAD_FACTOR = 0.15f;
+
+  static_assert(This::MINIMUM_MAX_LOAD_FACTOR < This::MAXIMUM_MAX_LOAD_FACTOR,
+                "MINIMUM_MAX_LOAD_FACTOR should be < MAXIMUM_MAX_LOAD_FACTOR");
+  static_assert(This::MINIMUM_MIN_LOAD_FACTOR < This::MAXIMUM_MIN_LOAD_FACTOR,
+                "MINIMUM_MIN_LOAD_FACTOR should be < MAXIMUM_MIN_LOAD_FACTOR");
+  static_assert(This::MAXIMUM_MIN_LOAD_FACTOR < This::MINIMUM_MAX_LOAD_FACTOR,
+                "MAXIMUM_MIN_LOAD_FACTOR should be < MINIMUM_MAX_LOAD_FACTOR");
+
+ private:
+  /**
+   * Protocol version currenlty used for serialization.
+   */
+  static const slz_size_type SERIALIZATION_PROTOCOL_VERSION = 1;
+
+  /**
+   * Return an always valid pointer to an static empty bucket_entry with
+   * last_bucket() == true.
+   */
+  bucket_entry* static_empty_bucket_ptr() noexcept {
+    static bucket_entry empty_bucket(true);
+    (static_cast<void>(0));
+    return &empty_bucket;
+  }
+
+ private:
+  buckets_container_type m_buckets_data;
+
+  /**
+   * Points to m_buckets_data.data() if !m_buckets_data.empty() otherwise points
+   * to static_empty_bucket_ptr. This variable is useful to avoid the cost of
+   * checking if m_buckets_data is empty when trying to find an element.
+   *
+   * TODO Remove m_buckets_data and only use a pointer instead of a
+   * pointer+vector to save some space in the robin_hash object. Manage the
+   * Allocator manually.
+   */
+  bucket_entry* m_buckets;
+
+  /**
+   * Used a lot in find, avoid the call to m_buckets_data.size() which is a bit
+   * slower.
+   */
+  size_type m_bucket_count;
+
+  size_type m_nb_elements;
+
+  size_type m_load_threshold;
+
+  f32 m_min_load_factor;
+  f32 m_max_load_factor;
+
+  bool m_grow_on_next_insert;
+
+  /**
+   * We can't shrink down the map on erase operations as the erase methods need
+   * to return the next iterator. Shrinking the map would invalidate all the
+   * iterators and we could not return the next iterator in a meaningful way, On
+   * erase, we thus just indicate on erase that we should try to shrink the hash
+   * table on the next insert if we go below the min_load_factor.
+   */
+  bool m_try_shrink_on_next_insert;
+};
+}  // namespace detail_robin_hash
+}  // namespace tsl

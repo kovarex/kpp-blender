@@ -1,0 +1,253 @@
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * The Hierarchical-Z buffer is texture containing a copy of the depth buffer with mipmaps.
+ * Each mip contains the maximum depth of each 4 pixels on the upper level.
+ * The size of the texture is padded to avoid messing with the mipmap pixels alignments.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::eevee {
+using namespace draw;
+
+/* -------------------------------------------------------------------- */
+/** \name Hierarchical-Z buffer
+ * \{ */
+
+class HiZBuffer {
+ private:
+  Instance &inst_;
+
+  /** Contains depth pyramid of the current pass and the previous pass. */
+  SwapChain<Texture, 2> hiz_tx_;
+  /** References to the mip views of the current (front) HiZ texture. */
+  std::Array<gpu::Texture *, HIZ_MIP_COUNT> hiz_mip_ref_;
+
+  /** Dummy texture cleared to max depth to be used before the first hiz update. */
+  draw::Texture dummy_empty_hiz_tx_ = {"dummy_empty_hiz_tx_"};
+
+  /**
+   * Atomic counter counting the number of tile that have finished down-sampling.
+   * The last one will process the last few mip level.
+   */
+  draw::StorageBuffer<uint4, true> atomic_tile_counter_ = {"atomic_tile_counter"};
+  /** Single pass recursive down-sample. */
+  PassSimple hiz_update_ps_ = {"HizUpdate"};
+  /** Single pass recursive down-sample for layered depth buffer. Only downsample 1 layer. */
+  PassSimple hiz_update_layer_ps_ = {"HizUpdate.Layer"};
+  i32 layer_id_ = -1;
+  /** Debug pass. */
+  PassSimple debug_draw_ps_ = {"HizUpdate.Debug"};
+  /** Dirty flag to check if the update is necessary. */
+  bool is_dirty_ = true;
+  /** Reference to the depth texture to downsample. */
+  gpu::Texture *src_tx_ = nullptr;
+  gpu::Texture **src_tx_ptr_ = nullptr;
+
+  HiZData &data_;
+
+ public:
+  HiZBuffer(Instance &inst, HiZData &data) : inst_(inst), data_(data)
+  {
+    this.atomic_tile_counter_.clear_to_zero();
+    f32 value = 1.0f;
+    this.dummy_empty_hiz_tx_.ensure_2d(
+        gpu::TextureFormat::SFLOAT_32, int2(1), GPU_TEXTURE_USAGE_SHADER_READ, &value);
+  };
+
+  void sync()
+  {
+    int2 render_extent = this.inst_.film.render_extent_get();
+    int2 probe_extent = int2(this.inst_.sphere_probes.probe_render_extent());
+    /* Padding to avoid complexity during down-sampling and screen tracing. */
+    int2 hiz_extent = math::ceil_to_multiple(math::max(render_extent, probe_extent),
+                                             int2(1u << (HIZ_MIP_COUNT - 1)));
+    /* Each thread update 4 LOD0 pixels. So the actual extent of each group is double of it size. */
+    int2 dispatch_size = math::divide_ceil(hiz_extent, int2(HIZ_GROUP_SIZE) * 2);
+
+    eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
+    for ([[maybe_unused]] const i32 i : IndexRange(this.hiz_tx_.size())) {
+      this.hiz_tx_.current().ensure_2d(
+          gpu::TextureFormat::SFLOAT_32, hiz_extent, usage, nullptr, HIZ_MIP_COUNT);
+      this.hiz_tx_.current().ensure_mip_views();
+      GPU_texture_mipmap_mode(this.hiz_tx_.current(), true, false);
+      this.hiz_tx_.swap();
+    }
+
+    this.data_.uv_scale = float2(render_extent) / float2(hiz_extent);
+
+    /* TODO(@fclem): There might be occasions where we might not want to
+     * copy mip 0 for performance reasons if there is no need for it. */
+    bool update_mip_0 = true;
+
+    {
+      PassSimple &pass = this.hiz_update_ps_;
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(HIZ_UPDATE);
+      pass.init();
+      pass.specialize_constant(sh, "update_mip_0", update_mip_0);
+      pass.shader_set(sh);
+      pass.bind_ssbo("finished_tile_counter", this.atomic_tile_counter_);
+      /* TODO(fclem): Should be a parameter to avoid confusion. */
+      pass.bind_texture("depth_tx", &this.src_tx_);
+      pass.bind_image("out_mip_0", &this.hiz_mip_ref_[0]);  // NOLINT(readability-container-data-pointer)
+      pass.bind_image("out_mip_1", &this.hiz_mip_ref_[1]);
+      pass.bind_image("out_mip_2", &this.hiz_mip_ref_[2]);
+      pass.bind_image("out_mip_3", &this.hiz_mip_ref_[3]);
+      pass.bind_image("out_mip_4", &this.hiz_mip_ref_[4]);
+      pass.bind_image("out_mip_5", &this.hiz_mip_ref_[5]);
+      pass.bind_image("out_mip_6", &this.hiz_mip_ref_[6]);
+      pass.dispatch(int3(dispatch_size, 1));
+      pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    }
+    {
+      PassSimple &pass = this.hiz_update_layer_ps_;
+      gpu::Shader *sh = this.inst_.shaders.static_shader_get(HIZ_UPDATE_LAYER);
+      pass.init();
+      pass.specialize_constant(sh, "update_mip_0", update_mip_0);
+      pass.shader_set(sh);
+      pass.bind_ssbo("finished_tile_counter", this.atomic_tile_counter_);
+      /* TODO(fclem): Should be a parameter to avoid confusion. */
+      pass.bind_texture("depth_layered_tx", &this.src_tx_);
+      pass.bind_image("out_mip_0", &this.hiz_mip_ref_[0]);  // NOLINT(readability-container-data-pointer)
+      pass.bind_image("out_mip_1", &this.hiz_mip_ref_[1]);
+      pass.bind_image("out_mip_2", &this.hiz_mip_ref_[2]);
+      pass.bind_image("out_mip_3", &this.hiz_mip_ref_[3]);
+      pass.bind_image("out_mip_4", &this.hiz_mip_ref_[4]);
+      pass.bind_image("out_mip_5", &this.hiz_mip_ref_[5]);
+      pass.bind_image("out_mip_6", &this.hiz_mip_ref_[6]);
+      pass.push_constant("layer_id", &this.layer_id_);
+      pass.dispatch(int3(dispatch_size, 1));
+      pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    }
+
+    if (this.inst_.debug_mode == eDebugMode::DEBUG_HIZ_VALIDATION) {
+      this.debug_draw_ps_.init();
+      this.debug_draw_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_BLEND_CUSTOM);
+      this.debug_draw_ps_.shader_set(this.inst_.shaders.static_shader_get(HIZ_DEBUG));
+      this.debug_draw_ps_.bind_resources(this.front);
+      this.debug_draw_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+    }
+  }
+
+  /**
+   * Set source texture for the hiz down-sampling.
+   * Need to be called once at the start of a pipeline or view.
+   * Tag the buffer as dirty.
+   */
+  void set_source(gpu::Texture **texture, i32 layer = -1)
+  {
+    this.src_tx_ptr_ = texture;
+    this.layer_id_ = layer;
+    this.swap_layer();
+    /* Both layer becomes undefined. Replace by dummy texture. */
+    this.back.ref_tx_ = this.dummy_empty_hiz_tx_;
+    this.front.ref_tx_ = this.dummy_empty_hiz_tx_;
+  }
+
+  /**
+   * Swap front and back layer.
+   * Internally set front layer to be dirty.
+   * IMPORTANT: Before the second swap (and the second update)
+   * the content of the back hi-z buffer is undefined.
+   */
+  void swap_layer()
+  {
+    this.hiz_tx_.swap();
+    this.back.ref_tx_ = this.front.ref_tx_;
+    this.front.ref_tx_ = this.hiz_tx_.current();
+    this.set_dirty();
+  }
+
+  /**
+   * Tag the front buffer for update if needed.
+   */
+  void set_dirty() { this.is_dirty_ = true; }
+
+  /**
+   * Update the content of the HiZ buffer with the source depth set by `set_source()`.
+   * Noop if the buffer has not been tagged as dirty.
+   * Should be called before each passes that needs to read the hiz buffer.
+   */
+  void update()
+  {
+    if (!this.is_dirty_) {
+      return;
+    }
+
+    /* After this, the front buffer become valid. */
+    this.front.ref_tx_ = this.hiz_tx_.current();
+
+    this.src_tx_ = *this.src_tx_ptr_;
+    for (const i32 i : IndexRange(HIZ_MIP_COUNT)) {
+      this.hiz_mip_ref_[i] = this.hiz_tx_.current().mip_view(i);
+    }
+
+    if (this.layer_id_ == -1) {
+      this.inst_.manager->submit(this.hiz_update_ps_);
+    }
+    else {
+      this.inst_.manager->submit(this.hiz_update_layer_ps_);
+    }
+
+    this.is_dirty_ = false;
+  }
+
+  void debug_draw(View &view, gpu::FrameBuffer *view_fb)
+  {
+    if (this.inst_.debug_mode == eDebugMode::DEBUG_HIZ_VALIDATION) {
+      this.inst_.info_append(
+          "Debug Mode: HiZ Validation\n"
+          " - Red: pixel in front of HiZ tile value.\n"
+          " - Blue: No error.");
+      this.inst_.hiz_buffer.update();
+      GPU_framebuffer_bind(view_fb);
+      this.inst_.manager->submit(this.debug_draw_ps_, view);
+    }
+  }
+
+  /* Back is Previous layer depth (ex: For refraction). Front for current layer depth. */
+  struct {
+    /** References to the textures in the swap-chain. */
+    gpu::Texture *ref_tx_ = nullptr;
+
+    template<typename PassType> void bind_resources(PassType &pass) { pass.bind_texture(HIZ_TEX_SLOT, &this.ref_tx_); }
+  } front, back;
+};
+
+/** \} */
+}  // namespace blender::eevee
+
+/* SPDX-FileCopyrightText: 2022 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ */
+
+namespace blender::eevee {
+/* -------------------------------------------------------------------- */
+/** \name Hierarchical-Z buffer
+ *
+ * \{ */
+
+/** \} */
+}  // namespace blender::eevee

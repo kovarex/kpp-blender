@@ -1,0 +1,680 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+namespace OpenImageIO { inline namespace v3_1 {
+class RLAInput final : public ImageInput {
+public:
+    RLAInput() { this.init(); }
+    ~RLAInput() override { this.close(); }
+    const char* format_name(void) const override { return "rla"; }
+    i32 supports(string_view feature) const override { return feature == "ioproxy"; }
+
+    bool open(const std::String& name, ImageSpec& newspec) override
+    {
+        this.m_filename = name;
+
+        if (!this.ioproxy_use_or_open(name))
+            return false;
+        this.ioseek(0);
+
+        // set a bogus subimage index so that seek_subimage actually seeks
+        this.m_subimage = 1;
+
+        bool ok = this.seek_subimage(0, 0);
+        newspec = this.spec();
+        return ok;
+    }
+
+    bool open(const std::String& name, ImageSpec& newspec,
+              const ImageSpec& config) override
+    {
+        // Check 'config' for any special requests
+        this.ioproxy_retrieve_from_config(config);
+        return this.open(name, newspec);
+    }
+
+    i32 current_subimage(void) const override
+    {
+        lock_guard lock(this);
+        return this.m_subimage;
+    }
+
+    bool seek_subimage(i32 subimage, i32 miplevel) override
+    {
+        if (miplevel != 0 || subimage < 0)
+            return false;
+
+        if (subimage == this.current_subimage())
+            return true;  // already on the right level
+
+        // RLA images allow multiple subimages; they are simply concatenated
+        // together, with image N's header field NextOffset giving the
+        // absolute offset of the start of image N+1.
+        i32 diff = subimage - this.current_subimage();
+        if (subimage - this.current_subimage() < 0) {
+            // If we are requesting an image earlier than the current one,
+            // reset to the first subimage.
+            this.ioseek(0);
+            if (!this.read_header())
+                return false;  // read_header always calls error()
+            diff       = subimage;
+            this.m_subimage = 0;
+        }
+        // forward scrolling -- skip subimages until we're at the right place
+        while (diff > 0 && this.m_subimage < subimage && this.m_rla.NextOffset != 0) {
+            if (!this.ioseek(this.m_rla.NextOffset)) {
+                this.errorfmt("Could not seek to header offset. Corrupted file?");
+                return false;
+            }
+            if (!this.read_header())
+                return false;  // read_header always calls error()
+            --diff;
+            ++this.m_subimage;
+        }
+        if (diff > 0 && this.m_rla.NextOffset == 0) {  // no more subimages to read
+            this.errorfmt("Unknown subimage");
+            return false;
+        }
+
+        // Now m_rla holds the header of the requested subimage.  Examine it
+        // to fill out our ImageSpec.
+
+        if (this.m_rla.ColorChannelType < 0 || this.m_rla.ColorChannelType > OpenImageIO::v3_1::RLA_pvt::CT_FLOAT) {
+            this.errorfmt("Illegal color channel type: {}", this.m_rla.ColorChannelType);
+            return false;
+        }
+        if (this.m_rla.MatteChannelType < 0 || this.m_rla.MatteChannelType > OpenImageIO::v3_1::RLA_pvt::CT_FLOAT) {
+            this.errorfmt("Illegal matte channel type: {}", this.m_rla.MatteChannelType);
+            return false;
+        }
+        if (this.m_rla.AuxChannelType < 0 || this.m_rla.AuxChannelType > OpenImageIO::v3_1::RLA_pvt::CT_FLOAT) {
+            this.errorfmt("Illegal auxiliary channel type: {}", this.m_rla.AuxChannelType);
+            return false;
+        }
+
+        // pick maximum precision for the time being
+        TypeDesc col_type = this.get_channel_typedesc(this.m_rla.ColorChannelType,
+                                                 this.m_rla.NumOfChannelBits);
+        TypeDesc mat_type = this.m_rla.NumOfMatteChannels
+                                ? this.get_channel_typedesc(this.m_rla.MatteChannelType,
+                                                       this.m_rla.NumOfMatteBits)
+                                : TypeUnknown;
+        TypeDesc aux_type = this.m_rla.NumOfAuxChannels
+                                ? this.get_channel_typedesc(this.m_rla.AuxChannelType,
+                                                       this.m_rla.NumOfAuxBits)
+                                : TypeUnknown;
+        TypeDesc maxtype  = TypeDesc::basetype_merge(col_type, mat_type, aux_type);
+        if (maxtype == TypeUnknown) {
+            this.errorfmt("Failed channel bytes sanity check");
+            return false;  // failed sanity check
+        }
+
+        if (this.m_rla.NumOfColorChannels < 1 || this.m_rla.NumOfColorChannels > 3
+                 || this.m_rla.NumOfMatteChannels < 0 || this.m_rla.NumOfMatteChannels > 3
+                 || this.m_rla.NumOfAuxChannels < 0 || this.m_rla.NumOfAuxChannels > 256) {
+            this.errorfmt(
+                "Invalid number of channels ({} color, {} matte, {} aux), or corrupted header.",
+                this.m_rla.NumOfColorChannels, this.m_rla.NumOfMatteChannels,
+                this.m_rla.NumOfAuxChannels);
+            return false;
+        }
+        this.m_spec = ImageSpec(this.m_rla.ActiveRight - this.m_rla.ActiveLeft + 1,
+                                     (this.m_rla.ActiveTop - this.m_rla.ActiveBottom + 1)
+                               / (this.m_rla.FieldRendered ? 2 : 1),  // interlaced image?
+                           this.m_rla.NumOfColorChannels + this.m_rla.NumOfMatteChannels
+                               + this.m_rla.NumOfAuxChannels,
+                           maxtype);
+
+        // set window dimensions etc.
+        this.m_spec.x           = this.m_rla.ActiveLeft;
+        this.m_spec.y           = this.m_spec.height - 1 - this.m_rla.ActiveTop;
+        this.m_spec.full_width  = this.m_rla.WindowRight - this.m_rla.WindowLeft + 1;
+        this.m_spec.full_height = this.m_rla.WindowTop - this.m_rla.WindowBottom + 1;
+        this.m_spec.full_depth  = 1;
+        this.m_spec.full_x      = this.m_rla.WindowLeft;
+        this.m_spec.full_y      = this.m_spec.full_height - 1 - this.m_rla.WindowTop;
+
+        // Check validity of resolutions. The width and height are the difference
+        // between left and right (and top/down) coordinates, which are both
+        // int16_t, giving a maximum of 2^16-1 resolution in each direction. And
+        // the max number of channels is up to 3 color, up to 3 matte, and up to
+        // 256 auxiliary channels.
+        if (!this.check_open(this.m_spec, OpenImageIO::v3_1::ROI{ 0, (1 << 16) - 1, 0, (1 << 16) - 1, 0, 1, 0,
+                                                                  3 + 3 + 256 }))
+            return false;
+
+        // set channel formats and stride
+        i32 z_channel = -1;
+        this.m_stride      = 0;
+        for (i32 i = 0; i < this.m_rla.NumOfColorChannels; ++i)
+            this.m_spec.channelformats.push_back(col_type);
+        this.m_stride += this.m_rla.NumOfColorChannels * col_type.size();
+        for (i32 i = 0; i < this.m_rla.NumOfMatteChannels; ++i)
+            this.m_spec.channelformats.push_back(mat_type);
+        if (this.m_rla.NumOfMatteChannels >= 1)
+            this.m_spec.alpha_channel = this.m_rla.NumOfColorChannels;
+        else
+            this.m_spec.alpha_channel = -1;
+        this.m_stride += this.m_rla.NumOfMatteChannels * mat_type.size();
+        for (i32 i = 0; i < this.m_rla.NumOfAuxChannels; ++i) {
+            this.m_spec.channelformats.push_back(aux_type);
+            // assume first float aux or 32 bit int channel is z
+            if (z_channel < 0
+                && (aux_type == TypeDesc::FLOAT || aux_type == TypeDesc::INT32
+                    || aux_type == TypeDesc::UINT32)) {
+                z_channel = this.m_rla.NumOfColorChannels + this.m_rla.NumOfMatteChannels;
+                this.m_spec.z_channel = z_channel;
+                if (this.m_spec.channelnames.size() < usize(z_channel + 1))
+                    this.m_spec.channelnames.resize(z_channel + 1);
+                this.m_spec.channelnames[z_channel] = std::String("Z");
+            }
+        }
+        this.m_stride += this.m_rla.NumOfAuxChannels * aux_type.size();
+
+        // But if all channels turned out the same, just use 'format' and don't
+        // bother sending back channelformats at all.
+        bool allsame = true;
+        for (i32 c = 1; c < this.m_spec.nchannels; ++c)
+            allsame &= (this.m_spec.channelformats[c] == this.m_spec.channelformats[0]);
+        if (allsame) {
+            this.m_spec.format = this.m_spec.channelformats[0];
+            this.m_spec.channelformats.clear();
+            this.m_spec.attribute("oiio:BitsPerSample", this.m_rla.NumOfChannelBits);
+            // N.B. don't set bps for mixed formats, it isn't well defined
+        }
+
+        // this is always true
+        this.m_spec.attribute("compression", "rle");
+
+        if (this.m_rla.DateCreated[0]) {
+            string_view date(this.m_rla.DateCreated);
+            string_view month = Strutil::parse_word(date);
+            i32 d, h, M, m, y;
+            if (month.size() == 3 && Strutil::parse_int(date, d)
+                && Strutil::parse_int(date, h) && Strutil::parse_char(date, ':')
+                && Strutil::parse_int(date, m) && Strutil::parse_int(date, y)) {
+                M = this.get_month_number(month);
+                if (M > 0) {
+                    // construct a date/time marker in OIIO convention
+                    this.m_spec.attribute(
+                        "DateTime",
+                        Strutil::fmt::format("{:4d}:{:02d}:{:02d} {:02d}:{:02d}:00",
+                                             y, M, d, h, m));
+                }
+            }
+        }
+
+        // save some typing by using macros
+
+        if (this.m_rla.Description[0]) this.m_spec.attribute("ImageDescription", this.m_rla.Description);
+        if (this.m_rla.FrameNumber > 0) this.m_spec.attribute("rla:FrameNumber", this.m_rla.FrameNumber);
+        if (this.m_rla.Revision > 0) this.m_spec.attribute("rla:Revision", this.m_rla.Revision);
+        if (this.m_rla.JobNumber > 0) this.m_spec.attribute("rla:JobNumber", this.m_rla.JobNumber);
+        if (this.m_rla.FieldRendered > 0) this.m_spec.attribute("rla:FieldRendered", this.m_rla.FieldRendered);
+        if (this.m_rla.FileName[0]) this.m_spec.attribute("rla:FileName", this.m_rla.FileName);
+        if (this.m_rla.ProgramName[0]) this.m_spec.attribute("Software", this.m_rla.ProgramName);
+        if (this.m_rla.MachineName[0]) this.m_spec.attribute("HostComputer", this.m_rla.MachineName);
+        if (this.m_rla.UserName[0]) this.m_spec.attribute("Artist", this.m_rla.UserName);
+        if (this.m_rla.Aspect[0]) this.m_spec.attribute("rla:Aspect", this.m_rla.Aspect);
+        if (this.m_rla.ColorChannel[0]) this.m_spec.attribute("rla:ColorChannel", this.m_rla.ColorChannel);
+        if (this.m_rla.Time[0]) this.m_spec.attribute("rla:Time", this.m_rla.Time);
+        if (this.m_rla.Filter[0]) this.m_spec.attribute("rla:Filter", this.m_rla.Filter);
+        if (this.m_rla.AuxData[0]) this.m_spec.attribute("rla:AuxData", this.m_rla.AuxData);
+
+        f32 gamma = Strutil::from_string<f32>(this.m_rla.Gamma);
+        if (gamma > 0.f) {
+            set_colorspace_rec709_gamma(this.m_spec, gamma);
+        }
+
+        f32 aspect = Strutil::stof(this.m_rla.AspectRatio);
+        if (aspect > 0.f)
+            this.m_spec.attribute("PixelAspectRatio", aspect);
+
+        f32 f[3];  // variable will be reused for chroma, thus the array
+        // read chromaticity points
+        if (this.m_rla.RedChroma[0]) {
+            bool three = Strutil::scan_values(this.m_rla.RedChroma, "",
+                                                   span<f32>(f, 3));
+            if (three
+                || Strutil::scan_values(this.m_rla.RedChroma, "", span<f32>(f, 2)))
+                this.m_spec.attribute("rla:RedChroma",
+                                      TypeDesc(TypeDesc::FLOAT,
+                                               three ? TypeDesc::VEC3 : TypeDesc::VEC2,
+                                               TypeDesc::POINT),
+                                      f);
+        }
+        if (this.m_rla.GreenChroma[0]) {
+            bool three = Strutil::scan_values(this.m_rla.GreenChroma, "",
+                                                   span<f32>(f, 3));
+            if (three
+                || Strutil::scan_values(this.m_rla.GreenChroma, "", span<f32>(f, 2)))
+                this.m_spec.attribute("rla:GreenChroma",
+                                      TypeDesc(TypeDesc::FLOAT,
+                                               three ? TypeDesc::VEC3 : TypeDesc::VEC2,
+                                               TypeDesc::POINT),
+                                      f);
+        }
+        if (this.m_rla.BlueChroma[0]) {
+            bool three = Strutil::scan_values(this.m_rla.BlueChroma, "",
+                                                   span<f32>(f, 3));
+            if (three
+                || Strutil::scan_values(this.m_rla.BlueChroma, "", span<f32>(f, 2)))
+                this.m_spec.attribute("rla:BlueChroma",
+                                      TypeDesc(TypeDesc::FLOAT,
+                                               three ? TypeDesc::VEC3 : TypeDesc::VEC2,
+                                               TypeDesc::POINT),
+                                      f);
+        }
+        if (this.m_rla.WhitePoint[0]) {
+            bool three = Strutil::scan_values(this.m_rla.WhitePoint, "",
+                                                   span<f32>(f, 3));
+            if (three
+                || Strutil::scan_values(this.m_rla.WhitePoint, "", span<f32>(f, 2)))
+                this.m_spec.attribute("rla:WhitePoint",
+                                      TypeDesc(TypeDesc::FLOAT,
+                                               three ? TypeDesc::VEC3 : TypeDesc::VEC2,
+                                               TypeDesc::POINT),
+                                      f);
+        }
+
+        this.m_subimage = subimage;
+
+        // N.B. the file pointer is now immediately after the scanline
+        // offset table for this subimage.
+        return true;
+    }
+
+    bool close() override
+    {
+        this.init();  // Reset to initial state
+        return true;
+    }
+
+    bool read_native_scanline(i32 subimage, i32 miplevel, i32 y, i32,
+                              void* data) override
+    {
+        lock_guard lock(this);
+        if (!this.seek_subimage(subimage, miplevel))
+            return false;
+
+        // By convention, RLA images store their images bottom-to-top.
+        y = this.m_spec.height - (y - this.m_spec.y) - 1;
+
+        // Seek to scanline start, based on the scanline offset table
+        if (y < 0 || y >= this.m_spec.height) {
+            // Invalid scanline
+            return false;
+        }
+        ((void)sizeof(this.m_sot.size() == usize(this.m_spec.height)));
+        if (!this.ioseek(this.m_sot[y]))
+            return false;
+
+        // Now decode and interleave the channels.
+        // The channels are non-interleaved (i.e. rrrrrgggggbbbbb...).
+        // Color first, then matte, then auxiliary channels.  We can't
+        // decode all in one shot, though, because the data type and number
+        // of significant bits may be may be different for each class of
+        // channels, so we deal with them separately and interleave into
+        // our buffer as we go.
+        usize size = this.m_spec.scanline_bytes(true);
+        this.m_buf.resize(size);
+        if (this.m_rla.NumOfColorChannels > 0)
+            if (!this.decode_channel_group(0, this.m_rla.NumOfColorChannels,
+                                      this.m_rla.NumOfChannelBits, y))
+                return false;
+        if (this.m_rla.NumOfMatteChannels > 0)
+            if (!this.decode_channel_group(this.m_rla.NumOfColorChannels,
+                                      this.m_rla.NumOfMatteChannels,
+                                      this.m_rla.NumOfMatteBits, y))
+                return false;
+        if (this.m_rla.NumOfAuxChannels > 0)
+            if (!this.decode_channel_group(this.m_rla.NumOfColorChannels
+                                          + this.m_rla.NumOfMatteChannels,
+                                      this.m_rla.NumOfAuxChannels, this.m_rla.NumOfAuxBits,
+                                      y))
+                return false;
+
+        memcpy(data, &this.m_buf[0], size);
+        return true;
+    }
+
+private:
+    std::String m_filename;            ///< Stash the filename
+    OpenImageIO::v3_1::RLA_pvt::RLAHeader m_rla;                   ///< Wavefront RLA header
+    std::Vector<u8> m_buf;  ///< Buffer the image pixels
+    i32 m_subimage;                    ///< Current subimage index
+    std::Vector<u32> m_sot;       ///< Scanline offsets table
+    i32 m_stride;                      ///< Number of bytes a contig pixel takes
+
+    /// Reset everything to initial state
+    ///
+    void init()
+    {
+        this.ioproxy_clear();
+        this.m_buf.clear();
+    }
+
+    /// Helper: read buf[0..nitems-1], swap endianness if necessary
+    template<typename T> bool read(T* buf, usize nitems = 1)
+    {
+        if (!this.ioread(buf, sizeof(T), nitems))
+            return false;
+        if (littleendian()
+            && (std::isSame<T, u16>
+                || std::isSame<T, i16>
+                || std::isSame<T, u32>
+                || std::isSame<T, i32>)) {
+            swap_endian(buf, nitems);
+        }
+        return true;
+    }
+
+    /// Helper function: translate 3-letter month abbreviation to number.
+    ///
+    inline i32 get_month_number(string_view s)
+    {
+        static const char* months[] = { "",    "jan", "feb", "mar", "apr",
+                                        "may", "jun", "jul", "aug", "sep",
+                                        "oct", "nov", "dec" };
+        for (i32 i = 1; i <= 12; ++i)
+            if (Strutil::iequals(s, months[i]))
+                return i;
+        return -1;
+    }
+
+    /// Helper: read the RLA header and scanline offset table.
+    ///
+    bool read_header()
+    {
+        // Read the image header, which should have the same exact layout as
+        // the m_rla structure (except for endianness issues).
+        static_assert(sizeof(this.m_rla) == 740, "Bad RLA struct size");
+        if (!this.read(&this.m_rla)) {
+            this.errorfmt("RLA could not read the image header");
+            return false;
+        }
+        this.m_rla.rla_swap_endian();  // fix endianness
+
+        if (this.m_rla.Revision != (i16)0xFFFE
+                 && this.m_rla.Revision != 0 /* for some reason, this can happen */) {
+            this.errorfmt("RLA header Revision number unrecognized: {}", this.m_rla.Revision);
+            return false;  // unknown file revision
+        }
+        if (this.m_rla.NumOfChannelBits < 0 || this.m_rla.NumOfChannelBits > 32
+                 || this.m_rla.NumOfMatteBits < 0 || this.m_rla.NumOfMatteBits > 32
+                 || this.m_rla.NumOfAuxBits < 0 || this.m_rla.NumOfAuxBits > 32) {
+            this.errorfmt("Unsupported bit depth, or maybe corrupted file.");
+            return false;
+        }
+        if (this.m_rla.NumOfChannelBits == 0)
+            this.m_rla.NumOfChannelBits = 8;  // apparently, this can happen
+
+        if (this.m_rla.NumOfMatteBits == 0 && this.m_rla.NumOfMatteChannels > 0) {
+            this.errorfmt("{} matte channels but 0 matte bits. Possible corrupt input?",
+                     this.m_rla.NumOfMatteChannels);
+            return false;
+        }
+        if (this.m_rla.NumOfAuxBits == 0 && this.m_rla.NumOfAuxChannels > 0) {
+            this.errorfmt("{} aux channels but 0 aux bits. Possible corrupt input?",
+                     this.m_rla.NumOfAuxChannels);
+            return false;
+        }
+
+        // Immediately following the header is the scanline offset table --
+        // one uint32_t for each scanline, giving absolute offsets (from the
+        // beginning of the file) where the RLE records start for each
+        // scanline of this subimage.
+        this.m_sot.resize(std::abs(this.m_rla.ActiveBottom - this.m_rla.ActiveTop) + 1, 0);
+        if (!this.read(&this.m_sot[0], this.m_sot.size())) {
+            this.errorfmt("RLA could not read the scanline offset table");
+            return false;
+        }
+        return true;
+    }
+
+    /// Helper: read and decode a single channel group consisting of
+    /// channels [first_channel .. first_channel+num_channels-1], which
+    /// all share the same number of significant bits.
+    bool decode_channel_group(i32 first_channel, i16 num_channels,
+                              i16 num_bits, i32 y)
+    {
+        // Some preliminaries -- figure out various sizes and offsets
+        i32 chsize;         // size of the channels in this group, in bytes
+        i32 offset;         // buffer offset to first channel
+        i32 pixelsize;      // spacing between pixels (in bytes) in the output
+        TypeDesc chantype;  // data type for the channel
+        if (!this.m_spec.channelformats.size()) {
+            // No per-channel formats, they are all the same, so it's easy
+            chantype  = this.m_spec.format;
+            chsize    = chantype.size();
+            offset    = first_channel * chsize;
+            pixelsize = chsize * this.m_spec.nchannels;
+        } else {
+            // Per-channel formats differ, need to sum them up
+            chantype  = this.m_spec.channelformats[first_channel];
+            chsize    = chantype.size();
+            offset    = 0;
+            pixelsize = this.m_spec.pixel_bytes(true);
+            for (i32 i = 0; i < first_channel; ++i)
+                offset += this.m_spec.channelformat(i).size();
+        }
+
+        // Read the big-endian values into the buffer.
+        // The channels are simply concatenated together in order.
+        // Each channel starts with a length, from which we know how many
+        // bytes of encoded RLE data to read.  Then there are RLE
+        // spans for each 8-bit slice of the channel.
+        std::Vector<char> encoded;
+        for (i32 c = 0; c < num_channels; ++c) {
+            // Read the length
+            u16 lenu16;  // number of encoded bytes
+            if (!this.read(&lenu16)) {
+                this.errorfmt("Read error: couldn't read RLE record length");
+                return false;
+            }
+            usize length = lenu16;
+            // Read the encoded RLE record
+            encoded.resize(length);
+            if (!length || !this.read(&encoded[0], length)) {
+                this.errorfmt("Read error: couldn't read RLE data span");
+                return false;
+            }
+
+            if (chantype == TypeDesc::FLOAT) {
+                // Special case -- float data is just dumped raw, no RLE
+                if (length != usize(this.m_spec.width * chsize)) {
+                    this.errorfmt(
+                        "Read error: not enough data in scanline {}, channel {}", y,
+                        c);
+                    return false;
+                }
+                for (i32 x = 0; x < this.m_spec.width; ++x)
+                    *((f32*)&this.m_buf[offset + c * chsize + x * pixelsize])
+                        = ((f32*)&encoded[0])[x];
+                continue;
+            }
+
+            // Decode RLE -- one pass for each significant byte of the file,
+            // which we re-interleave properly by passing the right offsets
+            // and strides to decode_rle_span.
+            usize eoffset = 0;
+            for (i32 bytes = 0; bytes < chsize && length > 0; ++bytes) {
+                usize e = this.decode_rle_span(make_span(this.m_buf).subspan(
+                                              offset + c * chsize + bytes),
+                                           this.m_spec.width, pixelsize,
+                                           make_span(encoded).subspan(eoffset));
+                if (!e)
+                    return false;
+                eoffset += e;
+                length -= e;
+            }
+        }
+
+        i32 bytes_per_chan = ceil2(std::max(i32(num_bits), 8)) / 8;
+        if (usize(offset + (this.m_spec.width - 1) * pixelsize
+                  + num_channels * bytes_per_chan)
+            > this.m_buf.size()) {
+            this.errorfmt("Probably corrupt file (buffer overrun avoided)");
+            return false;  // Probably corrupt? Would have overrun
+        }
+
+        // If we're little endian, swap endianness in place for 2- and
+        // 4-byte pixel data.
+        if (littleendian()) {
+            if (chsize == 2) {
+                if (num_channels == this.m_spec.nchannels)
+                    swap_endian((u16*)&this.m_buf[0], num_channels * this.m_spec.width);
+                else
+                    for (i32 x = 0; x < this.m_spec.width; ++x)
+                        swap_endian((u16*)&this.m_buf[offset + x * pixelsize],
+                                    num_channels);
+            } else if (chsize == 4 && chantype != TypeDesc::FLOAT) {
+                if (num_channels == this.m_spec.nchannels)
+                    swap_endian((u32*)&this.m_buf[0], num_channels * this.m_spec.width);
+                else
+                    for (i32 x = 0; x < this.m_spec.width; ++x)
+                        swap_endian((u32*)&this.m_buf[offset + x * pixelsize],
+                                    num_channels);
+            }
+        }
+
+        // If not 8*2^n bits, need to rescale.  For example, if num_bits is
+        // 10, the data values run 0-1023, but are stored in uint16.  So we
+        // now rescale to the full range of the output buffer range, per
+        // OIIO conventions.
+        if (num_bits == 8 || num_bits == 16 || num_bits == 32) {
+            // ok -- no rescaling needed
+        } else if (num_bits == 10) {
+            // fast, common case -- use templated hard-code
+            for (i32 x = 0; x < this.m_spec.width; ++x) {
+                u16* b = (u16*)(&this.m_buf[offset + x * pixelsize]);
+                for (i32 c = 0; c < num_channels; ++c)
+                    b[c] = bit_range_convert<10, 16>(b[c]);
+            }
+        } else if (num_bits < 8) {
+            // rare case, use slow code to make this clause short and simple
+            for (i32 x = 0; x < this.m_spec.width; ++x) {
+                u8* b = (u8*)&this.m_buf[offset + x * pixelsize];
+                for (i32 c = 0; c < num_channels; ++c)
+                    b[c] = bit_range_convert(b[c], num_bits, 8);
+            }
+        } else if (num_bits > 8 && num_bits < 16) {
+            // rare case, use slow code to make this clause short and simple
+            for (i32 x = 0; x < this.m_spec.width; ++x) {
+                u16* b = (u16*)&this.m_buf[offset + x * pixelsize];
+                for (i32 c = 0; c < num_channels; ++c)
+                    b[c] = bit_range_convert(b[c], num_bits, 16);
+            }
+        } else if (num_bits > 16 && num_bits < 32) {
+            // rare case, use slow code to make this clause short and simple
+            for (i32 x = 0; x < this.m_spec.width; ++x) {
+                u32* b = (u32*)&this.m_buf[offset + x * pixelsize];
+                for (i32 c = 0; c < num_channels; ++c)
+                    b[c] = bit_range_convert(b[c], num_bits, 32);
+            }
+        }
+        return true;
+    }
+
+    /// Helper: decode a span of n RLE-encoded bytes from encoded[]
+    /// into buf[0],buf[stride],buf[2*stride]...buf[(n-1)*stride].
+    /// Return the number of encoded bytes we ate to fill buf.
+    usize decode_rle_span(span<u8> buf, i32 n, i32 stride,
+                          cspan<char> encoded)
+    {
+        usize e    = 0;               // position we're reading in encoded
+        usize elen = encoded.size();  // Number of encoded bytes to decode
+        usize b    = 0;               // postition we're writing in buf
+        while (n > 0 && e < elen) {
+            i32 count = (i8)encoded[e++];
+            if (count >= 0) {
+                // run count positive: value repeated count+1 times
+                ++count;
+                if (count > n)
+                    break;  // asking for a count that will overrun the buffer
+                if (e + 1 > elen)
+                    break;  // asking for a count will run out of encoded bytes
+                for (i32 i = 0; i < count; ++i, b += stride, --n)
+                    buf[b] = encoded[e];
+                ++e;  // we consumed exactly one encoded byte
+            } else {
+                // run count negative: repeat bytes literally
+                count = -count;  // make it positive
+                if (count > n)
+                    break;  // asking for a count that will overrun the buffer
+                if (e + count > elen)
+                    break;  // asking for a count will run out of encoded bytes
+                for (i32 i = 0; i < count; ++i, b += stride, --n)
+                    buf[b] = encoded[e++];
+            }
+        }
+        if (n != 0) {
+            this.errorfmt("Read error: malformed RLE record");
+            return 0;
+        }
+        return e;
+    }
+
+    /// Helper: determine channel TypeDesc
+    inline TypeDesc get_channel_typedesc(i16 chan_type, i16 chan_bits)
+    {
+        switch (chan_type) {
+        case OpenImageIO::v3_1::RLA_pvt::CT_BYTE:
+            // some non-spec-compliant images > 8bpc will have it set to
+            // byte anyway, so try guessing by bit depth instead
+            if (chan_bits > 8) {
+                switch ((chan_bits + 7) / 8) {
+                case 2: return TypeDesc::UINT16;
+                case 3, 4: return TypeDesc::UINT32;
+                default: ((__builtin_expect(bool(!"Invalid colour channel type"), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "rlainput.cpp", 754, "get_channel_typedesc", "!\"Invalid colour channel type\""), (void)0));
+                }
+            } else
+                return TypeDesc::UINT8;
+            fallthrough;
+        case OpenImageIO::v3_1::RLA_pvt::CT_WORD: return TypeDesc::UINT16;
+        case OpenImageIO::v3_1::RLA_pvt::CT_DWORD: return TypeDesc::UINT32;
+        case OpenImageIO::v3_1::RLA_pvt::CT_FLOAT: return TypeDesc::FLOAT;
+        default: ((__builtin_expect(bool(!"Invalid colour channel type"), true)) ? ((void)0) : (fprintf(stderr, "%s:%u: %s: Assertion '%s' failed.\n", "rlainput.cpp", 761, "get_channel_typedesc", "!\"Invalid colour channel type\""), (void)0));
+        }
+        // shut up compiler
+        return TypeDesc::UINT8;
+    }
+
+    // debugging aid
+    void preview(std::OutStream& out)
+    {
+        auto pos = this.iotell();
+        Strutil::print(out, "@{}, next 4 bytes are ", pos);
+        union {  // trickery to avoid punned pointer warnings
+            u8 c[4];
+            u16 s[2];
+            u32 i;
+        } u;
+        this.ioread((char*)&u.c, 4);  // because it's char, it didn't swap endian
+        u16 s[2] = { u.s[0], u.s[1] };
+        u32 i    = u.i;
+        if (littleendian()) {
+            swap_endian(s, 2);
+            swap_endian(&i);
+        }
+        Strutil::print(
+            out, "{:d}/{:d} {:d}/{:d} {:d}/{:d} {:d}/{:d} ({:d} {:d}) ({:d})\n",
+            u.c[0], ((char*)u.c)[0], u.c[1], ((char*)u.c)[1], u.c[2],
+            ((char*)u.c)[2], u.c[3], ((char*)u.c)[3], s[0], s[1], i);
+        this.ioseek(pos);
+    }
+};
+
+// Obligatory material to make this a recognizable imageio plugin:
+
+__attribute__((visibility("default"))) ImageInput*
+rla_input_imageio_create() { return new RLAInput; }
+
+__attribute__((visibility("default"))) i32 rla_imageio_version = OIIO_PLUGIN_VERSION;
+
+__attribute__((visibility("default"))) const char*
+rla_imageio_library_version() { return nullptr; }
+
+__attribute__((visibility("default"))) const char* rla_input_extensions[] = { "rla", nullptr };
+} }

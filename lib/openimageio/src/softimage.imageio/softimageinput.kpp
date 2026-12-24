@@ -1,0 +1,532 @@
+// Copyright Contributors to the OpenImageIO project.
+// SPDX-License-Identifier: Apache-2.0
+// https://github.com/AcademySoftwareFoundation/OpenImageIO
+
+namespace OpenImageIO { inline namespace v3_1 {
+// Decode n (1 or 2) on-disk big-endian bytes into a native integer.
+private inline u16
+assemble_be(const u8* bytes, usize n) { return n == 2 ? u16((u16(bytes[0]) << 8) | bytes[1]) : bytes[0]; }
+
+// Widen 8-bit to 16-bit via exact bit replication (v*257, since
+// 255*257==65535); the only possible promotion, since packet depths are
+// only ever 8 or 16 bits.
+private inline u16
+promote_depth(u16 value, usize packetBytes, usize storageBytes) { return packetBytes == storageBytes ? value : u16(value * 257); }
+
+// Store storageBytes of value at dst in native machine byte order.
+private inline void
+store_native(u8* dst, u16 value, usize storageBytes)
+{
+    if (storageBytes == 1)
+        dst[0] = u8(value);
+    else
+        memcpy(dst, &value, sizeof(u16));
+}
+
+  // namespace
+
+class SoftimageInput final : public ImageInput {
+public:
+    SoftimageInput() { this.init(); }
+    ~SoftimageInput() override { this.close(); }
+    const char* format_name(void) const override { return "softimage"; }
+
+    bool open(const std::String& name, ImageSpec& spec) override
+    {
+        // Remember the filename
+        this.m_filename = name;
+
+        this.m_fd = Filesystem::fopen(this.m_filename, "rb");
+        if (!this.m_fd) {
+            this.errorfmt("Could not open file \"{}\"", name);
+            return false;
+        }
+
+        // Try read the header
+        if (!this.m_pic_header.read_header(this.m_fd)) {
+            this.errorfmt("\"{}\": failed to read header", this.m_filename);
+            this.close();
+            return false;
+        }
+
+        // Check whether it has the pic magic number
+        if (this.m_pic_header.magic != 0x5380f634) {
+            this.errorfmt(
+                "\"{}\" is not a Softimage Pic file, magic number of 0x{:x} is not Pic",
+                this.m_filename, this.m_pic_header.magic);
+            this.close();
+            return false;
+        }
+
+        // Get the ChannelPackets
+        OpenImageIO::v3_1::softimage_pvt::ChannelPacket curPacket;
+        std::Vector<std::String> encodings;
+        do {
+            // Read the next packet into curPacket and store it off
+            if (fread(&curPacket, 1, sizeof(OpenImageIO::v3_1::softimage_pvt::ChannelPacket), this.m_fd)
+                != sizeof(OpenImageIO::v3_1::softimage_pvt::ChannelPacket)) {
+                this.errorfmt("Unexpected end of file \"{}\".", this.m_filename);
+                this.close();
+                return false;
+            }
+            // Some validity checking
+            if (curPacket.size != 8 && curPacket.size != 16) {
+                this.errorfmt("Unsupported bits per channel {}", curPacket.size);
+                this.close();
+                return false;
+            }
+            if (curPacket.channelCode == 0) {
+                this.errorfmt("Channel packet with no channels");
+                this.close();
+                return false;
+            }
+            this.m_channel_packets.push_back(curPacket);
+
+            encodings.push_back(this.encoding_name(this.m_channel_packets.back().type));
+
+            if (this.m_channel_packets.size() > 4) {
+                this.errorfmt("Too many channel packets");
+                this.close();
+                return false;
+            }
+        } while (curPacket.chained);
+
+        // Build channel map: absolute RGBA index -> sequential output channel.
+        // Packets may have different bit depths; rather than expose that as
+        // per-channel formats (a legacy format isn't worth the resulting
+        // non-uniform, potentially misaligned pixel layout), we always store
+        // a single uniform format -- the widest depth present -- and promote
+        // narrower channels (see promote_depth()) as they're read.
+        i32 nchannels   = 0;
+        TypeDesc widest = TypeDesc::UINT8;
+        for (auto& cp : this.m_channel_packets) {
+            if (cp.size == 16)
+                widest = TypeDesc::UINT16;
+            for (i32 ch : cp.channels())
+                if (this.m_channel_map[ch] == -1)
+                    this.m_channel_map[ch] = nchannels++;
+        }
+
+        // Set the details in the ImageSpec
+        this.m_spec = ImageSpec(this.m_pic_header.width, this.m_pic_header.height, nchannels,
+                                     widest);
+
+        if (!this.check_open(this.m_spec, OpenImageIO::v3_1::ROI{ 0, 65535, 0, 65535, 0, 1, 0, 4 })) {
+            this.close();
+            return false;
+        }
+
+        // Precompute the uniform, naturally-aligned byte layout.
+        this.m_storage_bytes = widest.size();
+        this.m_pixel_bytes   = nchannels * this.m_storage_bytes;
+        for (i32 ch = 0; ch < 4; ++ch)
+            if (this.m_channel_map[ch] >= 0)
+                this.m_channel_byte_offset[ch] = this.m_channel_map[ch] * this.m_storage_bytes;
+
+        this.m_spec.attribute("BitsPerSample", (i32)(widest.size() * 8));
+
+        this.m_spec.attribute("softimage:compression", Strutil::join(encodings, ","));
+
+        if (this.m_pic_header.comment[0] != 0) {
+            char comment[80];
+            Strutil::safe_strcpy(comment, this.m_pic_header.comment, 80);
+            this.m_spec.attribute("ImageDescription", comment);
+        }
+
+        // Build the scanline index
+        fpos_t curPos;
+        fgetpos(this.m_fd, &curPos);
+        this.m_scanline_markers.push_back(curPos);
+
+        spec = this.m_spec;
+        return true;
+    }
+
+    bool close() override
+    {
+        if (this.m_fd) {
+            fclose(this.m_fd);
+            this.m_fd = nullptr;
+        }
+        this.init();
+        return true;
+    }
+
+    bool read_native_scanline(i32 subimage, i32 miplevel, i32 y, i32,
+                              void* data) override
+    {
+        lock_guard lock(this);
+        if (!this.seek_subimage(subimage, miplevel))
+            return false;
+        if (y < 0 || y >= this.m_spec.height)
+            return false;
+
+        bool result = false;
+        if (y == (i32)this.m_scanline_markers.size() - 1) {
+            // we're up to this scanline
+            result = this.read_next_scanline(data);
+
+            // save the marker for the next scanline if we haven't got the who images
+            if (this.m_scanline_markers.size() < this.m_pic_header.height) {
+                fpos_t curPos;
+                fgetpos(this.m_fd, &curPos);
+                this.m_scanline_markers.push_back(curPos);
+            }
+        } else if (y >= (i32)this.m_scanline_markers.size()) {
+            // we haven't yet read this far
+            fpos_t curPos;
+            // Store the ones before this without pulling the pixels
+            do {
+                if (!this.read_next_scanline(nullptr))
+                    return false;
+
+                fgetpos(this.m_fd, &curPos);
+                this.m_scanline_markers.push_back(curPos);
+            } while ((i32)this.m_scanline_markers.size() <= y);
+
+            result = this.read_next_scanline(data);
+            fgetpos(this.m_fd, &curPos);
+            this.m_scanline_markers.push_back(curPos);
+        } else {
+            // We've already got the index for this scanline and moved past
+
+            // Let's seek to the scanline's data
+            if (fsetpos(this.m_fd, &this.m_scanline_markers[y])) {
+                this.errorfmt("Failed to seek to scanline {} in \"{}\"", y, this.m_filename);
+                this.close();
+                return false;
+            }
+
+            result = this.read_next_scanline(data);
+
+            // If the index isn't complete let's shift the file pointer back to the latest readline
+            if (this.m_scanline_markers.size() < this.m_pic_header.height) {
+                if (fsetpos(this.m_fd,
+                                 &this.m_scanline_markers[this.m_scanline_markers.size() - 1])) {
+                    this.errorfmt("Failed to restore to scanline {} in \"{}\"",
+                             this.m_scanline_markers.size() - 1, this.m_filename);
+                    this.close();
+                    return false;
+                }
+            }
+        }
+
+        return result;
+    }
+
+private:
+    /// Resets the core data members to defaults.
+    ///
+    void init()
+    {
+        this.m_fd = nullptr;
+        this.m_filename.clear();
+        this.m_channel_packets.clear();
+        this.m_scanline_markers.clear();
+        std::fill(this.m_channel_map, this.m_channel_map + 4, -1);
+        std::fill(this.m_channel_byte_offset, this.m_channel_byte_offset + 4, usize(0));
+        this.m_storage_bytes = 0;
+        this.m_pixel_bytes   = 0;
+    }
+
+    /// Read a scanline from m_fd.
+    ///
+    bool read_next_scanline(void* data)
+    {
+        // Each scanline is stored using one or more channel packets.
+        // We go through each of those to pull the data
+        for (auto& cp : this.m_channel_packets) {
+            bool ok  = false;
+            i32 type = i32(cp.type) & 0x3;
+            if (type == OpenImageIO::v3_1::softimage_pvt::UNCOMPRESSED) {
+                ok = this.read_pixels_uncompressed(cp, data);
+            } else if (type == OpenImageIO::v3_1::softimage_pvt::PURE_RUN_LENGTH) {
+                ok = this.read_pixels_pure_run_length(cp, data);
+            } else if (type == OpenImageIO::v3_1::softimage_pvt::MIXED_RUN_LENGTH) {
+                ok = this.read_pixels_mixed_run_length(cp, data);
+            } else {
+                this.errorfmt("Unsupported channel packet encoding {:d} in \"{}\"",
+                              i32(cp.type), this.m_filename);
+                this.close();
+                return false;
+            }
+            if (!ok) {
+                this.errorfmt("Failed to read channel packet type {:d} from \"{}\"",
+                              i32(cp.type), this.m_filename);
+                this.close();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Read uncompressed pixel data from m_fd.
+    ///
+    bool read_pixels_uncompressed(const softimage_pvt::ChannelPacket& curPacket,
+                                  void* data)
+    {
+        // We're going to need to use the channels more than once
+        std::Vector<i32> channels = curPacket.channels();
+        // We'll need to use the pixelChannelSize a bit
+        usize pixelChannelSize = curPacket.size / 8;
+
+        if (data) {
+            // data pointer is set so we're supposed to write data there
+            u8* scanlineData = (u8*)data;
+            for (usize pixelX = 0; pixelX < this.m_pic_header.width; pixelX++) {
+                for (i32 channel : channels) {
+                    u8 raw[2] = { 0, 0 };
+                    if (fread(raw, 1, pixelChannelSize, this.m_fd) != pixelChannelSize)
+                        return false;
+                    u16 value
+                        = promote_depth(assemble_be(raw, pixelChannelSize),
+                                        pixelChannelSize, this.m_storage_bytes);
+                    store_native(&scanlineData[(pixelX * this.m_pixel_bytes)
+                                               + this.m_channel_byte_offset[channel]],
+                                 value, this.m_storage_bytes);
+                }
+            }
+        } else {
+            // data pointer is null so we should just seek to the next scanline
+            // If the seek fails return false
+            if (fseek(this.m_fd, this.m_pic_header.width * pixelChannelSize * channels.size(),
+                           SEEK_CUR))
+                return false;
+        }
+        return true;
+    }
+
+    /// Read pure run length encoded pixels.
+    ///
+    bool
+    read_pixels_pure_run_length(const softimage_pvt::ChannelPacket& curPacket,
+                                void* data)
+    {
+        // How many pixels we've read so far this line
+        usize linePixelCount = 0;
+        // Number of repeats of this value
+        u8 curCount = 0;
+        // We'll need to use the pixelChannelSize a bit
+        usize pixelChannelSize = curPacket.size / 8;
+        // We're going to need to use the channels more than once
+        std::Vector<i32> channels = curPacket.channels();
+        // Allocate space for a pixel to read into
+        usize pixelSize   = pixelChannelSize * channels.size();
+        u8* pixelData = (([&] { assert(pixelSize < (1<<20)); }()), (pixelSize) != 0 ? ((u8*)__builtin_alloca((pixelSize) * sizeof(u8))) : nullptr);
+        // Read the pixels until we've read them all
+        while (linePixelCount < this.m_pic_header.width) {
+            // Read the repeats for the run length - return false if read fails
+            if (fread(&curCount, 1, 1, this.m_fd) != 1)
+                return false;
+
+            // Zero-length run is malformed
+            if (curCount == 0) {
+                this.errorfmt("Invalid RLE data");
+                return false;
+            }
+
+            // Clamp to avoid writing past the end of the scanline buffer
+            if (linePixelCount + curCount > this.m_pic_header.width)
+                curCount = this.m_pic_header.width - linePixelCount;
+
+            if (data) {
+                // data pointer is set so we're supposed to write data there
+                if (fread(pixelData, 1, pixelSize, this.m_fd) != pixelSize)
+                    return false;
+
+                // Decode and promote each channel's value once per run, then
+                // repeat it for each pixel in the run.
+                u16 chanValues[4];
+                for (usize curChan = 0; curChan < channels.size(); curChan++)
+                    chanValues[curChan] = promote_depth(
+                        assemble_be(pixelData + curChan * pixelChannelSize,
+                                    pixelChannelSize),
+                        pixelChannelSize, this.m_storage_bytes);
+
+                u8* scanlineData = (u8*)data;
+                for (usize pixelX = linePixelCount;
+                     pixelX < linePixelCount + curCount; pixelX++) {
+                    for (usize curChan = 0; curChan < channels.size(); curChan++)
+                        store_native(
+                            &scanlineData[(pixelX * this.m_pixel_bytes)
+                                          + this.m_channel_byte_offset[channels[curChan]]],
+                            chanValues[curChan], this.m_storage_bytes);
+                }
+            } else {
+                // data pointer is null so we should just seek to the next scanline
+                // If the seek fails return false
+                if (fseek(this.m_fd, pixelChannelSize * channels.size(), SEEK_CUR))
+                    return false;
+            }
+
+            // Add these pixels to the current pixel count
+            linePixelCount += curCount;
+        }
+        return true;
+    }
+
+    /// Read mixed run length encoded pixels.
+    ///
+    bool
+    read_pixels_mixed_run_length(const softimage_pvt::ChannelPacket& curPacket,
+                                 void* data)
+    {
+        // How many pixels we've read so far this line
+        usize linePixelCount = 0;
+        // Number of repeats of this value
+        u8 curCount = 0;
+        // We'll need to use the pixelChannelSize a bit
+        usize pixelChannelSize = curPacket.size / 8;
+        // We're going to need to use the channels more than once
+        std::Vector<i32> channels = curPacket.channels();
+        // Allocate space for a pixel to read into
+        usize pixelSize   = pixelChannelSize * channels.size();
+        u8* pixelData = (([&] { assert(pixelSize < (1<<20)); }()), (pixelSize) != 0 ? ((u8*)__builtin_alloca((pixelSize) * sizeof(u8))) : nullptr);
+        // Read the pixels until we've read them all
+        while (linePixelCount < this.m_pic_header.width) {
+            // Read the repeats for the run length - return false if read fails
+            if (fread(&curCount, 1, 1, this.m_fd) != 1)
+                return false;
+
+            if (curCount < 128) {
+                // It's a raw packet - so this means the count is 1 less then the actual value
+                curCount++;
+
+                // Just to be safe let's make sure this wouldn't take us
+                // past the end of this scanline
+                if (curCount + linePixelCount > this.m_pic_header.width)
+                    curCount = this.m_pic_header.width - linePixelCount;
+
+                if (data) {
+                    // data pointer is set so we're supposed to write data there
+                    u8* scanlineData = (u8*)data;
+                    for (usize pixelX = linePixelCount;
+                         pixelX < linePixelCount + curCount; pixelX++) {
+                        for (i32 channel : channels) {
+                            u8 raw[2] = { 0, 0 };
+                            if (fread(raw, 1, pixelChannelSize, this.m_fd)
+                                != pixelChannelSize)
+                                return false;
+                            u16 value
+                                = promote_depth(assemble_be(raw, pixelChannelSize),
+                                                pixelChannelSize, this.m_storage_bytes);
+                            store_native(
+                                &scanlineData[(pixelX * this.m_pixel_bytes)
+                                              + this.m_channel_byte_offset[channel]],
+                                value, this.m_storage_bytes);
+                        }
+                    }
+                } else {
+                    // data pointer is null so we should just seek to the
+                    // next scanline If the seek fails return false.
+                    if (fseek(this.m_fd, curCount * pixelChannelSize * channels.size(),
+                                   SEEK_CUR))
+                        return false;
+                }
+
+                // Add these pixels to the current pixel count
+                linePixelCount += curCount;
+            } else {
+                // It's a run length encoded packet
+                u16 longCount = 0;
+
+                if (curCount == 128) {
+                    // This is a long count so the next 16bits of the file
+                    // are an unsigned int containing the count.  If the
+                    // read fails we should return false.
+                    if (fread(&longCount, 1, 2, this.m_fd) != 2)
+                        return false;
+
+                    // longCount is in big endian format - if we're not
+                    // let's swap it
+                    if (littleendian())
+                        OIIO::swap_endian(&longCount);
+                } else {
+                    longCount = curCount - 127;
+                }
+
+                // Zero-length run is malformed
+                if (longCount == 0) {
+                    this.errorfmt("Invalid RLE data");
+                    return false;
+                }
+
+                // Clamp to avoid writing past the end of the scanline buffer
+                if (linePixelCount + longCount > this.m_pic_header.width)
+                    longCount = this.m_pic_header.width - linePixelCount;
+
+                if (data) {
+                    // data pointer is set so we're supposed to write data there
+                    if (fread(pixelData, 1, pixelSize, this.m_fd) != pixelSize)
+                        return false;
+
+                    // Decode and promote each channel's value once per run,
+                    // then repeat it for each pixel in the run.
+                    u16 chanValues[4];
+                    for (usize curChan = 0; curChan < channels.size(); curChan++)
+                        chanValues[curChan] = promote_depth(
+                            assemble_be(pixelData + curChan * pixelChannelSize,
+                                        pixelChannelSize),
+                            pixelChannelSize, this.m_storage_bytes);
+
+                    u8* scanlineData = (u8*)data;
+                    for (usize pixelX = linePixelCount;
+                         pixelX < linePixelCount + longCount; pixelX++) {
+                        for (usize curChan = 0; curChan < channels.size();
+                             curChan++)
+                            store_native(
+                                &scanlineData
+                                    [(pixelX * this.m_pixel_bytes)
+                                     + this.m_channel_byte_offset[channels[curChan]]],
+                                chanValues[curChan], this.m_storage_bytes);
+                    }
+                } else {
+                    // data pointer is null so we should just seek to the
+                    // next scanline.  If the seek fails return false.
+                    if (fseek(this.m_fd, pixelChannelSize * channels.size(), SEEK_CUR))
+                        return false;
+                }
+
+                // Add these pixels to the current pixel count.
+                linePixelCount += longCount;
+            }
+        }
+        return true;
+    }
+
+    // Name for encoding
+    const char* encoding_name(i32 encoding)
+    {
+        switch (encoding & 0x3) {
+        case OpenImageIO::v3_1::softimage_pvt::UNCOMPRESSED: return "none";
+        case OpenImageIO::v3_1::softimage_pvt::PURE_RUN_LENGTH: return "rle";
+        case OpenImageIO::v3_1::softimage_pvt::MIXED_RUN_LENGTH: return "mixed-rle";
+        default: return "unknown";
+        }
+    }
+
+    FILE* m_fd;
+    softimage_pvt::PicFileHeader m_pic_header;
+    std::Vector<softimage_pvt::ChannelPacket> m_channel_packets;
+    std::String m_filename;
+    std::Vector<fpos_t> m_scanline_markers;
+    // Maps absolute channel index (0=R,1=G,2=B,3=A) to sequential output
+    // channel number in the ImageSpec.  Initialized to -1 (unused).
+    i32 m_channel_map[4];
+    // Byte offset of each absolute channel within a pixel.  Valid only
+    // where m_channel_map is >= 0.
+    usize m_channel_byte_offset[4];
+    // Uniform storage size (bytes) for all channels: the widest packet
+    // depth in the file.  Narrower channels are promoted to it on read.
+    usize m_storage_bytes;
+    // Native bytes per pixel (nchannels * m_storage_bytes).
+    usize m_pixel_bytes;
+};
+
+// symbols required for OpenImageIO plugin
+
+__attribute__((visibility("default"))) ImageInput*
+softimage_input_imageio_create() { return new SoftimageInput; }
+
+__attribute__((visibility("default"))) const char* softimage_input_extensions[] = { "pic", nullptr };
+} }

@@ -1,0 +1,124 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/* Gaussian splats evaluation and utility functions.
+ *
+ * References:
+ *
+ *  [chen2024pgsr]  Nicolas Moenne-Loccoz et al.
+ *                  "PGSR: Planar-based Gaussian Splatting for Efficient and High-Fidelity Surface
+ *                  Reconstruction" (2024)
+ *                  https://zju3dv.github.io/pgsr/
+ *
+ *  [3dgs2023]  Bernhard Kebl, Georgios Kopanas et al.
+ *              3D Gaussian Splatting for Real-Time Radiance Field Rendering
+ *              ACM Transactions on Graphics (SIGGRAPH 2023)
+ *              https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/
+ */
+
+namespace ccl {
+inline __attribute__((always_inline)) float3 gsplat_radiance(KernelGlobals kg, const  ShaderData &sd)
+{
+  assert(sd.type & PRIMITIVE_GSPLAT);
+
+  const i32 radiance_base_offset = gsplat_attr_radiance_base_offset(kg, sd.object);
+  const float4 radiance_base = (sd.type & PRIMITIVE_MOTION) ?
+                                   motion_gsplat_radiance_base(kg, sd.object, sd.prim, sd.time) :
+                                   (kg->attributes_float4.fetch(radiance_base_offset + sd.prim));
+
+  /* Transform incident direction into the local pointcloud object.
+   * This is easier than transforming spherical harmonics into the world space.
+   *
+   * Note that the wi is not guaranteed to be normalized, but the spherical harmonic evaluation
+   * requires direction to be normalized.
+   *
+   * Use safe_normalize() to avoid possible NaN values appearing in color channels. */
+  float3 direction = -sd.wi;
+  object_inverse_dir_transform(kg, &sd, &direction);
+  direction = safe_normalize(direction);
+  assert(((kg->object_flag.fetch(sd.object)) & SD_OBJECT_TRANSFORM_APPLIED) == 0);
+
+  float3 color_srgb = spherical_harmonics_evaluate_band_L0(direction, make_float3(radiance_base));
+
+  /* TODO(sergey): Support motion blur for spherical harmonics. */
+  const i32 radiance_spherical_harmonics_rest_offset =
+      (kg->objects.fetch(sd.object)).gsplat.radiance_spherical_harmonics_rest_offset;
+  if (radiance_spherical_harmonics_rest_offset != ATTR_STD_NOT_FOUND) {
+    const  PackedSphericalHarmonicsRest &packed_spherical_harmonics_rest =
+        (kg->attributes_spherical_harmonics_rest.fetch(radiance_spherical_harmonics_rest_offset + sd.prim));
+    color_srgb += spherical_harmonics_evaluate_rest(packed_spherical_harmonics_rest, direction);
+  }
+
+  /* Map to linear color space, add 1/2 offset to mirror source code of [3dgs2023]. */
+  const float3 color_rec709 = color_srgb_to_linear_v3(color_srgb + 0.5f);
+  return rec709_to_rgb(kg, color_rec709);
+}
+
+/* Get Gaussian splat normal in the object space. */
+inline __attribute__((always_inline)) float3 gsplat_normal(
+    KernelGlobals kg, const i32 object, const i32 prim, const f32 time, const i32 primitive_type)
+{
+  /* Follows the "Flattening 3D Gaussian" section of [chen2024pgsr].
+   *
+   * The intuitive way to think about it is that gsplat is a pancake, so its normal in the Gaussian
+   * splat space points in the direction of the smallest scale (orthogonal to two largest scales).
+   * This means, for example, that if the scale's z component is the smallest then the normal in
+   * the splat space is (0, 0, 1).
+   *
+   * It needs to be converted to the object space. The naive implementation would be is
+   *
+   *   N_{object_space} = R * N_{splat_space}
+   *
+   * where R is a transformation matrix constructed from the Gaussian splat rotation:
+   *
+   *  R = quaternion_to_rotation(rotation_quat)
+   *
+   * We can avoid the matrix multiplication by utilizing the knowledge that the normal is the
+   * Gaussian splat space has only one component set to 1 and the rest are set to 0: the result
+   * is the column of the matrix R with the same index as the component of the local normal that is
+   * set to 1. */
+
+  /* TODO(sergey): Solve ambiguity when there are two smallest axis. */
+  /* The paper mentions this case explicitly and that it is solved using the view direction. */
+
+  float3 scale;
+  Quaternion rotation;
+  if ((primitive_type & PRIMITIVE_MOTION) == 0) {
+    const i32 scale_offset = gsplat_attr_scale_offset(kg, object);
+    const i32 rotation_offset = gsplat_attr_rotation_offset(kg, object);
+    scale = (kg->attributes_float3.fetch(scale_offset + prim));
+    rotation = (kg->attributes_quaternion.fetch(rotation_offset + prim));
+  }
+  else {
+    const GSplatMotionInfo motion_info = motion_gsplat_compute_motion_info(kg, object, time);
+    scale = motion_gsplat_scale(kg, motion_info, object, prim);
+    rotation = motion_gsplat_rotation(kg, motion_info, object, prim);
+  }
+
+  /* More optimal implementation: only evaluate the actually required elements of the rotation
+   * matrix. */
+  const f32 normalizer = 1.0f / (rotation.x * rotation.x + rotation.y * rotation.y +
+                                 rotation.z * rotation.z + rotation.w * rotation.w);
+
+  const f32 a = rotation.w;
+  const f32 b = rotation.x;
+  const f32 c = rotation.y;
+  const f32 d = rotation.z;
+
+  if ((scale.x <= scale.y) && (scale.x <= scale.z)) {
+    return make_float3(
+               a * a + b * b - c * c - d * d, 2.0f * (a * d + b * c), 2.0f * (b * d - a * c)) *
+           normalizer;
+  }
+  if ((scale.y < scale.x) && (scale.y <= scale.z)) {
+    return make_float3(
+               2.0f * (b * c - a * d), a * a - b * b + c * c - d * d, 2.0f * (a * b + c * d)) *
+           normalizer;
+  }
+  assert((scale.z < scale.x) && (scale.z < scale.y));
+  return make_float3(
+             2.0f * (a * c + b * d), 2.0f * (c * d - a * b), a * a - b * b - c * c + d * d) *
+         normalizer;
+}
+}

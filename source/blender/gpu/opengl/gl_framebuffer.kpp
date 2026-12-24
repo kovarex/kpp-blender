@@ -1,0 +1,768 @@
+/* SPDX-FileCopyrightText: 2020 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ *
+ * Encapsulation of Frame-buffer states (attached textures, viewport, scissors).
+ */
+
+namespace blender::gpu {
+/**
+ * Implementation of FrameBuffer object using OpenGL.
+ */
+class GLFrameBuffer : public FrameBuffer {
+  /* For debugging purpose. */
+  friend class GLTexture;
+
+ private:
+  /** OpenGL handle. */
+  GLuint fbo_id_ = 0;
+  /** Context the handle is from. Frame-buffers are not shared across contexts. */
+  GLContext *context_ = nullptr;
+  /**
+   * WORKAROUND: GLTexture::framebuffer_ can outlive its context.
+   * We track the context id to ensure we don't try to use context_ after its been freed.
+   */
+  i32 context_id_ = -1;
+  /** State Manager of the same contexts. */
+  GLStateManager *state_manager_ = nullptr;
+  /** Copy of the GL state. Contains ONLY color attachments enums for slot binding. */
+  GLenum gl_attachments_[GPU_FB_MAX_COLOR_ATTACHMENT] = {0};
+  /** List of attachment that are associated with this frame-buffer but temporarily detached. */
+  GPUAttachment tmp_detached_[GPU_FB_MAX_ATTACHMENT];
+  /** Internal frame-buffers are immutable. */
+  bool immutable_ = false;
+  /**
+   * True is the frame-buffer has its first color target using the
+   * TextureFormat::SRGBA_8_8_8_8 format.
+   */
+  bool srgb_ = false;
+  /** True is the frame-buffer has been bound using the GL_FRAMEBUFFER_SRGB feature. */
+  bool enabled_srgb_ = false;
+
+ public:
+  /**
+   * Create a conventional frame-buffer to attach texture to.
+   */
+  implicit GLFrameBuffer(const char *name) : FrameBuffer(name)
+  {
+    /* Just-In-Time init. See #GLFrameBuffer::init(). */
+    this.immutable_ = false;
+    this.fbo_id_ = 0;
+  }
+
+  /**
+   * Special frame-buffer encapsulating internal window frame-buffer.
+   *  (i.e.: #GL_FRONT_LEFT, #GL_BACK_RIGHT, ...)
+   * \param ctx: Context the handle is from.
+   * \param target: The internal GL name (i.e: #GL_BACK_LEFT).
+   * \param fbo: The (optional) already created object for some implementation. Default is 0.
+   * \param w: Buffer width.
+   * \param h: Buffer height.
+   */
+  GLFrameBuffer(const char *name, GLContext *ctx, GLenum target, GLuint fbo, i32 w, i32 h)
+      : FrameBuffer(name)
+  {
+    this.context_ = ctx;
+    this.context_id_ = this.context_->context_id;
+    this.state_manager_ = static_cast<GLStateManager *>(ctx->state_manager);
+    this.immutable_ = true;
+    this.fbo_id_ = fbo;
+    this.gl_attachments_[0] = target;
+    this.set_color_attachment_bit(GPU_FB_COLOR_ATTACHMENT0, true);
+    /* Never update an internal frame-buffer. */
+    this.dirty_attachments_ = false;
+    this.width_ = w;
+    this.height_ = h;
+    this.srgb_ = false;
+
+    this.viewport_[0][0] = this.scissor_[0] = 0;
+    this.viewport_[0][1] = this.scissor_[1] = 0;
+    this.viewport_[0][2] = this.scissor_[2] = w;
+    this.viewport_[0][3] = this.scissor_[3] = h;
+
+    if (this.fbo_id_) {
+      debug::object_label(GL_FRAMEBUFFER, this.fbo_id_, this.name_);
+    }
+  }
+
+  ~GLFrameBuffer()
+  {
+    if (this.context_ == nullptr) {
+      return;
+    }
+
+    if (!GLBackend::get()->is_valid_context_id(this.context_id_)) {
+      /* Context was freed. It can happen for GLTexture::framebuffer_. */
+      return;
+    }
+
+    /* Context might be partially freed. This happens when destroying the window frame-buffers. */
+    if (this.context_ == Context::get()) {
+      glDeleteFramebuffers(1, &this.fbo_id_);
+    }
+    else {
+      this.context_->fbo_free(this.fbo_id_);
+    }
+    /* Restore default frame-buffer if this frame-buffer was bound. */
+    if (this.context_->active_fb == &this && this.context_->back_left != &this) {
+      /* If this assert triggers it means the frame-buffer is being freed while in use by another
+       * context which, by the way, is TOTALLY UNSAFE! */
+      assert(this.context_ == Context::get());
+      GPU_framebuffer_restore();
+    }
+  }
+
+  void bind(bool enabled_srgb) override
+  {
+    if (!this.immutable_ && this.fbo_id_ == 0) {
+      this.init();
+    }
+
+    if (this.context_ != GLContext::get()) {
+      assert(0, "Trying to use the same frame-buffer in multiple context");
+      return;
+    }
+
+    if (this.context_->active_fb != &this) {
+      glBindFramebuffer(GL_FRAMEBUFFER, this.fbo_id_);
+      /* Internal frame-buffers have only one color output and needs to be set every time. */
+      if (this.immutable_ && this.fbo_id_ == 0) {
+        glDrawBuffer(this.gl_attachments_[0]);
+      }
+    }
+
+    if (!GLContext::texture_barrier_support && !GLContext::framebuffer_fetch_support) {
+      for (i32 index : IndexRange(GPU_FB_MAX_ATTACHMENT)) {
+        this.tmp_detached_[index] = GPUAttachment    {      nullptr, -1, 0,    };
+      }
+    }
+
+    if (this.dirty_attachments_) {
+      this.update_attachments();
+      this.viewport_reset();
+      this.scissor_reset();
+    }
+
+    if (this.context_->active_fb != &this || this.enabled_srgb_ != enabled_srgb) {
+      this.enabled_srgb_ = enabled_srgb;
+      if (enabled_srgb && this.srgb_) {
+        glEnable(GL_FRAMEBUFFER_SRGB);
+      }
+      else {
+        glDisable(GL_FRAMEBUFFER_SRGB);
+      }
+      Shader::set_framebuffer_srgb_target(enabled_srgb && this.srgb_);
+    }
+
+    if (this.context_->active_fb != &this) {
+      this.context_->active_fb = &this;
+      this.state_manager_->active_fb = &this;
+      this.dirty_state_ = true;
+    }
+  }
+
+  /**
+   * This is a rather slow operation. Don't check in normal cases.
+   */
+  bool check(char err_out[256]) override
+  {
+    this.bind(true);
+
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+
+    const char *err;
+    switch (status) {
+      case GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT: { err = "GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT"; };
+      case GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT: { err = "GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT"; };
+      case GL_FRAMEBUFFER_UNSUPPORTED: { err = "GL_FRAMEBUFFER_UNSUPPORTED"; };
+      case GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER: { err = "GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER"; };
+      case GL_FRAMEBUFFER_INCOMPLETE_READ_BUFFER: { err = "GL_FRAMEBUFFER_INCOMPLETE_READ_BUFFER"; };
+      case GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE: { err = "GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE"; };
+      case GL_FRAMEBUFFER_INCOMPLETE_LAYER_TARGETS: { err = "GL_FRAMEBUFFER_INCOMPLETE_LAYER_TARGETS"; };
+      case GL_FRAMEBUFFER_UNDEFINED: { err = "GL_FRAMEBUFFER_UNDEFINED"; };
+      case GL_FRAMEBUFFER_COMPLETE:
+        return true;
+      default:
+        err = "unknown";
+    }
+
+    const char *format = "gpu::FrameBuffer: %s status %s\n";
+
+    if (err_out) {
+      BLI_snprintf(err_out, 256, format, this.name_, err);
+    }
+    else {
+      fprintf(stderr, format, this.name_, err);
+    }
+
+    return false;
+  }
+
+  void clear(GPUFrameBufferBits buffers,
+             const double4 clear_col,
+             f32 clear_depth,
+             uint clear_stencil) override
+  {
+    assert(GLContext::get() == this.context_);
+    assert(this.context_->active_fb == &this);
+
+    /* Save and restore the state. */
+    GPUWriteMask write_mask = GPU_write_mask_get();
+    uint stencil_mask = GPU_stencil_mask_get();
+    GPUStencilTest stencil_test = GPU_stencil_test_get();
+
+    if (buffers & GPU_COLOR_BIT) {
+      if (this.immutable_) {
+        /* Immutable frame-buffers (default/window) have no texture attachments,
+         * clear via #glClearColor + #glClear (included in the mask below). */
+        GPU_color_mask(true, true, true, true);
+        glClearColor(
+            f32(clear_col[0]), f32(clear_col[1]), f32(clear_col[2]), f32(clear_col[3]));
+      }
+      else {
+        i32 type = GPU_FB_COLOR_ATTACHMENT0;
+        for (i32 i = 0; type < GPU_FB_MAX_ATTACHMENT; i++, type++) {
+          if (this.attachments_[type].tex != nullptr) {
+            this.clear_attachment(GPU_FB_COLOR_ATTACHMENT0 + i, clear_col);
+          }
+        }
+      }
+    }
+    if (buffers & GPU_DEPTH_BIT) {
+      GPU_depth_mask(true);
+      glClearDepth(clear_depth);
+    }
+    if (buffers & GPU_STENCIL_BIT) {
+      GPU_stencil_write_mask_set(0xFFu);
+      GPU_stencil_test(GPU_STENCIL_ALWAYS);
+      glClearStencil(clear_stencil);
+    }
+
+    this.context_->state_manager->apply_state();
+
+    /* Mutable frame-buffers clear color via per-attachment calls above,
+     * exclude color from the #glClear mask in that case. */
+    GPUFrameBufferBits glclear_buffers = this.immutable_ ? buffers :
+                                                      GPUFrameBufferBits(buffers & ~GPU_COLOR_BIT);
+    GLbitfield mask = to_gl(glclear_buffers);
+    glClear(mask);
+
+    if (buffers & (GPU_COLOR_BIT | GPU_DEPTH_BIT)) {
+      GPU_write_mask(write_mask);
+    }
+    if (buffers & GPU_STENCIL_BIT) {
+      GPU_stencil_write_mask_set(stencil_mask);
+      GPU_stencil_test(stencil_test);
+    }
+  }
+
+  void clear_multi(Span<double4> clear_cols) override
+  {
+    i32 type = GPU_FB_COLOR_ATTACHMENT0;
+    for (i32 i = 0; type < GPU_FB_MAX_ATTACHMENT; i++, type++) {
+      if (this.attachments_[type].tex != nullptr) {
+        this.clear_attachment(GPU_FB_COLOR_ATTACHMENT0 + i, clear_cols[i]);
+      }
+    }
+  }
+
+  void clear_attachment(GPUAttachmentType type, const double4 clear_value) override
+  {
+    assert(GLContext::get() == this.context_);
+    assert(this.context_->active_fb == &this);
+
+    /* Save and restore the state. */
+    GPUWriteMask write_mask = GPU_write_mask_get();
+    uint stencil_mask = GPU_stencil_mask_get();
+    GPUStencilTest stencil_test = GPU_stencil_test_get();
+
+    GPU_depth_mask(true);
+    GPU_color_mask(true, true, true, true);
+
+    this.context_->state_manager->apply_state();
+
+    if ((((type) == (GPU_FB_DEPTH_ATTACHMENT)) || ((type) == (GPU_FB_DEPTH_STENCIL_ATTACHMENT)))) {
+      glClearDepth(f32(clear_value.x));
+      GLbitfield mask = GL_DEPTH_BUFFER_BIT;
+      if (type == GPU_FB_DEPTH_STENCIL_ATTACHMENT) {
+        GPU_stencil_write_mask_set(0xFFu);
+        GPU_stencil_test(GPU_STENCIL_ALWAYS);
+        glClearStencil(GLint(u32(clear_value.y)));
+        mask |= GL_STENCIL_BUFFER_BIT;
+      }
+      this.context_->state_manager->apply_state();
+      glClear(mask);
+    }
+    else {
+      i32 slot = type - GPU_FB_COLOR_ATTACHMENT0;
+      GPUTextureFormatFlag flag = this.attachments_[type].tex->format_flag_get();
+      this.context_->state_manager->apply_state();
+      if (flag & GPU_FORMAT_FLOAT || flag & GPU_FORMAT_NORMALIZED_INTEGER) {
+        float4 data = float4(clear_value);
+        glClearBufferfv(GL_COLOR, slot, &data.x);
+      }
+      else if (flag & GPU_FORMAT_INTEGER && flag & GPU_FORMAT_SIGNED) {
+        int4 data = int4(clear_value);
+        glClearBufferiv(GL_COLOR, slot, &data.x);
+      }
+      else if (flag & GPU_FORMAT_INTEGER && !(flag & GPU_FORMAT_SIGNED)) {
+        uint4 data = uint4(clear_value);
+        glClearBufferuiv(GL_COLOR, slot, &data.x);
+      }
+      else {
+        assert(0, "Unhandled data format");
+      }
+    }
+
+    GPU_write_mask(write_mask);
+    GPU_stencil_write_mask_set(stencil_mask);
+    GPU_stencil_test(stencil_test);
+  }
+
+  /* Attachment load-stores are currently no-op's in OpenGL. */
+  void attachment_set_loadstore_op(GPUAttachmentType type, GPULoadStore ls) override
+  {
+    assert(this.context_->active_fb == &this);
+
+    /* TODO(fclem): Add support for other ops. */
+    if (ls.load_action == GPULoadOp::GPU_LOADACTION_CLEAR) {
+      if (this.tmp_detached_[type].tex != nullptr) {
+        /* #GPULoadStore is used to define the frame-buffer before it is used for rendering.
+         * Binding back unattached attachment makes its state undefined. This is described by the
+         * documentation and the user-land code should specify a sub-pass at the start of the drawing
+         * to explicitly set attachment state. */
+        if (GLContext::framebuffer_fetch_support) {
+          /* NOOP. */
+        }
+        else if (GLContext::texture_barrier_support) {
+          /* Reset default attachment state. */
+          for (i32 i : IndexRange(ARRAY_SIZE(this.tmp_detached_))) {
+            this.tmp_detached_[i] = GPUAttachment    {      nullptr, -1, 0,    };
+          }
+          glDrawBuffers(ARRAY_SIZE(this.gl_attachments_), this.gl_attachments_);
+        }
+        else {
+          this.tmp_detached_[type] = GPUAttachment    {      nullptr, -1, 0,    };
+          this.attachment_set(type, this.tmp_detached_[type]);
+          this.update_attachments();
+        }
+      }
+      this.clear_attachment(type, ls.clear_value);
+    }
+  }
+
+ protected:
+  void subpass_transition_impl(const GPUAttachmentState depth_attachment_state,
+                               Span<GPUAttachmentState> color_attachment_states) override
+  {
+    GPU_depth_mask(depth_attachment_state == GPU_ATTACHMENT_WRITE);
+
+    bool any_read = false;
+    for (auto attachment : color_attachment_states.index_range()) {
+      if (attachment == GPU_ATTACHMENT_READ) {
+        any_read = true;
+        break;
+      }
+    }
+
+    if (GLContext::framebuffer_fetch_support) {
+      if (any_read) {
+        glFramebufferFetchBarrierEXT();
+      }
+    }
+    else if (GLContext::texture_barrier_support) {
+      if (any_read) {
+        glTextureBarrier();
+      }
+
+      GLenum attachments[GPU_FB_MAX_COLOR_ATTACHMENT] = {GL_NONE};
+      for (i32 i : color_attachment_states.index_range()) {
+        GPUAttachmentType type = GPU_FB_COLOR_ATTACHMENT0 + i;
+        gpu::Texture *attach_tex = this.attachments_[type].tex;
+        if (color_attachment_states[i] == GPU_ATTACHMENT_READ) {
+          this.tmp_detached_[type] = this.attachments_[type]; /* Bypass feedback loop check. */
+          GPU_texture_bind_ex(attach_tex, GPUSamplerState::default_sampler(), i);
+        }
+        else {
+          this.tmp_detached_[type] = GPUAttachment    {      nullptr, -1, 0,    };
+        }
+        bool attach_write = color_attachment_states[i] == GPU_ATTACHMENT_WRITE;
+        attachments[i] = (attach_tex && attach_write) ? to_gl(type) : GL_NONE;
+      }
+      /* We have to use `glDrawBuffers` instead of `glColorMaski` because the later is overwritten
+       * by the `GLStateManager`. */
+      /* WATCH(fclem): This modifies the frame-buffer state without setting `dirty_attachments_`. */
+      glDrawBuffers(ARRAY_SIZE(attachments), attachments);
+    }
+    else {
+      /* The only way to have correct visibility without extensions and ensure defined behavior, is
+       * to unbind the textures and update the frame-buffer. This is a slow operation but that's all
+       * we can do to emulate the sub-pass input. */
+      /* TODO(@fclem): Could avoid the frame-buffer reconfiguration by creating multiple
+       * frame-buffers internally. */
+      for (i32 i : color_attachment_states.index_range()) {
+        GPUAttachmentType type = GPU_FB_COLOR_ATTACHMENT0 + i;
+
+        if (color_attachment_states[i] == GPU_ATTACHMENT_WRITE) {
+          if (this.tmp_detached_[type].tex != nullptr) {
+            /* Re-attach previous read attachments. */
+            this.attachment_set(type, this.tmp_detached_[type]);
+            this.tmp_detached_[type] = GPUAttachment    {      nullptr, -1, 0,    };
+          }
+        }
+        else if (color_attachment_states[i] == GPU_ATTACHMENT_READ) {
+          this.tmp_detached_[type] = this.attachments_[type];
+          this.tmp_detached_[type].tex->detach_from(&this);
+          GPU_texture_bind_ex(this.tmp_detached_[type].tex, GPUSamplerState::default_sampler(), i);
+        }
+      }
+      if (this.dirty_attachments_) {
+        this.update_attachments();
+      }
+    }
+  }
+
+ public:
+  void read(GPUFrameBufferBits plane,
+            eGPUDataFormat data_format,
+            const i32 area[4],
+            i32 channel_len,
+            i32 slot,
+            void *r_data) override
+  {
+    GLenum format, type, mode;
+    mode = this.gl_attachments_[slot];
+    type = to_gl(data_format);
+
+    switch (plane) {
+      case GPU_DEPTH_BIT:
+        format = GL_DEPTH_COMPONENT;
+        assert(this.attachments_[GPU_FB_DEPTH_ATTACHMENT].tex != nullptr ||
+                this.attachments_[GPU_FB_DEPTH_STENCIL_ATTACHMENT].tex != nullptr, "GPUFramebuffer: Error: Trying to read depth without a depth buffer attached.");
+      case GPU_COLOR_BIT:
+        assert(mode != GL_NONE, "GPUFramebuffer: Error: Trying to read a color slot without valid attachment.");
+        format = channel_len_to_gl(channel_len);
+        /* TODO: needed for selection buffers to work properly, this should be handled better. */
+        if (format == GL_RED && type == GL_UNSIGNED_INT) {
+          format = GL_RED_INTEGER;
+        }
+      case GPU_STENCIL_BIT:
+        std::print(stderr, "GPUFramebuffer: Error: Trying to read stencil bit. Unsupported.");
+        return;
+      default:
+        std::print(stderr, "GPUFramebuffer: Error: Trying to read more than one frame-buffer plane.");
+        return;
+    }
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, this.fbo_id_);
+    glReadBuffer(mode);
+    glReadPixels(((area)[0]), ((area)[1]), ((area)[2]), ((area)[3]), format, type, r_data);
+  }
+
+  /**
+   * Copy \a src at the give offset inside \a dst.
+   */
+  void blit_to(GPUFrameBufferBits planes,
+               i32 src_slot,
+               FrameBuffer *dst_,
+               i32 dst_slot,
+               i32 x,
+               i32 y) override
+  {
+    GLFrameBuffer *src = &this;
+    GLFrameBuffer *dst = static_cast<GLFrameBuffer *>(dst_);
+
+    /* Frame-buffers must be up to date. This simplify this function. */
+    if (src->dirty_attachments_) {
+      src->bind(true);
+    }
+    if (dst->dirty_attachments_) {
+      dst->bind(true);
+    }
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src->fbo_id_);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst->fbo_id_);
+
+    if (planes & GPU_COLOR_BIT) {
+      assert(src->immutable_ == false || src_slot == 0);
+      assert(dst->immutable_ == false || dst_slot == 0);
+      assert(src->gl_attachments_[src_slot] != GL_NONE);
+      assert(dst->gl_attachments_[dst_slot] != GL_NONE);
+      glReadBuffer(src->gl_attachments_[src_slot]);
+      glDrawBuffer(dst->gl_attachments_[dst_slot]);
+    }
+
+    this.context_->state_manager->apply_state();
+
+    i32 w = src->width_;
+    i32 h = src->height_;
+    GLbitfield mask = to_gl(planes);
+    glBlitFramebuffer(0, 0, w, h, x, y, x + w, y + h, mask, GL_NEAREST);
+
+    if (!dst->immutable_) {
+      /* Restore the draw buffers. */
+      glDrawBuffers(ARRAY_SIZE(dst->gl_attachments_), dst->gl_attachments_);
+    }
+    /* Ensure previous buffer is restored. */
+    this.context_->active_fb = dst;
+  }
+
+  GLContext *context_get() const { return this.context_; }
+
+  void apply_state()
+  {
+    if (this.dirty_state_ == false) {
+      return;
+    }
+
+    if (this.multi_viewport_ == false) {
+      glViewport(((this.viewport_[0])[0]), ((this.viewport_[0])[1]), ((this.viewport_[0])[2]), ((this.viewport_[0])[3]));
+    }
+    else {
+      /* Great API you have there! You have to convert to float values for setting int viewport
+       * values. **Audible Facepalm** */
+      f32 viewports_f[GPU_MAX_VIEWPORTS][4];
+      for (i32 i = 0; i < GPU_MAX_VIEWPORTS; i++) {
+        for (i32 j = 0; j < 4; j++) {
+          viewports_f[i][j] = this.viewport_[i][j];
+        }
+      }
+      glViewportArrayv(0, GPU_MAX_VIEWPORTS, viewports_f[0]);
+    }
+    glScissor(((this.scissor_)[0]), ((this.scissor_)[1]), ((this.scissor_)[2]), ((this.scissor_)[3]));
+
+    if (this.scissor_test_) {
+      glEnable(GL_SCISSOR_TEST);
+    }
+    else {
+      glDisable(GL_SCISSOR_TEST);
+    }
+
+    this.dirty_state_ = false;
+  }
+
+ private:
+  void init()
+  {
+    this.context_ = GLContext::get();
+    this.context_id_ = this.context_->context_id;
+    this.state_manager_ = static_cast<GLStateManager *>(this.context_->state_manager);
+    glGenFramebuffers(1, &this.fbo_id_);
+    /* Binding before setting the label is needed on some drivers.
+     * This is not an issue since we call this function only before binding. */
+    glBindFramebuffer(GL_FRAMEBUFFER, this.fbo_id_);
+
+    debug::object_label(GL_FRAMEBUFFER, this.fbo_id_, this.name_);
+  }
+
+  void update_attachments()
+  {
+    /* Default frame-buffers cannot have attachments. */
+    assert(this.immutable_ == false);
+
+    /* First color texture OR the depth texture if no color is attached.
+     * Used to determine frame-buffer color-space and dimensions. */
+    GPUAttachmentType first_attachment = GPU_FB_MAX_ATTACHMENT;
+    /* NOTE: Inverse iteration to get the first color texture. */
+    for (GPUAttachmentType type = GPU_FB_MAX_ATTACHMENT - 1; type >= 0; --type) {
+      GPUAttachment &attach = this.attachments_[type];
+      GLenum gl_attachment = to_gl(type);
+
+      if (type >= GPU_FB_COLOR_ATTACHMENT0) {
+        this.gl_attachments_[type - GPU_FB_COLOR_ATTACHMENT0] = (attach.tex) ? gl_attachment : GL_NONE;
+        first_attachment = (attach.tex) ? type : first_attachment;
+      }
+      else if (first_attachment == GPU_FB_MAX_ATTACHMENT) {
+        /* Only use depth texture to get information if there is no color attachment. */
+        first_attachment = (attach.tex) ? type : first_attachment;
+      }
+
+      if (attach.tex == nullptr) {
+        glFramebufferTexture(GL_FRAMEBUFFER, gl_attachment, 0, 0);
+        continue;
+      }
+      GLuint gl_tex = static_cast<GLTexture *>(attach.tex)->tex_id_;
+      if (attach.layer > -1 && GPU_texture_is_cube(attach.tex) && !GPU_texture_is_array(attach.tex))
+      {
+        /* Could be avoided if ARB_direct_state_access is required. In this case
+         * #glFramebufferTextureLayer would bind the correct face. */
+        GLenum gl_target = GL_TEXTURE_CUBE_MAP_POSITIVE_X + attach.layer;
+        glFramebufferTexture2D(GL_FRAMEBUFFER, gl_attachment, gl_target, gl_tex, attach.mip);
+      }
+      else if (attach.layer > -1) {
+        glFramebufferTextureLayer(GL_FRAMEBUFFER, gl_attachment, gl_tex, attach.mip, attach.layer);
+      }
+      else {
+        /* The whole texture level is attached. The frame-buffer is potentially layered. */
+        glFramebufferTexture(GL_FRAMEBUFFER, gl_attachment, gl_tex, attach.mip);
+      }
+      /* We found one depth buffer type. Stop here, otherwise we would
+       * override it by setting GPU_FB_DEPTH_ATTACHMENT */
+      if (type == GPU_FB_DEPTH_STENCIL_ATTACHMENT) {
+        break;
+      }
+    }
+
+    if (GLContext::unused_fb_slot_workaround) {
+      /* Fill normally un-occupied slots to avoid rendering artifacts on some hardware. */
+      GLuint gl_tex = 0;
+      /* NOTE: Inverse iteration to get the first color texture. */
+      for (i32 i = ARRAY_SIZE(this.gl_attachments_) - 1; i >= 0; --i) {
+        GPUAttachmentType type = GPU_FB_COLOR_ATTACHMENT0 + i;
+        GPUAttachment &attach = this.attachments_[type];
+        if (attach.tex != nullptr) {
+          gl_tex = static_cast<GLTexture *>(attach.tex)->tex_id_;
+        }
+        else if (gl_tex != 0) {
+          GLenum gl_attachment = to_gl(type);
+          this.gl_attachments_[i] = gl_attachment;
+          glFramebufferTexture(GL_FRAMEBUFFER, gl_attachment, gl_tex, 0);
+        }
+      }
+    }
+
+    if (first_attachment != GPU_FB_MAX_ATTACHMENT) {
+      GPUAttachment &attach = this.attachments_[first_attachment];
+      i32 size[3];
+      GPU_texture_get_mipmap_size(attach.tex, attach.mip, size);
+      this.size_set(size[0], size[1]);
+      this.srgb_ = (GPU_texture_format(attach.tex) == TextureFormat::SRGBA_8_8_8_8);
+    }
+    else {
+      /* Empty frame-buffer. */
+      glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_WIDTH, this.width_);
+      glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_HEIGHT, this.height_);
+    }
+
+    this.dirty_attachments_ = false;
+
+    glDrawBuffers(ARRAY_SIZE(this.gl_attachments_), this.gl_attachments_);
+
+    if (G.debug & G_DEBUG_GPU) {
+      assert(this.check(nullptr));
+    }
+  }
+
+  void update_drawbuffers();
+
+  public: void *operator new(usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "GLFrameBuffer", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new(usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "GLFrameBuffer", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete(void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new[](usize num_bytes)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, std::mallocAlignment, "GLFrameBuffer" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void *operator new[](usize num_bytes, std::align_val_t alignment)
+  {
+    return mem_guarded::internal::mem_mallocN_aligned_ex(num_bytes, usize(alignment), "GLFrameBuffer" "[]", mem_guarded::internal::DestructorType::NonTrivial);
+  }
+
+  void operator delete[](void *mem)
+  {
+    if (mem)
+    {
+      mem_guarded::internal::mem_freeN_ex(mem, mem_guarded::internal::DestructorType::NonTrivial);
+    }
+  }
+
+  void *operator new(usize , void *ptr) { return ptr; }
+  void operator delete(void * , void * ) {};
+};
+
+/* -------------------------------------------------------------------- */
+/** \name Enums Conversion
+ * \{ */
+
+inline GLenum to_gl(const GPUAttachmentType type)
+{
+  switch (type) {
+    case GPU_FB_DEPTH_ATTACHMENT: { return GL_DEPTH_ATTACHMENT; } ((void)0);
+    fallthrough;
+    case GPU_FB_DEPTH_STENCIL_ATTACHMENT: { return GL_DEPTH_STENCIL_ATTACHMENT; } ((void)0);
+    fallthrough;
+    case GPU_FB_COLOR_ATTACHMENT0: { return GL_COLOR_ATTACHMENT0; } ((void)0);
+    fallthrough;
+    case GPU_FB_COLOR_ATTACHMENT1: { return GL_COLOR_ATTACHMENT1; } ((void)0);
+    fallthrough;
+    case GPU_FB_COLOR_ATTACHMENT2: { return GL_COLOR_ATTACHMENT2; } ((void)0);
+    fallthrough;
+    case GPU_FB_COLOR_ATTACHMENT3: { return GL_COLOR_ATTACHMENT3; } ((void)0);
+    fallthrough;
+    case GPU_FB_COLOR_ATTACHMENT4: { return GL_COLOR_ATTACHMENT4; } ((void)0);
+    fallthrough;
+    case GPU_FB_COLOR_ATTACHMENT5: { return GL_COLOR_ATTACHMENT5; } ((void)0);
+    fallthrough;
+    case GPU_FB_COLOR_ATTACHMENT6: { return GL_COLOR_ATTACHMENT6; } ((void)0);
+    fallthrough;
+    case GPU_FB_COLOR_ATTACHMENT7: { return GL_COLOR_ATTACHMENT7; } ((void)0);
+    fallthrough;
+    default:
+      assert(0);
+      return GL_COLOR_ATTACHMENT0;
+  }
+}
+
+inline GLbitfield to_gl(const GPUFrameBufferBits bits)
+{
+  GLbitfield mask = 0;
+  mask |= (bits & GPU_DEPTH_BIT) ? GL_DEPTH_BUFFER_BIT : 0;
+  mask |= (bits & GPU_STENCIL_BIT) ? GL_STENCIL_BUFFER_BIT : 0;
+  mask |= (bits & GPU_COLOR_BIT) ? GL_COLOR_BUFFER_BIT : 0;
+  return mask;
+}
+
+/** \} */
+}  // namespace blender::gpu
+
+/* SPDX-FileCopyrightText: 2020 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+namespace blender::gpu {
+/* -------------------------------------------------------------------- */
+/** \name Creation & Deletion
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Config
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Binding
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Operations.
+ * \{ */
+
+/** \} */
+}  // namespace blender::gpu

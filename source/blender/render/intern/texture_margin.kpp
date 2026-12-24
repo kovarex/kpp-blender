@@ -1,0 +1,569 @@
+/* SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup render
+ */
+
+namespace blender {
+namespace render::texturemargin {
+/**
+ * The map class contains both a pixel map which maps out face indices for all UV-polygons and
+ * adjacency tables.
+ */
+class TextureMarginMap {
+  static const i32 directions[8][2];
+  static const i32 distances[8];
+
+  /** Maps UV-edges to their corresponding UV-edge. */
+  Vector<i32> loop_adjacency_map_;
+  /** Maps UV-edges to their corresponding face. */
+  Array<i32> loop_to_face_map_;
+
+  i32 w_, h_;
+  f32 uv_offset_[2];
+  Vector<u32> pixel_data_;
+  ZSpan zspan_;
+  u32 value_to_store_;
+  bool write_mask_;
+  char *mask_;
+
+  OffsetIndices<i32> faces_;
+  Span<i32> corner_edges_;
+  Span<float2> uv_map_;
+  i32 totedge_;
+
+ public:
+  TextureMarginMap() = delete;
+
+  TextureMarginMap(usize w,
+                   usize h,
+                   const f32 uv_offset[2],
+                   const i32 totedge,
+                   const OffsetIndices<i32> faces,
+                   const Span<i32> corner_edges,
+                   const Span<float2> uv_map)
+      : w_(w),
+        h_(h),
+        faces_(faces),
+        corner_edges_(corner_edges),
+        uv_map_(uv_map),
+        totedge_(totedge)
+  {
+    copy_v2_v2(this.uv_offset_, uv_offset);
+
+    this.pixel_data_.resize(this.w_ * this.h_, 0xFFFFFFFF);
+
+    zbuf_alloc_span(&this.zspan_, this.w_, this.h_);
+
+    this.build_tables();
+  }
+
+  ~TextureMarginMap() { zbuf_free_span(&this.zspan_); }
+
+  void set_pixel(i32 x, i32 y, u32 value)
+  {
+    assert(x < this.w_);
+    assert(x >= 0);
+    this.pixel_data_[y * this.w_ + x] = value;
+  }
+
+  u32 get_pixel(i32 x, i32 y) const
+  {
+    if (x < 0 || y < 0 || x >= this.w_ || y >= this.h_) {
+      return 0xFFFFFFFF;
+    }
+
+    return this.pixel_data_[y * this.w_ + x];
+  }
+
+  void rasterize_tri(
+      f32 *v1, f32 *v2, f32 *v3, u32 value, char *mask, bool writemask, bool fill)
+  {
+    /* NOTE: This is not thread safe, because the value to be written by the rasterizer is
+     * a class member. If this is ever made multi-threaded each thread needs to get its own. */
+    this.value_to_store_ = value;
+    this.mask_ = mask;
+    this.write_mask_ = writemask;
+
+    if (fill) {
+      zspan_rasterize_triangle(
+          &this.zspan_, &this, &(v1[0]), &(v2[0]), &(v3[0]), TextureMarginMap::zscan_store_pixel);
+    }
+    else {
+      zspan_rasterize_conservative_wireframe(
+          &this.zspan_, &this, &(v1[0]), &(v2[0]), &(v3[0]), TextureMarginMap::zscan_store_pixel);
+    }
+  }
+
+  static void zscan_store_pixel(
+      void *map, i32 x, i32 y, [[maybe_unused]] f32 u, [[maybe_unused]] f32 v)
+  {
+    /* NOTE: Not thread safe, see comment above. */
+    TextureMarginMap *m = static_cast<TextureMarginMap *>(map);
+    if (m->mask_) {
+      if (m->write_mask_) {
+        /* if there is a mask and write_mask_ is true, write to the mask */
+        m->mask_[y * m->w_ + x] = 1;
+        m->set_pixel(x, y, m->value_to_store_);
+      }
+      else {
+        /* if there is a mask and write_mask_ is false, read the mask
+         * to decide if the map needs to be written
+         */
+        if (m->mask_[y * m->w_ + x] != 0) {
+          m->set_pixel(x, y, m->value_to_store_);
+        }
+      }
+    }
+    else {
+      m->set_pixel(x, y, m->value_to_store_);
+    }
+  }
+
+/* The map contains 2 kinds of pixels: DijkstraPixels and face indices. The top bit determines
+ * what kind it is. With the top bit set, it is a 'dijkstra' pixel. The bottom 4 bits encode the
+ * direction of the shortest path and the remaining 27 bits are used to store the distance. If
+ * the top bit is not set, the rest of the bits is used to store the face index.
+ */
+
+  /**
+   * Use dijkstra's algorithm to 'grow' a border around the polygons marked in the map.
+   * For each pixel mark which direction is the shortest way to a face.
+   */
+  void grow_dijkstra(i32 margin)
+  {
+    class DijkstraActivePixel {
+     public:
+      DijkstraActivePixel() = delete;
+      DijkstraActivePixel(i32 dist, i32 _x, i32 _y) : distance(dist), x(_x), y(_y) {}
+      i32 distance;
+      i32 x, y;
+    };
+    auto cmp_dijkstrapixel_fun = [](DijkstraActivePixel const &a1, DijkstraActivePixel const &a2) {
+      return a1.distance > a2.distance;
+    };
+
+    Vector<DijkstraActivePixel> active_pixels;
+    for (i32 y = 0; y < this.h_; y++) {
+      for (i32 x = 0; x < this.w_; x++) {
+        if (((this.get_pixel(x, y)) == 0xFFFFFFFF)) {
+          for (i32 i = 0; i < 8; i++) {
+            i32 xx = x - This::directions[i][0];
+            i32 yy = y - This::directions[i][1];
+
+            if (xx >= 0 && xx < this.w_ && yy >= 0 && yy < this.w_ && !((this.get_pixel(xx, yy)) & 0x80000000)) {
+              this.set_pixel(x, y, (0x80000000 + ((This::distances[i]) << 4) + (i)));
+              active_pixels.append(DijkstraActivePixel(This::distances[i], x, y));
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    /* Not strictly needed because at this point it already is a heap. */
+
+    while (active_pixels.size()) {
+      std::popHeap(active_pixels.begin(), active_pixels.end(), cmp_dijkstrapixel_fun);
+      DijkstraActivePixel p = active_pixels.pop_last();
+
+      i32 dist = p.distance;
+
+      if (dist < 2 * (margin + 1)) {
+        for (i32 i = 0; i < 8; i++) {
+          i32 x = p.x + This::directions[i][0];
+          i32 y = p.y + This::directions[i][1];
+          if (x >= 0 && x < this.w_ && y >= 0 && y < this.h_) {
+            u32 dp = this.get_pixel(x, y);
+            if (((dp) & 0x80000000) && ((((dp) ^ 0x80000000) >> 4) > dist + This::distances[i])) {
+              assert(((dp) & 0xF) != i);
+              this.set_pixel(x, y, (0x80000000 + ((dist + This::distances[i]) << 4) + (i)));
+              active_pixels.append(DijkstraActivePixel(dist + This::distances[i], x, y));
+              std::pushHeap(active_pixels.begin(), active_pixels.end(), cmp_dijkstrapixel_fun);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Walk over the map and for margin pixels follow the direction stored in the bottom 3
+   * bits back to the face.
+   * Then look up the pixel from the next face.
+   */
+  void lookup_pixels(ImBuf *ibuf, char *mask, i32 maxPolygonSteps)
+  {
+    float4 *ibuf_ptr_fl = reinterpret_cast<float4 *>(ibuf->float_data_for_write());
+    uchar4 *ibuf_ptr_ch = reinterpret_cast<uchar4 *>(ibuf->byte_data_for_write());
+    usize pixel_index = 0;
+    for (i32 y = 0; y < this.h_; y++) {
+      for (i32 x = 0; x < this.w_; x++) {
+        u32 dp = this.pixel_data_[pixel_index];
+        if (((dp) & 0x80000000) && !((dp) == 0xFFFFFFFF)) {
+          i32 dist = (((dp) ^ 0x80000000) >> 4);
+          i32 direction = ((dp) & 0xF);
+
+          i32 xx = x;
+          i32 yy = y;
+
+          /* Follow the dijkstra directions to find the face this margin pixels belongs to. */
+          while (dist > 0) {
+            xx -= This::directions[direction][0];
+            yy -= This::directions[direction][1];
+            dp = this.get_pixel(xx, yy);
+            dist -= This::distances[direction];
+            assert(!dist || (dist == (((dp) ^ 0x80000000) >> 4)));
+            direction = ((dp) & 0xF);
+          }
+
+          u32 face = this.get_pixel(xx, yy);
+
+          assert(!((face) & 0x80000000));
+
+          f32 destX, destY;
+
+          i32 other_poly;
+          bool found_pixel_in_polygon = false;
+          if (this.lookup_pixel_polygon_neighborhood(x, y, &face, &destX, &destY, &other_poly)) {
+            for (i32 i = 0; i < maxPolygonSteps; i++) {
+              /* Force to pixel grid. */
+              i32 nx = i32(std::round(destX));
+              i32 ny = i32(std::round(destY));
+              u32 polygon_from_map = this.get_pixel(nx, ny);
+              if (other_poly == polygon_from_map) {
+                found_pixel_in_polygon = true;
+                break;
+              }
+
+              f32 dist_to_edge;
+              /* Look up again, but starting from the face we were expected to land in. */
+              if (!this.lookup_pixel(nx, ny, other_poly, &destX, &destY, &other_poly, &dist_to_edge)) {
+                found_pixel_in_polygon = false;
+                break;
+              }
+            }
+
+            if (found_pixel_in_polygon) {
+              if (ibuf_ptr_fl) {
+                ibuf_ptr_fl[pixel_index] = imbuf::interpolate_bilinear_border_fl(
+                    ibuf, destX, destY);
+              }
+              if (ibuf_ptr_ch) {
+                ibuf_ptr_ch[pixel_index] = imbuf::interpolate_bilinear_border_byte(
+                    ibuf, destX, destY);
+              }
+              /* Add our new pixels to the assigned pixel map. */
+              mask[pixel_index] = 1;
+            }
+          }
+        }
+        else if (((dp) == 0xFFFFFFFF) || !((dp) & 0x80000000)) {
+          /* These are not margin pixels, make sure the extend filter which is run after this step
+           * leaves them alone.
+           */
+          mask[pixel_index] = 1;
+        }
+        pixel_index++;
+      }
+    }
+  }
+
+ private:
+  float2 uv_to_xy(const float2 &uv_map) const
+  {
+    float2 ret;
+    ret.x = (((uv_map[0] - this.uv_offset_[0]) * this.w_) - (0.5f + 0.001f));
+    ret.y = (((uv_map[1] - this.uv_offset_[1]) * this.h_) - (0.5f + 0.001f));
+    return ret;
+  }
+
+  void build_tables()
+  {
+    this.loop_to_face_map_ = bke::mesh::build_corner_to_face_map(this.faces_);
+
+    this.loop_adjacency_map_.resize(this.corner_edges_.size(), -1);
+
+    Vector<i32> tmpmap;
+    tmpmap.resize(this.totedge_, -1);
+
+    for (const i64 i : this.corner_edges_.index_range()) {
+      i32 edge = this.corner_edges_[i];
+      if (tmpmap[edge] == -1) {
+        this.loop_adjacency_map_[i] = -1;
+        tmpmap[edge] = i;
+      }
+      else {
+        assert(tmpmap[edge] >= 0);
+        this.loop_adjacency_map_[i] = tmpmap[edge];
+        this.loop_adjacency_map_[tmpmap[edge]] = i;
+      }
+    }
+  }
+
+  /**
+   * Call lookup_pixel for the start_poly. If that fails, try the adjacent polygons as well.
+   * Because the Dijkstra is not very exact in determining which face is the closest, the
+   * face we need can be the one next to the one the Dijkstra map provides. To prevent missing
+   * pixels also check the neighboring polygons.
+   */
+  bool lookup_pixel_polygon_neighborhood(
+      f32 x, f32 y, u32 *r_start_poly, f32 *r_destx, f32 *r_desty, i32 *r_other_poly)
+  {
+    f32 found_dist;
+    if (this.lookup_pixel(x, y, *r_start_poly, r_destx, r_desty, r_other_poly, &found_dist)) {
+      return true;
+    }
+
+    i32 loopstart = this.faces_[*r_start_poly].start();
+    i32 totloop = this.faces_[*r_start_poly].size();
+
+    f32 destx, desty;
+    i32 foundpoly;
+
+    f32 mindist = -1.0f;
+
+    /* Loop over all adjacent polygons and determine which edge is closest.
+     * This could be optimized by only inspecting neighbors which are on the edge of an island.
+     * But it seems fast enough for now and that would add a lot of complexity. */
+    for (i32 i = 0; i < totloop; i++) {
+      i32 otherloop = this.loop_adjacency_map_[i + loopstart];
+
+      if (otherloop < 0) {
+        continue;
+      }
+
+      u32 face = this.loop_to_face_map_[otherloop];
+
+      if (this.lookup_pixel(x, y, face, &destx, &desty, &foundpoly, &found_dist)) {
+        if (mindist < 0.0f || found_dist < mindist) {
+          mindist = found_dist;
+          *r_other_poly = foundpoly;
+          *r_destx = destx;
+          *r_desty = desty;
+          *r_start_poly = face;
+        }
+      }
+    }
+
+    return mindist >= 0.0f;
+  }
+
+  /**
+   * Find which edge of the src_poly is closest to x,y. Look up its adjacent UV-edge and face.
+   * Then return the location of the equivalent pixel in the other face.
+   * Returns true if a new pixel location was found, false if it wasn't, which can happen if the
+   * margin pixel is on a corner, or the UV-edge doesn't have an adjacent face.
+   */
+  bool lookup_pixel(f32 x,
+                    f32 y,
+                    i32 src_poly,
+                    f32 *r_destx,
+                    f32 *r_desty,
+                    i32 *r_other_poly,
+                    f32 *r_dist_to_edge)
+  {
+    float2 point(x, y);
+
+    *r_destx = *r_desty = 0;
+
+    i32 found_edge = -1;
+    f32 found_dist = -1;
+    f32 found_t = 0;
+
+    /* Find the closest edge on which the point x,y can be projected.
+     */
+    for (usize i = 0; i < this.faces_[src_poly].size(); i++) {
+      i32 l1 = this.faces_[src_poly].start() + i;
+      i32 l2 = l1 + 1;
+      if (l2 >= this.faces_[src_poly].start() + this.faces_[src_poly].size()) {
+        l2 = this.faces_[src_poly].start();
+      }
+      /* edge points */
+      float2 edgepoint1 = this.uv_to_xy(this.uv_map_[l1]);
+      float2 edgepoint2 = this.uv_to_xy(this.uv_map_[l2]);
+      /* Vector AB is the vector from the first edge point to the second edge point.
+       * Vector AP is the vector from the first edge point to our point under investigation. */
+      float2 ab = edgepoint2 - edgepoint1;
+      float2 ap = point - edgepoint1;
+
+      /* Project ap onto ab. */
+      f32 dotv = math::dot(ab, ap);
+
+      f32 ablensq = math::length_squared(ab);
+
+      f32 t = dotv / ablensq;
+
+      if (t >= 0.0 && t <= 1.0) {
+        using std::sqrt;
+
+        /* Find the point on the edge closest to P */
+        float2 reflect_point = edgepoint1 + (t * ab);
+        /* This is the vector to P, so 90 degrees out from the edge. */
+        float2 reflect_vec = reflect_point - point;
+
+        f32 reflectLen = sqrt(reflect_vec[0] * reflect_vec[0] + reflect_vec[1] * reflect_vec[1]);
+        f32 cross = ab[0] * reflect_vec[1] - ab[1] * reflect_vec[0];
+        /* Only if P is on the outside of the edge, which means the cross product is positive,
+         * we consider this edge.
+         */
+        bool valid = (cross > 0.0);
+
+        if (valid && (found_dist < 0 || reflectLen < found_dist)) {
+          /* Store the info of the closest edge so far. */
+          found_dist = reflectLen;
+          found_t = t;
+          found_edge = i + this.faces_[src_poly].start();
+        }
+      }
+    }
+
+    if (found_edge < 0) {
+      return false;
+    }
+
+    *r_dist_to_edge = found_dist;
+
+    /* Get the 'other' edge. I.E. the UV edge from the neighbor face. */
+    i32 other_edge = this.loop_adjacency_map_[found_edge];
+
+    if (other_edge < 0) {
+      return false;
+    }
+
+    i32 dst_poly = this.loop_to_face_map_[other_edge];
+
+    if (r_other_poly) {
+      *r_other_poly = dst_poly;
+    }
+
+    i32 other_edge2 = other_edge + 1;
+    if (other_edge2 >= this.faces_[dst_poly].start() + this.faces_[dst_poly].size()) {
+      other_edge2 = this.faces_[dst_poly].start();
+    }
+
+    float2 other_edgepoint1 = this.uv_to_xy(this.uv_map_[other_edge]);
+    float2 other_edgepoint2 = this.uv_to_xy(this.uv_map_[other_edge2]);
+
+    /* Calculate the vector from the order edges last point to its first point. */
+    float2 other_ab = other_edgepoint1 - other_edgepoint2;
+    float2 other_reflect_point = other_edgepoint2 + (found_t * other_ab);
+    float2 perpendicular_other_ab;
+    perpendicular_other_ab.x = other_ab.y;
+    perpendicular_other_ab.y = -other_ab.x;
+
+    /* The new point is found_dist distance from other_reflect_point at a 90 degree angle to
+     * other_ab */
+    float2 new_point = other_reflect_point + (found_dist / math::length(perpendicular_other_ab)) *
+                                                 perpendicular_other_ab;
+
+    *r_destx = new_point.x;
+    *r_desty = new_point.y;
+
+    return true;
+  }
+};  // class TextureMarginMap
+
+const i32 TextureMarginMap::directions[8][2] = {
+    {-1, 0}, {-1, -1}, {0, -1}, {1, -1}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}};
+const i32 TextureMarginMap::distances[8] = {2, 3, 2, 3, 2, 3, 2, 3};
+
+private void generate_margin(ImBuf *ibuf,
+                             char *mask,
+                             const i32 margin,
+                             const Span<float3> vert_positions,
+                             const i32 edges_num,
+                             const OffsetIndices<i32> faces,
+                             const Span<i32> corner_edges,
+                             const Span<i32> corner_verts,
+                             const Span<float2> uv_map,
+                             const f32 uv_offset[2],
+                             const bool conservative)
+{
+  Array<int3> corner_tris(blender::poly_to_tri_count(faces.size(), corner_edges.size()));
+  bke::mesh::corner_tris_calc(vert_positions, faces, corner_verts, corner_tris);
+
+  Array<i32> tri_faces(corner_tris.size());
+  bke::mesh::corner_tris_calc_face_indices(faces, tri_faces);
+
+  TextureMarginMap map(ibuf->x, ibuf->y, uv_offset, edges_num, faces, corner_edges, uv_map);
+
+  bool draw_new_mask = false;
+  /* Now the map contains 3 sorts of values: 0xFFFFFFFF for empty pixels, `0x80000000 + polyindex`
+   * for margin pixels, just `polyindex` for face pixels. */
+  if (mask) {
+    mask = MEM_dupalloc(mask);
+  }
+  else {
+    mask = MEM_new_array_zeroed<char>(usize(ibuf->x) * usize(ibuf->y), "generate_margin");
+    draw_new_mask = true;
+  }
+
+  for (i32 fill = conservative ? 0 : 1; fill < 2; fill++) {
+    for (const i32 i : corner_tris.index_range()) {
+      const int3 tri = corner_tris[i];
+      f32 vec[3][2];
+
+      for (i32 a = 0; a < 3; a++) {
+        const f32 *uv = uv_map[tri[a]];
+
+        vec[a][0] = (uv[0] - uv_offset[0]) * f32(ibuf->x);
+        vec[a][1] = (uv[1] - uv_offset[1]) * f32(ibuf->y);
+      }
+
+      /* NOTE: we need the top bit for the dijkstra distance map. */
+      assert(tri_faces[i] < 0x80000000);
+
+      map.rasterize_tri(vec[0], vec[1], vec[2], tri_faces[i], mask, draw_new_mask, fill);
+    }
+  }
+
+  char *tmpmask = MEM_dupalloc(mask);
+  /* Extend (with averaging) by 2 pixels. Those will be overwritten, but it
+   * helps linear interpolations on the edges of polygons. */
+  IMB_filter_extend(ibuf, tmpmask, 2);
+  MEM_delete(tmpmask);
+
+  map.grow_dijkstra(margin);
+
+  /* Looking further than 3 polygons away leads to so much cumulative rounding
+   * that it isn't worth it. So hard-code it to 3. */
+  map.lookup_pixels(ibuf, mask, 3);
+
+  /* Use the extend filter to fill in the missing pixels at the corners, not strictly correct, but
+   * the visual difference seems very minimal. This also catches pixels we missed because of very
+   * narrow polygons.
+   */
+  IMB_filter_extend(ibuf, mask, margin);
+
+  MEM_delete(mask);
+}
+}  // namespace render::texturemargin
+
+void RE_generate_texturemargin_adjacentfaces(ImBuf *ibuf,
+                                             char *mask,
+                                             const i32 margin,
+                                             const Mesh *mesh,
+                                             StringRef uv_layer,
+                                             const f32 uv_offset[2],
+                                             const bool conservative)
+{
+  const StringRef name = uv_layer.is_empty() ? mesh->active_uv_map_name() : uv_layer;
+  const bke::AttributeAccessor attributes = mesh->attributes();
+  const VArraySpan<float2> uv_map = *attributes.lookup<float2>(name, bke::AttrDomain::Corner);
+
+  render::texturemargin::generate_margin(ibuf,
+                                         mask,
+                                         margin,
+                                         mesh->vert_positions(),
+                                         mesh->edges_num,
+                                         mesh->faces(),
+                                         mesh->corner_edges(),
+                                         mesh->corner_verts(),
+                                         uv_map,
+                                         uv_offset,
+                                         conservative);
+}
+}  // namespace blender

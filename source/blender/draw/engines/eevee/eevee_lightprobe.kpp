@@ -1,0 +1,586 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * Module that handles light probe update tagging.
+ * Lighting data is contained in their respective module `VolumeProbeModule`, `SphereProbeModule`
+ * and `PlanarProbeModule`.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::eevee {
+using namespace draw;
+
+/* -------------------------------------------------------------------- */
+/** \name SphereProbeAtlasCoord
+ * \{ */
+
+struct SphereProbeAtlasCoord {
+  /** On which layer of the texture array is this reflection probe stored. */
+  i32 atlas_layer = -1;
+  /** Gives the extent of this probe relative to the atlas size. */
+  i32 subdivision_lvl = -1;
+  /** Area index within the layer with the according subdivision level. */
+  i32 area_index = -1;
+
+  /** Release the current atlas space held by this probe. */
+  void free() { this.atlas_layer = -1; }
+
+  /* Return the area extent in pixel. */
+  i32 area_extent(i32 mip_lvl = 0) const { return SPHERE_PROBE_ATLAS_RES >> (this.subdivision_lvl + mip_lvl); }
+
+  /* Coordinate of the area in [0..area_count_per_dimension) range. */
+  int2 area_location() const
+  {
+    const i32 area_count_per_dimension = 1 << this.subdivision_lvl;
+    return int2(this.area_index % area_count_per_dimension, this.area_index / area_count_per_dimension);
+  }
+
+  /* Coordinate of the bottom left corner of the area in [0..SPHERE_PROBE_ATLAS_RES) range. */
+  int2 area_offset(i32 mip_lvl = 0) const { return this.area_location() * this.area_extent(mip_lvl); }
+
+  SphereProbeUvArea as_sampling_coord() const
+  {
+    SphereProbeUvArea coord;
+    coord.scale = f32(this.area_extent()) / SPHERE_PROBE_ATLAS_RES;
+    coord.offset = float2(this.area_offset()) / SPHERE_PROBE_ATLAS_RES;
+    coord.layer = this.atlas_layer;
+    return coord;
+  }
+
+  SphereProbePixelArea as_write_coord(i32 mip_lvl) const
+  {
+    SphereProbePixelArea coord;
+    coord.extent = this.area_extent(mip_lvl);
+    coord.offset = this.area_offset(mip_lvl);
+    coord.layer = this.atlas_layer;
+    return coord;
+  }
+
+  /**
+   * Utility class to find a location in the probe atlas that can be used to store a new probe in
+   * a specified subdivision level.
+   *
+   * The allocation space is subdivided in target subdivision level and is multi layered.
+   * A layer has `(2 ^ subdivision_lvl) ^ 2` areas.
+   *
+   * All allocated probe areas are then process and the candidate areas containing allocated probes
+   * are marked as occupied. The location finder then return the first available area.
+   */
+  class LocationFinder {
+    BitVector<> areas_occupancy_;
+    i32 subdivision_level_;
+    /* Area count for the given subdivision level. */
+    i32 areas_per_dimension_;
+    i32 areas_per_layer_;
+
+   public:
+    LocationFinder() = delete;
+
+    LocationFinder(i32 allocated_layer_count, i32 subdivision_level)
+    {
+      this.subdivision_level_ = subdivision_level;
+      this.areas_per_dimension_ = 1 << this.subdivision_level_;
+      this.areas_per_layer_ = square_i(this.areas_per_dimension_);
+      /* Always add an additional layer to make sure that there is always a free area.
+       * If this area is chosen the atlas will grow. */
+      i32 area_len = (allocated_layer_count + 1) * this.areas_per_layer_;
+      this.areas_occupancy_.resize(area_len, false);
+    }
+
+    /* Mark space to be occupied by the given probe_data. */
+    void mark_space_used(const SphereProbeAtlasCoord &coord)
+    {
+      if (coord.atlas_layer == -1) {
+        /* Coordinate not allocated yet. */
+        return;
+      }
+      /* The input probe data can be stored in a different subdivision level and should tag all areas
+       * of the target subdivision level. Shift right if subdivision is higher, left if lower. */
+      const i32 shift_right = max_ii(coord.subdivision_lvl - this.subdivision_level_, 0);
+      const i32 shift_left = max_ii(this.subdivision_level_ - coord.subdivision_lvl, 0);
+      const int2 pos_in_location_finder = (coord.area_location() >> shift_right) << shift_left;
+      /* Tag all areas this probe overlaps. */
+      const i32 layer_offset = coord.atlas_layer * this.areas_per_layer_;
+      const i32 areas_overlapped_per_dim = 1 << shift_left;
+      for (const i32 y : IndexRange(areas_overlapped_per_dim)) {
+        for (const i32 x : IndexRange(areas_overlapped_per_dim)) {
+          const int2 pos = pos_in_location_finder + int2(x, y);
+          const i32 area_index = pos.x + pos.y * this.areas_per_dimension_;
+          this.areas_occupancy_[area_index + layer_offset].set();
+        }
+      }
+    }
+
+    SphereProbeAtlasCoord first_free_spot() const
+    {
+      SphereProbeAtlasCoord result;
+      result.subdivision_lvl = this.subdivision_level_;
+      for (i32 index : this.areas_occupancy_.index_range()) {
+        if (!this.areas_occupancy_[index]) {
+          result.atlas_layer = index / this.areas_per_layer_;
+          result.area_index = index % this.areas_per_layer_;
+          return result;
+        }
+      }
+      /* There should always be a free area. See constructor. */
+      { _BLI_assert_unreachable_print("eevee_lightprobe.cc", 344, "first_free_spot"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+      return result;
+    }
+
+    void print_debug() const
+    {
+      std::OutStream &os = std::cout;
+      i32 layer = 0, row = 0, column = 0;
+      os << "subdivision " << this.subdivision_level_ << "\n";
+      for (bool spot_taken : this.areas_occupancy_) {
+        if (row == 0 && column == 0) {
+          os << "layer " << layer << "\n";
+        }
+        os << (spot_taken ? 'X' : '-');
+        column++;
+        if (column == this.areas_per_dimension_) {
+          os << "\n";
+          column = 0;
+          row++;
+        }
+        if (row == this.areas_per_dimension_) {
+          row = 0;
+          layer++;
+        }
+      }
+    }
+  };
+};
+
+/** \} */
+
+struct LightProbe {
+  bool used = false;
+  bool initialized = false;
+  /* NOTE: Might be not needed if depsgraph updates work as intended. */
+  bool updated = false;
+  /** Display debug visuals in the viewport. */
+  bool viewport_display = false;
+  f32 viewport_display_size = 0.0f;
+};
+
+struct VolumeProbe : public LightProbe, VolumeProbeData {
+  /** Copy of the transform matrix. */
+  float4x4 object_to_world;
+  /** Precomputed inverse transform with normalized axes. No position. Used for rotating SH. */
+  float4x4 world_to_object;
+  /**
+   * Reference to the light-cache data.
+   * Do not try to dereference it before LightProbeModule::end_sync() as the grid could
+   * already have been freed (along with its cache). It is only safe to dereference after the
+   * pruning have been done.
+   */
+  const LightProbeObjectCache *cache = nullptr;
+  /** List of associated atlas bricks that are used by this grid. */
+  Vector<uint> bricks;
+  /** True if the grid needs to be re-uploaded & re-composited with other light-grids. */
+  bool do_update;
+  /** Index of the grid inside the grid UBO. */
+  i32 grid_index;
+  /** Copy of surfel density for debugging purpose. */
+  f32 surfel_density;
+  /** Copy of DNA members. */
+  f32 validity_threshold;
+  f32 dilation_threshold;
+  f32 dilation_radius;
+  f32 intensity;
+};
+
+struct SphereProbe : public LightProbe, SphereProbeData {
+  /** Used to sort the probes by priority. */
+  f32 volume;
+  /** True if the area in the atlas needs to be updated. */
+  bool do_render = true;
+  /** False if the area in the atlas contains undefined data. */
+  bool use_for_render = false;
+  /** Far and near clipping distances for rendering. */
+  float2 clipping_distances;
+  /** Atlas region this probe is rendered at (or will be rendered at). */
+  SphereProbeAtlasCoord atlas_coord;
+};
+
+class PlanarProbe : public LightProbe, public PlanarProbeData {
+public:
+  /* Copy of object matrices. */
+  float4x4 plane_to_world;
+  float4x4 world_to_plane;
+  /* Offset to the clipping plane in the normal direction. */
+  f32 clipping_offset;
+  /* Index in the resource array. */
+  i32 resource_index;
+
+ public:
+  /**
+   * Update the PlanarProbeData part of the struct.
+   * `view` is the view we want to render this probe with.
+   */
+  void set_view(const draw::View &view, i32 layer_id);
+
+  /**
+   * Create the reflection clip plane equation that clips along the XY plane of the given
+   * transform. The `clip_offset` will push the clip plane a bit further to avoid missing pixels in
+   * reflections. The transform does not need to be normalized but is expected to be orthogonal.
+   * \note Only works after `set_view` was called.
+   */
+  float4 reflection_clip_plane_get()
+  {
+    return float4(-this.normal, math::dot(this.normal, this.plane_to_world.location()) - this.clipping_offset);
+  }
+
+ private:
+  /**
+   * Create the reflection matrix that reflect along the XY plane of the given transform.
+   * The transform does not need to be normalized but is expected to be orthogonal.
+   */
+  float4x4 reflection_matrix_get()
+  {
+    return this.plane_to_world * math::from_scale<float4x4>(float3(1, 1, -1)) * this.world_to_plane;
+  }
+};
+
+class LightProbeModule {
+  friend class IrradianceBake;
+  friend class VolumeProbeModule;
+  friend class PlanarProbeModule;
+  friend class SphereProbeModule;
+  friend class BackgroundPipeline;
+
+ private:
+  Instance &inst_;
+
+  /** Light Probe map to detect deletion and store associated data. */
+  Map<ObjectKey, VolumeProbe> volume_map_;
+  Map<ObjectKey, SphereProbe> sphere_map_;
+  Map<ObjectKey, PlanarProbe> planar_map_;
+  /* World probe is stored separately. */
+  SphereProbe world_sphere_;
+  /** True if a light-probe update was detected. */
+  bool volume_update_;
+  bool sphere_update_;
+  bool planar_update_;
+  /** True if the auto bake feature is enabled & available in this context. */
+  bool auto_bake_enabled_;
+
+  eLightProbeResolution sphere_object_resolution_ = LIGHT_PROBE_RESOLUTION_128;
+
+ public:
+  implicit LightProbeModule(Instance &inst) : inst_(inst)
+  {
+    /* Initialize the world probe. */
+    this.world_sphere_.clipping_distances = float2(1.0f, 10.0f);
+    this.world_sphere_.world_to_probe_transposed = float3x4::identity();
+    this.world_sphere_.influence_shape = SHAPE_ELLIPSOID;
+    this.world_sphere_.parallax_shape = SHAPE_ELLIPSOID;
+    /* Full influence. */
+    this.world_sphere_.influence_scale = 0.0f;
+    this.world_sphere_.influence_bias = 1.0f;
+    this.world_sphere_.parallax_distance = 1e10f;
+    /* In any case, the world must always be up to valid and used for render. */
+    this.world_sphere_.use_for_render = true;
+  }
+
+  ~LightProbeModule() {};
+
+  void init()
+  {
+    const SceneEEVEE &sce_eevee = this.inst_.scene->eevee;
+    this.sphere_object_resolution_ = resolution_to_probe_resolution_enum(sce_eevee.gi_cubemap_resolution);
+  }
+
+  void begin_sync()
+  {
+    this.auto_bake_enabled_ = this.inst_.is_viewport() &&
+                         (this.inst_.scene->eevee.flag & SCE_EEVEE_GI_AUTOBAKE) != 0;
+  }
+
+  void sync_probe(const ObjectRef &ob_ref)
+  {
+    const blender::LightProbe &lightprobe =
+        DRW_object_get_data_for_drawing<const blender::LightProbe>(*ob_ref.object);
+    switch (lightprobe.type) {
+      case LIGHTPROBE_TYPE_SPHERE:
+        this.sync_sphere(ob_ref);
+        return;
+      case LIGHTPROBE_TYPE_PLANE:
+        this.sync_planar(ob_ref);
+        return;
+      case LIGHTPROBE_TYPE_VOLUME:
+        this.sync_volume(ob_ref);
+        return;
+    }
+    { _BLI_assert_unreachable_print("eevee_lightprobe.cc", 203, "sync_probe"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+  }
+
+  void sync_world(const blender::World *world, bool has_update)
+  {
+    const eLightProbeResolution probe_resolution = static_cast<eLightProbeResolution>(
+        world->probe_resolution);
+
+    SphereProbeModule &sph_module = this.inst_.sphere_probes;
+    i32 subdivision_lvl = sph_module.subdivision_level_get(probe_resolution);
+
+    if (subdivision_lvl != this.world_sphere_.atlas_coord.subdivision_lvl) {
+      this.world_sphere_.atlas_coord.free();
+      this.world_sphere_.atlas_coord = this.find_empty_atlas_region(subdivision_lvl);
+      SphereProbeData &world_data = *static_cast<SphereProbeData *>(&this.world_sphere_);
+      world_data.atlas_coord = this.world_sphere_.atlas_coord.as_sampling_coord();
+      has_update = true;
+    }
+
+    if (has_update) {
+      this.world_sphere_.do_render = true;
+    }
+  }
+
+  void end_sync()
+  {
+    /* Check for deleted or updated grid. */
+    this.volume_update_ = false;
+    this.volume_map_.remove_if([&](const Map<ObjectKey, VolumeProbe>::MutableItem &item) {
+      VolumeProbe &grid = item.value;
+      bool remove_grid = !grid.used;
+      if (grid.updated || remove_grid) {
+        this.volume_update_ = true;
+      }
+      grid.updated = false;
+      grid.used = false;
+      return remove_grid;
+    });
+
+    /* Check for deleted or updated cube. */
+    this.sphere_update_ = false;
+    this.sphere_map_.remove_if([&](const Map<ObjectKey, SphereProbe>::MutableItem &item) {
+      SphereProbe &cube = item.value;
+      bool remove_cube = !cube.used;
+      if (cube.updated || remove_cube) {
+        this.sphere_update_ = true;
+      }
+      cube.updated = false;
+      cube.used = false;
+      return remove_cube;
+    });
+
+    /* Check for deleted or updated plane. */
+    this.planar_update_ = false;
+    this.planar_map_.remove_if([&](const Map<ObjectKey, PlanarProbe>::MutableItem &item) {
+      PlanarProbe &plane = item.value;
+      bool remove_plane = !plane.used;
+      if (plane.updated || remove_plane) {
+        this.planar_update_ = true;
+      }
+      plane.updated = false;
+      plane.used = false;
+      return remove_plane;
+    });
+  }
+
+ private:
+  void sync_sphere(const ObjectRef &ob_ref)
+  {
+    SphereProbe &cube = this.sphere_map_.lookup_or_add_default(ObjectKey(ob_ref));
+    cube.used = true;
+    if (this.inst_.get_recalc_flags(ob_ref) != 0 || cube.initialized == false) {
+      const blender::LightProbe &light_probe = DRW_object_get_data_for_drawing<blender::LightProbe>(
+          *ob_ref.object);
+
+      cube.initialized = true;
+      cube.updated = true;
+      cube.do_render = true;
+
+      SphereProbeModule &probe_module = this.inst_.sphere_probes;
+      eLightProbeResolution probe_resolution = this.sphere_object_resolution_;
+      i32 subdivision_lvl = probe_module.subdivision_level_get(probe_resolution);
+
+      if (cube.atlas_coord.subdivision_lvl != subdivision_lvl) {
+        cube.atlas_coord.free();
+        cube.atlas_coord = this.find_empty_atlas_region(subdivision_lvl);
+        SphereProbeData &cube_data = *static_cast<SphereProbeData *>(&cube);
+        /* Update gpu data sampling coordinates. */
+        cube_data.atlas_coord = cube.atlas_coord.as_sampling_coord();
+        /* Coordinates have changed. Area might contain random data. Do not use for rendering. */
+        cube.use_for_render = false;
+      }
+
+      bool use_custom_parallax = (light_probe.flag & LIGHTPROBE_FLAG_CUSTOM_PARALLAX) != 0;
+      f32 influence_distance = light_probe.distinf;
+      f32 influence_falloff = light_probe.falloff;
+      f32 parallax_distance = light_probe.distpar;
+      parallax_distance = use_custom_parallax ? max_ff(parallax_distance, influence_distance) :
+                                                influence_distance;
+
+      auto to_eevee_shape = [](i32 bl_shape_type) {
+        return (bl_shape_type == LIGHTPROBE_SHAPE_BOX) ? SHAPE_CUBOID : SHAPE_ELLIPSOID;
+      };
+      cube.influence_shape = to_eevee_shape(light_probe.attenuation_type);
+      cube.parallax_shape = to_eevee_shape(use_custom_parallax ? light_probe.parallax_type :
+                                                                 light_probe.attenuation_type);
+
+      float4x4 object_to_world = math::scale(ob_ref.object_to_world(), float3(influence_distance));
+      cube.location = object_to_world.location();
+      cube.volume = math::abs(math::determinant(object_to_world));
+      cube.world_to_probe_transposed = float3x4(math::transpose(math::invert(object_to_world)));
+      cube.influence_scale = 1.0 / max_ff(1e-8f, influence_falloff);
+      cube.influence_bias = cube.influence_scale;
+      cube.parallax_distance = parallax_distance / influence_distance;
+      cube.clipping_distances = float2(light_probe.clipsta, light_probe.clipend);
+
+      float3 scale = influence_distance * math::to_scale(ob_ref.object_to_world());
+      cube.viewport_display = light_probe.flag & LIGHTPROBE_FLAG_SHOW_DATA;
+      cube.viewport_display_size = light_probe.data_display_size * math::reduce_add(scale / 3.0f);
+    }
+  }
+
+  void sync_volume(const ObjectRef &ob_ref)
+  {
+    VolumeProbe &grid = this.volume_map_.lookup_or_add_default(ObjectKey(ob_ref));
+    grid.used = true;
+    if (this.inst_.get_recalc_flags(ob_ref) != 0 || grid.initialized == false) {
+      const blender::LightProbe &lightprobe =
+          DRW_object_get_data_for_drawing<const blender::LightProbe>(*ob_ref.object);
+
+      grid.initialized = true;
+      grid.updated = true;
+      grid.surfel_density = lightprobe.grid_surfel_density;
+      grid.object_to_world = ob_ref.object_to_world();
+      grid.cache = ob_ref.object->lightprobe_cache;
+
+      grid.world_to_object = float4x4(
+          math::normalize(math::transpose(float3x3(grid.object_to_world))));
+
+      grid.normal_bias = lightprobe.grid_normal_bias;
+      grid.view_bias = lightprobe.grid_view_bias;
+      grid.facing_bias = lightprobe.grid_facing_bias;
+
+      grid.validity_threshold = lightprobe.grid_validity_threshold;
+      grid.dilation_threshold = lightprobe.grid_dilation_threshold;
+      grid.dilation_radius = lightprobe.grid_dilation_radius;
+      grid.intensity = lightprobe.intensity;
+
+      const bool has_valid_cache = grid.cache && grid.cache->grid_static_cache;
+      grid.viewport_display = has_valid_cache && (lightprobe.flag & LIGHTPROBE_FLAG_SHOW_DATA);
+      if (grid.viewport_display) {
+        int3 cache_size = grid.cache->grid_static_cache->size;
+        float3 scale = math::transform_direction(ob_ref.object_to_world(),
+                                                 1.0f / float3(cache_size + 1));
+        grid.viewport_display_size = math::reduce_min(scale) * lightprobe.data_display_size;
+      }
+
+      /* Force reupload. */
+      this.inst_.volume_probes.bricks_free(grid.bricks);
+    }
+  }
+
+  void sync_planar(const ObjectRef &ob_ref)
+  {
+    PlanarProbe &plane = this.planar_map_.lookup_or_add_default(ObjectKey(ob_ref));
+    plane.used = true;
+    if (this.inst_.get_recalc_flags(ob_ref) != 0 || plane.initialized == false) {
+      const blender::LightProbe &light_probe = DRW_object_get_data_for_drawing<blender::LightProbe>(
+          *ob_ref.object);
+
+      plane.initialized = true;
+      plane.updated = true;
+      plane.plane_to_world = ob_ref.object_to_world();
+      plane.plane_to_world.z_axis() = math::normalize(plane.plane_to_world.z_axis()) *
+                                      light_probe.distinf;
+      plane.world_to_plane = math::invert(plane.plane_to_world);
+      plane.clipping_offset = light_probe.clipsta;
+      plane.viewport_display = (light_probe.flag & LIGHTPROBE_FLAG_SHOW_DATA) != 0;
+      plane.parallax_distance = light_probe.distpar;
+    }
+  }
+
+  /** Get the number of atlas layers needed to store light probe spheres. */
+  i32 sphere_layer_count() const
+  {
+    i32 max_layer = this.world_sphere_.atlas_coord.atlas_layer;
+    for (const SphereProbe &probe : this.sphere_map_.values()) {
+      max_layer = max_ii(max_layer, probe.atlas_coord.atlas_layer);
+    }
+    i32 layer_count = max_layer + 1;
+    return layer_count;
+  }
+
+  /** Returns coordinates of an area in the atlas for a probe with the given subdivision level. */
+  SphereProbeAtlasCoord find_empty_atlas_region(i32 subdivision_level) const
+  {
+    i32 layer_count = this.sphere_layer_count();
+    SphereProbeAtlasCoord::LocationFinder location_finder(layer_count, subdivision_level);
+
+    location_finder.mark_space_used(this.world_sphere_.atlas_coord);
+    for (const SphereProbe &probe : this.sphere_map_.values()) {
+      location_finder.mark_space_used(probe.atlas_coord);
+    }
+    return location_finder.first_free_spot();
+  }
+};
+}  // namespace blender::eevee
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * Module that handles light probe update tagging.
+ * Lighting data is contained in their respective module `VolumeProbeModule`, `SphereProbeModule`
+ * and `PlanarProbeModule`.
+ */
+
+namespace blender::eevee {
+/* -------------------------------------------------------------------- */
+/** \name Light-Probe Module
+ * \{ */
+
+private eLightProbeResolution resolution_to_probe_resolution_enum(i32 resolution)
+{
+  switch (resolution) {
+    case 128:
+      return LIGHT_PROBE_RESOLUTION_128;
+    case 256:
+      return LIGHT_PROBE_RESOLUTION_256;
+    case 512:
+      return LIGHT_PROBE_RESOLUTION_512;
+    case 1024:
+      return LIGHT_PROBE_RESOLUTION_1024;
+    case 2048:
+      return LIGHT_PROBE_RESOLUTION_2048;
+    case 4096:
+      return LIGHT_PROBE_RESOLUTION_4096;
+  }
+  { _BLI_assert_unreachable_print("eevee_lightprobe.cc", 57, "resolution_to_probe_resolution_enum"); assert(false, "This line of code is marked to be unreachable."); } ((void)0);
+  return LIGHT_PROBE_RESOLUTION_2048;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name SphereProbeAtlasCoord
+ * \{ */
+
+/** \} */
+}  // namespace blender::eevee

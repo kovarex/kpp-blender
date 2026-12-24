@@ -1,0 +1,1790 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+/* Implementation of PathTraceWork which schedules work to the device in tiles which are sized
+ * to match device queue's number of path states.
+ * This implementation suits best devices which have a lot of integrator states, such as GPU. */
+class PathTraceWorkGPU : public PathTraceWork {
+ public:
+  PathTraceWorkGPU() = delete;
+  PathTraceWorkGPU(Device *device,
+                   Film *film,
+                   DeviceScene *device_scene,
+                   const bool *cancel_requested_flag)
+      : PathTraceWork(device, film, device_scene, cancel_requested_flag),
+        queue_(device->gpu_queue_create()),
+        integrator_state_soa_kernel_features_(0),
+        /* Use MEM_FLAG_NO_HOST_FALLBACK since having this on the GPU is more important
+         * than scene memory for performance. */
+        integrator_queue_counter_(
+            device, "integrator_queue_counter", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
+        integrator_shader_sort_counter_(
+            device, "integrator_shader_sort_counter", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
+        integrator_shader_raytrace_sort_counter_(device,
+                                                 "integrator_shader_raytrace_sort_counter",
+                                                 MEM_READ_WRITE,
+                                                 MEM_FLAG_NO_HOST_FALLBACK),
+        integrator_shader_sort_prefix_sum_(
+            device, "integrator_shader_sort_prefix_sum", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
+        integrator_shader_sort_partition_key_offsets_(device,
+                                                      "integrator_shader_sort_partition_key_offsets",
+                                                      MEM_READ_WRITE,
+                                                      MEM_FLAG_NO_HOST_FALLBACK),
+        integrator_next_main_path_index_(
+            device, "integrator_next_main_path_index", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
+        integrator_next_shadow_path_index_(
+            device, "integrator_next_shadow_path_index", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
+        queued_paths_(device, "queued_paths", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
+        num_queued_paths_(device, "num_queued_paths", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
+        work_tiles_(device, "work_tiles", MEM_READ_WRITE),
+        display_rgba_half_(device, "display buffer half", MEM_READ_WRITE),
+        max_num_paths_(0),
+        min_num_active_main_paths_(0),
+        max_active_main_path_index_(0) { memset(&this.integrator_state_gpu_, 0, sizeof(this.integrator_state_gpu_)); }
+
+  void alloc_work_memory() override
+  {
+    this.alloc_integrator_soa();
+    this.alloc_integrator_queue();
+    this.alloc_integrator_sorting();
+    this.alloc_integrator_path_split();
+  }
+
+  void init_execution() override
+  {
+    this.queue_->init_execution();
+
+    /* Copy to device side struct in constant memory. */
+    this.device_->const_copy_to(
+        "integrator_state", &this.integrator_state_gpu_, sizeof(this.integrator_state_gpu_));
+  }
+
+  void render_samples(RenderStatistics &statistics,
+                      const i32 start_sample,
+                      const i32 samples_num,
+                      const i32 sample_offset) override
+  {
+    /* Limit number of states for the tile and rely on a greedy scheduling of tiles. This allows to
+     * add more work (because tiles are smaller, so there is higher chance that more paths will
+     * become busy after adding new tiles). This is especially important for the shadow catcher which
+     * schedules work in halves of available number of paths. */
+    this.work_tile_scheduler_.set_max_num_path_states(this.max_num_paths_ / 8);
+    this.work_tile_scheduler_.set_accelerated_rt(
+        (this.device_->get_bvh_layout_mask(this.device_scene_->data.kernel_features) & BVH_LAYOUT_OPTIX) != 0);
+    this.work_tile_scheduler_.reset(this.effective_buffer_params_,
+                                         start_sample,
+                                         samples_num,
+                                         sample_offset,
+                              this.device_scene_->data.integrator.scrambling_distance);
+
+    this.enqueue_reset();
+
+    i32 num_iterations = 0;
+    u64 num_busy_accum = 0;
+
+    /* TODO: set a hard limit in case of undetected kernel failures? */
+    while (true) {
+      /* Enqueue work from the scheduler, on start or when there are not enough
+       * paths to keep the device occupied. */
+      bool finished;
+      if (this.enqueue_work_tiles(finished)) {
+        if (!this.update_queue_counter_and_cache()) {
+          break; /* Stop on error. */
+        }
+      }
+
+      if (this.is_cancel_requested()) {
+        break;
+      }
+
+      /* Stop if no more work remaining. */
+      if (finished) {
+        break;
+      }
+
+      /* Enqueue on of the path iteration kernels. */
+      if (this.enqueue_path_iteration()) {
+        if (!this.update_queue_counter_and_cache()) {
+          break; /* Stop on error. */
+        }
+      }
+
+      if (this.is_cancel_requested()) {
+        break;
+      }
+
+      num_busy_accum += this.num_active_main_paths_paths();
+      ++num_iterations;
+    }
+
+    if (num_iterations) {
+      statistics.occupancy = f32(num_busy_accum) / num_iterations / this.max_num_paths_;
+    }
+    else {
+      statistics.occupancy = 0.0f;
+    }
+  }
+
+  void copy_to_display(PathTraceDisplay *display,
+                       PassMode pass_mode,
+                       const i32 num_samples) override
+  {
+    if (this.device_->have_error()) {
+      /* Don't attempt to update GPU display if the device has errors: the error state will make
+       * wrong decisions to happen about interop, causing more chained bugs. */
+      return;
+    }
+
+    if (!this.buffers_->buffer.device_pointer) {
+      if (__builtin_expect(!!(LOG_LEVEL_WARNING <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_WARNING, "path_trace_work_gpu.cpp" ":" "" "" "1046", "copy_to_display").stream() << "Request for GPU display update without allocated render buffers.";
+      return;
+    }
+
+    if (this.should_use_graphics_interop(display)) {
+      if (this.copy_to_display_interop(display, pass_mode, num_samples)) {
+        return;
+      }
+
+      /* If error happens when trying to use graphics interop fallback to the native implementation
+       * and don't attempt to use interop for the further updates. */
+      this.interop_use_ = false;
+    }
+
+    this.copy_to_display_naive(display, pass_mode, num_samples);
+  }
+
+  void destroy_gpu_resources(PathTraceDisplay *display) override
+  {
+    if (!this.device_graphics_interop_) {
+      return;
+    }
+    display->graphics_interop_activate();
+    this.device_graphics_interop_ = nullptr;
+    display->graphics_interop_deactivate();
+  }
+
+  bool copy_render_buffers_from_device() override
+  {
+    /* May not exist if cancelled before rendering started. */
+    if (!this.buffers_->buffer.device_pointer) {
+      return false;
+    }
+
+    this.queue_->copy_from_device(this.buffers_->buffer);
+
+    /* Synchronize so that the CPU-side buffer is available at the exit of this function. */
+    return this.queue_->synchronize();
+  }
+
+  bool copy_render_buffers_to_device() override
+  {
+    this.queue_->copy_to_device(this.buffers_->buffer);
+
+    /* NOTE: The direct device access to the buffers only happens within this path trace work. The
+     * rest of communication happens via API calls which involves `copy_render_buffers_from_device()`
+     * which will perform synchronization as needed. */
+
+    return true;
+  }
+
+  bool zero_render_buffers() override
+  {
+    this.queue_->zero_to_device(this.buffers_->buffer);
+
+    return true;
+  }
+
+  i32 adaptive_sampling_converge_filter_count_active(const f32 threshold, bool reset) override
+  {
+    const i32 num_active_pixels = this.adaptive_sampling_convergence_check_count_active(threshold, reset);
+
+    if (num_active_pixels) {
+      this.enqueue_adaptive_sampling_filter_x();
+      this.enqueue_adaptive_sampling_filter_y();
+      this.queue_->synchronize();
+    }
+
+    return num_active_pixels;
+  }
+
+  void cryptomatte_postproces() override
+  {
+    const i32 work_size = this.effective_buffer_params_.width * this.effective_buffer_params_.height;
+    if (!work_size) {
+      return;
+    }
+
+    const DeviceKernelArguments args(&this.buffers_->buffer.device_pointer,
+                                     &work_size,
+                                     &this.effective_buffer_params_.offset,
+                                     &this.effective_buffer_params_.stride);
+
+    this.queue_->enqueue(DEVICE_KERNEL_CRYPTOMATTE_POSTPROCESS, work_size, args);
+  }
+
+  void denoise_volume_guiding_buffers() override
+  {
+    if (this.effective_buffer_params_.width == 0 || this.effective_buffer_params_.height == 0) {
+      return;
+    }
+
+    const DeviceKernelArguments args(&this.buffers_->buffer.device_pointer,
+                                     &this.effective_buffer_params_.full_x,
+                                     &this.effective_buffer_params_.full_y,
+                                     &this.effective_buffer_params_.width,
+                                     &this.effective_buffer_params_.height,
+                                     &this.effective_buffer_params_.offset,
+                                     &this.effective_buffer_params_.stride);
+
+    {
+      const i32 work_size = this.effective_buffer_params_.width * this.effective_buffer_params_.height;
+      if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((work_size)>(0)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "path_trace_work_gpu.cpp" ":" "" "" "1278", "denoise_volume_guiding_buffers").stream() << "Failed " << "" "" "work_size" << " (" << work_size << ") " << "" "" ">" << " " << "" "" "0" << " (" << 0 << ") ";
+      this.queue_->enqueue(DEVICE_KERNEL_VOLUME_GUIDING_FILTER_X, work_size, args);
+    }
+
+    {
+      const i32 work_size = this.effective_buffer_params_.width;
+      if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((work_size)>(0)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "path_trace_work_gpu.cpp" ":" "" "" "1284", "denoise_volume_guiding_buffers").stream() << "Failed " << "" "" "work_size" << " (" << work_size << ") " << "" "" ">" << " " << "" "" "0" << " (" << 0 << ") ";
+      this.queue_->enqueue(DEVICE_KERNEL_VOLUME_GUIDING_FILTER_Y, work_size, args);
+    }
+  }
+
+ protected:
+  void alloc_integrator_soa()
+  {
+    /* IntegrateState allocated as structure of arrays. */
+
+    /* Check if we already allocated memory for the required features.
+     * Note that both disabling and enabling features may require memory
+     * allocations, so we check for equality. */
+    const i32 volume_stack_size = this.device_scene_->data.volume_stack_size;
+    const u64 kernel_features = this.device_scene_->data.kernel_features;
+    if (this.integrator_state_soa_kernel_features_ == kernel_features &&
+        this.integrator_state_soa_volume_stack_size_ == volume_stack_size) { return; }
+    this.integrator_state_soa_kernel_features_ = kernel_features;
+    this.integrator_state_soa_volume_stack_size_ = volume_stack_size;
+
+    /* Free existing state, before state size estimation which takes into account free memory. */
+    this.integrator_state_soa_.clear();
+
+    /* Clear all pointers to the memory freed above. The alloc_integrator_*() functions called after
+     * this one re-assign their own pointers every time, so the entire struct is rebuilt. */
+    memset(&this.integrator_state_gpu_, 0, sizeof(this.integrator_state_gpu_));
+
+    /* Determine the number of path states. Deferring this for as long as possible allows the
+     * back-end to make better decisions about memory availability. */
+    const usize single_state_size = estimate_single_state_size(
+        kernel_features, this.integrator_state_soa_volume_stack_size_);
+
+    this.max_num_paths_ = this.queue_->num_concurrent_states(single_state_size);
+
+    /* A 1:4 busy:total ratio was found to give good performance, independent of the
+     * total state count. This is the number of states which keeps the device occupied
+     * with work without losing performance. The renderer will add more work (when
+     * available) when the number of active paths falls below this value. */
+    this.min_num_active_main_paths_ = this.max_num_paths_ / 4;
+
+    /* Allocate a device only memory buffer before for each struct member, and then
+     * write the pointers into a struct that resides in constant memory.
+     *
+     * TODO: store float3 in separate XYZ arrays. */
+
+  // macro written out at its uses: KERNEL_STRUCT_VOLUME_STACK_SIZE
+
+    bool shadow = false;
+  // state_template.h, written here as the preprocessor reads it (in-place-includes.txt)
+  /* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+   *
+   * SPDX-License-Identifier: Apache-2.0 */
+
+  /************************************ Path State *****************************/
+
+  for (i32 array_index = 0;; array_index++) {
+  /* Index of a pixel within the device render buffer where this path will write its result.
+   * To get an actual offset within the buffer the value needs to be multiplied by the
+   * `kernel_data.film.pass_stride`.
+   *
+   * The multiplication is delayed for later, so that state can use 32bit integer. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "render_pixel_index", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.render_pixel_index, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current sample number. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "sample", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.sample, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current ray bounce depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "bounce", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.bounce, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current transparent ray bounce depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "transparent_bounce", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.transparent_bounce, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current diffuse ray bounce depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "diffuse_bounce", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.diffuse_bounce, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current glossy ray bounce depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "glossy_bounce", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.glossy_bounce, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current transmission ray bounce depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "transmission_bounce", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.transmission_bounce, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current volume ray bounce depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "volume_bounce", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.volume_bounce, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current volume bounds ray bounce depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "volume_bounds_bounce", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.volume_bounds_bounce, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current portal ray bounce depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_NODE_PORTAL).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "portal_bounce", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.portal_bounce, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* DeviceKernel bit indicating queued kernels. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "queued_kernel", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.queued_kernel, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Random number generator per-pixel info. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "rng_pixel", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.rng_pixel, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Random number dimension offset. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "rng_offset", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.rng_offset, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* enum PathRayVisibilityFlag, limited to bits from PATH_RAY_VISIBILITY_ALL */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "visibility", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u8>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.visibility, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* enum PathRayFlag */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "flag", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.flag, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* enum PathRayMNEE */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "mnee", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u8>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.mnee, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Index of shadow state path used for storing MNEE state. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_MNEE).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "mnee_shadow_state", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.mnee_shadow_state, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Majorant volume optical depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "optical_depth", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.optical_depth, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Multiple importance sampling
+   * The PDF of BSDF sampling at the last scatter point, which is at ray distance
+   * zero and distance. Note that transparency and volume attenuation increase
+   * the ray tmin but keep P unmodified so that this works. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "mis_ray_pdf", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.mis_ray_pdf, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Object at last scatter point for light linking. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_LIGHT_LINKING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "mis_ray_object", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.mis_ray_object, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Normal at last scatter point for light tree. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "mis_origin_n", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<packed_float3>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.mis_origin_n, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Filter glossy. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "min_ray_pdf", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.min_ray_pdf, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Continuation probability for path termination. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "continuation_probability", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<FloatCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.continuation_probability, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Throughput. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "throughput", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<PackedSpectrum>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.throughput, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Factor to multiple with throughput to get remove any guiding PDFS.
+   * Such throughput without guiding PDFS is used for Russian roulette termination. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "unguided_throughput", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.unguided_throughput, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Ratio of throughput to distinguish diffuse / glossy / transmission render passes. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_LIGHT_PASSES).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "pass_diffuse_weight", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.pass_diffuse_weight, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_LIGHT_PASSES).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "pass_glossy_weight", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.pass_glossy_weight, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Denoising. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_DENOISING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "denoising_feature_throughput", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.denoising_feature_throughput, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Shader sorting. */
+  /* TODO: compress as uint16? or leave out entirely and recompute key in sorting code? */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "path" "_" "shader_sort_key", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.path.shader_sort_key, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  (void)array_index; break; }
+
+  /************************************** Ray ***********************************/
+
+  for (i32 array_index = 0;; array_index++) {
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "ray" "_" "P", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<packed_float3>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.ray.P, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "ray" "_" "D", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<packed_float3>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.ray.D, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "ray" "_" "tmin", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.ray.tmin, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "ray" "_" "tmax", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.ray.tmax, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "ray" "_" "dP", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.ray.dP, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "ray" "_" "dD", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<FloatCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.ray.dD, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "ray" "_" "time", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<FloatCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.ray.time, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_LIGHT_TREE).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "ray" "_" "previous_dt", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.ray.previous_dt, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  (void)array_index; break; }
+
+  /*************************** Intersection result ******************************/
+
+  /* Result from scene intersection. */
+  for (i32 array_index = 0;; array_index++) {
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "isect" "_" "t", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.isect.t, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "isect" "_" "u", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.isect.u, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "isect" "_" "v", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.isect.v, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "isect" "_" "prim", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.isect.prim, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "isect" "_" "object", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.isect.object, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "isect" "_" "type", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.isect.type, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  (void)array_index; break; }
+
+  /*************** Subsurface closure state for subsurface kernel ***************/
+
+  for (i32 array_index = 0;; array_index++) {
+  if (KernelFeatureRequest(KERNEL_FEATURE_SUBSURFACE).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "subsurface" "_" "radius", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<PackedSpectrum>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.subsurface.radius, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_SUBSURFACE).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "subsurface" "_" "N", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<packed_float3>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.subsurface.N, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_SUBSURFACE).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "subsurface" "_" "albedo", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.subsurface.albedo, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_SUBSURFACE).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "subsurface" "_" "anisotropy", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<FloatCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.subsurface.anisotropy, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  (void)array_index; break; }
+
+  /********************************** Volume Stack ******************************/
+
+  for (i32 array_index = 0;; array_index++) {
+  if (KernelFeatureRequest(KERNEL_FEATURE_VOLUME).test(kernel_features)) { std::String name_str = string_printf( "%sintegrator_state_" "object" "_%d", shadow ? "shadow_" : "", array_index); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.volume_stack[array_index].object, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_VOLUME).test(kernel_features)) { std::String name_str = string_printf( "%sintegrator_state_" "shader" "_%d", shadow ? "shadow_" : "", array_index); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.volume_stack[array_index].shader, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (array_index >= (this.integrator_state_soa_volume_stack_size_) - 1) { break; } }
+
+  /************************************ Path Guiding *****************************/
+  for (i32 array_index = 0;; array_index++) {
+  /* Current path segment of the random walk/path. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "guiding" "_" "path_segment", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u64>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.guiding.path_segment, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* If surface guiding is enabled */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "guiding" "_" "use_surface_guiding", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<bool>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.guiding.use_surface_guiding, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Random number used for additional guiding decisions (e.g., cache query, selection to use guiding
+   * or BSDF sampling) */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "guiding" "_" "sample_surface_guiding_rand", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<FloatCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.guiding.sample_surface_guiding_rand, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* The probability to use surface guiding (i.e., diffuse sampling prob * guiding prob). */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "guiding" "_" "surface_guiding_sampling_prob", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<FloatCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.guiding.surface_guiding_sampling_prob, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Probability of sampling a BSSRDF closure instead of a BSDF closure. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "guiding" "_" "bssrdf_sampling_prob", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<FloatCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.guiding.bssrdf_sampling_prob, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* If volume guiding is enabled */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "guiding" "_" "use_volume_guiding", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<bool>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.guiding.use_volume_guiding, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Random number used for additional guiding decisions (e.g., cache query, selection to use guiding
+   * or BSDF sampling) */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "guiding" "_" "sample_volume_guiding_rand", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<FloatCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.guiding.sample_volume_guiding_rand, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* The probability to use surface guiding (i.e., diffuse sampling prob * guiding prob). */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "guiding" "_" "volume_guiding_sampling_prob", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<FloatCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.guiding.volume_guiding_sampling_prob, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  (void)array_index; break; }
+
+  /******************************* Shadow linking *******************************/
+
+  for (i32 array_index = 0;; array_index++) {
+  /* Number of dedicated light hits along the shadow ray. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_SHADOW_LINKING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_link" "_" "dedicated_light_weight", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_link.dedicated_light_weight, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Copy of primitive and object from the last main path intersection. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_SHADOW_LINKING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_link" "_" "last_isect_prim", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_link.last_isect_prim, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_SHADOW_LINKING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_link" "_" "last_isect_object", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_link.last_isect_object, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  (void)array_index; break; }
+  // (the end of state_template.h)
+
+    shadow = true;
+  // shadow_state_template.h, written here as the preprocessor reads it (in-place-includes.txt)
+  /* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+   *
+   * SPDX-License-Identifier: Apache-2.0 */
+
+  /********************************* Shadow Path State **************************/
+
+  for (i32 array_index = 0;; array_index++) {
+  /* Index of a pixel within the device render buffer. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "render_pixel_index", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.render_pixel_index, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current sample number. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "sample", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.sample, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Random number generator per-pixel info. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "rng_pixel", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.rng_pixel, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Random number dimension offset. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "rng_offset", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.rng_offset, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current ray bounce depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "bounce", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.bounce, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current transparent ray bounce depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "transparent_bounce", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.transparent_bounce, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current diffuse ray bounce depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "diffuse_bounce", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.diffuse_bounce, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current glossy ray bounce depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "glossy_bounce", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.glossy_bounce, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current transmission ray bounce depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "transmission_bounce", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.transmission_bounce, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current volume bounds ray bounce depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "volume_bounds_bounce", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.volume_bounds_bounce, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Current portal ray bounce depth. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_NODE_PORTAL).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "portal_bounce", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.portal_bounce, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* DeviceKernel bit indicating queued kernels. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "queued_kernel", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.queued_kernel, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* enum PathRayVisibilityFlag, limited to bits from PATH_RAY_VISIBILITY_ALL  */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "visibility", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u8>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.visibility, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* enum PathRayFlag */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "flag", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.flag, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Throughput. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "throughput", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<PackedSpectrum>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.throughput, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Throughput for shadow pass. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_AO_ADDITIVE).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "unshadowed_throughput", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<PackedSpectrum>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.unshadowed_throughput, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Ratio of throughput to distinguish diffuse / glossy / transmission render passes. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_LIGHT_PASSES).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "pass_diffuse_weight", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.pass_diffuse_weight, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_LIGHT_PASSES).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "pass_glossy_weight", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.pass_glossy_weight, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Packed number of intersections found by ray-tracing, and on GPU also the resume hit index
+   * and skip_volume flag for cache miss handling.
+   * Note that this is the total number of intersections for the shadow ray.
+   * The number of recorded intersections in the shadow_isect array might be different as it contains
+   * up INTEGRATOR_SHADOW_ISECT_SIZE closest intersections. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "packed_num_hits", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u16>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.packed_num_hits, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Light group. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "lightgroup", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u8>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.lightgroup, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Path guiding. */
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "unlit_throughput", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.unlit_throughput, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "path_segment", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<u64>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.path_segment, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "guiding_light_linking_mis_weight", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.guiding_light_linking_mis_weight, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  /* Only need when path tracing without the light tree. Stored as a single float to save
+   * space, as we do not expect to make it a big difference. */
+  if (KernelFeatureRequest(KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING, KERNEL_FEATURE_LIGHT_TREE)).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_path" "_" "bsdf_eval_average", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_path.bsdf_eval_average, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  (void)array_index; break; }
+
+  /********************************** Shadow Ray *******************************/
+
+  for (i32 array_index = 0;; array_index++) {
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_ray" "_" "P", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<packed_float3>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_ray.P, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_ray" "_" "D", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<packed_float3>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_ray.D, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_ray" "_" "tmin", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_ray.tmin, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_ray" "_" "tmax", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_ray.tmax, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_ray" "_" "dP", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_ray.dP, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_ray" "_" "self_light_object", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_ray.self_light_object, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_ray" "_" "self_light_prim", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_ray.self_light_prim, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_ray" "_" "time", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<FloatCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_ray.time, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf("%sintegrator_state_" "shadow_ray" "_" "dD", shadow ? "shadow_" : ""); auto array = std::makeUnique<device_only_memory<gpu_state_storage<FloatCompressedOnGPU>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_ray.dD, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  (void)array_index; break; }
+
+  /*********************** Shadow Intersection result **************************/
+
+  /* Result from scene intersection.
+   * It contains INTEGRATOR_SHADOW_ISECT_SIZE closest intersections of the shadow ray. */
+  for (i32 array_index = 0;; array_index++) {
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf( "%sintegrator_state_" "t" "_%d", shadow ? "shadow_" : "", array_index); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_isect[array_index].t, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf( "%sintegrator_state_" "u" "_%d", shadow ? "shadow_" : "", array_index); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_isect[array_index].u, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf( "%sintegrator_state_" "v" "_%d", shadow ? "shadow_" : "", array_index); auto array = std::makeUnique<device_only_memory<gpu_state_storage<f32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_isect[array_index].v, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf( "%sintegrator_state_" "prim" "_%d", shadow ? "shadow_" : "", array_index); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_isect[array_index].prim, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf( "%sintegrator_state_" "object" "_%d", shadow ? "shadow_" : "", array_index); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_isect[array_index].object, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) { std::String name_str = string_printf( "%sintegrator_state_" "type" "_%d", shadow ? "shadow_" : "", array_index); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_isect[array_index].type, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (array_index >= INTEGRATOR_SHADOW_ISECT_SIZE_GPU - 1) { break; } }
+
+  /**************************** Shadow Volume Stack *****************************/
+
+  for (i32 array_index = 0;; array_index++) {
+  if (KernelFeatureRequest(KERNEL_FEATURE_VOLUME).test(kernel_features)) { std::String name_str = string_printf( "%sintegrator_state_" "object" "_%d", shadow ? "shadow_" : "", array_index); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_volume_stack[array_index].object, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (KernelFeatureRequest(KERNEL_FEATURE_VOLUME).test(kernel_features)) { std::String name_str = string_printf( "%sintegrator_state_" "shader" "_%d", shadow ? "shadow_" : "", array_index); auto array = std::makeUnique<device_only_memory<gpu_state_storage<i32>::gpu_type>>( this.device_, name_str.c_str()); array->alloc_to_device(this.max_num_paths_); memcpy(&this.integrator_state_gpu_.shadow_volume_stack[array_index].shader, &array->device_pointer, sizeof(array->device_pointer)); this.integrator_state_soa_.emplace_back(std::move(array)); }
+  if (array_index >= (this.integrator_state_soa_volume_stack_size_) - 1) { break; } }
+  // (the end of shadow_state_template.h)
+
+    if (((LOG_LEVEL_TRACE) <= LOG_LEVEL)) {
+      usize total_soa_size = 0;
+      for (auto &&soa_memory : this.integrator_state_soa_) {
+        total_soa_size += soa_memory->memory_size();
+      }
+
+      if (__builtin_expect(!!(LOG_LEVEL_TRACE <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_TRACE, "path_trace_work_gpu.cpp" ":" "" "" "231", "alloc_integrator_soa").stream() << "GPU SoA state size: " << string_human_readable_size(total_soa_size);
+    }
+  }
+
+  void alloc_integrator_queue()
+  {
+    if (this.integrator_queue_counter_.size() == 0) {
+      this.integrator_queue_counter_.alloc(1);
+      this.integrator_queue_counter_.zero_to_device();
+      this.integrator_queue_counter_.copy_from_device();
+    }
+    this.integrator_state_gpu_.queue_counter = (IntegratorQueueCounter *)
+                                              this.integrator_queue_counter_.device_pointer;
+
+    /* Allocate data for active path index arrays. */
+    if (this.num_queued_paths_.size() == 0) {
+      this.num_queued_paths_.alloc(1);
+      this.num_queued_paths_.zero_to_device();
+    }
+
+    if (this.queued_paths_.size() != this.max_num_paths_) {
+      this.queued_paths_.alloc(this.max_num_paths_);
+      /* TODO: this could be skip if we had a function to just allocate on device. */
+      this.queued_paths_.zero_to_device();
+    }
+  }
+
+  void alloc_integrator_sorting()
+  {
+    this.num_sort_partitions_ = this.queue_->num_sort_partitions(this.max_num_paths_,
+                                                       this.device_scene_->data.max_shaders);
+
+    this.integrator_state_gpu_.sort_partition_divisor = (i32)divide_up(this.max_num_paths_,
+                                                                  this.num_sort_partitions_);
+
+    if (this.num_sort_partitions_ > 1 && this.queue_->supports_local_atomic_sort()) {
+      /* Allocate array for partitioned shader sorting using local atomics. */
+      const i32 num_offsets = (this.device_scene_->data.max_shaders + 1) * this.num_sort_partitions_;
+      if (this.integrator_shader_sort_partition_key_offsets_.size() < num_offsets) {
+        this.integrator_shader_sort_partition_key_offsets_.alloc(num_offsets);
+        this.integrator_shader_sort_partition_key_offsets_.zero_to_device();
+      }
+      this.integrator_state_gpu_.sort_partition_key_offsets =
+          (i32 *)this.integrator_shader_sort_partition_key_offsets_.device_pointer;
+
+      this.integrator_state_gpu_.sort_key_counter[DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE] = nullptr;
+      this.integrator_state_gpu_.sort_key_counter[DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE] =
+          nullptr;
+    }
+    else {
+      /* Allocate arrays for shader sorting. */
+      const i32 sort_buckets = this.device_scene_->data.max_shaders * this.num_sort_partitions_;
+      if (this.integrator_shader_sort_counter_.size() < sort_buckets) {
+        this.integrator_shader_sort_counter_.alloc(sort_buckets);
+        this.integrator_shader_sort_counter_.zero_to_device();
+
+        this.integrator_shader_sort_prefix_sum_.alloc(sort_buckets);
+        this.integrator_shader_sort_prefix_sum_.zero_to_device();
+      }
+
+      const bool use_raytrace = this.device_scene_->data.kernel_features & KERNEL_FEATURE_NODE_RAYTRACE;
+      if (use_raytrace && this.integrator_shader_raytrace_sort_counter_.size() < sort_buckets) {
+        this.integrator_shader_raytrace_sort_counter_.alloc(sort_buckets);
+        this.integrator_shader_raytrace_sort_counter_.zero_to_device();
+      }
+
+      this.integrator_state_gpu_.sort_key_counter[DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE] =
+          (i32 *)this.integrator_shader_sort_counter_.device_pointer;
+      this.integrator_state_gpu_.sort_key_counter[DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE] =
+          (use_raytrace) ? (i32 *)this.integrator_shader_raytrace_sort_counter_.device_pointer : nullptr;
+    }
+  }
+
+  void alloc_integrator_path_split()
+  {
+    if (this.integrator_next_shadow_path_index_.size() == 0) {
+      this.integrator_next_shadow_path_index_.alloc(1);
+      this.integrator_next_shadow_path_index_.zero_to_device();
+    }
+    this.integrator_state_gpu_.next_shadow_path_index =
+        (i32 *)this.integrator_next_shadow_path_index_.device_pointer;
+
+    if (this.integrator_next_main_path_index_.size() == 0) {
+      this.integrator_next_main_path_index_.alloc(1);
+      this.integrator_next_shadow_path_index_.data()[0] = 0;
+      this.integrator_next_main_path_index_.zero_to_device();
+    }
+    this.integrator_state_gpu_.next_main_path_index = (i32 *)
+                                                     this.integrator_next_main_path_index_.device_pointer;
+  }
+
+  /* Returns DEVICE_KERNEL_NUM if there are no scheduled kernels. */
+  DeviceKernel get_most_queued_kernel() const
+  {
+    const IntegratorQueueCounter *queue_counter = this.integrator_queue_counter_.data();
+
+    i32 max_num_queued = 0;
+    DeviceKernel kernel = DEVICE_KERNEL_NUM;
+
+    for (i32 i = 0; i < DEVICE_GPU_KERNEL_INTEGRATOR_NUM; i++) {
+      /* SHADOW_PATH_MNEE_PENDING is a sentinel marker on shadow slots holding an MNEE precompute
+       * payload; there is no kernel to dispatch for it. The slot transitions to a real shadow
+       * kernel (or terminates) when integrator_shade_surface runs on the main path. */
+      if (i == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING) {
+        continue;
+      }
+      if (queue_counter->num_queued[i] > max_num_queued) {
+        kernel = (DeviceKernel)i;
+        max_num_queued = queue_counter->num_queued[i];
+      }
+    }
+
+    return kernel;
+  }
+
+  void enqueue_reset()
+  {
+    const DeviceKernelArguments args(&this.max_num_paths_);
+
+    this.queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_RESET, this.max_num_paths_, args);
+    this.queue_->zero_to_device(this.integrator_queue_counter_);
+    if (this.integrator_shader_sort_counter_.size() != 0) {
+      this.queue_->zero_to_device(this.integrator_shader_sort_counter_);
+    }
+    if (this.device_scene_->data.kernel_features & KERNEL_FEATURE_NODE_RAYTRACE &&
+        this.integrator_shader_raytrace_sort_counter_.size() != 0)
+    {
+      this.queue_->zero_to_device(this.integrator_shader_raytrace_sort_counter_);
+    }
+
+    /* Tiles enqueue need to know number of active paths, which is based on this counter. Zero the
+     * counter on the host side because `zero_to_device()` is not doing it. */
+    if (this.integrator_queue_counter_.host_pointer) {
+      memset(this.integrator_queue_counter_.data(), 0, this.integrator_queue_counter_.memory_size());
+    }
+
+    /* No active paths, reset to zero to avoid unnecessary work and exceeding
+     * new max number of paths if it changed. */
+    this.max_active_main_path_index_ = 0;
+  }
+
+  bool enqueue_work_tiles(bool &finished)
+  {
+    /* If there are existing paths wait them to go to intersect closest kernel, which will align the
+     * wavefront of the existing and newly added paths. */
+    /* TODO: Check whether counting new intersection kernels here will have positive affect on the
+     * performance. */
+    const DeviceKernel kernel = this.get_most_queued_kernel();
+    if (kernel != DEVICE_KERNEL_NUM && kernel != DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST) {
+      return false;
+    }
+
+    const i32 num_active_paths = this.num_active_main_paths_paths();
+
+    /* Don't schedule more work if canceling. */
+    if (this.is_cancel_requested()) {
+      if (num_active_paths == 0) {
+        finished = true;
+      }
+      return false;
+    }
+
+    finished = false;
+
+    vector<KernelWorkTile> work_tiles;
+
+    i32 max_num_camera_paths = this.max_num_paths_;
+    i32 num_predicted_splits = 0;
+
+    if (this.has_shadow_catcher()) {
+      /* When there are shadow catchers in the scene bounce from them will split the state. So we
+       * make sure there is enough space in the path states array to fit split states.
+       *
+       * Basically, when adding N new paths we ensure that there is 2*N available path states, so
+       * that all the new paths can be split.
+       *
+       * Note that it is possible that some of the current states can still split, so need to make
+       * sure there is enough space for them as well. */
+
+      /* Number of currently in-flight states which can still split. */
+      const i32 num_scheduled_possible_split = this.shadow_catcher_count_possible_splits();
+
+      const i32 num_available_paths = this.max_num_paths_ - num_active_paths;
+      const i32 num_new_paths = num_available_paths / 2;
+      max_num_camera_paths = max(num_active_paths,
+                                 num_active_paths + num_new_paths - num_scheduled_possible_split);
+      num_predicted_splits += num_scheduled_possible_split + num_new_paths;
+    }
+
+    /* Schedule when we're out of paths or there are too few paths to keep the
+     * device occupied. */
+    i32 num_paths = num_active_paths;
+    if (num_paths == 0 || num_paths < this.min_num_active_main_paths_) {
+      /* Get work tiles until the maximum number of path is reached. */
+      while (num_paths < max_num_camera_paths) {
+        KernelWorkTile work_tile;
+        if (this.work_tile_scheduler_.get_work(&work_tile, max_num_camera_paths - num_paths)) {
+          work_tiles.push_back(work_tile);
+          num_paths += work_tile.w * work_tile.h * work_tile.num_samples;
+        }
+        else {
+          break;
+        }
+      }
+
+      /* If we couldn't get any more tiles, we're done. */
+      if (work_tiles.empty() && num_paths == 0) {
+        finished = true;
+        return false;
+      }
+    }
+
+    /* Initialize paths from work tiles. */
+    if (work_tiles.empty()) {
+      return false;
+    }
+
+    /* Compact state array when number of paths becomes small relative to the
+     * known maximum path index, which makes computing active index arrays slow. */
+    this.compact_main_paths(num_active_paths);
+
+    if (this.has_shadow_catcher()) {
+      this.integrator_next_main_path_index_.data()[0] = num_paths;
+      this.queue_->copy_to_device(this.integrator_next_main_path_index_);
+    }
+
+    this.enqueue_work_tiles((this.device_scene_->data.bake.use) ? DEVICE_KERNEL_INTEGRATOR_INIT_FROM_BAKE :
+                                                                  DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA,
+                            work_tiles.data(),
+                            work_tiles.size(),
+                            num_active_paths,
+                            num_predicted_splits);
+
+    return true;
+  }
+
+  void enqueue_work_tiles(DeviceKernel kernel,
+                          const KernelWorkTile work_tiles[],
+                          const i32 num_work_tiles,
+                          const i32 num_active_paths,
+                          const i32 num_predicted_splits)
+  {
+    /* Copy work tiles to device. */
+    if (this.work_tiles_.size() < num_work_tiles) {
+      this.work_tiles_.alloc(num_work_tiles);
+    }
+
+    i32 path_index_offset = num_active_paths;
+    i32 max_tile_work_size = 0;
+    for (i32 i = 0; i < num_work_tiles; i++) {
+      KernelWorkTile &work_tile = this.work_tiles_.data()[i];
+      work_tile = work_tiles[i];
+
+      const i32 tile_work_size = work_tile.w * work_tile.h * work_tile.num_samples;
+
+      work_tile.path_index_offset = path_index_offset;
+      work_tile.work_size = tile_work_size;
+
+      path_index_offset += tile_work_size;
+
+      max_tile_work_size = max(max_tile_work_size, tile_work_size);
+    }
+
+    this.queue_->copy_to_device(this.work_tiles_);
+
+    const device_ptr d_work_tiles = this.work_tiles_.device_pointer;
+    device_ptr d_render_buffer = this.buffers_->buffer.device_pointer;
+
+    /* Launch kernel. */
+    device_ptr null_ptr = 0;
+    i32 zero = 0;
+    const DeviceKernelArguments args(
+        &d_work_tiles, &num_work_tiles, &d_render_buffer, &max_tile_work_size, &null_ptr, &zero);
+
+    this.queue_->enqueue(kernel, max_tile_work_size * num_work_tiles, args);
+
+    this.max_active_main_path_index_ = path_index_offset + num_predicted_splits;
+  }
+
+  bool enqueue_path_iteration()
+  {
+    /* Find kernel to execute, with max number of queued paths. */
+    const IntegratorQueueCounter *queue_counter = this.integrator_queue_counter_.data();
+
+    i32 num_active_paths = 0;
+    for (i32 i = 0; i < DEVICE_GPU_KERNEL_INTEGRATOR_NUM; i++) {
+      num_active_paths += queue_counter->num_queued[i];
+    }
+
+    if (num_active_paths == 0) {
+      return false;
+    }
+
+    /* Find kernel to execute, with max number of queued paths. */
+    const DeviceKernel kernel = this.get_most_queued_kernel();
+    if (kernel == DEVICE_KERNEL_NUM) {
+      return false;
+    }
+
+    /* For kernels that add shadow paths, check if there is enough space available.
+     * If not, schedule shadow kernels first to clear out the shadow paths. */
+    i32 num_paths_limit = INT_MAX;
+
+    if (this.kernel_creates_shadow_paths(kernel)) {
+      this.compact_shadow_paths();
+
+      /* Number of shadow paths that may be created for every scheduled path. */
+      const i32 shadow_paths_per_path = this.kernel_creates_ao_paths(kernel) ? 2 : 1;
+
+      i32 available_shadow_paths = this.max_num_paths_ - this.integrator_next_shadow_path_index_.data()[0];
+
+      if (available_shadow_paths < queue_counter->num_queued[kernel] * shadow_paths_per_path) {
+        if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE]) {
+          this.enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE);
+          return true;
+        }
+        if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW]) {
+          this.enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW);
+          return true;
+        }
+        if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW]) {
+          this.enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
+          return true;
+        }
+
+        /* Rare corner case where there are not even enough available shadow paths
+         * to run the kernel with 1 path, in this case we must force compaction. */
+        if (available_shadow_paths < shadow_paths_per_path) {
+          this.compact_shadow_paths(true);
+          available_shadow_paths = this.max_num_paths_ - this.integrator_next_shadow_path_index_.data()[0];
+        }
+      }
+
+      /* Limit number of scheduled paths to the available shadow path space. */
+      num_paths_limit = available_shadow_paths / shadow_paths_per_path;
+
+      if (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE) {
+        /* MNEE should not fill in more than half the available shadow paths,
+         * so there is room to run integrator_shade_surface, which is the only
+         * kernel that can release MNEE shadow paths. */
+        const i32 num_mnee_paths =
+            queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING];
+        num_paths_limit = min(num_paths_limit, max(this.max_num_paths_ / 2 - num_mnee_paths, 1));
+      }
+    }
+
+    /* Schedule kernel with maximum number of queued items. */
+    this.enqueue_path_iteration(kernel, num_paths_limit);
+
+    /* Update next shadow path index for kernels that can add shadow paths. */
+    if (this.kernel_creates_shadow_paths(kernel)) {
+      this.queue_->copy_from_device(this.integrator_next_shadow_path_index_);
+    }
+
+    return true;
+  }
+
+  void enqueue_path_iteration(DeviceKernel kernel, const i32 num_paths_limit = INT_MAX)
+  {
+    device_ptr d_path_index = 0;
+
+    /* Create array of path indices for which this kernel is queued to be executed. */
+    i32 work_size = this.kernel_max_active_main_path_index(kernel);
+
+    IntegratorQueueCounter *queue_counter = this.integrator_queue_counter_.data();
+    const i32 num_queued = queue_counter->num_queued[kernel];
+
+    if (this.kernel_uses_sorting(kernel)) {
+      /* Compute array of active paths, sorted by shader. */
+      work_size = num_queued;
+      d_path_index = this.queued_paths_.device_pointer;
+
+      this.compute_sorted_queued_paths(kernel, num_paths_limit);
+    }
+    else if (num_queued < work_size) {
+      work_size = num_queued;
+      d_path_index = this.queued_paths_.device_pointer;
+
+      if (this.kernel_is_shadow_path(kernel)) {
+        /* Compute array of active shadow paths for specific kernel. */
+        this.compute_queued_paths(DEVICE_KERNEL_INTEGRATOR_QUEUED_SHADOW_PATHS_ARRAY, kernel);
+      }
+      else {
+        /* Compute array of active paths for specific kernel. */
+        this.compute_queued_paths(DEVICE_KERNEL_INTEGRATOR_QUEUED_PATHS_ARRAY, kernel);
+      }
+    }
+
+    work_size = min(work_size, num_paths_limit);
+
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((work_size)<=(this.max_num_paths_)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "path_trace_work_gpu.cpp" ":" "" "" "589", "enqueue_path_iteration").stream() << "Failed " << "" "" "work_size" << " (" << work_size << ") " << "" "" "<=" << " " << "" "" "max_num_paths_" << " (" << this.max_num_paths_ << ") ";
+
+    switch (kernel) {
+      case DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA: {
+        const i32 num_path_indices = work_size;
+        device_ptr null_tiles = 0;
+        i32 zero = 0;
+        const DeviceKernelArguments args(&null_tiles,
+                                         &zero,
+                                         &this.buffers_->buffer.device_pointer,
+                                         &zero,
+                                         &d_path_index,
+                                         &num_path_indices);
+
+        this.queue_->enqueue(kernel, work_size, args);
+      }
+      case DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST: {
+        /* Closest ray intersection kernels with integrator state and render buffer. */
+        const DeviceKernelArguments args(
+            &d_path_index, &this.buffers_->buffer.device_pointer, &work_size);
+
+        this.queue_->enqueue(kernel, work_size, args);
+      }
+
+      case DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE, DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK, DEVICE_KERNEL_INTEGRATOR_INTERSECT_DEDICATED_LIGHT, DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE: {
+        /* Ray intersection kernels with integrator state. */
+        const DeviceKernelArguments args(&d_path_index, &work_size);
+
+        this.queue_->enqueue(kernel, work_size, args);
+      }
+      case DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND, DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE, DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW, DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE, DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE, DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME, DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME_RAY_MARCHING, DEVICE_KERNEL_INTEGRATOR_SHADE_DEDICATED_LIGHT: {
+        /* Shading kernels with integrator state and render buffer. */
+        const DeviceKernelArguments args(
+            &d_path_index, &this.buffers_->buffer.device_pointer, &work_size);
+
+        this.queue_->enqueue(kernel, work_size, args);
+      }
+      default:
+        if (__builtin_expect(!!(LOG_LEVEL_FATAL <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_FATAL, "path_trace_work_gpu.cpp" ":" "" "" "643", "enqueue_path_iteration").stream() << "Unhandled kernel " << device_kernel_as_string(kernel)
+                  << " used for path iteration, should never happen.";
+    }
+  }
+
+  bool update_queue_counter_and_cache()
+  {
+    /* Copy stats from the device. */
+    this.queue_->copy_from_device(this.integrator_queue_counter_);
+
+    if (!this.queue_->synchronize()) {
+      return false;
+    }
+
+    /* Update image cache if needed. */
+    /* TODO: If the number of kernels with cache misses is small compared to the total
+     * number of queued kernels, we could try asynchronously updating the image cache
+     * while continuing to work on the majority of states? */
+    IntegratorQueueCounter *queue_counter = this.integrator_queue_counter_.data();
+    if (queue_counter->cache_miss) {
+      if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "path_trace_work_gpu.cpp" ":" "" "" "354", "update_queue_counter_and_cache").stream() << "Image cache miss in GPU kernel, updating to load requested tiles";
+      this.device_->image_load_requested_gpu(*this.queue_);
+      queue_counter->cache_miss = 0;
+      this.queue_->copy_to_device(this.integrator_queue_counter_);
+    }
+
+    return true;
+  }
+
+  void compute_queued_paths(DeviceKernel kernel, DeviceKernel queued_kernel)
+  {
+    i32 d_queued_kernel = queued_kernel;
+
+    /* Launch kernel to fill the active paths arrays. */
+    const i32 work_size = this.kernel_max_active_main_path_index(queued_kernel);
+    device_ptr d_queued_paths = this.queued_paths_.device_pointer;
+    device_ptr d_num_queued_paths = this.num_queued_paths_.device_pointer;
+
+    const DeviceKernelArguments args(
+        &work_size, &d_queued_paths, &d_num_queued_paths, &d_queued_kernel);
+
+    this.queue_->zero_to_device(this.num_queued_paths_);
+    this.queue_->enqueue(kernel, work_size, args);
+  }
+
+  void compute_sorted_queued_paths(DeviceKernel queued_kernel, const i32 num_paths_limit)
+  {
+    i32 d_queued_kernel = queued_kernel;
+
+    /* Launch kernel to fill the active paths arrays. */
+    if (this.num_sort_partitions_ > 1 && this.queue_->supports_local_atomic_sort()) {
+      const i32 work_size = this.kernel_max_active_main_path_index(queued_kernel);
+      device_ptr d_queued_paths = this.queued_paths_.device_pointer;
+
+      i32 partition_size = (i32)this.integrator_state_gpu_.sort_partition_divisor;
+
+      const DeviceKernelArguments args(
+          &work_size, &partition_size, &num_paths_limit, &d_queued_paths, &d_queued_kernel);
+
+      this.queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_SORT_BUCKET_PASS,
+                           GPU_PARALLEL_SORT_BLOCK_SIZE * this.num_sort_partitions_,
+                           args);
+      this.queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_SORT_WRITE_PASS,
+                           GPU_PARALLEL_SORT_BLOCK_SIZE * this.num_sort_partitions_,
+                           args);
+      return;
+    }
+
+    device_ptr d_counter = (device_ptr)this.integrator_state_gpu_.sort_key_counter[d_queued_kernel];
+    device_ptr d_prefix_sum = this.integrator_shader_sort_prefix_sum_.device_pointer;
+    assert(d_counter != 0 && d_prefix_sum != 0);
+
+    /* Compute prefix sum of number of active paths with each shader. */
+    {
+      const i32 work_size = 1;
+      i32 sort_buckets = this.device_scene_->data.max_shaders * this.num_sort_partitions_;
+
+      const DeviceKernelArguments args(&d_counter, &d_prefix_sum, &sort_buckets);
+
+      this.queue_->enqueue(DEVICE_KERNEL_PREFIX_SUM, work_size, args);
+    }
+
+    this.queue_->zero_to_device(this.num_queued_paths_);
+
+    /* Launch kernel to fill the active paths arrays. */
+    {
+      /* TODO: this could be smaller for terminated paths based on amount of work we want
+       * to schedule, and also based on num_paths_limit.
+       *
+       * Also, when the number paths is limited it may be better to prefer paths from the
+       * end of the array since compaction would need to do less work. */
+      const i32 work_size = this.kernel_max_active_main_path_index(queued_kernel);
+
+      device_ptr d_queued_paths = this.queued_paths_.device_pointer;
+      device_ptr d_num_queued_paths = this.num_queued_paths_.device_pointer;
+
+      const DeviceKernelArguments args(&work_size,
+                                       &num_paths_limit,
+                                       &d_queued_paths,
+                                       &d_num_queued_paths,
+                                       &d_counter,
+                                       &d_prefix_sum,
+                                       &d_queued_kernel);
+
+      this.queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_SORTED_PATHS_ARRAY, work_size, args);
+    }
+  }
+
+  void compact_main_paths(const i32 num_active_paths)
+  {
+    /* Early out if there is nothing that needs to be compacted. */
+    if (num_active_paths == 0) {
+      this.max_active_main_path_index_ = 0;
+      return;
+    }
+
+    const i32 min_compact_paths = 32;
+    if (this.max_active_main_path_index_ == num_active_paths ||
+        this.max_active_main_path_index_ < min_compact_paths) { return; }
+
+    /* Compact. */
+    this.compact_paths(num_active_paths,
+                  this.max_active_main_path_index_,
+                  DEVICE_KERNEL_INTEGRATOR_TERMINATED_PATHS_ARRAY,
+                  DEVICE_KERNEL_INTEGRATOR_COMPACT_PATHS_ARRAY,
+                  DEVICE_KERNEL_INTEGRATOR_COMPACT_STATES);
+
+    /* Adjust max active path index now we know which part of the array is actually used. */
+    this.max_active_main_path_index_ = num_active_paths;
+  }
+
+  void compact_shadow_paths(const bool force = false)
+  {
+    IntegratorQueueCounter *queue_counter = this.integrator_queue_counter_.data();
+    const i32 num_active_paths =
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE] +
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW] +
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW] +
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING];
+
+    /* Early out if there is nothing that needs to be compacted. */
+    if (num_active_paths == 0) {
+      if (this.integrator_next_shadow_path_index_.data()[0] != 0) {
+        this.integrator_next_shadow_path_index_.data()[0] = 0;
+        this.queue_->copy_to_device(this.integrator_next_shadow_path_index_);
+      }
+      return;
+    }
+
+    /* Compact if we can reduce the space used by half. Not always unless forced, since
+     * compaction has a cost. */
+    const f32 max_overhead_factor = 2.0f;
+    const i32 min_compact_paths = 32;
+    const i32 num_total_paths = this.integrator_next_shadow_path_index_.data()[0];
+    if (!force && (num_total_paths < num_active_paths * max_overhead_factor ||
+                   num_total_paths < min_compact_paths)) { return; }
+
+    /* Compact. */
+    this.compact_paths(num_active_paths,
+                       num_total_paths,
+                       DEVICE_KERNEL_INTEGRATOR_TERMINATED_SHADOW_PATHS_ARRAY,
+                       DEVICE_KERNEL_INTEGRATOR_COMPACT_SHADOW_PATHS_ARRAY,
+                       DEVICE_KERNEL_INTEGRATOR_COMPACT_SHADOW_STATES);
+
+    /* Adjust max active path index now we know which part of the array is actually used. */
+    this.integrator_next_shadow_path_index_.data()[0] = num_active_paths;
+    this.queue_->copy_to_device(this.integrator_next_shadow_path_index_);
+  }
+
+  void compact_paths(const i32 num_active_paths,
+                     const i32 max_active_path_index,
+                     DeviceKernel terminated_paths_kernel,
+                     DeviceKernel compact_paths_kernel,
+                     DeviceKernel compact_kernel)
+  {
+    /* Compact fragmented path states into the start of the array, moving any paths
+     * with index higher than the number of active paths into the gaps. */
+    device_ptr d_compact_paths = this.queued_paths_.device_pointer;
+    device_ptr d_num_queued_paths = this.num_queued_paths_.device_pointer;
+
+    /* Create array with terminated paths that we can write to. */
+    {
+      /* TODO: can the work size be reduced here? */
+      i32 offset = num_active_paths;
+      const i32 work_size = num_active_paths;
+
+      const DeviceKernelArguments args(&work_size, &d_compact_paths, &d_num_queued_paths, &offset);
+
+      this.queue_->zero_to_device(this.num_queued_paths_);
+      this.queue_->enqueue(terminated_paths_kernel, work_size, args);
+    }
+
+    /* Create array of paths that we need to compact, where the path index is bigger
+     * than the number of active paths. */
+    {
+      const i32 work_size = max_active_path_index;
+
+      const DeviceKernelArguments args(
+          &work_size, &d_compact_paths, &d_num_queued_paths, &num_active_paths);
+
+      this.queue_->zero_to_device(this.num_queued_paths_);
+      this.queue_->enqueue(compact_paths_kernel, work_size, args);
+    }
+
+    this.queue_->copy_from_device(this.num_queued_paths_);
+    this.queue_->synchronize();
+
+    const i32 num_compact_paths = this.num_queued_paths_.data()[0];
+
+    /* Move paths into gaps. */
+    if (num_compact_paths > 0) {
+      i32 work_size = num_compact_paths;
+      i32 active_states_offset = 0;
+      i32 terminated_states_offset = num_active_paths;
+
+      const DeviceKernelArguments args(
+          &d_compact_paths, &active_states_offset, &terminated_states_offset, &work_size);
+
+      this.queue_->enqueue(compact_kernel, work_size, args);
+    }
+  }
+
+  i32 num_active_main_paths_paths()
+  {
+    IntegratorQueueCounter *queue_counter = this.integrator_queue_counter_.data();
+
+    i32 num_paths = 0;
+    for (i32 i = 0; i < DEVICE_GPU_KERNEL_INTEGRATOR_NUM; i++) {
+      if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((queue_counter->num_queued[i])>=(0)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "path_trace_work_gpu.cpp" ":" "" "" "993", "num_active_main_paths_paths").stream() << "Failed " << "" "" "queue_counter->num_queued[i]" << " (" << queue_counter->num_queued[i] << ") " << "" "" ">=" << " " << "" "" "0" << " (" << 0 << ") "
+          << "Invalid number of queued states for kernel "
+          << device_kernel_as_string(static_cast<DeviceKernel>(i));
+
+      if (!this.kernel_is_shadow_path((DeviceKernel)i)) {
+        num_paths += queue_counter->num_queued[i];
+      }
+    }
+
+    return num_paths;
+  }
+
+  /* Check whether graphics interop can be used for the PathTraceDisplay update. */
+  bool should_use_graphics_interop(PathTraceDisplay *display)
+  {
+    /* There are few aspects with the graphics interop when using multiple devices caused by the fact
+     * that the PathTraceDisplay has a single texture:
+     *
+     *   CUDA will return `CUDA_ERROR_NOT_SUPPORTED` from `cuGraphicsGLRegisterBuffer()` when
+     *   attempting to register OpenGL PBO which has been mapped. Which makes sense, because
+     *   otherwise one would run into a conflict of where the source of truth is. */
+    if (this.has_multiple_works()) {
+      return false;
+    }
+
+    if (!this.interop_use_checked_) {
+      Device *device = this.queue_->device;
+      this.interop_use_ = device->should_use_graphics_interop(display->graphics_interop_get_device(),
+                                                              true);
+
+      if (this.interop_use_) {
+        if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "path_trace_work_gpu.cpp" ":" "" "" "1023", "should_use_graphics_interop").stream() << "Using graphics interop GPU display update.";
+      }
+      else {
+        if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "path_trace_work_gpu.cpp" ":" "" "" "1026", "should_use_graphics_interop").stream() << "Using naive GPU display update.";
+      }
+
+      this.interop_use_checked_ = true;
+    }
+
+    return this.interop_use_;
+  }
+
+  /* Naive implementation of the `copy_to_display()` which performs film conversion on the
+   * device, then copies pixels to the host and pushes them to the `display`. */
+  void copy_to_display_naive(PathTraceDisplay *display, PassMode pass_mode, const i32 num_samples)
+  {
+    const BufferParams &effective_big_tile_params = (pass_mode == PassMode::DENOISED) ?
+                                                        this.effective_denoised_big_tile_params_ :
+                                                        this.effective_big_tile_params_;
+    const BufferParams &effective_buffer_params = (pass_mode == PassMode::DENOISED) ?
+                                                      this.effective_denoised_buffer_params_ :
+                                                      this.effective_buffer_params_;
+
+    const i32 full_x = effective_buffer_params.full_x;
+    const i32 full_y = effective_buffer_params.full_y;
+    const i32 width = effective_buffer_params.window_width;
+    const i32 height = effective_buffer_params.window_height;
+    const i32 final_width = this.buffers_->params.window_width;
+    const i32 final_height = this.buffers_->params.window_height;
+
+    const i32 texture_x = full_x - effective_big_tile_params.full_x +
+                          effective_buffer_params.window_x - effective_big_tile_params.window_x;
+    const i32 texture_y = full_y - effective_big_tile_params.full_y +
+                          effective_buffer_params.window_y - effective_big_tile_params.window_y;
+
+    /* Re-allocate display memory if needed, and make sure the device pointer is allocated.
+     *
+     * NOTE: allocation happens to the final resolution so that no re-allocation happens on every
+     * change of the resolution divider. However, if the display becomes smaller, shrink the
+     * allocated memory as well. */
+    if (this.display_rgba_half_.data_width != final_width ||
+        this.display_rgba_half_.data_height != final_height)
+    {
+      this.display_rgba_half_.alloc(final_width, final_height);
+      /* TODO(sergey): There should be a way to make sure device-side memory is allocated without
+       * transferring zeroes to the device. */
+      this.queue_->zero_to_device(this.display_rgba_half_);
+    }
+
+    PassAccessor::Destination destination(this.film_->get_display_pass(), pass_mode);
+    destination.d_pixels_half_rgba = this.display_rgba_half_.device_pointer;
+
+    this.get_render_tile_film_pixels(destination, pass_mode, num_samples);
+
+    this.queue_->copy_from_device(this.display_rgba_half_);
+    this.queue_->synchronize();
+
+    display->copy_pixels_to_texture(this.display_rgba_half_.data(), texture_x, texture_y, width, height);
+  }
+
+  /* Implementation of `copy_to_display()` which uses driver's OpenGL/GPU interoperability
+   * functionality, avoiding copy of pixels to the host. */
+  bool copy_to_display_interop(PathTraceDisplay *display,
+                               PassMode pass_mode,
+                               const i32 num_samples)
+  {
+    if (!this.device_graphics_interop_) {
+      this.device_graphics_interop_ = this.queue_->graphics_interop_create();
+    }
+
+    GraphicsInteropBuffer &interop_buffer = display->graphics_interop_get_buffer();
+    this.device_graphics_interop_->set_buffer(interop_buffer);
+
+    const device_ptr d_rgba_half = this.device_graphics_interop_->map();
+    if (!d_rgba_half) {
+      return false;
+    }
+
+    PassAccessor::Destination destination = this.get_display_destination_template(display, pass_mode);
+    destination.d_pixels_half_rgba = d_rgba_half;
+
+    this.get_render_tile_film_pixels(destination, pass_mode, num_samples);
+
+    this.device_graphics_interop_->unmap();
+
+    return true;
+  }
+
+  /* Synchronously run film conversion kernel and store display result in the given destination. */
+  void get_render_tile_film_pixels(const PassAccessor::Destination &destination,
+                                   PassMode pass_mode,
+                                   i32 num_samples)
+  {
+    const KernelFilm &kfilm = this.device_scene_->data.film;
+
+    const PassAccessor::PassAccessInfo pass_access_info = this.get_display_pass_access_info(pass_mode);
+    if (pass_access_info.type == PASS_NONE) {
+      return;
+    }
+
+    const BufferParams &effective_buffer_params = (pass_mode == PassMode::DENOISED) ?
+                                                      this.effective_denoised_buffer_params_ :
+                                                      this.effective_buffer_params_;
+
+    const PassAccessorGPU pass_accessor(this.queue_.get(), pass_access_info, kfilm.exposure, num_samples);
+
+    pass_accessor.get_render_tile_pixels(this.buffers_.get(), effective_buffer_params, destination);
+  }
+
+  i32 adaptive_sampling_convergence_check_count_active(const f32 threshold, bool reset)
+  {
+    device_vector<uint> num_active_pixels(this.device_, "num_active_pixels", MEM_READ_WRITE);
+    num_active_pixels.alloc(1);
+
+    this.queue_->zero_to_device(num_active_pixels);
+
+    const i32 work_size = this.effective_buffer_params_.width * this.effective_buffer_params_.height;
+    if (!work_size) {
+      return 0;
+    }
+
+    const i32 reset_int = reset; /* No bool kernel arguments. */
+
+    const DeviceKernelArguments args(&this.buffers_->buffer.device_pointer,
+                                     &this.effective_buffer_params_.full_x,
+                                     &this.effective_buffer_params_.full_y,
+                                     &this.effective_buffer_params_.width,
+                                     &this.effective_buffer_params_.height,
+                                     &threshold,
+                                     &reset_int,
+                                     &this.effective_buffer_params_.offset,
+                                     &this.effective_buffer_params_.stride,
+                                     &num_active_pixels.device_pointer);
+
+    this.queue_->enqueue(DEVICE_KERNEL_ADAPTIVE_SAMPLING_CONVERGENCE_CHECK, work_size, args);
+
+    this.queue_->copy_from_device(num_active_pixels);
+    this.queue_->synchronize();
+
+    return num_active_pixels.data()[0];
+  }
+
+  void enqueue_adaptive_sampling_filter_x()
+  {
+    const i32 work_size = this.effective_buffer_params_.height;
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((work_size)>(0)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "path_trace_work_gpu.cpp" ":" "" "" "1218", "enqueue_adaptive_sampling_filter_x").stream() << "Failed " << "" "" "work_size" << " (" << work_size << ") " << "" "" ">" << " " << "" "" "0" << " (" << 0 << ") ";
+
+    const DeviceKernelArguments args(&this.buffers_->buffer.device_pointer,
+                                     &this.effective_buffer_params_.full_x,
+                                     &this.effective_buffer_params_.full_y,
+                                     &this.effective_buffer_params_.width,
+                                     &this.effective_buffer_params_.height,
+                                     &this.effective_buffer_params_.offset,
+                                     &this.effective_buffer_params_.stride);
+
+    this.queue_->enqueue(DEVICE_KERNEL_ADAPTIVE_SAMPLING_CONVERGENCE_FILTER_X, work_size, args);
+  }
+
+  void enqueue_adaptive_sampling_filter_y()
+  {
+    const i32 work_size = this.effective_buffer_params_.width;
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((work_size)>(0)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "path_trace_work_gpu.cpp" ":" "" "" "1234", "enqueue_adaptive_sampling_filter_y").stream() << "Failed " << "" "" "work_size" << " (" << work_size << ") " << "" "" ">" << " " << "" "" "0" << " (" << 0 << ") ";
+
+    const DeviceKernelArguments args(&this.buffers_->buffer.device_pointer,
+                                     &this.effective_buffer_params_.full_x,
+                                     &this.effective_buffer_params_.full_y,
+                                     &this.effective_buffer_params_.width,
+                                     &this.effective_buffer_params_.height,
+                                     &this.effective_buffer_params_.offset,
+                                     &this.effective_buffer_params_.stride);
+
+    this.queue_->enqueue(DEVICE_KERNEL_ADAPTIVE_SAMPLING_CONVERGENCE_FILTER_Y, work_size, args);
+  }
+
+  bool has_shadow_catcher() const { return this.device_scene_->data.integrator.has_shadow_catcher; }
+
+  /* Count how many currently scheduled paths can still split. */
+  i32 shadow_catcher_count_possible_splits()
+  {
+    if (this.max_active_main_path_index_ == 0) {
+      return 0;
+    }
+
+    if (!this.has_shadow_catcher()) {
+      return 0;
+    }
+
+    this.queue_->zero_to_device(this.num_queued_paths_);
+
+    const i32 work_size = this.max_active_main_path_index_;
+    device_ptr d_num_queued_paths = this.num_queued_paths_.device_pointer;
+
+    const DeviceKernelArguments args(&work_size, &d_num_queued_paths);
+
+    this.queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_SHADOW_CATCHER_COUNT_POSSIBLE_SPLITS, work_size, args);
+    this.queue_->copy_from_device(this.num_queued_paths_);
+    this.queue_->synchronize();
+
+    return this.num_queued_paths_.data()[0];
+  }
+
+  /* Kernel properties. */
+  bool kernel_uses_sorting(DeviceKernel kernel)
+  {
+    return (kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE ||
+            kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE);
+  }
+
+  bool kernel_creates_shadow_paths(DeviceKernel kernel)
+  {
+    return (kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE ||
+            kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE ||
+            kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE ||
+            kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME ||
+            kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME_RAY_MARCHING ||
+            kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_DEDICATED_LIGHT);
+  }
+
+  bool kernel_creates_ao_paths(DeviceKernel kernel)
+  {
+    return (this.device_scene_->data.kernel_features & KERNEL_FEATURE_AO) &&
+           (kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE ||
+            kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE);
+  }
+
+  bool kernel_is_shadow_path(DeviceKernel kernel)
+  {
+    return (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW ||
+            kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW ||
+            kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE);
+  }
+
+  i32 kernel_max_active_main_path_index(DeviceKernel kernel)
+  {
+    return (this.kernel_is_shadow_path(kernel)) ? this.integrator_next_shadow_path_index_.data()[0] :
+                                             this.max_active_main_path_index_;
+  }
+
+  /* Integrator queue. */
+  std::UniquePtr<DeviceQueue> queue_;
+
+  /* Scheduler which gives work to path tracing threads. */
+  WorkTileScheduler work_tile_scheduler_;
+
+  /* Integrate state for paths. */
+  IntegratorStateGPU integrator_state_gpu_;
+  /* SoA arrays for integrator state. */
+  vector<std::UniquePtr<device_memory>> integrator_state_soa_;
+  u64 integrator_state_soa_kernel_features_;
+  i32 integrator_state_soa_volume_stack_size_ = 0;
+  /* Keep track of number of queued kernels. */
+  device_vector<IntegratorQueueCounter> integrator_queue_counter_;
+  /* Shader sorting. */
+  device_vector<i32> integrator_shader_sort_counter_;
+  device_vector<i32> integrator_shader_raytrace_sort_counter_;
+  device_vector<i32> integrator_shader_sort_prefix_sum_;
+  device_vector<i32> integrator_shader_sort_partition_key_offsets_;
+  /* Path split. */
+  device_vector<i32> integrator_next_main_path_index_;
+  device_vector<i32> integrator_next_shadow_path_index_;
+
+  /* Temporary buffer to get an array of queued path for a particular kernel. */
+  device_vector<i32> queued_paths_;
+  device_vector<i32> num_queued_paths_;
+
+  /* Temporary buffer for passing work tiles to kernel. */
+  device_vector<KernelWorkTile> work_tiles_;
+
+  /* Temporary buffer used by the copy_to_display() whenever graphics interoperability is not
+   * available. Is allocated on-demand. */
+  device_vector<half4> display_rgba_half_;
+
+  std::UniquePtr<DeviceGraphicsInterop> device_graphics_interop_;
+
+  /* Cached result of device->should_use_graphics_interop(). */
+  bool interop_use_checked_ = false;
+  bool interop_use_ = false;
+
+  /* Number of partitions to sort state indices into prior to material sort. */
+  i32 num_sort_partitions_;
+
+  /* Maximum number of concurrent integrator states. */
+  i32 max_num_paths_;
+
+  /* Minimum number of paths which keeps the device bust. If the actual number of paths falls below
+   * this value more work will be scheduled. */
+  i32 min_num_active_main_paths_;
+
+  /* Maximum path index, effective number of paths used may be smaller than
+   * the size of the integrator_state_ buffer so can avoid iterating over the
+   * full buffer. */
+  i32 max_active_main_path_index_;
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+private usize estimate_single_state_size(const u64 kernel_features,
+                                         const i32 volume_stack_size)
+{
+  usize state_size = 0;
+
+// macro written out at its uses: KERNEL_STRUCT_VOLUME_STACK_SIZE
+
+// state_template.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/************************************ Path State *****************************/
+
+for (i32 array_index = 0;; array_index++) {
+/* Index of a pixel within the device render buffer where this path will write its result.
+ * To get an actual offset within the buffer the value needs to be multiplied by the
+ * `kernel_data.film.pass_stride`.
+ *
+ * The multiplication is delayed for later, so that state can use 32bit integer. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u32>::gpu_type) : 0;
+/* Current sample number. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u32>::gpu_type) : 0;
+/* Current ray bounce depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Current transparent ray bounce depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Current diffuse ray bounce depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Current glossy ray bounce depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Current transmission ray bounce depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Current volume ray bounce depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Current volume bounds ray bounce depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Current portal ray bounce depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_NODE_PORTAL).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* DeviceKernel bit indicating queued kernels. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Random number generator per-pixel info. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u32>::gpu_type) : 0;
+/* Random number dimension offset. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* enum PathRayVisibilityFlag, limited to bits from PATH_RAY_VISIBILITY_ALL */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u8>::gpu_type) : 0;
+/* enum PathRayFlag */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u32>::gpu_type) : 0;
+/* enum PathRayMNEE */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u8>::gpu_type) : 0;
+/* Index of shadow state path used for storing MNEE state. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_MNEE).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+/* Majorant volume optical depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+/* Multiple importance sampling
+ * The PDF of BSDF sampling at the last scatter point, which is at ray distance
+ * zero and distance. Note that transparency and volume attenuation increase
+ * the ray tmin but keep P unmodified so that this works. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+/* Object at last scatter point for light linking. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_LIGHT_LINKING).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+/* Normal at last scatter point for light tree. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<packed_float3>::gpu_type) : 0;
+/* Filter glossy. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+/* Continuation probability for path termination. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<FloatCompressedOnGPU>::gpu_type) : 0;
+/* Throughput. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<PackedSpectrum>::gpu_type) : 0;
+/* Factor to multiple with throughput to get remove any guiding PDFS.
+ * Such throughput without guiding PDFS is used for Russian roulette termination. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+/* Ratio of throughput to distinguish diffuse / glossy / transmission render passes. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_LIGHT_PASSES).test(kernel_features)) ? sizeof(gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_LIGHT_PASSES).test(kernel_features)) ? sizeof(gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type) : 0;
+/* Denoising. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_DENOISING).test(kernel_features)) ? sizeof(gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type) : 0;
+/* Shader sorting. */
+/* TODO: compress as uint16? or leave out entirely and recompute key in sorting code? */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u32>::gpu_type) : 0;
+(void)array_index; break; }
+
+/************************************** Ray ***********************************/
+
+for (i32 array_index = 0;; array_index++) {
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<packed_float3>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<packed_float3>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<FloatCompressedOnGPU>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<FloatCompressedOnGPU>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_LIGHT_TREE).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+(void)array_index; break; }
+
+/*************************** Intersection result ******************************/
+
+/* Result from scene intersection. */
+for (i32 array_index = 0;; array_index++) {
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+(void)array_index; break; }
+
+/*************** Subsurface closure state for subsurface kernel ***************/
+
+for (i32 array_index = 0;; array_index++) {
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_SUBSURFACE).test(kernel_features)) ? sizeof(gpu_state_storage<PackedSpectrum>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_SUBSURFACE).test(kernel_features)) ? sizeof(gpu_state_storage<packed_float3>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_SUBSURFACE).test(kernel_features)) ? sizeof(gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_SUBSURFACE).test(kernel_features)) ? sizeof(gpu_state_storage<FloatCompressedOnGPU>::gpu_type) : 0;
+(void)array_index; break; }
+
+/********************************** Volume Stack ******************************/
+
+for (i32 array_index = 0;; array_index++) {
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_VOLUME).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_VOLUME).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+if (array_index >= (volume_stack_size) - 1) { break; } }
+
+/************************************ Path Guiding *****************************/
+for (i32 array_index = 0;; array_index++) {
+/* Current path segment of the random walk/path. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) ? sizeof(gpu_state_storage<u64>::gpu_type) : 0;
+/* If surface guiding is enabled */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) ? sizeof(gpu_state_storage<bool>::gpu_type) : 0;
+/* Random number used for additional guiding decisions (e.g., cache query, selection to use guiding
+ * or BSDF sampling) */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) ? sizeof(gpu_state_storage<FloatCompressedOnGPU>::gpu_type) : 0;
+/* The probability to use surface guiding (i.e., diffuse sampling prob * guiding prob). */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) ? sizeof(gpu_state_storage<FloatCompressedOnGPU>::gpu_type) : 0;
+/* Probability of sampling a BSSRDF closure instead of a BSDF closure. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) ? sizeof(gpu_state_storage<FloatCompressedOnGPU>::gpu_type) : 0;
+/* If volume guiding is enabled */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) ? sizeof(gpu_state_storage<bool>::gpu_type) : 0;
+/* Random number used for additional guiding decisions (e.g., cache query, selection to use guiding
+ * or BSDF sampling) */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) ? sizeof(gpu_state_storage<FloatCompressedOnGPU>::gpu_type) : 0;
+/* The probability to use surface guiding (i.e., diffuse sampling prob * guiding prob). */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) ? sizeof(gpu_state_storage<FloatCompressedOnGPU>::gpu_type) : 0;
+(void)array_index; break; }
+
+/******************************* Shadow linking *******************************/
+
+for (i32 array_index = 0;; array_index++) {
+/* Number of dedicated light hits along the shadow ray. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_SHADOW_LINKING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Copy of primitive and object from the last main path intersection. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_SHADOW_LINKING).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_SHADOW_LINKING).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+(void)array_index; break; }
+// (the end of state_template.h)
+
+// shadow_state_template.h, written here as the preprocessor reads it (in-place-includes.txt)
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/********************************* Shadow Path State **************************/
+
+for (i32 array_index = 0;; array_index++) {
+/* Index of a pixel within the device render buffer. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u32>::gpu_type) : 0;
+/* Current sample number. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u32>::gpu_type) : 0;
+/* Random number generator per-pixel info. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u32>::gpu_type) : 0;
+/* Random number dimension offset. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Current ray bounce depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Current transparent ray bounce depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Current diffuse ray bounce depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Current glossy ray bounce depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Current transmission ray bounce depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Current volume bounds ray bounce depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Current portal ray bounce depth. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_NODE_PORTAL).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* DeviceKernel bit indicating queued kernels. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* enum PathRayVisibilityFlag, limited to bits from PATH_RAY_VISIBILITY_ALL  */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u8>::gpu_type) : 0;
+/* enum PathRayFlag */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u32>::gpu_type) : 0;
+/* Throughput. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<PackedSpectrum>::gpu_type) : 0;
+/* Throughput for shadow pass. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_AO_ADDITIVE).test(kernel_features)) ? sizeof(gpu_state_storage<PackedSpectrum>::gpu_type) : 0;
+/* Ratio of throughput to distinguish diffuse / glossy / transmission render passes. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_LIGHT_PASSES).test(kernel_features)) ? sizeof(gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_LIGHT_PASSES).test(kernel_features)) ? sizeof(gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type) : 0;
+/* Packed number of intersections found by ray-tracing, and on GPU also the resume hit index
+ * and skip_volume flag for cache miss handling.
+ * Note that this is the total number of intersections for the shadow ray.
+ * The number of recorded intersections in the shadow_isect array might be different as it contains
+ * up INTEGRATOR_SHADOW_ISECT_SIZE closest intersections. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u16>::gpu_type) : 0;
+/* Light group. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<u8>::gpu_type) : 0;
+/* Path guiding. */
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) ? sizeof(gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) ? sizeof(gpu_state_storage<u64>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_GUIDING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+/* Only need when path tracing without the light tree. Stored as a single float to save
+ * space, as we do not expect to make it a big difference. */
+state_size += (KernelFeatureRequest(KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING, KERNEL_FEATURE_LIGHT_TREE)).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+(void)array_index; break; }
+
+/********************************** Shadow Ray *******************************/
+
+for (i32 array_index = 0;; array_index++) {
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<packed_float3>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<packed_float3>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<FloatCompressedOnGPU>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<FloatCompressedOnGPU>::gpu_type) : 0;
+(void)array_index; break; }
+
+/*********************** Shadow Intersection result **************************/
+
+/* Result from scene intersection.
+ * It contains INTEGRATOR_SHADOW_ISECT_SIZE closest intersections of the shadow ray. */
+for (i32 array_index = 0;; array_index++) {
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<f32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+if (array_index >= INTEGRATOR_SHADOW_ISECT_SIZE_GPU - 1) { break; } }
+
+/**************************** Shadow Volume Stack *****************************/
+
+for (i32 array_index = 0;; array_index++) {
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_VOLUME).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+state_size += (KernelFeatureRequest(KERNEL_FEATURE_VOLUME).test(kernel_features)) ? sizeof(gpu_state_storage<i32>::gpu_type) : 0;
+if (array_index >= (volume_stack_size) - 1) { break; } }
+// (the end of shadow_state_template.h)
+
+  return state_size;
+}
+}

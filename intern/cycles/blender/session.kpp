@@ -1,0 +1,1168 @@
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace blender {
+struct Depsgraph;
+}  // namespace blender
+
+namespace ccl {
+class BlenderSession {
+ public:
+  BlenderSession(blender::RenderEngine &b_engine,
+                 blender::UserDef &b_userpref,
+                 blender::Main &b_data,
+                 bool preview_osl)
+      : session(nullptr),
+        scene(nullptr),
+        sync(nullptr),
+        b_engine(b_engine),
+        b_userpref(b_userpref),
+        b_data(&b_data),
+        b_render(RE_engine_get_render_data(b_engine.re)),
+        b_depsgraph(nullptr),
+        b_scene(nullptr),
+        b_screen(nullptr),
+        b_v3d(nullptr),
+        b_rv3d(nullptr),
+        width(0),
+        height(0),
+        pixelsize(1.0f),
+        preview_osl(preview_osl),
+        use_developer_ui(b_userpref.experimental.use_cycles_debug &&
+                         (b_userpref.flag & blender::USER_DEVELOPER_UI) != 0)
+  {
+    /* offline render */
+    this.background = true;
+    this.last_redraw_time = 0.0;
+    this.start_resize_time = 0.0;
+    this.last_status_time = 0.0;
+  }
+
+  BlenderSession(blender::RenderEngine &b_engine,
+                 blender::UserDef &b_userpref,
+                 blender::Main &b_data,
+                 blender::bScreen *b_screen,
+                 blender::View3D *b_v3d,
+                 blender::RegionView3D *b_rv3d,
+                 const i32 width,
+                 i32 height)
+      : session(nullptr),
+        scene(nullptr),
+        sync(nullptr),
+        b_engine(b_engine),
+        b_userpref(b_userpref),
+        b_data(&b_data),
+        b_render(nullptr),
+        b_depsgraph(nullptr),
+        b_scene(nullptr),
+        b_screen(b_screen),
+        b_v3d(b_v3d),
+        b_rv3d(b_rv3d),
+        width(width),
+        height(height),
+        pixelsize(blender::U.pixelsize),
+        preview_osl(false),
+        use_developer_ui(b_userpref.experimental.use_cycles_debug &&
+                         (b_userpref.flag & blender::USER_DEVELOPER_UI) != 0)
+  {
+    /* 3d view render */
+    this.background = false;
+    this.last_redraw_time = 0.0;
+    this.start_resize_time = 0.0;
+    this.last_status_time = 0.0;
+  }
+
+  ~BlenderSession() { this.free_session(); }
+
+  /* session */
+  void create_session()
+  {
+    const SessionParams session_params = BlenderSync::get_session_params(
+        this.b_engine, this.b_userpref, *this.b_scene, this.background, this.pixelsize);
+    const SceneParams scene_params = BlenderSync::get_scene_params(
+        this.b_userpref, *this.b_data, *this.b_scene, this.background, this.use_developer_ui);
+
+    /* reset status/progress */
+    this.last_status = "";
+    this.last_error = "";
+    this.last_progress = -1.0;
+    this.start_resize_time = 0.0;
+
+    /* create session */
+    this.session = std::makeUnique<Session>(session_params, scene_params);
+    this.session->progress.set_update_callback([&this] { this.tag_redraw(); });
+    this.session->progress.set_cancel_callback([&this] { this.test_cancel(); });
+    this.session->set_pause(this.view_paused);
+
+    /* create scene */
+    this.scene = this.session->scene.get();
+    this.scene->name = BKE_id_name(this.b_scene->id);
+
+    /* create sync */
+    this.sync = std::makeUnique<BlenderSync>(
+        this.b_engine, *this.b_data, *this.b_scene, this.scene, !this.background, this.use_developer_ui, this.session->progress);
+    if (this.b_v3d) {
+      this.sync->sync_view(this.b_depsgraph, this.b_v3d, this.b_rv3d, this.width, this.height);
+    }
+    else {
+      this.sync->sync_camera(*this.b_render, this.width, this.height, "");
+    }
+
+    /* set buffer parameters */
+    const BufferParams buffer_params = BlenderSync::get_buffer_params(
+        this.b_v3d, this.b_rv3d, this.scene->camera, this.width, this.height);
+    this.session->reset(session_params, buffer_params);
+
+    /* Viewport and preview (as in, material preview) does not do tiled rendering, so can inform
+     * engine that no tracking of the tiles state is needed.
+     * The offline rendering will make a decision when tile is being written. The penalty of asking
+     * the engine to keep track of tiles state is minimal, so there is nothing to worry about here
+     * about possible single-tiled final render. */
+    if ((this.b_engine.flag & blender::RE_ENGINE_PREVIEW) == 0 && !this.b_v3d) {
+      this.b_engine.flag |= blender::RE_ENGINE_HIGHLIGHT_TILES;
+    }
+  }
+
+  void free_session()
+  {
+    if (this.session) {
+      this.session->cancel(true);
+    }
+
+    this.sync.reset();
+    this.session.reset();
+
+    this.display_driver_ = nullptr;
+  }
+
+  void reset_session(blender::Main &b_data, blender::Depsgraph &b_depsgraph)
+  {
+    /* Update data, scene and depsgraph pointers. These can change after undo. */
+    this.b_data = &b_data;
+    this.b_depsgraph = &b_depsgraph;
+    this.b_scene = DEG_get_evaluated_scene(&b_depsgraph);
+    if (this.sync) {
+      this.sync->reset(*this.b_data, *this.b_scene);
+    }
+
+    if (this.preview_osl) {
+      blender::PointerRNA scene_rna_ptr = RNA_id_pointer_create(&this.b_scene->id);
+      blender::PointerRNA cscene = RNA_pointer_get(&scene_rna_ptr, "cycles");
+      RNA_boolean_set(&cscene, "shading_system", this.preview_osl);
+    }
+
+    if (this.b_v3d) {
+      this.b_render = &this.b_scene->r;
+    }
+    else {
+      this.b_render = RE_engine_get_render_data(this.b_engine.re);
+      this.width = render_resolution_x(*this.b_render);
+      this.height = render_resolution_y(*this.b_render);
+    }
+
+    const bool is_new_session = (this.session == nullptr);
+    if (is_new_session) {
+      /* Initialize session and remember it was just created so not to
+       * re-create it below.
+       */
+      this.create_session();
+    }
+
+    if (this.b_v3d) {
+      /* NOTE: We need to create session, but all the code from below
+       * will make viewport render to stuck on initialization.
+       */
+      return;
+    }
+
+    const SessionParams session_params = BlenderSync::get_session_params(
+        this.b_engine, this.b_userpref, *this.b_scene, this.background, this.pixelsize);
+    const SceneParams scene_params = BlenderSync::get_scene_params(
+        this.b_userpref, b_data, *this.b_scene, this.background, this.use_developer_ui);
+
+    if (this.scene->params.modified(scene_params) || this.session->params.modified(session_params) ||
+             (this.b_render->mode & blender::R_PERSISTENT_DATA) == 0)
+    {
+      /* if scene or session parameters changed, it's easier to simply re-create
+       * them rather than trying to distinguish which settings need to be updated
+       */
+      if (!is_new_session) {
+        this.free_session();
+        this.create_session();
+      }
+      return;
+    }
+
+    this.session->progress.reset();
+
+    /* peak memory usage should show current render peak, not peak for all renders
+     * made by this render session
+     */
+    this.session->stats.mem_peak.store(this.session->stats.mem_used.load());
+
+    if (is_new_session) {
+      /* Sync object should be re-created for new scene. */
+      this.sync = std::makeUnique<BlenderSync>(
+          this.b_engine, b_data, *this.b_scene, this.scene, !this.background, this.use_developer_ui, this.session->progress);
+    }
+    else {
+      /* Sync recalculations to do just the required updates. */
+      this.sync->sync_recalc(b_depsgraph, this.b_screen, this.b_v3d, this.b_rv3d);
+    }
+
+    this.sync->sync_camera(*this.b_render, this.width, this.height, "");
+
+    const BufferParams buffer_params = BlenderSync::get_buffer_params(
+        nullptr, nullptr, this.scene->camera, this.width, this.height);
+    this.session->reset(session_params, buffer_params);
+
+    /* reset time */
+    this.start_resize_time = 0.0;
+
+    {
+      const thread_scoped_lock lock(this.draw_state_.mutex);
+      this.draw_state_.last_pass_index = -1;
+    }
+  }
+
+  /* offline render */
+  void render(blender::Depsgraph &b_depsgraph_)
+  {
+    this.b_depsgraph = &b_depsgraph_;
+
+    if (this.session->progress.get_cancel()) {
+      this.update_status_progress();
+      return;
+    }
+
+    /* Create driver to write out render results. */
+    this.ensure_display_driver_if_needed();
+    this.session->set_output_driver(std::makeUnique<BlenderOutputDriver>(this.b_engine));
+
+    this.session->full_buffer_written_cb = [&](string_view filename) { this.full_buffer_written(filename); };
+
+    blender::ViewLayer &b_view_layer = *DEG_get_evaluated_view_layer(this.b_depsgraph);
+
+    /* get buffer parameters */
+    const SessionParams session_params = BlenderSync::get_session_params(
+        this.b_engine, this.b_userpref, *this.b_scene, this.background, this.pixelsize);
+    BufferParams buffer_params = BlenderSync::get_buffer_params(
+        this.b_v3d, this.b_rv3d, this.scene->camera, this.width, this.height);
+
+    /* temporary render result to find needed passes and views */
+    blender::RenderResult *b_rr = RE_engine_begin_result(
+        &this.b_engine, 0, 0, 1, 1, b_view_layer.name, nullptr);
+    blender::RenderLayer *b_rlay = b_rr->layers.first();
+
+    {
+      const thread_scoped_lock lock(this.draw_state_.mutex);
+      this.b_rlay_name = b_view_layer.name;
+
+      /* Signal that the display pass is to be updated. */
+      this.draw_state_.last_pass_index = -1;
+    }
+
+    /* Compute render passes and film settings. */
+    this.sync->sync_render_passes(*b_rlay, b_view_layer);
+
+    const i32 num_views = b_rr->views.count();
+
+    for (const auto [view_index, b_view] : b_rr->views.enumerate()) {
+      this.b_rview_name = b_view.name;
+
+      buffer_params.layer = b_view_layer.name;
+      buffer_params.view = this.b_rview_name;
+
+      /* set the current view */
+      RE_engine_active_view_set(&this.b_engine, this.b_rview_name.c_str());
+
+      /* Force update in this case, since the camera transform on each frame changes
+       * in different views. This could be optimized by somehow storing the animated
+       * camera transforms separate from the fixed stereo transform. */
+      if ((this.scene->need_motion() != Scene::MOTION_NONE) && view_index > 0) {
+        this.sync->tag_update();
+      }
+
+      /* update scene */
+      this.sync->sync_camera(*this.b_render, this.width, this.height, this.b_rview_name.c_str());
+      this.sync->sync_data(*this.b_render,
+                           *this.b_depsgraph,
+                      this.b_screen,
+                      this.b_v3d,
+                      this.b_rv3d,
+                      this.width,
+                      this.height,
+                      session_params.denoise_device);
+
+      /* At the moment we only free if we are not doing multi-view
+       * (or if we are rendering the last view). See #58142/D4239 for discussion.
+       */
+      const bool can_free_cache = (view_index == num_views - 1);
+      if (can_free_cache) {
+        this.sync->free_data_after_sync(*this.b_depsgraph);
+      }
+
+      this.builtin_images_load();
+
+      /* Attempt to free all data which is held by Blender side, since at this
+       * point we know that we've got everything to render current view layer.
+       */
+      if (can_free_cache) {
+        this.free_blender_memory_if_possible();
+      }
+
+      /* Make sure all views have different noise patterns. - hardcoded value just to make it
+       * random
+       */
+      if (view_index != 0) {
+        i32 seed = this.scene->integrator->get_seed();
+        seed += hash_uint2(seed, hash_uint2(view_index * 0xdeadbeef, 0));
+        this.scene->integrator->set_seed(seed);
+      }
+
+      /* Update number of samples per layer. */
+      const i32 samples = this.sync->get_layer_samples();
+      const bool bound_samples = this.sync->get_layer_bound_samples();
+
+      SessionParams effective_session_params = session_params;
+      if (samples != 0 && (!bound_samples || (samples < session_params.samples))) {
+        effective_session_params.samples = samples;
+      }
+
+      /* Update session itself. */
+      this.session->reset(effective_session_params, buffer_params);
+
+      /* render */
+      if ((this.b_engine.flag & blender::RE_ENGINE_PREVIEW) == 0 && this.background && This::print_render_stats) {
+        this.scene->enable_update_stats();
+      }
+
+      this.session->start();
+      this.session->wait();
+
+      if ((this.b_engine.flag & blender::RE_ENGINE_PREVIEW) == 0 && this.background && This::print_render_stats) {
+        RenderStats stats;
+        this.session->collect_statistics(&stats);
+        printf("Render statistics:\n%s\n", stats.full_report().c_str());
+      }
+
+      if (this.session->progress.get_cancel()) {
+        break;
+      }
+    }
+
+    /* add metadata */
+    this.stamp_view_layer_metadata(this.scene, this.b_rlay_name);
+
+    /* free result without merging */
+    RE_engine_end_result(&this.b_engine, b_rr, true, false, false);
+
+    /* When tiled rendering is used there will be no "write" done for the tile. Forcefully clear
+     * highlighted tiles now, so that the highlight will be removed while processing full frame
+     * from file. */
+    RE_engine_tile_highlight_clear_all(&this.b_engine);
+
+    f64 total_time;
+    f64 render_time;
+    this.session->progress.get_time(total_time, render_time);
+    if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "session.cpp" ":" "" "" "474", "render").stream() << "Total render time: " << total_time;
+    if (__builtin_expect(!!(LOG_LEVEL_INFO <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_INFO, "session.cpp" ":" "" "" "475", "render").stream() << "Render time (without synchronization): " << render_time;
+  }
+
+  void render_frame_finish()
+  {
+    /* Processing of all layers and views is done. Clear the strings so that we can communicate
+     * progress about reading files and denoising them. */
+    this.b_rlay_name = "";
+    this.b_rview_name = "";
+
+    if ((this.b_render->mode & blender::R_PERSISTENT_DATA) == 0) {
+      /* Free the sync object so that it can properly dereference nodes from the scene graph before
+       * the graph is freed. */
+      this.sync.reset();
+
+      this.session->device_free();
+    }
+
+    for (const string_view filename : this.full_buffer_files_) {
+      this.session->process_full_buffer_from_disk(filename);
+      if (this.check_and_report_session_error()) {
+        break;
+      }
+    }
+
+    for (const string_view filename : this.full_buffer_files_) {
+      path_remove(filename);
+    }
+
+    /* Clear output driver. */
+    this.session->set_output_driver(nullptr);
+    this.session->full_buffer_written_cb = nullptr;
+
+    /* The display driver is the source of drawing context for both drawing and possible graphics
+     * interoperability objects in the path trace. Once the frame is finished the OpenGL context
+     * might be freed form Blender side. Need to ensure that all GPU resources are freed prior to
+     * that point.
+     * Ideally would only do this when OpenGL context is actually destroyed, but there is no way to
+     * know when this happens (at least in the code at the time when this comment was written).
+     * The penalty of re-creating resources on every frame is unlikely to be noticed. */
+    this.display_driver_ = nullptr;
+    this.session->set_display_driver(nullptr);
+
+    /* All the files are handled.
+     * Clear the list so that this session can be re-used by Persistent Data. */
+    this.full_buffer_files_.clear();
+  }
+
+  void bake(blender::Depsgraph &b_depsgraph_,
+            blender::Object &b_object,
+            const std::String &bake_type,
+            const i32 bake_filter,
+            const i32 bake_width,
+            const i32 bake_height)
+  {
+    this.b_depsgraph = &b_depsgraph_;
+
+    /* Get session parameters. */
+    const SessionParams session_params = BlenderSync::get_session_params(
+        this.b_engine, this.b_userpref, *this.b_scene, this.background, this.pixelsize);
+
+    /* Initialize bake manager, before we load the baking kernels. */
+    this.scene->bake_manager->set_baking(this.scene, true);
+
+    this.session->set_display_driver(nullptr);
+    this.session->set_output_driver(std::makeUnique<BlenderOutputDriver>(this.b_engine));
+    this.session->full_buffer_written_cb = [&](string_view filename) { this.full_buffer_written(filename); };
+
+    /* Sync scene. */
+    this.sync->set_bake_target(b_object);
+    this.sync->sync_camera(*this.b_render, this.width, this.height, "");
+    this.sync->sync_data(*this.b_render,
+                         *this.b_depsgraph,
+                    this.b_screen,
+                    this.b_v3d,
+                    this.b_rv3d,
+                    this.width,
+                    this.height,
+                    session_params.denoise_device);
+
+    /* Save the current state of the denoiser, as it might be disabled by the pass configuration
+     * (for passed which do not support denoising). */
+    Integrator *integrator = this.scene->integrator;
+    const bool was_denoiser_enabled = integrator->get_use_denoise();
+
+    /* Add render pass that we want to bake, and name it Combined so that it is
+     * used as that on the Blender side. */
+    if (!bake_setup_pass(this.scene, bake_type, bake_filter)) {
+      this.session->cancel(true);
+    }
+
+    /* Always use transparent background for baking. */
+    this.scene->background->set_transparent(true);
+
+    if (!this.session->progress.get_cancel()) {
+      /* Load built-in images from Blender. */
+      this.builtin_images_load();
+    }
+
+    /* Object might have been disabled for rendering or excluded in some
+     * other way, in that case Blender will report a warning afterwards. */
+    Object *bake_object = nullptr;
+    if (!this.session->progress.get_cancel()) {
+      for (Object *ob : this.scene->objects) {
+        if (ob->get_is_bake_target()) {
+          bake_object = ob;
+          break;
+        }
+      }
+    }
+
+    /* For the shadow pass, temporarily mark the object as a shadow catcher. */
+    const bool was_shadow_catcher = (bake_object) ? bake_object->get_is_shadow_catcher() : false;
+    if (bake_object && bake_type == "SHADOW") {
+      bake_object->set_is_shadow_catcher(true);
+    }
+
+    if (bake_object && !this.session->progress.get_cancel()) {
+      /* Get buffer parameters. */
+      BufferParams buffer_params;
+      buffer_params.width = bake_width;
+      buffer_params.height = bake_height;
+      buffer_params.window_width = bake_width;
+      buffer_params.window_height = bake_height;
+      /* Unique layer name for multi-image baking. */
+      buffer_params.layer = string_printf("bake_%d\n", this.bake_id++);
+
+      /* Update session. */
+      this.session->reset(session_params, buffer_params);
+
+      this.session->progress.set_update_callback([&this] { this.update_bake_progress(); });
+    }
+
+    /* Perform bake. Check cancel to avoid crash with incomplete scene data. */
+    if (bake_object && !this.session->progress.get_cancel()) {
+      this.session->start();
+      this.session->wait();
+    }
+
+    /* Restore object state. */
+    if (bake_object) {
+      bake_object->set_is_shadow_catcher(was_shadow_catcher);
+    }
+
+    /* Restore the state of denoiser to before it was possibly disabled by the pass, so that the
+     * next baking pass can use the original value. */
+    integrator->set_use_denoise(was_denoiser_enabled);
+  }
+
+  void full_buffer_written(string_view filename) { this.full_buffer_files_.emplace_back(filename); }
+
+  /* interactive updates */
+  void synchronize(blender::Depsgraph &b_depsgraph_)
+  {
+    /* only used for viewport render */
+    if (!this.b_v3d) {
+      return;
+    }
+
+    /* on session/scene parameter changes, we recreate session entirely */
+    const SessionParams session_params = BlenderSync::get_session_params(
+        this.b_engine, this.b_userpref, *this.b_scene, this.background, this.pixelsize);
+    const SceneParams scene_params = BlenderSync::get_scene_params(
+        this.b_userpref, *this.b_data, *this.b_scene, this.background, this.use_developer_ui);
+
+    if (this.session->params.modified(session_params) || this.scene->params.modified(scene_params)) {
+      this.free_session();
+      this.create_session();
+    }
+
+    this.ensure_display_driver_if_needed();
+
+    /* increase samples and render time, but never decrease */
+    this.session->set_samples(session_params.samples);
+    this.session->set_time_limit(session_params.time_limit);
+
+    /* copy recalc flags, outside of mutex so we can decide to do the real
+     * synchronization at a later time to not block on running updates */
+    this.sync->sync_recalc(b_depsgraph_, this.b_screen, this.b_v3d, this.b_rv3d);
+
+    /* don't do synchronization if on pause */
+    if (this.view_paused) {
+      this.tag_update();
+      return;
+    }
+
+    /* try to acquire mutex. if we don't want to or can't, come back later */
+    if (!this.session->ready_to_reset() || !this.session->scene->mutex.try_lock()) {
+      this.tag_update();
+      return;
+    }
+
+    /* data and camera synchronize */
+    this.b_depsgraph = &b_depsgraph_;
+
+    this.sync->sync_data(*this.b_render,
+                         *this.b_depsgraph,
+                    this.b_screen,
+                    this.b_v3d,
+                    this.b_rv3d,
+                    this.width,
+                    this.height,
+                    session_params.denoise_device);
+
+    if (this.b_rv3d) {
+      this.sync->sync_view(this.b_depsgraph, this.b_v3d, this.b_rv3d, this.width, this.height);
+    }
+    else {
+      this.sync->sync_camera(*this.b_render, this.width, this.height, "");
+    }
+
+    /* get buffer parameters */
+    const BufferParams buffer_params = BlenderSync::get_buffer_params(
+        this.b_v3d, this.b_rv3d, this.scene->camera, this.width, this.height);
+
+    /* reset if needed */
+    if (this.scene->need_reset()) {
+      this.session->reset(session_params, buffer_params);
+
+      /* After session reset, so device is not accessing image data anymore. */
+      this.builtin_images_load();
+
+      /* reset time */
+      this.start_resize_time = 0.0;
+    }
+
+    /* unlock */
+    this.session->scene->mutex.unlock();
+
+    /* Start rendering thread, if it's not running already. Do this
+     * after all scene data has been synced at least once. */
+    this.session->start();
+  }
+
+  /* drawing */
+  void draw(blender::bScreen &b_screen, blender::SpaceImage &space_image)
+  {
+    if (!this.session || !this.session->scene) {
+      /* Offline render drawing does not force the render engine update, which means it's possible
+       * that the Session is not created yet. */
+      return;
+    }
+
+    const thread_scoped_lock lock(this.draw_state_.mutex);
+
+    const i32 pass_index = space_image.iuser.pass;
+    if (pass_index != this.draw_state_.last_pass_index) {
+      blender::RenderPass *b_display_pass = RE_engine_pass_by_index_get(
+          &this.b_engine, this.b_rlay_name.c_str(), pass_index);
+      if (!b_display_pass) {
+        /* Fall back to displaying the first pass, like image editor drawing does too. */
+        b_display_pass = RE_engine_pass_by_index_get(&this.b_engine, this.b_rlay_name.c_str(), 0);
+      }
+      if (!b_display_pass) {
+        return;
+      }
+
+      Scene *scene = this.session->scene.get();
+
+      /* Only try to lock, so the user interface stays responsive while
+       * the session thread holds the mutex. */
+      const thread_scoped_lock lock(scene->mutex, std::tryToLock);
+      if (!lock) {
+        return;
+      }
+
+      const Pass *pass = Pass::find(scene->passes, b_display_pass->name);
+      if (!pass) {
+        return;
+      }
+
+      scene->film->set_display_pass(pass->get_type());
+
+      this.draw_state_.last_pass_index = pass_index;
+    }
+
+    if (this.display_driver_) {
+      blender::PointerRNA space_image_rna_ptr = RNA_pointer_create_id_subdata(
+          b_screen.id, blender::RNA_SpaceImageEditor, &space_image);
+      f32 zoom[2];
+      RNA_float_get_array(&space_image_rna_ptr, "zoom", zoom);
+      this.display_driver_->set_zoom(zoom[0], zoom[1]);
+    }
+
+    this.session->draw();
+  }
+
+  void view_draw(const i32 w, const i32 h)
+  {
+    /* Update navigating state. */
+    const bool dimensions_changed = (this.width != w || this.height != h || this.pixelsize != blender::U.pixelsize);
+    const bool is_navigating = region_view3d_navigating_or_transforming(this.b_rv3d) ||
+                               dimensions_changed;
+    this.session->set_navigating(is_navigating);
+
+    /* before drawing, we verify camera and viewport size changes, because
+     * we do not get update callbacks for those, we must detect them here */
+    if (this.session->ready_to_reset()) {
+      bool reset = false;
+
+      /* If dimensions changed, reset. We need to check pixel size here because
+       * it's only valid during drawing, as it can change per window. */
+      if (dimensions_changed) {
+        if (this.start_resize_time == 0.0) {
+          /* don't react immediately to resizes to avoid flickery resizing
+           * of the viewport, and some window managers changing the window
+           * size temporarily on unminimize */
+          this.start_resize_time = time_dt();
+          this.tag_redraw();
+        }
+        else if (time_dt() - this.start_resize_time < 0.2) {
+          this.tag_redraw();
+        }
+        else {
+          this.width = w;
+          this.height = h;
+          this.pixelsize = blender::U.pixelsize;
+          reset = true;
+        }
+      }
+
+      /* try to acquire mutex. if we can't, come back later */
+      if (!this.session->scene->mutex.try_lock()) {
+        this.tag_update();
+      }
+      else {
+        /* update camera from 3d view */
+
+        this.sync->sync_view(this.b_depsgraph, this.b_v3d, this.b_rv3d, this.width, this.height);
+
+        if (this.scene->camera->is_modified()) {
+          reset = true;
+        }
+
+        this.session->scene->mutex.unlock();
+      }
+
+      /* reset if requested */
+      if (reset) {
+        const SessionParams session_params = BlenderSync::get_session_params(
+            this.b_engine, this.b_userpref, *this.b_scene, this.background, this.pixelsize);
+        const BufferParams buffer_params = BlenderSync::get_buffer_params(
+            this.b_v3d, this.b_rv3d, this.scene->camera, this.width, this.height);
+        if (this.view_paused == false) {
+          this.session->reset(session_params, buffer_params);
+          this.start_resize_time = 0.0;
+        }
+      }
+    }
+    else {
+      this.tag_update();
+    }
+
+    /* update status and progress for 3d view draw */
+    this.update_status_progress();
+
+    /* draw */
+    this.session->draw();
+  }
+
+  void view_pause(const bool pause)
+  {
+    this.view_paused = pause;
+    this.session->set_pause(pause);
+  }
+
+  void tag_redraw()
+  {
+    if (this.background) {
+      /* update stats and progress, only for background here because
+       * in 3d view we do it in draw for thread safety reasons */
+      this.update_status_progress();
+
+      /* offline render, redraw if timeout passed */
+      if (time_dt() - this.last_redraw_time > 1.0) {
+        this.b_engine.flag |= blender::RE_ENGINE_DO_DRAW;
+        this.last_redraw_time = time_dt();
+      }
+    }
+    else {
+      /* tell blender that we want to redraw */
+      this.b_engine.flag |= blender::RE_ENGINE_DO_DRAW;
+    }
+  }
+
+  void tag_update()
+  {
+    /* tell blender that we want to get another update callback */
+    this.b_engine.flag |= blender::RE_ENGINE_DO_UPDATE;
+  }
+
+  void get_status(std::String &status, std::String &substatus) { this.session->progress.get_status(status, substatus); }
+
+  void get_progress(f64 &progress, f64 &total_time, f64 &render_time)
+  {
+    this.session->progress.get_time(total_time, render_time);
+    progress = this.session->progress.get_progress();
+  }
+
+  void test_cancel()
+  {
+    /* test if we need to cancel rendering */
+    if (this.background) {
+      if (RE_engine_test_break(&this.b_engine)) {
+        this.session->progress.set_cancel("Cancelled");
+      }
+    }
+  }
+
+  void update_status_progress()
+  {
+    std::String timestatus;
+    std::String status;
+    std::String substatus;
+    this.get_status(status, substatus);
+    if (this.background && !substatus.empty()) {
+      status << " | " + substatus;
+    }
+
+    f64 progress;
+    f64 total_time;
+    f64 render_time;
+    this.get_progress(progress, total_time, render_time);
+
+    const f32 mem_used = (f32)this.session->stats.mem_used.load() / 1024.0f / 1024.0f;
+    const f32 mem_peak = (f32)this.session->stats.mem_peak.load() / 1024.0f / 1024.0f;
+    if (this.background) {
+      if (progress > 0) {
+        const f64 remaining_time = this.session->get_estimated_remaining_time();
+        if (remaining_time > 0) {
+          timestatus = "Remaining: " + time_human_readable_from_seconds(remaining_time) + " | ";
+        }
+      }
+
+      timestatus << string_printf("Mem: %dM | ", (i32)ceilf(mem_used));
+    }
+
+    const f64 current_time = time_dt();
+    /* When rendering in a window, redraw the status at least once per second to keep things
+     * up to date. For headless rendering, only report when something significant changes to
+     * keep the console output readable. */
+    if (status != this.last_status || (!This::headless && (current_time - this.last_status_time) > 1.0)) {
+      RE_engine_update_stats(&this.b_engine, "", (timestatus + status).c_str());
+      RE_engine_update_memory_stats(&this.b_engine, mem_used, mem_peak);
+      this.last_status = status;
+      this.last_status_time = current_time;
+    }
+    if (progress != this.last_progress) {
+      RE_engine_update_progress(&this.b_engine, (f32)progress);
+      this.last_progress = progress;
+    }
+
+    this.check_and_report_session_error();
+  }
+
+  void update_bake_progress()
+  {
+    const f64 progress = this.session->progress.get_progress();
+
+    if (progress != this.last_progress) {
+      RE_engine_update_progress(&this.b_engine, (f32)progress);
+      this.last_progress = progress;
+    }
+  }
+
+  bool background;
+  bool view_paused = false;
+  std::UniquePtr<Session> session;
+  Scene *scene;
+  std::UniquePtr<BlenderSync> sync;
+  f64 last_redraw_time;
+
+  blender::RenderEngine &b_engine;
+  blender::UserDef &b_userpref;
+  blender::Main *b_data;
+  blender::RenderData *b_render;
+  blender::Depsgraph *b_depsgraph;
+  /* NOTE: Blender's scene might become invalid after call
+   * #free_blender_memory_if_possible(). */
+  blender::Scene *b_scene;
+  blender::bScreen *b_screen;
+  blender::View3D *b_v3d;
+  blender::RegionView3D *b_rv3d;
+  std::String b_rlay_name;
+  std::String b_rview_name;
+
+  std::String last_status;
+  std::String last_error;
+  f64 last_progress;
+  f64 last_status_time;
+
+  i32 width, height;
+  f32 pixelsize;
+  bool preview_osl;
+  f64 start_resize_time;
+
+  bool use_developer_ui;
+
+  /* Global state which is common for all render sessions created from Blender.
+   * Usually denotes command line arguments.
+   */
+  static DeviceTypeMask device_override;
+
+  /* Blender is running from the command line, no windows are shown and some
+   * extra render optimization is possible (possible to free draw-only data and
+   * so on.
+   */
+  static bool headless;
+
+  static bool print_render_stats;
+
+ protected:
+  void stamp_view_layer_metadata(Scene *scene, const std::String &view_layer_name)
+  {
+    blender::RenderResult *b_rr = RE_engine_get_result(&this.b_engine);
+    const std::String prefix = "cycles." + view_layer_name + ".";
+
+    /* Configured number of samples for the view layer. */
+    BKE_render_result_stamp_data(
+        b_rr, (prefix + "samples").c_str(), to_string(this.session->params.samples).c_str());
+
+    /* Store ranged samples information. */
+    /* TODO(sergey): Need to bring this information back. */
+
+    /* Write cryptomatte metadata. */
+    if (scene->film->get_cryptomatte_passes() & CRYPT_OBJECT) {
+      add_cryptomatte_layer(*b_rr,
+                            view_layer_name + ".CryptoObject",
+                            scene->object_manager->get_cryptomatte_objects(scene));
+    }
+    if (scene->film->get_cryptomatte_passes() & CRYPT_MATERIAL) {
+      add_cryptomatte_layer(*b_rr,
+                            view_layer_name + ".CryptoMaterial",
+                            scene->shader_manager->get_cryptomatte_materials(scene));
+    }
+    if (scene->film->get_cryptomatte_passes() & CRYPT_ASSET) {
+      add_cryptomatte_layer(*b_rr,
+                            view_layer_name + ".CryptoAsset",
+                            scene->object_manager->get_cryptomatte_assets(scene));
+    }
+
+    /* Store synchronization and bare-render times. */
+    f64 total_time;
+    f64 render_time;
+    this.session->progress.get_time(total_time, render_time);
+    BKE_render_result_stamp_data(
+        b_rr, (prefix + "total_time").c_str(), time_human_readable_from_seconds(total_time).c_str());
+    BKE_render_result_stamp_data(b_rr,
+                                 (prefix + "render_time").c_str(),
+                                 time_human_readable_from_seconds(render_time).c_str());
+    BKE_render_result_stamp_data(b_rr,
+                                 (prefix + "synchronization_time").c_str(),
+                                 time_human_readable_from_seconds(total_time - render_time).c_str());
+  }
+
+  /* Check whether session error happened.
+   * If so, it is reported to the render engine and true is returned.
+   * Otherwise false is returned. */
+  bool check_and_report_session_error()
+  {
+    if (!this.session->progress.get_error()) {
+      return false;
+    }
+
+    const std::String error = this.session->progress.get_error_message();
+    if (error != this.last_error) {
+      /* TODO(sergey): Currently C++ RNA API doesn't let us to use mnemonic name for the variable.
+       * Would be nice to have this figured out.
+       *
+       * For until then, 1 << 5 means RPT_ERROR. */
+      RE_engine_report(&this.b_engine, 1 << 5, error.c_str());
+      RE_engine_set_error_message(&this.b_engine, error.c_str());
+      this.last_error = error;
+    }
+
+    return true;
+  }
+
+  void builtin_images_load();
+
+  /* Is used after each render layer synchronization is done with the goal
+   * of freeing render engine data which is held from Blender side (for
+   * example, dependency graph).
+   */
+  void free_blender_memory_if_possible()
+  {
+    if (!this.background) {
+      /* During interactive render we can not free anything: attempts to save
+       * memory would cause things to be allocated and evaluated for every
+       * updated sample.
+       */
+      return;
+    }
+    RE_engine_free_blender_memory(&this.b_engine);
+  }
+
+  void ensure_display_driver_if_needed()
+  {
+    if (this.display_driver_) {
+      /* Driver is already created. */
+      return;
+    }
+
+    if (This::headless) {
+      /* No display needed for headless. */
+      return;
+    }
+
+    if ((this.b_engine.flag & blender::RE_ENGINE_PREVIEW) != 0) {
+      /* TODO(sergey): Investigate whether DisplayDriver can be used for the preview as well. */
+      return;
+    }
+
+    std::UniquePtr<BlenderDisplayDriver> display_driver = std::makeUnique<BlenderDisplayDriver>(
+        this.b_engine, *this.b_scene, this.b_rv3d, this.background);
+    this.display_driver_ = display_driver.get();
+    this.session->set_display_driver(std::move(display_driver));
+  }
+
+  struct {
+    thread_mutex mutex;
+    i32 last_pass_index = -1;
+  } draw_state_;
+
+  /* NOTE: The BlenderSession references the display driver. */
+  BlenderDisplayDriver *display_driver_ = nullptr;
+
+  vector<std::String> full_buffer_files_;
+
+  i32 bake_id = 0;
+};
+}
+
+/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+DeviceTypeMask BlenderSession::device_override = DEVICE_MASK_ALL;
+bool BlenderSession::headless = false;
+bool BlenderSession::print_render_stats = false;
+
+private void add_cryptomatte_layer(blender::RenderResult &b_rr, std::String name, std::String manifest)
+{
+  const std::String identifier = string_printf("%08x",
+                                               util_murmur_hash3(name.c_str(), name.length(), 0));
+  const std::String prefix = "cryptomatte/" + identifier.substr(0, 7) + "/";
+
+  render_add_metadata(b_rr, prefix + "name", name);
+  render_add_metadata(b_rr, prefix + "hash", "MurmurHash3_32");
+  render_add_metadata(b_rr, prefix + "conversion", "uint32_to_float32");
+  render_add_metadata(b_rr, prefix + "manifest", manifest);
+}
+
+private bool bake_setup_pass(Scene *scene, const std::String &bake_type, const i32 bake_filter)
+{
+  Integrator *integrator = scene->integrator;
+  Film *film = scene->film;
+
+  const bool filter_direct = (bake_filter & blender::R_BAKE_PASS_FILTER_DIRECT) != 0;
+  const bool filter_indirect = (bake_filter & blender::R_BAKE_PASS_FILTER_INDIRECT) != 0;
+  const bool filter_color = (bake_filter & blender::R_BAKE_PASS_FILTER_COLOR) != 0;
+
+  PassType type = PASS_NONE;
+  bool use_direct_light = false;
+  bool use_indirect_light = false;
+  bool include_albedo = false;
+
+  /* Data passes. */
+  if (bake_type == "POSITION") {
+    type = PASS_POSITION;
+  }
+  else if (bake_type == "NORMAL") {
+    type = PASS_NORMAL;
+  }
+  else if (bake_type == "UV") {
+    type = PASS_UV;
+  }
+  else if (bake_type == "ROUGHNESS") {
+    type = PASS_ROUGHNESS;
+  }
+  else if (bake_type == "EMIT") {
+    type = PASS_EMISSION;
+  }
+  /* Environment pass. */
+  else if (bake_type == "ENVIRONMENT") {
+    type = PASS_BACKGROUND;
+  }
+  /* AO pass. */
+  else if (bake_type == "AO") {
+    type = PASS_AO;
+  }
+  /* Shadow pass. */
+  else if (bake_type == "SHADOW") {
+    /* Bake as combined pass, together with marking the object as a shadow catcher. */
+    type = PASS_SHADOW_CATCHER;
+    film->set_use_approximate_shadow_catcher(true);
+
+    use_direct_light = true;
+    use_indirect_light = true;
+    include_albedo = true;
+
+    integrator->set_use_diffuse(true);
+    integrator->set_use_glossy(true);
+    integrator->set_use_transmission(true);
+    integrator->set_use_emission(true);
+  }
+  /* Combined pass. */
+  else if (bake_type == "COMBINED") {
+    type = PASS_COMBINED;
+    film->set_use_approximate_shadow_catcher(true);
+
+    use_direct_light = filter_direct;
+    use_indirect_light = filter_indirect;
+    include_albedo = filter_color;
+
+    integrator->set_use_diffuse((bake_filter & blender::R_BAKE_PASS_FILTER_DIFFUSE) != 0);
+    integrator->set_use_glossy((bake_filter & blender::R_BAKE_PASS_FILTER_GLOSSY) != 0);
+    integrator->set_use_transmission((bake_filter & blender::R_BAKE_PASS_FILTER_TRANSM) != 0);
+    integrator->set_use_emission((bake_filter & blender::R_BAKE_PASS_FILTER_EMIT) != 0);
+  }
+  /* Light component passes. */
+  else if ((bake_type == "DIFFUSE") || (bake_type == "GLOSSY") || (bake_type == "TRANSMISSION")) {
+    use_direct_light = filter_direct;
+    use_indirect_light = filter_indirect;
+    include_albedo = filter_color;
+
+    integrator->set_use_diffuse(bake_type == "DIFFUSE");
+    integrator->set_use_glossy(bake_type == "GLOSSY");
+    integrator->set_use_transmission(bake_type == "TRANSMISSION");
+
+    if (bake_type == "DIFFUSE") {
+      if (filter_direct && filter_indirect) {
+        type = PASS_DIFFUSE;
+      }
+      else if (filter_direct) {
+        type = PASS_DIFFUSE_DIRECT;
+      }
+      else if (filter_indirect) {
+        type = PASS_DIFFUSE_INDIRECT;
+      }
+      else {
+        type = PASS_DIFFUSE_COLOR;
+      }
+    }
+    else if (bake_type == "GLOSSY") {
+      if (filter_direct && filter_indirect) {
+        type = PASS_GLOSSY;
+      }
+      else if (filter_direct) {
+        type = PASS_GLOSSY_DIRECT;
+      }
+      else if (filter_indirect) {
+        type = PASS_GLOSSY_INDIRECT;
+      }
+      else {
+        type = PASS_GLOSSY_COLOR;
+      }
+    }
+    else if (bake_type == "TRANSMISSION") {
+      if (filter_direct && filter_indirect) {
+        type = PASS_TRANSMISSION;
+      }
+      else if (filter_direct) {
+        type = PASS_TRANSMISSION_DIRECT;
+      }
+      else if (filter_indirect) {
+        type = PASS_TRANSMISSION_INDIRECT;
+      }
+      else {
+        type = PASS_TRANSMISSION_COLOR;
+      }
+    }
+  }
+
+  if (type == PASS_NONE) {
+    return false;
+  }
+
+  /* Create pass. */
+  Pass *pass = scene->create_node<Pass>();
+  pass->set_name(ustring("Combined"));
+  pass->set_type(type);
+  pass->set_include_albedo(include_albedo);
+
+  /* Disable direct indirect light for performance when not needed. */
+  integrator->set_use_direct_light(use_direct_light);
+  integrator->set_use_indirect_light(use_indirect_light);
+
+  /* Disable denoiser if the pass does not support it.
+   * For the passes which support denoising follow the user configuration. */
+  const PassInfo pass_info = Pass::get_info(type);
+  if (integrator->get_use_denoise() && !pass_info.support_denoise) {
+    integrator->set_use_denoise(false);
+  }
+
+  return true;
+}
+}

@@ -1,0 +1,593 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+private using namespace volk;
+
+namespace blender::gpu {
+class VKTopLevelAS : public TopLevelAS {
+  /** Handle of the acceleration structure. */
+  VkAccelerationStructureKHR vk_acceleration_structure_ = VK_NULL_HANDLE;
+  VkDeviceAddress vk_device_address_ = 0;
+  u32 max_primitive_count_;
+
+  /** Backing buffer for the VkAccelerationStructure handle.  */
+  VKBuffer buffer_;
+  /** Create info for building the acceleration structure using the render graph.  */
+  render_graph::VKBuildAccelerationStructureNode::CreateInfo build_acceleration_structure_info_ =
+      {};
+
+  Vector<VkAccelerationStructureInstanceKHR> instances_;
+  Vector<const BottomLevelAS *> blas_per_instance_;
+  VKBuffer instances_buffer_;
+  bool is_dirty_ = true;
+
+ public:
+  VKTopLevelAS() = delete;
+
+  implicit VKTopLevelAS(const char *name) : TopLevelAS(name), max_primitive_count_(0)
+  {
+    render_graph::VKBuildAccelerationStructureNode::Data &node_data =
+        this.build_acceleration_structure_info_.node_data;
+
+    node_data.vk_acceleration_structure_build_geometry_info = {
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+        nullptr,
+        VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+            VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        VK_NULL_HANDLE,
+        VK_NULL_HANDLE,
+        0,
+        nullptr,
+        nullptr,
+        {0}};
+  }
+
+  ~VKTopLevelAS()
+  {
+    VKDiscardPool &discard_pool = VKDiscardPool::discard_pool_get();
+    if (this.vk_acceleration_structure_) {
+      discard_pool.discard_acceleration_structure(this.vk_acceleration_structure_);
+      this.vk_acceleration_structure_ = VK_NULL_HANDLE;
+    }
+    if (this.buffer_.is_allocated()) {
+      this.buffer_.free();
+    }
+  }
+
+  InstanceID add_instance(const BottomLevelAS &blas_, const float4x4 &mat, u8 mask) override
+  {
+    assert(this.vk_acceleration_structure_ == VK_NULL_HANDLE, "Adding instances to an existing acceleration structure isn't supported. "
+                   "Updating an existing instance of an acceleration structure is supported via the "
+                   "update_instance methods.");
+
+    VKDevice &device = VKBackend::get().device;
+    const VkPhysicalDeviceAccelerationStructurePropertiesKHR &acceleration_structure_properties =
+        device.physical_device_acceleration_structure_properties_get();
+    if (this.max_primitive_count_ == acceleration_structure_properties.maxInstanceCount) {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "vk_ray_tracing.cc" ":" "" "" "72", "add_instance", "Cannot add instance to top level acceleration structure as the number of "
+                 "instances is larger than the GPU can handle."); } } ((void)0);
+      return {-1};
+    }
+
+    InstanceID instance_id = {this.max_primitive_count_};
+    /* The API order is row major. Transpose the matrix. */
+    this.instances_.append(VkAccelerationStructureInstanceKHR{
+        {{{mat.x.x, mat.y.x, mat.z.x, mat.w.x},
+          {mat.x.y, mat.y.y, mat.z.y, mat.w.y},
+          {mat.x.z, mat.y.z, mat.z.z, mat.w.z}}},
+        0,    /* instanceCustomIndex */
+        mask, /* mask */
+        0,    /* instanceShaderBindingTableRecordOffset */
+        0,    /* flags */
+        0,    /* device address */
+          });
+    this.blas_per_instance_.append(&blas_);
+    this.max_primitive_count_ += 1;
+    this.is_dirty_ = true;
+
+    return instance_id;
+  }
+
+  void update_instance(InstanceID instance_id, const float4x4 &mat, u8 mask) override
+  {
+    assert(instance_id.id < this.max_primitive_count_);
+    if (instance_id.id < 0 || instance_id.id >= this.max_primitive_count_) {
+      return;
+    }
+
+    VkAccelerationStructureInstanceKHR &instance = this.instances_[instance_id.id];
+    /* The API order is row major. Transpose the matrix. */
+    instance.transform.matrix[0][0] = mat.x.x;
+    instance.transform.matrix[0][1] = mat.y.x;
+    instance.transform.matrix[0][2] = mat.z.x;
+    instance.transform.matrix[0][3] = mat.w.x;
+    instance.transform.matrix[1][0] = mat.x.y;
+    instance.transform.matrix[1][1] = mat.y.y;
+    instance.transform.matrix[1][2] = mat.z.y;
+    instance.transform.matrix[1][3] = mat.w.y;
+    instance.transform.matrix[2][0] = mat.x.z;
+    instance.transform.matrix[2][1] = mat.y.z;
+    instance.transform.matrix[2][2] = mat.z.z;
+    instance.transform.matrix[2][3] = mat.w.z;
+    instance.mask = mask;
+
+    this.is_dirty_ = true;
+  }
+
+  void build() override
+  {
+    VKDevice &device = VKBackend::get().device;
+    const VkPhysicalDeviceAccelerationStructurePropertiesKHR &acceleration_structure_properties =
+        device.physical_device_acceleration_structure_properties_get();
+
+    const bool do_update = this.vk_acceleration_structure_ != VK_NULL_HANDLE;
+    if (do_update && !this.is_dirty_) {
+      return;
+    }
+
+    this.build_acceleration_structure_info_.src_buffers.clear_and_keep_capacity();
+    this.build_acceleration_structure_info_.src_acceleration_structures.clear_and_keep_capacity();
+
+    for (i64 blas_index : this.instances_.index_range()) {
+      VkAccelerationStructureInstanceKHR &instance = this.instances_[blas_index];
+      const VKBottomLevelAS &blas = unwrap(*this.blas_per_instance_[blas_index]);
+      if (blas.vk_device_address() == 0) {
+        { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "vk_ray_tracing.cc" ":" "" "" "141", "build", "Cannot add blas to top level acceleration structure as the blas "
+                   "doesn't have a device address."); } } ((void)0);
+        return;
+      }
+      instance.accelerationStructureReference = blas.vk_device_address();
+      this.build_acceleration_structure_info_.src_acceleration_structures.add(blas.vk_buffer());
+    }
+
+    /* Create the instances buffer and upload the instance data. */
+    VKContext &context = *VKContext::get();
+    usize instances_buffer_size = this.instances_.size() * sizeof(VkAccelerationStructureInstanceKHR);
+    if (!this.instances_buffer_.is_allocated()) {
+      this.instances_buffer_.create(
+          instances_buffer_size,
+          VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+              VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+          VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+          0,
+          0.8f,
+          false,
+          this.name_get());
+    }
+
+    /* Update the instances buffer. */
+    if (instances_buffer_size != 0) {
+      if (instances_buffer_size < 65536) {
+        /* Only use udpate_render_graph for buffers < 64Kb. */
+        /* Make a copy of the instances data as the update render graph takes ownership and needs to
+         * be a guarded allocation. */
+        void *copy_of_data = MEM_new_uninitialized(instances_buffer_size, "build");
+        memcpy(copy_of_data, this.instances_.data(), instances_buffer_size);
+        this.instances_buffer_.update_render_graph(context, copy_of_data);
+      }
+      else {
+        /* Create a staging buffer otherwise. */
+        VKStagingBuffer staging_buffer(this.instances_buffer_, VKStagingBuffer::Direction::HostToDevice);
+        VKBuffer &buffer = staging_buffer.host_buffer_get();
+        if (buffer.is_allocated()) {
+          staging_buffer.host_buffer_get().update_immediately(this.instances_.data());
+          staging_buffer.copy_to_device(context);
+        }
+        else {
+          this.buffer_.clear(context, 0u);
+          { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "vk_ray_tracing.cc" ":" "" "" "186", "build", "Unable to upload data to TLAS buffer via a staging buffer as the staging buffer "
+              "could not be allocated."); } } ((void)0);
+        }
+      }
+    }
+
+    this.build_acceleration_structure_info_.src_buffers.add(this.instances_buffer_.resource());
+
+    render_graph::VKBuildAccelerationStructureNode::Data &node_data =
+        this.build_acceleration_structure_info_.node_data;
+    VkAccelerationStructureKHR old_acceleration_structure = this.vk_acceleration_structure_;
+
+    if (!do_update) {
+      /* Initialize the geometry data with the instances. */
+      node_data.vk_acceleration_structure_build_range_infos.append(VkAccelerationStructureBuildRangeInfoKHR{this.max_primitive_count_, 0, 0, 0});
+      VkAccelerationStructureGeometryKHR vk_acceleration_structure_geometry = {
+          VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+          nullptr,
+          VK_GEOMETRY_TYPE_INSTANCES_KHR};
+      vk_acceleration_structure_geometry.geometry.instances = {
+          VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+          nullptr,
+          VK_FALSE,
+          {this.instances_buffer_.device_address_get()}};
+      vk_acceleration_structure_geometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+      node_data.vk_acceleration_structure_geometries.append(vk_acceleration_structure_geometry);
+    }
+    else {
+      node_data.vk_acceleration_structure_build_geometry_info.mode =
+          VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+      node_data.vk_acceleration_structure_build_geometry_info.srcAccelerationStructure =
+          old_acceleration_structure;
+    }
+
+    VkAccelerationStructureBuildGeometryInfoKHR build_geometry_infos = {
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+        nullptr,
+        VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+            VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR,
+        do_update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR :
+                    VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        do_update ? old_acceleration_structure : VK_NULL_HANDLE,
+        VK_NULL_HANDLE,
+        u32(node_data.vk_acceleration_structure_geometries.size()),
+        node_data.vk_acceleration_structure_geometries.data(),
+        nullptr,
+        {0}};
+
+    /* Determine acceleration structure + scratch space */
+    VkAccelerationStructureBuildSizesInfoKHR vk_acceleration_structure_build_sizes_info = {
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    device.functions.vkGetAccelerationStructureBuildSizesKHR(
+        device.vk_handle(),
+        VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+        &build_geometry_infos,
+        &this.max_primitive_count_,
+        &vk_acceleration_structure_build_sizes_info);
+
+    /* Allocate acceleration structure + backing buffer */
+    if (this.buffer_.is_allocated()) {
+      this.buffer_.free();
+    }
+    this.buffer_.create(vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
+                        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                        0,
+                        1.0f,
+                        false,
+                   this.name_get());
+    assert(this.buffer_.is_allocated());
+
+    VkAccelerationStructureCreateInfoKHR vk_acceleration_structure_create_info = {
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+        nullptr,
+        0,
+        this.buffer_.vk_handle(),
+        0,
+        vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
+        VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        0};
+    device.functions.vkCreateAccelerationStructureKHR(device.vk_handle(),
+                                                      &vk_acceleration_structure_create_info,
+                                                      nullptr,
+                                                      &this.vk_acceleration_structure_);
+    assert(this.vk_acceleration_structure_ != VK_NULL_HANDLE);
+    debug::object_label(this.vk_acceleration_structure_, this.name_get());
+
+    assert((do_update && this.vk_device_address_ != 0) || (!do_update && this.vk_device_address_ == 0));
+    this.vk_device_address_ = 0;
+    VkAccelerationStructureDeviceAddressInfoKHR vk_acceleration_structure_device_address_info = {
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+        nullptr,
+        this.vk_acceleration_structure_,
+    };
+    this.vk_device_address_ = device.functions.vkGetAccelerationStructureDeviceAddressKHR(
+        device.vk_handle(), &vk_acceleration_structure_device_address_info);
+    assert(this.vk_device_address_ != 0);
+
+    /* Create scratch space for building */
+    /* TODO: Only create when size differs from previous allocation. */
+    VKBuffer device_scratch_space;
+    device_scratch_space.create(
+        do_update ? vk_acceleration_structure_build_sizes_info.updateScratchSize :
+                    vk_acceleration_structure_build_sizes_info.buildScratchSize,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        VmaAllocationCreateFlags(0),
+        1.0,
+        false,
+        this.name_get(),
+        acceleration_structure_properties.minAccelerationStructureScratchOffsetAlignment);
+    assert(device_scratch_space.is_allocated());
+    assert(device_scratch_space.device_address_get());
+
+    build_geometry_infos.scratchData.deviceAddress = device_scratch_space.device_address_get();
+    node_data.vk_acceleration_structure_build_geometry_info.scratchData.deviceAddress =
+        device_scratch_space.device_address_get();
+    node_data.vk_acceleration_structure_build_geometry_info.dstAccelerationStructure =
+        this.vk_acceleration_structure_;
+    this.build_acceleration_structure_info_.dst_acceleration_structure = this.buffer_.resource();
+    this.build_acceleration_structure_info_.scratch_buffer = device_scratch_space.resource();
+
+    render_graph::VKRenderGraph &render_graph = context.render_graph();
+    render_graph.add_node(this.build_acceleration_structure_info_);
+    if (old_acceleration_structure) {
+      context.discard_pool.discard_acceleration_structure(old_acceleration_structure);
+    }
+    this.is_dirty_ = false;
+  }
+
+  void bind(i32 slot) override
+  {
+    VKContext &context = *VKContext::get();
+    context.state_manager_get().toplevelas_bind(this, slot);
+  }
+
+  VkAccelerationStructureKHR vk_acceleration_structure() const
+  {
+    assert(this.vk_acceleration_structure_ != VK_NULL_HANDLE);
+    return this.vk_acceleration_structure_;
+  }
+
+  const VKResourceWithHandle<VkBuffer> &vk_buffer() const  // TODO: Rename?
+  {
+    return this.buffer_.resource();
+  }
+
+  VkDeviceAddress vk_device_address() const
+  {
+    assert(this.vk_device_address_ != 0);
+    return this.vk_device_address_;
+  }
+};
+
+class VKBottomLevelAS : public BottomLevelAS {
+  /** Handle of the acceleration structure. */
+  VkAccelerationStructureKHR vk_acceleration_structure_ = VK_NULL_HANDLE;
+  VkDeviceAddress vk_device_address_ = 0;
+  Vector<u32> max_primitive_count_per_geometry_;
+
+  /** Backing buffer for the VkAccelerationStructure handle.  */
+  VKBuffer buffer_;
+  /** Create info for building the acceleration structure using the render graph.  */
+  render_graph::VKBuildAccelerationStructureNode::CreateInfo build_acceleration_structure_info_ =
+      {};
+
+ public:
+  VKBottomLevelAS() = delete;
+
+  implicit VKBottomLevelAS(const char *name) : BottomLevelAS(name)
+  {
+    render_graph::VKBuildAccelerationStructureNode::Data &node_data =
+        this.build_acceleration_structure_info_.node_data;
+    node_data.vk_acceleration_structure_build_geometry_info = {
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+        nullptr,
+        VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        VK_NULL_HANDLE,
+        VK_NULL_HANDLE,
+        0,
+        nullptr,
+        nullptr,
+        {0}};
+  }
+
+  ~VKBottomLevelAS()
+  {
+    VKDiscardPool &discard_pool = VKDiscardPool::discard_pool_get();
+    if (this.vk_acceleration_structure_) {
+      discard_pool.discard_acceleration_structure(this.vk_acceleration_structure_);
+      this.vk_acceleration_structure_ = VK_NULL_HANDLE;
+    }
+    if (this.buffer_.is_allocated()) {
+      this.buffer_.free();
+    }
+  }
+
+  void add_geometry(IndexBuf &index_buffer_, VertBuf &vertex_buffer_) override
+  {
+    assert(this.vk_acceleration_structure_ == VK_NULL_HANDLE, "Updating an existing acceleration structure isn't implemented.");
+
+    VKDevice &device = VKBackend::get().device;
+    const VkPhysicalDeviceAccelerationStructurePropertiesKHR &acceleration_structure_properties =
+        device.physical_device_acceleration_structure_properties_get();
+    if (this.build_acceleration_structure_info_.node_data.vk_acceleration_structure_geometries.size() >=
+             acceleration_structure_properties.maxGeometryCount)
+    {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "vk_ray_tracing.cc" ":" "" "" "373", "add_geometry", "Cannot add geometry to bottom level acceleration structure as the number of "
+                 "geometries is larger than the GPU can handle."); } } ((void)0);
+      return;
+    }
+
+    VKVertexBuffer &vertex_buffer = unwrap(vertex_buffer_);
+    VKIndexBuffer &index_buffer = unwrap(index_buffer_);
+    index_buffer.ensure_updated();
+    vertex_buffer.ensure_updated();
+
+    if (!vertex_buffer.has_device_address()) {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "vk_ray_tracing.cc" ":" "" "" "385", "add_geometry", "Cannot add geometry to bottom level acceleration structure as the vertex buffer "
+                 "doesn't have a device address. This could be an out of memory issue."); } } ((void)0);
+      return;
+    }
+    if (!index_buffer.has_device_address()) {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "vk_ray_tracing.cc" ":" "" "" "391", "add_geometry", "Cannot add geometry to bottom level acceleration structure as the index buffer "
+                 "doesn't have a device address. This could be an out of memory issue."); } } ((void)0);
+      return;
+    }
+    const VkFormat vertex_format = vertex_buffer.to_vk_format();
+    if (vertex_format == VK_FORMAT_UNDEFINED) {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "vk_ray_tracing.cc" ":" "" "" "398", "add_geometry", "Cannot add geometry to bottom level acceleration structure as the format of the "
+                 "vertex buffer cannot be determined."); } } ((void)0);
+      return;
+    }
+
+    this.build_acceleration_structure_info_.node_data.vk_acceleration_structure_geometries.append(
+        VkAccelerationStructureGeometryKHR{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+         nullptr,
+         VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         {
+             {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+              nullptr,
+              vertex_format,
+              {vertex_buffer.device_address_get()},
+              vertex_buffer.format.stride,
+              vertex_buffer.vertex_len - 1,
+              index_buffer.vk_index_type(),
+              {index_buffer.device_address_get()},
+              {0}},
+         },
+         VK_GEOMETRY_OPAQUE_BIT_KHR});
+    const u32 num_primitives = u32(index_buffer.index_len_get() / 3);
+    this.build_acceleration_structure_info_.node_data.vk_acceleration_structure_build_range_infos.append(
+        VkAccelerationStructureBuildRangeInfoKHR{num_primitives,
+         index_buffer.index_start_get() * (index_buffer.is_32bit() ? 4u : 2u),
+         index_buffer.index_base_get(),
+         0});
+    this.max_primitive_count_per_geometry_.append(num_primitives);
+
+    this.build_acceleration_structure_info_.src_buffers.add(index_buffer.resource());
+    this.build_acceleration_structure_info_.src_buffers.add(vertex_buffer.resource());
+  }
+
+  void build() override
+  {
+    assert(this.vk_acceleration_structure_ == VK_NULL_HANDLE);
+    VKDevice &device = VKBackend::get().device;
+    const VkPhysicalDeviceAccelerationStructurePropertiesKHR &acceleration_structure_properties =
+        device.physical_device_acceleration_structure_properties_get();
+
+    render_graph::VKBuildAccelerationStructureNode::Data &node_data =
+        this.build_acceleration_structure_info_.node_data;
+
+    VkAccelerationStructureBuildGeometryInfoKHR build_geometry_infos = {
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+        nullptr,
+        VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        VK_NULL_HANDLE,
+        VK_NULL_HANDLE,
+        u32(node_data.vk_acceleration_structure_geometries.size()),
+        node_data.vk_acceleration_structure_geometries.data(),
+        nullptr,
+        {0}};
+
+    /* Determine acceleration structure + scratch space */
+    VkAccelerationStructureBuildSizesInfoKHR vk_acceleration_structure_build_sizes_info = {
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    device.functions.vkGetAccelerationStructureBuildSizesKHR(
+        device.vk_handle(),
+        VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+        &build_geometry_infos,
+        this.max_primitive_count_per_geometry_.data(),
+        &vk_acceleration_structure_build_sizes_info);
+
+    /* Allocate acceleration structure + backing buffer */
+    this.buffer_.create(vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
+                        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                        0,
+                        1.0f,
+                        false,
+                   this.name_get());
+    assert(this.buffer_.is_allocated());
+
+    VkAccelerationStructureCreateInfoKHR vk_acceleration_structure_create_info = {
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+        nullptr,
+        0,
+        this.buffer_.vk_handle(),
+        0,
+        vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
+        VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        0};
+    device.functions.vkCreateAccelerationStructureKHR(device.vk_handle(),
+                                                      &vk_acceleration_structure_create_info,
+                                                      nullptr,
+                                                      &this.vk_acceleration_structure_);
+    assert(this.vk_acceleration_structure_ != VK_NULL_HANDLE);
+    debug::object_label(this.vk_acceleration_structure_, this.name_get());
+
+    assert(this.vk_device_address_ == 0);
+    VkAccelerationStructureDeviceAddressInfoKHR vk_acceleration_structure_device_address_info = {
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+        nullptr,
+        this.vk_acceleration_structure_,
+    };
+    this.vk_device_address_ = device.functions.vkGetAccelerationStructureDeviceAddressKHR(
+        device.vk_handle(), &vk_acceleration_structure_device_address_info);
+    assert(this.vk_device_address_ != 0);
+
+    /* Create scratch space for building */
+    VKBuffer device_scratch_space;
+    device_scratch_space.create(
+        vk_acceleration_structure_build_sizes_info.buildScratchSize,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        0,
+        1.0,
+        false,
+        this.name_get(),
+        acceleration_structure_properties.minAccelerationStructureScratchOffsetAlignment);
+    assert(device_scratch_space.is_allocated());
+    assert(device_scratch_space.device_address_get());
+
+    build_geometry_infos.scratchData.deviceAddress = device_scratch_space.device_address_get();
+    node_data.vk_acceleration_structure_build_geometry_info.scratchData.deviceAddress =
+        device_scratch_space.device_address_get();
+    node_data.vk_acceleration_structure_build_geometry_info.dstAccelerationStructure =
+        this.vk_acceleration_structure_;
+    this.build_acceleration_structure_info_.dst_acceleration_structure = this.buffer_.resource();
+    this.build_acceleration_structure_info_.scratch_buffer = device_scratch_space.resource();
+
+    VKContext &context = *VKContext::get();
+    render_graph::VKRenderGraph &render_graph = context.render_graph();
+    render_graph.add_node(this.build_acceleration_structure_info_);
+  }
+
+  VkAccelerationStructureKHR vk_acceleration_structure() const
+  {
+    assert(this.vk_acceleration_structure_ != VK_NULL_HANDLE);
+    return this.vk_acceleration_structure_;
+  }
+
+  const VKResourceWithHandle<VkBuffer> &vk_buffer() const  // TODO: Rename?
+  {
+    return this.buffer_.resource();
+  }
+
+  VkDeviceAddress vk_device_address() const
+  {
+    assert(this.vk_device_address_ != 0);
+    return this.vk_device_address_;
+  }
+};
+
+inline const VKTopLevelAS &unwrap(const TopLevelAS &blas) { return static_cast<const VKTopLevelAS &>(blas); }
+inline const VKBottomLevelAS &unwrap(const BottomLevelAS &blas) { return static_cast<const VKBottomLevelAS &>(blas); }
+}  // namespace blender::gpu
+
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ */
+
+private CLG_LogRef LOG = {"blender.gpu"};
+
+namespace blender::gpu {
+/* -------------------------------------------------------------------- */
+/** \name Top level acceleration structure
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Bottom level acceleration structure
+ * \{ */
+
+/** \} */
+}  // namespace blender::gpu

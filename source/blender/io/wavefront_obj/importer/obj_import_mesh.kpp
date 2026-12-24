@@ -1,0 +1,515 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup obj
+ */
+
+namespace blender {
+namespace io::obj {
+/**
+ * Make a Blender Mesh Object from a Geometry of GEOM_MESH type.
+ */
+class MeshFromGeometry : NonMovable, NonCopyable {
+ private:
+  Geometry &mesh_geometry_;
+  const GlobalVertices &global_vertices_;
+
+ public:
+  MeshFromGeometry(Geometry &mesh_geometry, const GlobalVertices &global_vertices)
+      : mesh_geometry_(mesh_geometry), global_vertices_(global_vertices)
+  {
+  }
+
+  Mesh *create_mesh(const OBJImportParams &import_params)
+  {
+    const i64 tot_verts_object{this.mesh_geometry_.get_vertex_count()};
+    if (tot_verts_object <= 0) {
+      /* Empty mesh */
+      return nullptr;
+    }
+
+    this.fixup_invalid_faces();
+
+    if (!validate::size_fits_in_int(tot_verts_object) ||
+        !validate::size_fits_in_int(this.mesh_geometry_.edges_.size()) ||
+        !validate::size_fits_in_int(this.mesh_geometry_.face_elements_.size()) ||
+        !validate::size_fits_in_int(this.mesh_geometry_.total_corner_))
+    {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "obj_import_mesh.cc" ":" "" "" "58", "create_mesh", "OBJ mesh too large to import, exceeds max int size"); } } ((void)0);
+      return nullptr;
+    }
+
+    /* Includes explicitly imported edges, not the ones belonging the faces to be created. */
+    Mesh *mesh = BKE_mesh_new_nomain(tot_verts_object,
+                                     this.mesh_geometry_.edges_.size(),
+                                     this.mesh_geometry_.face_elements_.size(),
+                                     this.mesh_geometry_.total_corner_);
+
+    this.create_vertices(mesh);
+    this.create_faces(mesh, import_params.import_vertex_groups && !import_params.use_split_groups);
+    this.create_edges(mesh);
+    this.create_uv_verts(mesh);
+    this.create_normals(mesh);
+    this.create_colors(mesh);
+    this.create_vertex_groups(mesh);
+
+    if (import_params.validate_meshes || this.mesh_geometry_.has_invalid_faces_) {
+      bool verbose_validate = false;
+      if constexpr (config::debug)
+        verbose_validate = true;
+      bke::mesh_validate(*mesh, verbose_validate);
+    }
+
+    return mesh;
+  }
+
+  Object *create_mesh_object(Main *bmain,
+                             Map<std::String, std::UniquePtr<MTLMaterial>> &materials,
+                             Map<std::String, Material *> &created_materials,
+                             const OBJImportParams &import_params)
+  {
+    Mesh *mesh = this.create_mesh(import_params);
+
+    if (mesh == nullptr) {
+      return nullptr;
+    }
+
+    std::String ob_name = get_geometry_name(this.mesh_geometry_.geometry_name_,
+                                                 import_params.collection_separator);
+    if (ob_name.empty()) {
+      ob_name = "Untitled";
+    }
+
+    Object *obj = BKE_object_add_only_object(bmain, OB_MESH, ob_name.c_str());
+    obj->data = static_cast<ID *>(BKE_object_obdata_add_from_type(bmain, OB_MESH, ob_name.c_str()));
+
+    this.create_materials(bmain,
+                          materials,
+                          created_materials,
+                          obj,
+                          import_params.relative_paths,
+                          import_params.mtl_name_collision_mode);
+
+    BKE_mesh_nomain_to_mesh(mesh, id_cast<Mesh *>(obj->data), obj);
+
+    transform_object(obj, import_params);
+
+    return obj;
+  }
+
+ private:
+  /**
+   * OBJ files coming from the wild might have faces that are invalid in Blender
+   * (mostly with duplicate vertex indices, used by some software to indicate
+   * faces with holes). This method tries to fix them up.
+   */
+  void fixup_invalid_faces()
+  {
+    for (i64 face_idx = 0; face_idx < this.mesh_geometry_.face_elements_.size(); ++face_idx) {
+      const FaceElem &curr_face = this.mesh_geometry_.face_elements_[face_idx];
+
+      if (curr_face.corner_count_ < 3) {
+        /* Skip and remove faces that have fewer than 3 corners. */
+        this.mesh_geometry_.total_corner_ -= curr_face.corner_count_;
+        this.mesh_geometry_.face_elements_.remove_and_reorder(face_idx);
+        --face_idx;
+        continue;
+      }
+
+      /* Check if face is invalid for Blender conventions:
+       * basically whether it has duplicate vertex indices. */
+      bool valid = true;
+      Set<i32, 8> used_verts;
+      for (const i64 i : IndexRange(curr_face.corner_count_)) {
+        const i64 corner_idx = curr_face.start_index_ + i;
+        const i32 vertex_idx = this.mesh_geometry_.face_corners_[corner_idx].vert_index;
+        if (used_verts.contains(vertex_idx)) {
+          valid = false;
+          break;
+        }
+        used_verts.add(vertex_idx);
+      }
+      if (valid) {
+        continue;
+      }
+
+      /* We have an invalid face, have to turn it into possibly
+       * multiple valid faces. */
+      Vector<i32, 8> face_verts;
+      Vector<i32, 8> face_uvs;
+      Vector<i32, 8> face_normals;
+      face_verts.reserve(curr_face.corner_count_);
+      face_uvs.reserve(curr_face.corner_count_);
+      face_normals.reserve(curr_face.corner_count_);
+      for (const i64 i : IndexRange(curr_face.corner_count_)) {
+        const i64 corner_idx = curr_face.start_index_ + i;
+        const FaceCorner &corner = this.mesh_geometry_.face_corners_[corner_idx];
+        face_verts.append(corner.vert_index);
+        face_normals.append(corner.vertex_normal_index);
+        face_uvs.append(corner.uv_vert_index);
+      }
+      i32 face_vertex_group = curr_face.vertex_group_index;
+      i32 face_material = curr_face.material_index;
+      bool face_shaded_smooth = curr_face.shaded_smooth;
+
+      /* Remove the invalid face. */
+      this.mesh_geometry_.total_corner_ -= curr_face.corner_count_;
+      this.mesh_geometry_.face_elements_.remove_and_reorder(face_idx);
+      --face_idx;
+
+      Vector<Vector<i32>> new_faces = fixup_invalid_face(this.global_vertices_.vertices, face_verts);
+
+      /* Create the newly formed faces. */
+      for (Span<i32> face : new_faces) {
+        if (face.size() < 3) {
+          continue;
+        }
+        FaceElem new_face{};
+        new_face.vertex_group_index = face_vertex_group;
+        new_face.material_index = face_material;
+        new_face.shaded_smooth = face_shaded_smooth;
+        new_face.start_index_ = this.mesh_geometry_.face_corners_.size();
+        new_face.corner_count_ = face.size();
+        for (i32 idx : face) {
+          assert(idx >= 0 && idx < face_verts.size());
+          this.mesh_geometry_.face_corners_.append(blender::io::obj::FaceCorner{face_verts[idx], face_uvs[idx], face_normals[idx]});
+        }
+        this.mesh_geometry_.face_elements_.append(new_face);
+        this.mesh_geometry_.total_corner_ += face.size();
+      }
+    }
+  }
+
+  void create_vertices(Mesh *mesh)
+  {
+    MutableSpan<float3> positions = mesh->vert_positions_for_write();
+    /* Go through all the global vertex indices from min to max,
+     * checking which ones are actually and building a global->local
+     * index mapping. Write out the used vertex positions into the Mesh
+     * data. */
+    this.mesh_geometry_.global_to_local_vertices_.clear();
+    this.mesh_geometry_.global_to_local_vertices_.reserve(this.mesh_geometry_.vertices_.size());
+    for (i32 vi = this.mesh_geometry_.vertex_index_min_; vi <= this.mesh_geometry_.vertex_index_max_; ++vi) {
+      assert(vi >= 0 && vi < this.global_vertices_.vertices.size());
+      if (!this.mesh_geometry_.vertices_.contains(vi)) {
+        continue;
+      }
+      i32 local_vi = i32(this.mesh_geometry_.global_to_local_vertices_.size());
+      assert(local_vi >= 0 && local_vi < mesh->verts_num);
+      copy_v3_v3(positions[local_vi], this.global_vertices_.vertices[vi]);
+      this.mesh_geometry_.global_to_local_vertices_.add_new(vi, local_vi);
+    }
+  }
+
+  /**
+   * Create faces for the Mesh, set smooth shading flags, Materials.
+   */
+  void create_faces(Mesh *mesh, bool use_vertex_groups)
+  {
+    MutableSpan<MDeformVert> dverts;
+    const i64 total_verts = this.mesh_geometry_.get_vertex_count();
+    if (use_vertex_groups && total_verts && this.mesh_geometry_.has_vertex_groups_) {
+      dverts = mesh->deform_verts_for_write();
+    }
+
+    Span<float3> positions = mesh->vert_positions();
+    MutableSpan<i32> face_offsets = mesh->face_offsets_for_write();
+    MutableSpan<i32> corner_verts = mesh->corner_verts_for_write();
+    bke::MutableAttributeAccessor attributes = mesh->attributes_for_write();
+    bke::SpanAttributeWriter<i32> material_indices = attributes.ensure_for_write_only_span<i32>(
+        "material_index", bke::AttrDomain::Face);
+
+    const bool set_face_sharpness = !this.has_normals();
+    bke::SpanAttributeWriter<bool> sharp_faces = attributes.ensure_for_write_span<bool>(
+        "sharp_face", bke::AttrDomain::Face);
+
+    i32 corner_index = 0;
+
+    for (i32 face_idx = 0; face_idx < mesh->faces_num; ++face_idx) {
+      const FaceElem &curr_face = this.mesh_geometry_.face_elements_[face_idx];
+      if (curr_face.corner_count_ < 3) {
+        /* Don't add single vertex face, or edges. */
+        { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "obj_import_mesh.cc" ":" "" "" "245", "create_faces", "Face with less than 3 vertices found, skipping."); } } ((void)0);
+        continue;
+      }
+
+      face_offsets[face_idx] = corner_index;
+      if (set_face_sharpness) {
+        /* If we have no vertex normals, set face sharpness flag based on
+         * whether smooth shading is off. */
+        sharp_faces.span[face_idx] = !curr_face.shaded_smooth;
+      }
+
+      material_indices.span[face_idx] = curr_face.material_index;
+      /* Importing obj files without any materials would result in negative indices, which is not
+       * supported. */
+      material_indices.span[face_idx] = std::max(material_indices.span[face_idx], 0);
+
+      for (i64 idx = 0; idx < curr_face.corner_count_; ++idx) {
+        const FaceCorner &curr_corner = this.mesh_geometry_.face_corners_[curr_face.start_index_ + idx];
+        corner_verts[corner_index] = this.mesh_geometry_.global_to_local_vertices_.lookup_default(
+            curr_corner.vert_index, 0);
+
+        /* Setup vertex group data, if needed. */
+        if (!dverts.is_empty()) {
+          const i32 group_index = curr_face.vertex_group_index;
+          /* NOTE: face might not belong to any group. */
+          if (group_index >= 0) {
+            MDeformWeight *dw = BKE_defvert_ensure_index(&dverts[corner_verts[corner_index]],
+                                                         group_index);
+            dw->weight = 1.0f;
+          }
+        }
+
+        corner_index++;
+      }
+
+      if (!set_face_sharpness) {
+        /* If we do have vertex normals, we do not want to set face sharpness.
+         * Exception is, if degenerate faces (zero area, with co-colocated
+         * vertices) are present in the input data; this confuses custom
+         * corner normals calculation in Blender. Set such faces as sharp,
+         * they will be not shared across smooth vertex face fans. */
+        const f32 area = bke::mesh::face_area_calc(
+            positions, corner_verts.slice(face_offsets[face_idx], curr_face.corner_count_));
+        if (area < 1.0e-12f) {
+          sharp_faces.span[face_idx] = true;
+        }
+      }
+    }
+
+    material_indices.finish();
+    sharp_faces.finish();
+  }
+
+  /**
+   * Add explicitly imported OBJ edges to the mesh.
+   */
+  void create_edges(Mesh *mesh)
+  {
+    MutableSpan<int2> edges = mesh->edges_for_write();
+
+    const i64 tot_edges{this.mesh_geometry_.edges_.size()};
+    const i64 total_verts{this.mesh_geometry_.get_vertex_count()};
+    ((void)(total_verts));
+    for (i32 i = 0; i < tot_edges; ++i) {
+      const int2 &src_edge = this.mesh_geometry_.edges_[i];
+      int2 &dst_edge = edges[i];
+      dst_edge[0] = this.mesh_geometry_.global_to_local_vertices_.lookup_default(src_edge[0], 0);
+      dst_edge[1] = this.mesh_geometry_.global_to_local_vertices_.lookup_default(src_edge[1], 0);
+      assert(dst_edge[0] < total_verts && dst_edge[1] < total_verts);
+    }
+
+    /* Set argument `update` to true so that existing, explicitly imported edges can be merged
+     * with the new ones created from faces. */
+    bke::mesh_calc_edges(*mesh, true, false);
+  }
+
+  /**
+   * Add UV layer and vertices to the Mesh.
+   */
+  void create_uv_verts(Mesh *mesh)
+  {
+    if (this.global_vertices_.uv_vertices.size() <= 0) {
+      return;
+    }
+
+    bke::MutableAttributeAccessor attributes = mesh->attributes_for_write();
+    bke::SpanAttributeWriter<float2> uv_map = attributes.ensure_for_write_only_span<float2>(
+        "UVMap", bke::AttrDomain::Corner);
+
+    i32 corner_index = 0;
+    bool added_uv = false;
+
+    for (const FaceElem &curr_face : this.mesh_geometry_.face_elements_) {
+      for (i64 idx = 0; idx < curr_face.corner_count_; ++idx) {
+        const FaceCorner &curr_corner = this.mesh_geometry_.face_corners_[curr_face.start_index_ + idx];
+        if (curr_corner.uv_vert_index >= 0 &&
+            curr_corner.uv_vert_index < this.global_vertices_.uv_vertices.size())
+        {
+          uv_map.span[corner_index] = this.global_vertices_.uv_vertices[curr_corner.uv_vert_index];
+          added_uv = true;
+        }
+        else {
+          uv_map.span[corner_index] = {0.0f, 0.0f};
+        }
+        corner_index++;
+      }
+    }
+
+    uv_map.finish();
+
+    /* If we have an object without UVs which resides in the same `.obj` file
+     * as an object which *does* have UVs we can end up adding a UV layer
+     * filled with zeroes.
+     * We could maybe check before creating this layer but that would need
+     * iterating over the whole mesh to check for UVs and as this is probably
+     * the exception rather than the rule, just delete it afterwards.
+     */
+    if (!added_uv) {
+      attributes.remove("UVMap");
+    }
+    else {
+      mesh->uv_maps_active_set("UVMap");
+      mesh->uv_maps_default_set("UVMap");
+    }
+  }
+
+  /**
+   * Add materials and the node-tree to the Mesh Object.
+   */
+  void create_materials(Main *bmain,
+                        Map<std::String, std::UniquePtr<MTLMaterial>> &materials,
+                        Map<std::String, Material *> &created_materials,
+                        Object *obj,
+                        bool relative_paths,
+                        eOBJMtlNameCollisionMode mtl_name_collision_mode)
+  {
+    for (const std::String &name : this.mesh_geometry_.material_order_) {
+      Material *mat = get_or_create_material(
+          bmain, name, materials, created_materials, relative_paths, mtl_name_collision_mode);
+      if (mat == nullptr) {
+        continue;
+      }
+      BKE_object_material_assign_single_obdata(bmain, obj, mat, obj->totcol + 1);
+    }
+    if (obj->totcol > 0) {
+      obj->actcol = 1;
+    }
+  }
+
+  void create_normals(Mesh *mesh)
+  {
+    if (!this.has_normals()) {
+      return;
+    }
+
+    Array<float3> corner_normals(this.mesh_geometry_.total_corner_);
+    i32 corner_index = 0;
+    for (const FaceElem &curr_face : this.mesh_geometry_.face_elements_) {
+      for (i64 idx = 0; idx < curr_face.corner_count_; ++idx) {
+        const FaceCorner &curr_corner = this.mesh_geometry_.face_corners_[curr_face.start_index_ + idx];
+        i32 n_index = curr_corner.vertex_normal_index;
+        float3 normal(0, 0, 0);
+        if (n_index >= 0 && n_index < this.global_vertices_.vert_normals.size()) {
+          normal = this.global_vertices_.vert_normals[n_index];
+        }
+        corner_normals[corner_index] = normal;
+        corner_index++;
+      }
+    }
+    bke::mesh_set_custom_normals(*mesh, corner_normals);
+  }
+
+  void create_colors(Mesh *mesh)
+  {
+    /* Nothing to do if we don't have vertex colors at all. */
+    if (this.global_vertices_.vertex_colors.is_empty()) {
+      return;
+    }
+
+    /* First pass to determine if we need to create a color attribute. */
+    for (i32 vi : this.mesh_geometry_.vertices_) {
+      if (!this.global_vertices_.has_vertex_color(vi)) {
+        return;
+      }
+    }
+
+    AttributeOwner owner = AttributeOwner::from_id(&mesh->id);
+    const std::String name = BKE_attribute_calc_unique_name(owner, "Color");
+    bke::MutableAttributeAccessor attributes = mesh->attributes_for_write();
+    /* ensure_for_write_span, because with lookup_or_add_for_write_span we'd need
+     * to handle a null return. Which can't happen because of the guaranteed unique name
+     * but still leads to warning from code analysis if omitted. */
+    bke::SpanAttributeWriter attr = attributes.ensure_for_write_span<ColorGeometry4f>(
+        name, bke::AttrDomain::Point);
+    BKE_id_attributes_active_color_set(&mesh->id, name);
+    BKE_id_attributes_default_color_set(&mesh->id, name);
+    MutableSpan<float4> colors = attr.span.cast<float4>();
+
+    /* Second pass to fill out the data. */
+    for (auto item : this.mesh_geometry_.global_to_local_vertices_.items()) {
+      const i32 vi = item.key;
+      const i32 local_vi = item.value;
+      assert(vi >= 0 && vi < this.global_vertices_.vertex_colors.size());
+      assert(local_vi >= 0 && local_vi < mesh->verts_num);
+      const float3 &c = this.global_vertices_.vertex_colors[vi];
+      colors[local_vi] = float4(c.x, c.y, c.z, 1.0);
+    }
+
+    attr.finish();
+  }
+
+  void create_vertex_groups(Mesh *mesh)
+  {
+    if (mesh->deform_verts().is_empty()) {
+      return;
+    }
+    for (const std::String &name : this.mesh_geometry_.group_order_) {
+      bDeformGroup *defgroup = MEM_new<bDeformGroup>("create_vertex_groups");
+      StringRef(name).copy_utf8_truncated(defgroup->name);
+      BLI_addtail(&mesh->vertex_group_names, defgroup);
+    }
+
+    /* Make the last group active. The index is one based, zero means none. */
+    mesh->vertex_group_active_index = mesh->vertex_group_names.count();
+  }
+
+  bool has_normals() const { return !this.global_vertices_.vert_normals.is_empty() && this.mesh_geometry_.total_corner_ != 0; }
+};
+}  // namespace io::obj
+}  // namespace blender
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup obj
+ */
+
+namespace blender {
+private CLG_LogRef LOG = {"io.obj"};
+
+namespace io::obj {
+private Material *get_or_create_material(Main *bmain,
+                                         const std::String &name,
+                                         Map<std::String, std::UniquePtr<MTLMaterial>> &materials,
+                                         Map<std::String, Material *> &created_materials,
+                                         bool relative_paths,
+                                         eOBJMtlNameCollisionMode mtl_name_collision_mode)
+{
+  /* Have we created this material already in this import session? */
+  Material **found_mat = created_materials.lookup_ptr(name);
+  if (found_mat != nullptr) {
+    return *found_mat;
+  }
+
+  /* Check if a material with this name already exists in the main database */
+  Material *existing_mat = id_cast<Material *>(BKE_libblock_find_name(bmain, ID_MA, name.c_str()));
+  if (existing_mat != nullptr &&
+      mtl_name_collision_mode == OBJ_MTL_NAME_COLLISION_REFERENCE_EXISTING)
+  {
+    /* If the collision mode is set to reference existing materials, use the existing one */
+    created_materials.add_new(name, existing_mat);
+    return existing_mat;
+  }
+
+  /* We need to create a new material */
+  const MTLMaterial &mtl = *materials.lookup_or_add(name, std::makeUnique<MTLMaterial>());
+
+  /* If we're in MAKE_UNIQUE mode and a material with this name already exists,
+   * BKE_material_add will automatically create a unique name */
+  Material *mat = BKE_material_add(bmain, name.c_str());
+  id_us_min(&mat->id);
+
+  mat->nodetree = create_mtl_node_tree(bmain, mtl, mat, relative_paths);
+  BKE_ntree_update_after_single_tree_change(*bmain, *mat->nodetree);
+
+  created_materials.add_new(name, mat);
+  return mat;
+}
+}  // namespace io::obj
+}  // namespace blender

@@ -1,0 +1,1269 @@
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * An renderer instance that contains all data to render a full frame.
+ */
+
+private using blender::float2;
+private using blender::float4;
+private using blender::int2;
+private using blender::int4;
+private using blender::uint2;
+private using blender::uint4;
+private using blender::float3;
+private using blender::int3;
+private using blender::uint3;
+private using blender::float2x2;
+private using blender::float4x2;
+private using blender::float2x4;
+private using blender::float3x4;
+private using blender::float4x4;
+
+namespace blender::gpu {
+}  // namespace blender::gpu
+
+namespace blender::eevee {
+using UniformDataBuf = draw::UniformBuffer<UniformData>;
+using PipelineInfoBuf = draw::UniformBuffer<PipelineInfoData>;
+using RaytraceDataBuf = draw::UniformBuffer<RayTraceData>;
+
+/* Combines data from several modules to avoid wasting binding slots. */
+struct UniformDataModule {
+  UniformDataBuf data{"UniformDataBuf"};
+  PipelineInfoBuf pipeline{"PipelineInfoBuf"};
+  RaytraceDataBuf raytrace{"RaytraceDataBuf"};
+
+  void push_update()
+  {
+    this.data.push_update();
+    this.pipeline.push_update();
+    this.raytrace.push_update();
+  }
+
+  template<typename PassType> void bind_resources(PassType &pass)
+  {
+    pass.bind_ubo(UNIFORM_BUF_SLOT, &this.data);
+    pass.bind_ubo(PIPELINE_BUF_SLOT, &this.pipeline);
+    pass.bind_ubo(RAYTRACE_BUF_SLOT, &this.raytrace);
+  }
+};
+
+/**
+ * \class Instance
+ * \brief A running instance of the engine.
+ */
+class Instance : public DrawEngine {
+  friend VelocityModule;
+  friend MotionBlurModule;
+
+  /** Debug scopes. */
+  static void *debug_scope_render_frame;
+  static void *debug_scope_render_sample;
+  static void *debug_scope_irradiance_setup;
+  static void *debug_scope_irradiance_sample;
+
+  u64 depsgraph_last_update_ = 0;
+  bool overlays_enabled_ = false;
+  bool skip_render_ = false;
+
+  /** Info string displayed at the top of the render / viewport, or the console when baking. */
+  std::String info_ = "";
+
+ public:
+  ShaderModule &shaders;
+  SyncModule sync;
+  UniformDataModule uniform_data;
+  MaterialModule materials;
+  SubsurfaceModule subsurface;
+  PipelineModule pipelines;
+  ShadowModule shadows;
+  LightModule lights;
+  AmbientOcclusion ambient_occlusion;
+  RayTraceModule raytracing;
+  VelocityModule velocity;
+  MotionBlurModule motion_blur;
+  DepthOfField depth_of_field;
+  Cryptomatte cryptomatte;
+  GBuffer gbuffer;
+  HiZBuffer hiz_buffer;
+  Sampling sampling;
+  Camera camera;
+  Film film;
+  RenderBuffers render_buffers;
+  MainView main_view;
+  CaptureView capture_view;
+  World world;
+  LookdevView lookdev_view;
+  LookdevModule lookdev;
+  SphereProbeModule sphere_probes;
+  PlanarProbeModule planar_probes;
+  VolumeProbeModule volume_probes;
+  LightProbeModule light_probes;
+  VolumeModule volume;
+
+  static CLG_LogRef log;
+
+  /** Input data. */
+  Depsgraph *depsgraph;
+  Manager *manager;
+  /** Evaluated IDs. */
+  Scene *scene;
+  ViewLayer *view_layer;
+  /** Camera object if rendering through a camera. nullptr otherwise. */
+  Object *camera_eval_object;
+  Object *camera_orig_object;
+  /** Only available when rendering for final render. */
+  const RenderLayer *render_layer;
+  RenderEngine *render;
+  /** Only available when rendering for viewport. */
+  const View *drw_view = nullptr;
+  const View3D *v3d;
+  const RegionView3D *rv3d;
+
+  const DRWContext *draw_ctx = nullptr;
+
+  /** True if the instance is created for light baking. */
+  bool is_light_bake = false;
+  /** True if the instance is created for either viewport image render or final image render. */
+  bool is_image_render = false;
+  /** True if the instance is created only for viewport image render. */
+  bool is_viewport_image_render = false;
+  /** True if current viewport is drawn during playback. */
+  bool is_playback = false;
+  /** True if current viewport is drawn during navigation operator. */
+  bool is_navigating = false;
+  /** True if current viewport is drawn during painting operator. */
+  bool is_painting = false;
+  /** True if current viewport is drawn during transforming operator. */
+  bool is_transforming = false;
+  /** True if viewport compositor is used when drawing with this instance. */
+  bool is_viewport_compositor_used = false;
+  /** True if overlays need to be displayed (only for viewport). */
+  bool draw_overlays = false;
+
+  ShaderGroups loaded_shaders = ShaderGroups(0);
+  ShaderGroups needed_shaders = ShaderGroups(0);
+
+  /** View-layer overrides. */
+  bool use_surfaces = true;
+  bool use_curves = true;
+  bool use_volumes = true;
+
+  GPUSamplerFiltering anisotropic_filtering = GPU_SAMPLER_FILTERING_DEFAULT;
+
+  /** For limiting number of submitted samples in flight on the GPU. */
+  gpu::WorkInFlightPtr samples_in_flight;
+
+  /** Debug mode from debug value. */
+  eDebugMode debug_mode = eDebugMode::DEBUG_NONE;
+
+ public:
+  Instance()
+      : shaders(*ShaderModule::module_get()),
+        sync(this),
+        materials(this),
+        subsurface(this),
+        pipelines(this, this.uniform_data.pipeline),
+        shadows(this, this.uniform_data.data.shadow),
+        lights(this),
+        ambient_occlusion(this, this.uniform_data.data.ao),
+        raytracing(this, this.uniform_data.raytrace),
+        velocity(this),
+        motion_blur(this),
+        depth_of_field(this),
+        cryptomatte(this),
+        hiz_buffer(this, this.uniform_data.data.hiz),
+        sampling(this, this.uniform_data.data.clamp),
+        camera(this, this.uniform_data.data.camera),
+        film(this, this.uniform_data.data.film),
+        render_buffers(this, this.uniform_data.data.render_pass),
+        main_view(this),
+        capture_view(this),
+        world(this),
+        lookdev_view(this),
+        lookdev(this),
+        sphere_probes(this),
+        planar_probes(this),
+        volume_probes(this),
+        light_probes(this),
+        volume(this, this.uniform_data.data.volumes) {};
+  ~Instance() override {};
+
+  StringRefNull name_get() final { return "EEVEE"; }
+  bool uses_render_border() const final { return true; }
+
+  /* Render & Viewport. */
+  /* TODO(fclem): Split for clarity. */
+  void init(const int2 &output_res,
+            const rcti *output_rect,
+            const rcti *visible_rect,
+            RenderEngine *render_,
+            Depsgraph *depsgraph_,
+            Object *camera_object_ = nullptr,
+            const RenderLayer *render_layer_ = nullptr,
+            View *drw_view_ = nullptr,
+            const View3D *v3d_ = nullptr,
+            const RegionView3D *rv3d_ = nullptr)
+  {
+    this.draw_ctx = DRW_context_get();
+
+    this.render = render_;
+    this.depsgraph = depsgraph_;
+    this.camera_orig_object = camera_object_;
+    this.render_layer = render_layer_;
+    this.drw_view = drw_view_;
+    this.v3d = v3d_;
+    this.rv3d = rv3d_;
+    this.manager = DRW_manager_get();
+    this.update_eval_members();
+
+    this.info_ = "";
+
+    if (this.is_viewport()) {
+      this.is_image_render = this.draw_ctx->is_image_render();
+      this.is_viewport_image_render = this.draw_ctx->is_viewport_image_render();
+      this.is_playback = this.draw_ctx->is_playback();
+      this.is_navigating = this.draw_ctx->is_navigating();
+      this.is_painting = this.draw_ctx->is_painting();
+      this.is_transforming = this.draw_ctx->is_transforming();
+      this.draw_overlays = this.v3d && (this.v3d->flag2 & V3D_HIDE_OVERLAYS) == 0;
+
+      /* Note: Do not update the value here as we use it during sync for checking ID updates. */
+      if (this.depsgraph_last_update_ != DEG_get_update_count(this.depsgraph)) {
+        this.sampling.reset();
+      }
+      if (assign_if_different(this.is_viewport_compositor_used, this.draw_ctx->is_viewport_compositor_used()))
+      {
+        this.sampling.reset();
+      }
+      if (assign_if_different(this.debug_mode, eDebugMode(G.debug_value))) {
+        this.sampling.reset();
+      }
+      if (output_res != this.film.display_extent_get()) {
+        this.sampling.reset();
+      }
+      if (output_rect) {
+        int2 offset = int2(output_rect->xmin, output_rect->ymin);
+        int2 extent = int2(BLI_rcti_size_x(output_rect), BLI_rcti_size_y(output_rect));
+        if (offset != this.film.get_data().offset || extent != this.film.get_data().extent) {
+          this.sampling.reset();
+        }
+      }
+      if (assign_if_different(this.overlays_enabled_, this.v3d && !(this.v3d->flag2 & V3D_HIDE_OVERLAYS))) {
+        this.sampling.reset();
+      }
+      if (this.is_painting) {
+        this.sampling.reset();
+      }
+      if (this.is_navigating && this.scene->eevee.flag & SCE_EEVEE_SHADOW_JITTERED_VIEWPORT) {
+        this.sampling.reset();
+      }
+      if (this.is_playback) {
+        this.sampling.reset();
+      }
+    }
+    else {
+      this.is_image_render = true;
+    }
+
+    rcti lookdev_rect = *visible_rect;
+    if (this.is_viewport() && this.v3d && this.rv3d && this.rv3d->persp == RV3D_CAMOB && this.v3d->camera &&
+             !this.draw_ctx->is_viewport_image_render() && !this.draw_ctx->is_viewport_xr())
+    {
+      /* Anchor reference spheres to camera border. */
+      const rctf camera_border = BKE_camera_view_border(this.scene,
+                                                        this.depsgraph,
+                                                        this.v3d,
+                                                        this.rv3d,
+                                                        this.draw_ctx->region->winx,
+                                                        this.draw_ctx->region->winy,
+                                                        false,
+                                                        false,
+                                                        false);
+      BLI_rcti_rctf_copy(&lookdev_rect, &camera_border);
+    }
+
+    this.anisotropic_filtering = GPU_anisotropic_filtering_flags(this.scene->r.anisotropic_filter);
+
+    this.sampling.init(this.scene);
+    this.camera.init();
+    this.film.init(output_res, output_rect);
+    this.render_buffers.init();
+    this.ambient_occlusion.init();
+    this.velocity.init();
+    this.raytracing.init();
+    this.depth_of_field.init();
+    this.shadows.init();
+    this.motion_blur.init();
+    this.main_view.init();
+    this.light_probes.init();
+    this.planar_probes.init();
+    /* Irradiance Cache needs reflection probes to be initialized. */
+    this.sphere_probes.init();
+    this.volume_probes.init();
+    this.volume.init();
+    this.lookdev.init(&lookdev_rect);
+
+    /* Request static shaders */
+    ShaderGroups shader_request = DEFERRED_LIGHTING_SHADERS | SHADOW_SHADERS | FILM_SHADERS |
+                                  HIZ_SHADERS | SPHERE_PROBE_SHADERS | VOLUME_PROBE_SHADERS |
+                                  LIGHT_CULLING_SHADERS;
+    { if (this.depth_of_field.enabled()) { (shader_request) |= (DEPTH_OF_FIELD_SHADERS); } else { (shader_request) &= ~(DEPTH_OF_FIELD_SHADERS); } } ((void)0);
+    { if (this.needs_planar_probe_passes()) { (shader_request) |= (DEFERRED_PLANAR_SHADERS); } else { (shader_request) &= ~(DEFERRED_PLANAR_SHADERS); } } ((void)0);
+    { if (this.needs_lightprobe_sphere_passes()) { (shader_request) |= (DEFERRED_CAPTURE_SHADERS); } else { (shader_request) &= ~(DEFERRED_CAPTURE_SHADERS); } } ((void)0);
+    { if (this.motion_blur.postfx_enabled()) { (shader_request) |= (MOTION_BLUR_SHADERS); } else { (shader_request) &= ~(MOTION_BLUR_SHADERS); } } ((void)0);
+    { if (this.raytracing.use_fast_gi()) { (shader_request) |= (FAST_GI_SHADERS); } else { (shader_request) &= ~(FAST_GI_SHADERS); } } ((void)0);
+    { if (this.raytracing.use_raytracing()) { (shader_request) |= (RAYTRACING_SHADERS); } else { (shader_request) &= ~(RAYTRACING_SHADERS); } } ((void)0);
+
+    this.loaded_shaders = ShaderGroups::NONE;
+    this.loaded_shaders |= this.shaders.static_shaders_load_async(shader_request);
+    this.loaded_shaders |= this.materials.default_materials_load_async();
+
+    if (this.is_image_render) {
+      /* Ensure all deferred shaders have been compiled to kick-start asynchronous specialization. */
+      this.loaded_shaders |= this.shaders.static_shaders_wait_ready(DEFERRED_LIGHTING_SHADERS);
+    }
+
+    if (this.loaded_shaders & DEFERRED_LIGHTING_SHADERS) {
+      bool ready = this.shaders.request_specializations(
+          this.is_image_render,
+          this.render_buffers.data.shadow_id,
+          this.shadows.get_data().ray_count,
+          this.shadows.get_data().step_count,
+          DeferredLayer::do_split_direct_indirect_radiance(this),
+          DeferredLayer::do_merge_direct_indirect_eval(this));
+      { if (ready) { (this.loaded_shaders) |= (DEFERRED_LIGHTING_SHADERS); } else { (this.loaded_shaders) &= ~(DEFERRED_LIGHTING_SHADERS); } } ((void)0);
+    }
+
+    if (this.is_image_render) {
+      this.loaded_shaders |= this.shaders.static_shaders_wait_ready(shader_request);
+      this.loaded_shaders |= this.materials.default_materials_wait_ready();
+    }
+
+    /* Needed bits to be able to display something to the screen. */
+    this.needed_shaders = shader_request | DEFAULT_MATERIALS;
+
+    this.skip_render_ = !this.is_loaded(this.needed_shaders) || !this.film.is_valid_render_extent();
+
+    if (!this.samples_in_flight) {
+      /** Allow up to 3 samples in flight on the GPU. */
+      this.samples_in_flight = gpu::WorkInFlight::create(3);
+    }
+  }
+
+  void init() final
+  {
+    this.draw_ctx = DRW_context_get();
+
+    Depsgraph *depsgraph = this.draw_ctx->depsgraph;
+    Scene *scene = this.draw_ctx->scene;
+    View3D *v3d = this.draw_ctx->v3d;
+    ARegion *region = this.draw_ctx->region;
+    RegionView3D *rv3d = this.draw_ctx->rv3d;
+
+    DefaultTextureList *dtxl = this.draw_ctx->viewport_texture_list_get();
+    int2 size = int2(GPU_texture_width(dtxl->color), GPU_texture_height(dtxl->color));
+
+    draw::View &default_view = draw::View::default_get();
+
+    Object *camera = nullptr;
+    /* Get render borders. */
+    rcti rect;
+    BLI_rcti_init(&rect, 0, size[0], 0, size[1]);
+    rcti visible_rect = rect;
+    if (v3d) {
+      if (rv3d && (rv3d->persp == RV3D_CAMOB)) {
+        camera = v3d->camera;
+      }
+      /* Panoramic camera need the full film, none of the border resize below apply.
+       * TODO: passepartout crop is unsupported for panoramic camera.
+       * Could reuse the uv_scale/uv_bias remap already used for camera shift (see Camera::sync). */
+      const bool is_panoramic_camera =
+          camera && camera->type == OB_CAMERA &&
+          reinterpret_cast<const blender::Camera *>(camera->data)->type == CAM_PANO;
+
+      if (this.draw_ctx->is_viewport_image_render() || this.draw_ctx->is_viewport_xr()) {
+        if (camera) {
+          if (!is_panoramic_camera && (scene->r.mode & R_BORDER)) {
+            rect.xmin = scene->r.border.xmin * size[0];
+            rect.ymin = scene->r.border.ymin * size[1];
+            rect.xmax = scene->r.border.xmax * size[0];
+            rect.ymax = scene->r.border.ymax * size[1];
+          }
+        }
+        else if (v3d->flag2 & V3D_RENDER_BORDER) {
+          rect.xmin = v3d->render_border.xmin * size[0];
+          rect.ymin = v3d->render_border.ymin * size[1];
+          rect.xmax = v3d->render_border.xmax * size[0];
+          rect.ymax = v3d->render_border.ymax * size[1];
+        }
+      }
+      else {
+        rctf border;
+        if (rv3d && !is_panoramic_camera &&
+            BKE_camera_view_render_border(
+                scene, depsgraph, v3d, rv3d, size[0], size[1], &border, nullptr)) { BLI_rcti_rctf_copy_floor(&rect, &border); }
+      }
+      /* Clamp it to the viewport area. */
+      rect.xmin = max(rect.xmin, 0);
+      rect.ymin = max(rect.ymin, 0);
+      rect.xmax = min(rect.xmax, size.x);
+      rect.ymax = min(rect.ymax, size.y);
+
+      if (this.draw_ctx->is_viewport_image_render() || this.draw_ctx->is_viewport_xr()) {
+        const float2 vp_size = this.draw_ctx->viewport_size_get();
+        visible_rect.xmax = vp_size[0];
+        visible_rect.ymax = vp_size[1];
+        visible_rect.xmin = visible_rect.ymin = 0;
+      }
+      else {
+        visible_rect = *ED_region_visible_rect(region);
+      }
+    }
+
+    this.init(size, &rect, &visible_rect, nullptr, depsgraph, camera, nullptr, &default_view, v3d, rv3d);
+  }
+
+  void begin_sync() final
+  {
+    /* Needs to be first for sun light parameters.
+     * Also not skipped to be able to request world shader.
+     * If engine shaders are not ready, will skip the pipeline sync. */
+    this.world.sync();
+
+    if (this.skip_render_) {
+      return;
+    }
+
+    this.materials.begin_sync();
+    this.velocity.begin_sync(); /* NOTE: Also syncs camera. */
+    this.lights.begin_sync();
+    this.shadows.begin_sync();
+    this.volume.begin_sync();
+    this.pipelines.begin_sync();
+    this.cryptomatte.begin_sync();
+    this.sphere_probes.begin_sync();
+    this.light_probes.begin_sync();
+
+    this.depth_of_field.sync();
+    this.raytracing.sync();
+    this.motion_blur.sync();
+    this.hiz_buffer.sync();
+    this.main_view.sync();
+    this.film.sync();
+    this.ambient_occlusion.sync();
+    this.volume_probes.sync();
+    this.lookdev.sync();
+
+    this.use_surfaces = (this.view_layer->layflag & SCE_LAY_SOLID) != 0;
+    this.use_curves = (this.view_layer->layflag & SCE_LAY_STRAND) != 0;
+    this.use_volumes = (this.view_layer->layflag & SCE_LAY_VOLUMES) != 0;
+
+    if (this.is_light_bake) {
+      /* Do not use render layer visibility during bake.
+       * NOTE: This is arbitrary and could be changed if needed. */
+      this.use_surfaces = this.use_curves = this.use_volumes = true;
+    }
+
+    if (this.is_viewport() && this.velocity.camera_has_motion()) {
+      this.sampling.reset();
+    }
+  }
+
+  void object_sync(ObjectRef &ob_ref, Manager &) final
+  {
+    if (this.skip_render_) {
+      return;
+    }
+
+    Object *ob = ob_ref.object;
+    const bool is_renderable_type = ((((((((ob->type) == (OB_CURVES)) || ((ob->type) == (OB_GREASE_PENCIL))) || ((ob->type) == (OB_MESH))) || ((ob->type) == (OB_POINTCLOUD))) || ((ob->type) == (OB_VOLUME))) || ((ob->type) == (OB_LAMP))) || ((ob->type) == (OB_LIGHTPROBE)));
+    const i32 ob_visibility = DRW_object_visibility_in_active_context(ob);
+    const bool partsys_is_visible = (ob_visibility & OB_VISIBLE_PARTICLES) != 0 &&
+                                    (ob->type == OB_MESH);
+    const bool object_is_visible = DRW_object_is_renderable(ob) &&
+                                   (ob_visibility & OB_VISIBLE_SELF) != 0;
+
+    if (!is_renderable_type || (!partsys_is_visible && !object_is_visible)) {
+      return;
+    }
+
+    if (partsys_is_visible && ob != this.draw_ctx->object_edit) {
+      auto sync_hair = [&](const HairParticleInfo &info) { this.sync.sync_curves(ob_ref, &info); };
+      foreach_hair_particle(this, ob_ref, sync_hair);
+    }
+
+    if (object_is_visible) {
+      switch (ob->type) {
+        case OB_LAMP:
+          this.lights.sync_light(ob_ref);
+        case OB_MESH:
+          if (!this.sync.sync_sculpt(ob_ref)) {
+            this.sync.sync_mesh(ob_ref);
+          }
+        case OB_POINTCLOUD:
+          this.sync.sync_pointcloud(ob_ref);
+        case OB_VOLUME:
+          this.sync.sync_volume(ob_ref);
+        case OB_CURVES:
+          this.sync.sync_curves(ob_ref);
+        case OB_LIGHTPROBE:
+          this.light_probes.sync_probe(ob_ref);
+        default:
+      }
+    }
+  }
+
+  void end_sync() final
+  {
+    if (this.skip_render_) {
+      /* We might run in the case where the next check sets skip_render_ to false after the
+       * begin_sync was skipped, which would call `end_sync` function with invalid data. */
+      return;
+    }
+
+    bool use_sss = this.pipelines.deferred.closure_bits_get() & CLOSURE_SSS;
+    bool use_volume = this.volume.will_enable();
+
+    ShaderGroups request_bits = NONE;
+    { if (use_sss) { (request_bits) |= (SUBSURFACE_SHADERS); } else { (request_bits) &= ~(SUBSURFACE_SHADERS); } } ((void)0);
+    { if (use_volume) { (request_bits) |= (VOLUME_EVAL_SHADERS); } else { (request_bits) &= ~(VOLUME_EVAL_SHADERS); } } ((void)0);
+    this.loaded_shaders |= this.shaders.static_shaders_load_async(request_bits);
+    this.needed_shaders |= request_bits;
+
+    if (this.is_image_render) {
+      this.loaded_shaders |= this.shaders.static_shaders_wait_ready(request_bits);
+    }
+
+    /* Reset temporal accumulation if new textures will be loaded this frame to avoid ghosting. */
+    if (this.is_viewport() && this.manager->has_deferred_textures()) {
+      this.sampling.reset();
+    }
+
+    this.velocity.end_sync();
+    this.volume.end_sync();  /* Needs to be before shadows. */
+    this.shadows.end_sync(); /* Needs to be before lights. */
+    this.lights.end_sync();
+    this.sampling.end_sync();
+    this.subsurface.end_sync();
+    this.film.end_sync();
+    this.cryptomatte.end_sync();
+    this.pipelines.end_sync();
+    this.light_probes.end_sync();
+    this.sphere_probes.end_sync();
+    this.planar_probes.end_sync();
+
+    this.depsgraph_last_update_ = DEG_get_update_count(this.depsgraph);
+  }
+
+  bool is_loaded(ShaderGroups groups) const { return (this.loaded_shaders & groups) == groups; }
+
+  /**
+   * Return true when probe pipeline is used during this sample.
+   */
+  bool do_lightprobe_sphere_sync() const
+  {
+    return (this.materials.queued_shaders_count == 0) && (this.materials.queued_textures_count == 0) &&
+           this.needs_lightprobe_sphere_passes();
+  }
+
+  bool do_planar_probe_sync() const
+  {
+    return (this.materials.queued_shaders_count == 0) && (this.materials.queued_textures_count == 0) &&
+           this.needs_planar_probe_passes();
+  }
+
+  /**
+   * Return true when probe passes should be loaded.
+   * It can be true even if do_<type>_probe_sync() is false due to shaders still being compiled.
+   */
+  bool needs_lightprobe_sphere_passes() const { return this.sphere_probes.update_probes_this_sample_; }
+  bool needs_planar_probe_passes() const { return this.planar_probes.update_probes_; }
+
+  /* Render. */
+
+  void render_sync()
+  {
+    this.manager->begin_sync();
+
+    this.begin_sync();
+
+    DRW_render_object_iter(
+        this.render, this.depsgraph, [&this](draw::ObjectRef &ob_ref, RenderEngine *, Depsgraph *) {
+          this.object_sync(ob_ref, *this.manager);
+        });
+
+    this.velocity.geometry_steps_fill();
+
+    this.end_sync();
+
+    this.manager->end_sync();
+  }
+
+  void render_frame(RenderEngine *engine, RenderLayer *render_layer, const char *view_name)
+  {
+    this.skip_render_ = this.skip_render_ || !this.is_loaded(this.needed_shaders);
+
+    if (this.skip_render_) {
+      if (!this.info_.empty()) {
+        RE_engine_set_error_message(engine, this.info_.c_str());
+        this.info_ = "";
+      }
+      return;
+    }
+
+    DebugScope debug_scope(This::debug_scope_render_frame, "EEVEE.render_frame");
+
+    /* TODO: Break on RE_engine_test_break(engine) */
+    f64 start_time = BLI_time_now_seconds();
+    while (!this.sampling.finished()) {
+      this.samples_in_flight->begin_work();
+      this.render_sample();
+
+      if ((this.sampling.sample_index() == 1) || ((this.sampling.sample_index() % 25) == 0) ||
+          this.sampling.finished())
+      {
+        /* TODO: Use `fmt`. */
+        std::String re_info = "Rendering " + toStringAsStd(this.sampling.sample_index()) + " / " +
+                              toStringAsStd(this.sampling.sample_count()) + " samples";
+        RE_engine_update_stats(engine, nullptr, re_info.c_str());
+      }
+
+      this.samples_in_flight->end_work();
+      GPU_render_step();
+      this.sampling.update_time();
+    }
+
+    this.film.cryptomatte_sort();
+
+    this.render_read_result(engine, render_layer, view_name);
+
+    if (!this.is_viewport()) {
+      f64 time_elapsed = BLI_time_now_seconds() - start_time;
+      std::String message = std::toString(
+          "Rendered ", this.sampling.sample_index(), " samples in ", std::fixed(time_elapsed, 6), " seconds");
+      { const CLG_LogType *_lg_ty = ((&Instance::log)->type ? (&Instance::log)->type : (CLG_logref_init(&Instance::log), (&Instance::log)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "eevee_instance.cc" ":" "" "" "741", "render_frame", "%s", message.c_str()); } } ((void)0);
+    }
+
+    if (!this.info_.empty()) {
+      RE_engine_set_error_message(
+          engine, BLT_translate_do_report(nullptr, "Errors during render. See the System Console for more info."));
+      printf("%s", this.info_.c_str());
+      this.info_ = "";
+    }
+  }
+
+  void store_metadata(RenderResult *render_result)
+  {
+    if (this.skip_render_) {
+      return;
+    }
+    this.cryptomatte.store_metadata(render_result);
+  }
+
+  /* Viewport. */
+
+  void draw_viewport()
+  {
+    if (this.skip_render_ || !this.is_loaded(this.needed_shaders)) {
+      DefaultFramebufferList *dfbl = this.draw_ctx->viewport_framebuffer_list_get();
+      GPU_framebuffer_clear_color_depth(dfbl->default_fb, double4(0.0), 1.0f);
+      if (!this.is_loaded(this.needed_shaders & ~WORLD_SHADERS)) {
+        this.info_append_i18n("Compiling EEVEE engine shaders");
+        DRW_viewport_request_redraw();
+      }
+      /* Do not swap if the velocity module didn't go through a full sync cycle. */
+      if (!this.is_loaded(this.needed_shaders)) {
+        /* The velocity module can reference some gpu::Batch. Calling this function
+         * make sure we release these references and don't de-reference them later as
+         * they might have been freed. */
+        this.velocity.step_swap();
+      }
+      return;
+    }
+
+    this.render_sample();
+    this.velocity.step_swap();
+
+    if (this.is_viewport_compositor_used) {
+      this.film.write_viewport_compositor_passes();
+    }
+
+    /* Do not request redraw during viewport animation to lock the frame-rate to the animation
+     * playback rate. This is in order to preserve motion blur aspect and also to avoid TAA reset
+     * that can show flickering. */
+    if (!this.sampling.finished_viewport() && !this.is_playback) {
+      DRW_viewport_request_redraw();
+    }
+
+    if (this.materials.queued_shaders_count > 0 || this.materials.queued_textures_count > 0) {
+      if (this.materials.queued_textures_count > 0) {
+        this.info_append_i18n("Loading textures ({} remaining)", this.materials.queued_textures_count);
+      }
+      if (this.materials.queued_shaders_count > 0) {
+        this.info_append_i18n("Compiling shaders ({} remaining)", this.materials.queued_shaders_count);
+        if (GPU_backend_get_type() == GPU_BACKEND_OPENGL && !GPU_use_subprocess_compilation() &&
+            /* Only recommend subprocesses when there is known gain. */
+            (GPU_type_matches(GPU_DEVICE_NVIDIA, GPU_OS_ANY, GPU_DRIVER_ANY) ||
+             GPU_type_matches(GPU_DEVICE_INTEL, GPU_OS_WIN, GPU_DRIVER_ANY) ||
+             GPU_type_matches(GPU_DEVICE_ATI, GPU_OS_ANY, GPU_DRIVER_OFFICIAL)))
+        {
+          this.info_append_i18n(
+              "Setting Preferences > System > Shader Compilation Method to Subprocess might improve "
+              "compilation time.");
+        }
+      }
+      DRW_viewport_request_redraw();
+    }
+    else if (this.materials.queued_optimize_shaders_count > 0) {
+      this.info_append_i18n("Optimizing shaders ({} remaining)", this.materials.queued_optimize_shaders_count);
+    }
+  }
+
+  void draw_viewport_image_render()
+  {
+    if (this.skip_render_) {
+      return;
+    }
+
+    do {
+      /* Render at least once to blit the finished image. */
+      this.samples_in_flight->begin_work();
+      this.render_sample();
+      this.samples_in_flight->end_work();
+      this.sampling.update_time();
+    } while (!this.sampling.finished_viewport());
+    this.velocity.step_swap();
+
+    if (this.is_viewport_compositor_used) {
+      this.film.write_viewport_compositor_passes();
+    }
+  }
+
+  void draw(Manager &) final
+  {
+    if (this.is_viewport_image_render) {
+      this.draw_viewport_image_render();
+    }
+    else {
+      this.draw_viewport();
+    }
+    STRNCPY(this.info, this.info_get());
+    DefaultFramebufferList *dfbl = this.draw_ctx->viewport_framebuffer_list_get();
+    GPU_framebuffer_viewport_reset(dfbl->default_fb);
+  }
+
+  /* Light bake. */
+
+  void init_light_bake(Depsgraph *depsgraph, draw::Manager *manager)
+  {
+    this.depsgraph = depsgraph;
+    this.manager = manager;
+    this.camera_orig_object = nullptr;
+    this.render = nullptr;
+    this.render_layer = nullptr;
+    this.drw_view = nullptr;
+    this.v3d = nullptr;
+    this.rv3d = nullptr;
+    this.update_eval_members();
+
+    this.is_light_bake = true;
+    this.debug_mode = eDebugMode(G.debug_value);
+    this.info_ = "";
+
+    this.sampling.init(this.scene);
+    this.camera.init();
+    /* Film isn't used but init to avoid side effects in other module. */
+    rcti empty_rect{0, 0, 0, 0};
+    this.film.init(int2(1), &empty_rect);
+    this.render_buffers.init();
+    this.ambient_occlusion.init();
+    this.velocity.init();
+    this.raytracing.init();
+    this.depth_of_field.init();
+    this.shadows.init();
+    this.motion_blur.init();
+    this.main_view.init();
+    this.light_probes.init();
+    this.planar_probes.init();
+    /* Irradiance Cache needs reflection probes to be initialized. */
+    this.sphere_probes.init();
+    this.volume_probes.init();
+    this.volume.init();
+    this.lookdev.init(&empty_rect);
+
+    this.needed_shaders = IRRADIANCE_BAKE_SHADERS | SHADOW_SHADERS | SURFEL_SHADERS;
+    this.shaders.static_shaders_load_async(this.needed_shaders);
+    this.shaders.static_shaders_wait_ready(this.needed_shaders);
+  }
+
+  void light_bake_irradiance(
+      Object &probe,
+      FunctionRef<void()> context_enable,
+      FunctionRef<void()> context_disable,
+      FunctionRef<bool()> stop,
+      FunctionRef<void(LightProbeGridCacheFrame *, f32 progress)> result_update)
+  {
+    assert(this.is_baking());
+
+    DRWContext draw_ctx(DRWContext::CUSTOM, this.depsgraph);
+    this.draw_ctx = &draw_ctx;
+
+    auto custom_pipeline_wrapper = [&](FunctionRef<void()> callback) {
+      context_enable();
+      DRW_custom_pipeline_begin(draw_ctx, this.depsgraph);
+      callback();
+      DRW_custom_pipeline_end(draw_ctx);
+      context_disable();
+    };
+
+    auto context_wrapper = [&](FunctionRef<void()> callback) {
+      context_enable();
+      callback();
+      context_disable();
+    };
+
+    this.volume_probes.bake.init(probe);
+
+    custom_pipeline_wrapper([&]() {
+      drw_debug_clear();
+      this.render_sync();
+      while ((this.materials.queued_shaders_count > 0) || (this.materials.queued_textures_count > 0)) {
+        GPU_pass_cache_wait_for_all();
+        /** WORKAROUND: Re-sync now that all shaders are compiled. */
+        /* This may need to happen more than once, since actual materials may require more passes
+         * (eg. volume ones) than the fallback material used for queued passes. */
+        /* TODO(@pragma37): There seems to be an issue where multiple `step_object_sync` calls on the
+         * same step can cause mismatching `has_motion` values between sync. */
+        this.render_sync();
+      }
+      /* Sampling module needs to be initialized to computing lighting. */
+      this.sampling.init(probe);
+      this.sampling.step();
+      this.uniform_data.push_update();
+
+      {
+        /* Critical section. Potential gpu::Shader concurrent usage. */
+        DRW_submission_start();
+
+        DebugScope debug_scope(This::debug_scope_irradiance_setup, "EEVEE.irradiance_setup");
+
+        this.capture_view.render_world();
+
+        this.volume_probes.bake.surfels_create(probe);
+
+        if (this.volume_probes.bake.should_break()) {
+          DRW_submission_end();
+          return;
+        }
+
+        this.volume_probes.bake.surfels_lights_eval();
+
+        this.volume_probes.bake.clusters_build();
+        this.volume_probes.bake.irradiance_offset();
+
+        DRW_submission_end();
+      }
+
+      /* Avoid big setup job to be queued with the sampling commands. */
+      GPU_flush();
+    });
+
+    if (this.volume_probes.bake.should_break()) {
+      return;
+    }
+
+    this.sampling.init(probe);
+
+    /* Start with 1 sample and progressively ramp up. */
+    f32 time_per_sample_ms_smooth = 16.0f;
+    f64 last_update_timestamp = BLI_time_now_seconds();
+    while (!this.sampling.finished()) {
+      context_wrapper([&]() {
+        DebugScope debug_scope(This::debug_scope_irradiance_sample, "EEVEE.irradiance_sample");
+
+        i32 remaining_samples = this.sampling.sample_count() - this.sampling.sample_index();
+        /* In background mode, assume we don't need as much interactivity. */
+        i32 time_budget_ms = G.background ? 32 : 16;
+        /* Batch ray cast. Avoids too much overhead of the context switch. */
+        i32 sample_count_in_batch = ceilf(time_budget_ms / max(0.1f, time_per_sample_ms_smooth));
+        /* Avoid batching too many rays, keep system responsive in case of bad values. */
+        sample_count_in_batch = std::min({32, sample_count_in_batch, remaining_samples});
+
+        { const CLG_LogType *_lg_ty = ((&Instance::log)->type ? (&Instance::log)->type : (CLG_logref_init(&Instance::log), (&Instance::log)->type)); if (_lg_ty->level >= CLG_LEVEL_INFO) { CLG_logf(_lg_ty, CLG_LEVEL_INFO, "eevee_instance.cc" ":" "" "" "1022", "operator()", "IrradianceBake: Casting %d rays.", sample_count_in_batch); } } ((void)0);
+
+        f64 time_it_begin_ms = BLI_time_now_seconds() * 1000.0;
+        for (i32 i = 0; i < sample_count_in_batch && !this.sampling.finished(); i++) {
+          this.sampling.step();
+          {
+            /* Critical section. Potential gpu::Shader concurrent usage. */
+            DRW_submission_start();
+
+            this.volume_probes.bake.raylists_build();
+            this.volume_probes.bake.propagate_light();
+            this.volume_probes.bake.irradiance_capture();
+
+            DRW_submission_end();
+          }
+        };
+        /* We use GPU_finish to take into account the GPU processing time. */
+        /* TODO(fclem): Could use timer queries to keep pipelining of GPU commands if that become a
+         * real bottleneck. */
+        GPU_finish();
+        f64 time_it_end_ms = BLI_time_now_seconds() * 1000.0;
+
+        f32 time_per_sample_ms = f32(time_it_end_ms - time_it_begin_ms) / sample_count_in_batch;
+        /* Exponential average. */
+        time_per_sample_ms_smooth = interpolate(time_per_sample_ms_smooth, time_per_sample_ms, 0.7f);
+
+        if (this.sampling.finished()) {
+          result_update(this.volume_probes.bake.read_result_packed(), 1.0f);
+        }
+        else {
+          f64 time_since_last_update_ms = BLI_time_now_seconds() - last_update_timestamp;
+          /* Only readback every 1 second. This readback is relatively expensive. */
+          if (time_since_last_update_ms > 1.0) {
+            f32 progress = this.sampling.sample_index() / f32(this.sampling.sample_count());
+            result_update(this.volume_probes.bake.read_result_unpacked(), progress);
+            last_update_timestamp = BLI_time_now_seconds();
+          }
+        }
+      });
+
+      if (stop()) {
+        return;
+      }
+    }
+  }
+
+  static void update_passes(RenderEngine *engine, Scene *scene, ViewLayer *view_layer)
+  {
+    RE_engine_register_pass(engine, scene, view_layer, "Combined", 4, "RGBA", SOCK_RGBA);
+
+    if (view_layer->passflag & (SCE_PASS_DEPTH)) { RE_engine_register_pass( engine, scene, view_layer, "Depth", 1, "Z", SOCK_FLOAT); } ((void)0);
+    if (view_layer->passflag & (SCE_PASS_MIST)) { RE_engine_register_pass( engine, scene, view_layer, "Mist", 1, "Z", SOCK_FLOAT); } ((void)0);
+    if (view_layer->passflag & (SCE_PASS_NORMAL)) { RE_engine_register_pass( engine, scene, view_layer, "Normal", 3, "XYZ", SOCK_VECTOR); } ((void)0);
+    if (view_layer->passflag & (SCE_PASS_POSITION)) { RE_engine_register_pass( engine, scene, view_layer, "Position", 3, "XYZ", SOCK_VECTOR); } ((void)0);
+    if (view_layer->passflag & (SCE_PASS_VECTOR)) { RE_engine_register_pass( engine, scene, view_layer, "Vector", 4, "XYZW", SOCK_VECTOR); } ((void)0);
+    if (view_layer->passflag & (SCE_PASS_DIFFUSE_DIRECT)) { RE_engine_register_pass( engine, scene, view_layer, "Diffuse Direct", 3, "RGB", SOCK_RGBA); } ((void)0);
+    if (view_layer->passflag & (SCE_PASS_DIFFUSE_COLOR)) { RE_engine_register_pass( engine, scene, view_layer, "Diffuse Color", 3, "RGB", SOCK_RGBA); } ((void)0);
+    if (view_layer->passflag & (SCE_PASS_GLOSSY_DIRECT)) { RE_engine_register_pass( engine, scene, view_layer, "Glossy Direct", 3, "RGB", SOCK_RGBA); } ((void)0);
+    if (view_layer->passflag & (SCE_PASS_GLOSSY_COLOR)) { RE_engine_register_pass( engine, scene, view_layer, "Glossy Color", 3, "RGB", SOCK_RGBA); } ((void)0);
+    if (view_layer->eevee.render_passes & (EEVEE_RENDER_PASS_VOLUME_LIGHT)) { RE_engine_register_pass( engine, scene, view_layer, "Volume Direct", 3, "RGB", SOCK_RGBA); } ((void)0);
+    if (view_layer->passflag & (SCE_PASS_EMIT)) { RE_engine_register_pass( engine, scene, view_layer, "Emission", 3, "RGB", SOCK_RGBA); } ((void)0);
+    if (view_layer->passflag & (SCE_PASS_ENVIRONMENT)) { RE_engine_register_pass( engine, scene, view_layer, "Environment", 3, "RGB", SOCK_RGBA); } ((void)0);
+    if (view_layer->passflag & (SCE_PASS_SHADOW)) { RE_engine_register_pass( engine, scene, view_layer, "Shadow", 3, "RGB", SOCK_RGBA); } ((void)0);
+    if (view_layer->passflag & (SCE_PASS_AO)) { RE_engine_register_pass( engine, scene, view_layer, "Ambient Occlusion", 3, "RGB", SOCK_RGBA); } ((void)0);
+    if (view_layer->eevee.render_passes & (EEVEE_RENDER_PASS_TRANSPARENT)) { RE_engine_register_pass( engine, scene, view_layer, "Transparent", 4, "RGBA", SOCK_RGBA); } ((void)0);
+    if (view_layer->eevee.denoising_pass_flags & (EEVEE_DENOISING_PASS_STORE)) { RE_engine_register_pass( engine, scene, view_layer, "Denoising Depth", 1, "X", SOCK_FLOAT); } ((void)0);
+    if (view_layer->eevee.denoising_pass_flags & (EEVEE_DENOISING_PASS_STORE)) { RE_engine_register_pass( engine, scene, view_layer, "Denoising Normal", 3, "XYZ", SOCK_VECTOR); } ((void)0);
+    if (view_layer->eevee.denoising_pass_flags & (EEVEE_DENOISING_PASS_STORE)) { RE_engine_register_pass( engine, scene, view_layer, "Denoising Roughness", 1, "X", SOCK_FLOAT); } ((void)0);
+    if (view_layer->eevee.denoising_pass_flags & (EEVEE_DENOISING_PASS_STORE)) { RE_engine_register_pass( engine, scene, view_layer, "Denoising Diffuse Albedo", 3, "RGB", SOCK_RGBA); } ((void)0);
+    if (view_layer->eevee.denoising_pass_flags & (EEVEE_DENOISING_PASS_STORE)) { RE_engine_register_pass( engine, scene, view_layer, "Denoising Specular Albedo", 3, "RGB", SOCK_RGBA); } ((void)0);
+
+    for (ViewLayerAOV &aov : view_layer->aovs) {
+      if ((aov.flag & AOV_CONFLICT) != 0) {
+        continue;
+      }
+      switch (aov.type) {
+        case AOV_TYPE_COLOR:
+          RE_engine_register_pass(engine, scene, view_layer, aov.name, 4, "RGBA", SOCK_RGBA);
+        case AOV_TYPE_VALUE:
+          RE_engine_register_pass(engine, scene, view_layer, aov.name, 1, "X", SOCK_FLOAT);
+        default:
+      }
+    }
+
+    /* NOTE: Name channels lowercase `rgba` so that compression rules check in OpenEXR DWA code uses
+     * lossless compression. Reportedly this naming is the only one which works good from the
+     * interoperability point of view. Using `xyzw` naming is not portable. */
+    auto register_cryptomatte_passes = [&](eViewLayerCryptomatteFlags cryptomatte_layer,
+                                           eViewLayerEEVEEPassType eevee_pass) {
+      if (view_layer->cryptomatte_flag & cryptomatte_layer) {
+        for (const std::String &pass_name : Film::pass_to_render_pass_names(eevee_pass, view_layer))
+        {
+          RE_engine_register_pass(
+              engine, scene, view_layer, pass_name.c_str(), 4, "rgba", SOCK_RGBA);
+        }
+      }
+    };
+    register_cryptomatte_passes(VIEW_LAYER_CRYPTOMATTE_OBJECT, EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT);
+    register_cryptomatte_passes(VIEW_LAYER_CRYPTOMATTE_ASSET, EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET);
+    register_cryptomatte_passes(VIEW_LAYER_CRYPTOMATTE_MATERIAL,
+                                EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL);
+  }
+
+  /* Append a new line to the info string. */
+  template<typename... Args> void info_append(const char *msg, Args &&...args)
+  {
+    std::String fmt_msg = std::formatRuntime(msg, args...) + "\n";
+    /* Don't print the same error twice. */
+    if (this.info_ != fmt_msg && !BLI_str_endswith(this.info_.c_str(), fmt_msg.c_str())) {
+      this.info_ << fmt_msg;
+    }
+  }
+
+  /* The same as `info_append`, but `msg` will be translated.
+   * NOTE: When calling this function, `msg` should be a string literal. */
+  template<typename... Args> void info_append_i18n(const char *msg, Args &&...args)
+  {
+    std::String fmt_msg = std::formatRuntime(BLT_translate_do_report(nullptr, msg), args...) + "\n";
+    /* Don't print the same error twice. */
+    if (this.info_ != fmt_msg && !BLI_str_endswith(this.info_.c_str(), fmt_msg.c_str())) {
+      this.info_ << fmt_msg;
+    }
+  }
+
+  const char *info_get() { return this.info_.c_str(); }
+  bool is_viewport() const { return this.render == nullptr && !this.is_baking(); }
+  bool is_baking() const { return this.is_light_bake; }
+  bool overlays_enabled() const { return this.overlays_enabled_; }
+
+  /** True if the grease pencil engine might be running. */
+  bool gpencil_engine_enabled() const { return DEG_id_type_any_exists(this.depsgraph, ID_GP); }
+
+  bool use_scene_lights() const
+  {
+    return (!this.v3d) ||
+           ((this.v3d->shading.type == OB_MATERIAL) &&
+            (this.v3d->shading.flag & V3D_SHADING_SCENE_LIGHTS)) ||
+           ((this.v3d->shading.type == OB_RENDER) &&
+            (this.v3d->shading.flag & V3D_SHADING_SCENE_LIGHTS_RENDER));
+  }
+
+  /* Light the scene using the selected HDRI in the viewport shading pop-over. */
+  bool use_studio_light() const
+  {
+    return (this.v3d) && (((this.v3d->shading.type == OB_MATERIAL) &&
+                           ((this.v3d->shading.flag & V3D_SHADING_SCENE_WORLD) == 0)) ||
+                          ((this.v3d->shading.type == OB_RENDER) &&
+                           ((this.v3d->shading.flag & V3D_SHADING_SCENE_WORLD_RENDER) == 0)));
+  }
+
+  bool use_lookdev_overlay() const
+  {
+    return (this.v3d) &&
+           ((this.v3d->shading.type == OB_MATERIAL) && (this.v3d->overlay.flag & V3D_OVERLAY_LOOK_DEV));
+  }
+
+  uint get_recalc_flags(const ObjectRef &ob_ref) { return ob_ref.recalc_flags(this.depsgraph_last_update_); }
+
+  uint get_recalc_flags(const blender::World &world)
+  {
+    return world.last_update > this.depsgraph_last_update_ ? uint(ID_RECALC_SHADING) : 0;
+  }
+
+ private:
+  /**
+   * Conceptually renders one sample per pixel.
+   * Everything based on random sampling should be done here (i.e: DRWViews jitter)
+   */
+  void render_sample()
+  {
+    if (this.sampling.finished_viewport()) {
+      DRW_submission_start();
+      this.uniform_data.push_update();
+      this.film.display();
+      this.lookdev.display();
+      DRW_submission_end();
+      return;
+    }
+
+    /* Motion blur may need to do re-sync after a certain number of sample. */
+    if (!this.is_viewport() && this.sampling.do_render_sync()) {
+      this.render_sync();
+      while (this.materials.queued_shaders_count > 0 || this.materials.queued_textures_count > 0) {
+        GPU_pass_cache_wait_for_all();
+        /** WORKAROUND: Re-sync now that all shaders are compiled. */
+        /* This may need to happen more than once, since actual materials may require more passes
+         * (eg. volume ones) than the fallback material used for queued passes. */
+        /* TODO(@pragma37): There seems to be an issue where multiple `step_object_sync` calls on the
+         * same step can cause mismatching `has_motion` values between sync. */
+        this.render_sync();
+      }
+    }
+
+    DebugScope debug_scope(This::debug_scope_render_sample, "EEVEE.render_sample");
+
+    {
+      /* Critical section. Potential gpu::Shader concurrent usage. */
+      DRW_submission_start();
+
+      this.sampling.step();
+      this.film.update_sample_table();
+      this.uniform_data.push_update();
+
+      this.capture_view.render_world();
+      this.lookdev.rotate_world();
+      this.capture_view.render_probes();
+
+      this.main_view.render();
+
+      this.lookdev_view.render();
+
+      DRW_submission_end();
+    }
+    this.motion_blur.step();
+  }
+
+  void render_read_result(RenderEngine *engine,
+                          RenderLayer *render_layer,
+                          const char *view_name)
+  {
+    eViewLayerEEVEEPassType pass_bits = this.film.enabled_passes_get();
+
+    for (auto i : IndexRange(EEVEE_RENDER_PASS_MAX_BIT + 1)) {
+      eViewLayerEEVEEPassType pass_type = eViewLayerEEVEEPassType(pass_bits & (1 << i));
+      if (pass_type == 0) {
+        continue;
+      }
+
+      Vector<std::String> pass_names = Film::pass_to_render_pass_names(pass_type, this.view_layer);
+      for (i64 pass_offset : IndexRange(pass_names.size())) {
+        RenderPass *rp = RE_pass_find_by_name(
+            render_layer, pass_names[pass_offset].c_str(), view_name);
+        if (!rp) {
+          continue;
+        }
+        f32 *result = this.film.read_pass(pass_type, pass_offset);
+
+        if (result) {
+          RE_AcquireResultWrite(engine->re);
+          /* WORKAROUND: We use texture read to avoid using a frame-buffer to get the render result.
+           * However, on some implementation, we need a buffer with a few extra bytes for the read to
+           * happen correctly (see #GLTexture::read()). So we need a custom memory allocation. */
+          /* Avoid `memcpy()`, replace the pointer directly. */
+          RE_pass_set_buffer_data(rp, result);
+          RE_ReleaseResult(engine->re);
+        }
+      }
+    }
+
+    /* AOVs. */
+    for (ViewLayerAOV &aov : this.view_layer->aovs) {
+      if ((aov.flag & AOV_CONFLICT) != 0) {
+        continue;
+      }
+      RenderPass *rp = RE_pass_find_by_name(render_layer, aov.name, view_name);
+      if (!rp) {
+        continue;
+      }
+      f32 *result = this.film.read_aov(&aov);
+
+      if (result) {
+        RE_AcquireResultWrite(engine->re);
+        /* WORKAROUND: We use texture read to avoid using a frame-buffer to get the render result.
+         * However, on some implementation, we need a buffer with a few extra bytes for the read to
+         * happen correctly (see #GLTexture::read()). So we need a custom memory allocation. */
+        /* Avoid #memcpy(), replace the pointer directly. */
+        RE_pass_set_buffer_data(rp, result);
+        RE_ReleaseResult(engine->re);
+      }
+    }
+
+    /* The vector pass is initialized to weird values. Set it to neutral value if not rendered. */
+    if ((pass_bits & EEVEE_RENDER_PASS_VECTOR) == 0) {
+      for (const std::String &vector_pass_name :
+           Film::pass_to_render_pass_names(EEVEE_RENDER_PASS_VECTOR, this.view_layer))
+      {
+        RenderPass *vector_rp = RE_pass_find_by_name(
+            render_layer, vector_pass_name.c_str(), view_name);
+        if (vector_rp) {
+          memset(vector_rp->ibuf->float_data_for_write(),
+                 0,
+                 sizeof(f32) * 4 * vector_rp->rectx * vector_rp->recty);
+        }
+      }
+    }
+  }
+
+  void update_eval_members()
+  {
+    this.scene = DEG_get_evaluated_scene(this.depsgraph);
+    this.view_layer = DEG_get_evaluated_view_layer(this.depsgraph);
+    this.camera_eval_object = (this.camera_orig_object) ? DEG_get_evaluated(this.depsgraph, this.camera_orig_object) :
+                                                nullptr;
+  }
+
+  void set_time(f32 time)
+  {
+    assert(this.render);
+    DRW_render_set_time(this.render, this.depsgraph, floorf(time), fractf(time));
+    this.update_eval_members();
+  }
+
+  struct DebugScope {
+    void *scope;
+
+    DebugScope() = delete;
+
+    DebugScope(void *&scope_p, const char *name)
+    {
+      if (scope_p == nullptr) {
+        scope_p = GPU_debug_capture_scope_create(name);
+      }
+      this.scope = scope_p;
+      GPU_debug_capture_scope_begin(this.scope);
+    }
+
+    ~DebugScope() { GPU_debug_capture_scope_end(this.scope); }
+  };
+};
+}  // namespace blender::eevee
+
+/* SPDX-FileCopyrightText: 2021 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * An instance contains all structures needed to do a complete render.
+ */
+
+namespace blender::eevee {
+CLG_LogRef Instance::log = {"eevee"};
+
+void *Instance::debug_scope_render_frame = nullptr;
+void *Instance::debug_scope_render_sample = nullptr;
+void *Instance::debug_scope_irradiance_setup = nullptr;
+void *Instance::debug_scope_irradiance_sample = nullptr;
+
+/* -------------------------------------------------------------------- */
+/** \name Initialization
+ *
+ * Initialization functions need to be called once at the start of a frame.
+ * Active camera, render extent and enabled render passes are immutable until next init.
+ * This takes care of resizing output buffers and view in case a parameter changed.
+ * IMPORTANT: xxx.init() functions are NOT meant to acquire and allocate DRW resources.
+ * Any attempt to do so will likely produce use after free situations.
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Sync
+ *
+ * Sync will gather data from the scene that can change over a time step (i.e: motion steps).
+ * IMPORTANT: xxx.sync() functions area responsible for creating DRW resources as
+ * well as querying temp texture pool. All DRWPasses should be ready by the end end_sync().
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Rendering
+ * \{ */
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Interface
+ * \{ */
+
+/** \} */
+}  // namespace blender::eevee

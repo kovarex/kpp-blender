@@ -1,0 +1,981 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup obj
+ */
+
+namespace blender::io::obj {
+class OBJParser {
+ private:
+  const OBJImportParams &import_params_;
+  Vector<std::String> mtl_libraries_;
+  BLI_mmap_file *mmap_file_ = nullptr;
+  std::String line_buffer_;
+
+ public:
+  /**
+   * Open OBJ file at the path given in import parameters.
+   */
+  implicit OBJParser(const OBJImportParams &import_params) : import_params_(import_params)
+  {
+    const i32 obj_file = BLI_open(this.import_params_.filepath, O_BINARY | O_RDONLY, 0);
+    if (obj_file == -1) {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "obj_import_file_reader.cc" ":" "" "" "448", "OBJParser", "Cannot read from OBJ file:'%s'.", this.import_params_.filepath); } } ((void)0);
+      BKE_reportf(this.import_params_.reports,
+                       RPT_ERROR,
+                       "OBJ Import: Cannot open file '%s'",
+                  this.import_params_.filepath);
+      return;
+    }
+    this.mmap_file_ = BLI_mmap_open(obj_file);
+    close(obj_file);
+    if (this.mmap_file_ == nullptr) {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "obj_import_file_reader.cc" ":" "" "" "458", "OBJParser", "Cannot mmap OBJ file:'%s'.", this.import_params_.filepath); } } ((void)0);
+      BKE_reportf(this.import_params_.reports,
+                       RPT_ERROR,
+                       "OBJ Import: Cannot mmap file '%s'",
+                  this.import_params_.filepath);
+      return;
+    }
+  }
+
+  ~OBJParser()
+  {
+    if (this.mmap_file_ != nullptr) {
+      BLI_mmap_free(this.mmap_file_);
+    }
+  }
+
+  /**
+   * Read the OBJ file line by line and create OBJ Geometry instances. Also store all the vertex
+   * and UV vertex coordinates in a struct accessible by all objects.
+   */
+  void parse(Vector<std::UniquePtr<Geometry>> &r_all_geometries,
+             GlobalVertices &r_global_vertices)
+  {
+    if (!this.mmap_file_) {
+      return;
+    }
+
+    /* Use the filename as the default name given to the initial object. */
+    char ob_name[FILE_MAXFILE];
+    STRNCPY(ob_name, BLI_path_basename(this.import_params_.filepath));
+    BLI_path_extension_strip(ob_name);
+
+    Geometry *curr_geom = create_geometry(nullptr, GEOM_MESH, ob_name, r_all_geometries);
+
+    const char *file_data = static_cast<const char *>(BLI_mmap_get_pointer(this.mmap_file_));
+    usize file_size = BLI_mmap_get_length(this.mmap_file_);
+    StringRef buffer_str{file_data, i64(file_size)};
+    OBJParser::parse_string_buffer(buffer_str, r_all_geometries, r_global_vertices, curr_geom);
+
+    r_global_vertices.flush_mrgb_block();
+    use_all_vertices_if_no_faces(curr_geom, r_all_geometries, r_global_vertices);
+    this.add_default_mtl_library();
+  }
+
+  /**
+   * Return a list of all material library filepaths referenced by the OBJ file.
+   */
+  Span<std::String> mtl_libraries() const;
+
+ private:
+  void add_mtl_library(StringRef path)
+  {
+    /* Remove any quotes from start and end (#67266, #97794). */
+    if (path.size() > 2 && path.startswith("\"") && path.endswith("\"")) {
+      path = path.drop_prefix(1).drop_suffix(1);
+    }
+
+    if (!this.mtl_libraries_.contains(path)) {
+      this.mtl_libraries_.append(path);
+    }
+  }
+
+  void add_default_mtl_library()
+  {
+    /* Add any existing `.mtl` file that's with the same base name as the `.obj` file
+     * into candidate `.mtl` files to search through. This is not technically following the
+     * spec, but the old python importer was doing it, and there are user files out there
+     * that contain "mtllib bar.mtl" for a foo.obj, and depend on finding materials
+     * from foo.mtl (see #97757). */
+    char mtl_file_path[FILE_MAX];
+    STRNCPY(mtl_file_path, this.import_params_.filepath);
+    BLI_path_extension_replace(mtl_file_path, ".mtl");
+    if (BLI_exists(mtl_file_path)) {
+      char mtl_file_base[FILE_MAX];
+      BLI_path_split_file_part(mtl_file_path, mtl_file_base);
+      this.add_mtl_library(mtl_file_base);
+    }
+  }
+
+  StringRef read_next_obj_line(StringRef &buffer)
+  {
+    const char *start = buffer.begin();
+    const char *end = buffer.end();
+    const char *ptr = start;
+
+    /* Scan until newline or backslash. */
+    while (ptr < end && *ptr != '\n' && *ptr != '\\') {
+      ++ptr;
+    }
+
+    /* Common case: no backslash found, return reference to input data. */
+    if (ptr >= end || *ptr == '\n') {
+      usize len = ptr - start;
+      buffer = StringRef(ptr < end ? ptr + 1 : ptr, end);
+      return StringRef(start, len);
+    }
+
+    /* We have backslash. Copy into line buffer, replace
+     * line continuation with space, return result. */
+
+    this.line_buffer_.assign(start, ptr);
+
+    while (ptr < end) {
+      char c = *ptr++;
+      if (c == '\\') {
+        /* Scan ahead, skipping whitespace until newline. */
+        const char *ahead = ptr;
+        while (ahead < end && uchar(*ahead) <= ' ' && *ahead != '\n') {
+          ++ahead;
+        }
+        if (ahead < end && *ahead == '\n') {
+          /* Line continuation: replace backslash & newline with space. */
+          this.line_buffer_ << ' ';
+          ptr = ahead + 1; /* Continue after the newline. */
+        }
+        else {
+          /* Not a continuation: keep the backslash. */
+          this.line_buffer_ << c;
+        }
+      }
+      else if (c == '\n') {
+        break;
+      }
+      else {
+        this.line_buffer_ << c;
+      }
+    }
+
+    buffer = StringRef(ptr, end);
+    return this.line_buffer_;
+  }
+
+  void parse_string_buffer(StringRef &buffer_str,
+                           Vector<std::UniquePtr<Geometry>> &r_all_geometries,
+                           GlobalVertices &r_global_vertices,
+                           Geometry *&curr_geom)
+  {
+    /* State variables: once set, they remain the same for the remaining
+     * elements in the object. */
+    bool state_shaded_smooth = false;
+    std::String state_group_name;
+    i32 state_group_index = -1;
+    std::String state_material_name;
+    i32 state_material_index = -1;
+
+    while (!buffer_str.is_empty()) {
+      StringRef line = this.read_next_obj_line(buffer_str);
+      const char *p = line.begin(), *end = line.end();
+      p = drop_whitespace(p, end);
+      if (p == end) {
+        continue;
+      }
+      /* Most common things that start with 'v': vertices, normals, UVs. */
+      if (*p == 'v') {
+        if (parse_keyword(p, end, "v")) {
+          geom_add_vertex(p, end, r_global_vertices);
+        }
+        else if (parse_keyword(p, end, "vn")) {
+          geom_add_vertex_normal(p, end, r_global_vertices);
+        }
+        else if (parse_keyword(p, end, "vt")) {
+          geom_add_uv_vertex(p, end, r_global_vertices);
+        }
+      }
+      /* Faces. */
+      else if (parse_keyword(p, end, "f")) {
+        /* If we don't have a material index assigned yet, get one.
+         * It means "usemtl" state came from the previous object. */
+        if (state_material_index == -1 && !state_material_name.empty() &&
+            curr_geom->material_indices_.is_empty())
+        {
+          curr_geom->material_indices_.add_new(state_material_name, 0);
+          curr_geom->material_order_.append(state_material_name);
+          state_material_index = 0;
+        }
+
+        geom_add_polygon(curr_geom,
+                         p,
+                         end,
+                         r_global_vertices,
+                         state_material_index,
+                         state_group_index,
+                         state_shaded_smooth);
+      }
+      /* Faces. */
+      else if (parse_keyword(p, end, "l")) {
+        geom_add_polyline(curr_geom, p, end, r_global_vertices);
+      }
+      /* Objects. */
+      else if (parse_keyword(p, end, "o")) {
+        if (this.import_params_.use_split_objects) {
+          geom_new_object(p,
+                          end,
+                          state_shaded_smooth,
+                          state_group_name,
+                          state_material_index,
+                          curr_geom,
+                          r_all_geometries);
+        }
+      }
+      /* Groups. */
+      else if (parse_keyword(p, end, "g")) {
+        if (this.import_params_.use_split_groups) {
+          geom_new_object(p,
+                          end,
+                          state_shaded_smooth,
+                          state_group_name,
+                          state_material_index,
+                          curr_geom,
+                          r_all_geometries);
+        }
+        else {
+          geom_update_group(StringRef(p, end).trim(), state_group_name);
+          i32 new_index = curr_geom->group_indices_.size();
+          state_group_index = curr_geom->group_indices_.lookup_or_add(state_group_name, new_index);
+          if (new_index == state_group_index) {
+            curr_geom->group_order_.append(state_group_name);
+          }
+        }
+      }
+      /* Smoothing groups. */
+      else if (parse_keyword(p, end, "s")) {
+        geom_update_smooth_group(p, end, state_shaded_smooth);
+      }
+      /* Materials and their libraries. */
+      else if (parse_keyword(p, end, "usemtl")) {
+        state_material_name = StringRef(p, end).trim();
+        i32 new_mat_index = curr_geom->material_indices_.size();
+        state_material_index = curr_geom->material_indices_.lookup_or_add(state_material_name,
+                                                                          new_mat_index);
+        if (new_mat_index == state_material_index) {
+          curr_geom->material_order_.append(state_material_name);
+        }
+      }
+      else if (parse_keyword(p, end, "mtllib")) {
+        this.add_mtl_library(StringRef(p, end).trim());
+      }
+      else if (parse_keyword(p, end, "#MRGB")) {
+        geom_add_mrgb_colors(p, end, r_global_vertices);
+      }
+      /* Comments. */
+      else if (*p == '#') {
+        /* Nothing to do. */
+      }
+      /* Curve related things. */
+      else if (parse_keyword(p, end, "cstype")) {
+        curr_geom = geom_set_curve_type(curr_geom, p, end, state_group_name, r_all_geometries);
+      }
+      else if (parse_keyword(p, end, "deg")) {
+        geom_set_curve_degree(curr_geom, p, end);
+      }
+      else if (parse_keyword(p, end, "curv")) {
+        geom_add_curve_vertex_indices(curr_geom, p, end, r_global_vertices);
+      }
+      else if (parse_keyword(p, end, "parm")) {
+        geom_add_curve_parameters(curr_geom, p, end);
+      }
+      else if (StringRef(p, end).startswith("end")) {
+        /* End of curve definition, nothing else to do. */
+      }
+      else {
+        { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "obj_import_file_reader.cc" ":" "" "" "694", "parse_string_buffer", "OBJ element not recognized: '%s'", std::String(p, end).c_str()); } } ((void)0);
+      }
+    }
+  }
+};
+
+class MTLParser {
+ private:
+  char mtl_file_path_[FILE_MAX];
+  /**
+   * Directory in which the MTL file is found.
+   */
+  char mtl_dir_path_[FILE_MAX];
+
+ public:
+  /**
+   * Open material library file.
+   */
+  MTLParser() = delete;
+
+  MTLParser(StringRefNull mtl_library, StringRefNull obj_filepath)
+  {
+    char obj_file_dir[FILE_MAXDIR];
+    BLI_path_split_dir_part(obj_filepath.data(), obj_file_dir);
+    BLI_path_join(MutableCStr(this.mtl_file_path_, FILE_MAX), obj_file_dir, mtl_library.data());
+
+    /* Normalize the path to handle different paths pointing to the same file */
+    BLI_path_normalize(this.mtl_file_path_);
+
+    BLI_path_split_dir_part(this.mtl_file_path_, MutableCStr(this.mtl_dir_path_, FILE_MAXDIR));
+  }
+
+  /**
+   * Read MTL file(s) and add MTLMaterial instances to the given Map reference.
+   */
+  void parse_and_store(Map<std::String, std::UniquePtr<MTLMaterial>> &r_materials);
+};
+}  // namespace blender::io::obj
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup obj
+ */
+
+namespace blender {
+private CLG_LogRef LOG = {"io.obj"};
+
+namespace io::obj {
+/**
+ * Based on the properties of the given Geometry instance, create a new Geometry instance
+ * or return the previous one.
+ */
+private Geometry *create_geometry(Geometry *const prev_geometry,
+                                  const eGeometryType new_type,
+                                  StringRef name,
+                                  Vector<std::UniquePtr<Geometry>> &r_all_geometries)
+{
+  auto new_geometry = [&]() {
+    r_all_geometries.append(std::makeUnique<Geometry>());
+    Geometry *g = r_all_geometries.last().get();
+    g->geom_type_ = new_type;
+    g->geometry_name_ = name.is_empty() ? "New object" : name;
+    return g;
+  };
+
+  if (prev_geometry && prev_geometry->geom_type_ == GEOM_MESH) {
+    /* After the creation of a Geometry instance, at least one element has been found in the OBJ
+     * file that indicates that it is a mesh (faces or edges). */
+    if (!prev_geometry->face_elements_.is_empty() || !prev_geometry->edges_.is_empty()) {
+      return new_geometry();
+    }
+    if (new_type == GEOM_MESH) {
+      /* A Geometry created initially with a default name now found its name. */
+      prev_geometry->geometry_name_ = name;
+      return prev_geometry;
+    }
+    if (new_type == GEOM_CURVE) {
+      /* The object originally created is not a mesh now that curve data
+       * follows the vertex coordinates list. */
+      prev_geometry->geom_type_ = GEOM_CURVE;
+      return prev_geometry;
+    }
+  }
+
+  return new_geometry();
+}
+
+private void geom_add_vertex(const char *p, const char *end, GlobalVertices &r_global_vertices)
+{
+  r_global_vertices.flush_mrgb_block();
+  float3 vert;
+  p = parse_floats(p, end, 0.0f, vert, 3);
+  r_global_vertices.vertices.append(vert);
+  /* OBJ extension: `xyzrgb` vertex colors, when the vertex position
+   * is followed by 3 more RGB color components. See
+   * http://paulbourke.net/dataformats/obj/colour.html */
+  if (p < end) {
+    float3 srgb;
+    p = parse_floats(p, end, -1.0f, srgb, 3);
+    if (srgb.x >= 0 && srgb.y >= 0 && srgb.z >= 0) {
+      float3 linear;
+      srgb_to_linearrgb_v3_v3(linear, srgb);
+      r_global_vertices.set_vertex_color(r_global_vertices.vertices.size() - 1, linear);
+    }
+    else if (srgb.x > 0) {
+      /* Treats value in srgb.x as weight. */
+      r_global_vertices.set_vertex_weight(r_global_vertices.vertices.size() - 1, srgb.x);
+    }
+  }
+  ((void)(p));
+}
+
+private void geom_add_mrgb_colors(const char *p, const char *end, GlobalVertices &r_global_vertices)
+{
+  /* MRGB color extension, in the form of
+   * "#MRGB MMRRGGBBMMRRGGBB ..."
+   * http://paulbourke.net/dataformats/obj/colour.html */
+  p = drop_whitespace(p, end);
+  const i32 mrgb_length = 8;
+  while (p + mrgb_length <= end) {
+    u32 value = 0;
+    fast_float::from_chars_result res = fast_float::from_chars(p, p + mrgb_length, value, 16);
+    if ((((res.ec) == (std::Errc::invalid_argument)) || ((res.ec) == (std::Errc::result_out_of_range)))) {
+      return;
+    }
+    uchar srgb[4];
+    srgb[0] = (value >> 16) & 0xFF;
+    srgb[1] = (value >> 8) & 0xFF;
+    srgb[2] = value & 0xFF;
+    srgb[3] = 0xFF;
+    f32 linear[4];
+    srgb_to_linearrgb_uchar4(linear, srgb);
+
+    r_global_vertices.mrgb_block.append(float3(linear[0], linear[1], linear[2]));
+
+    p += mrgb_length;
+  }
+}
+
+private void geom_add_vertex_normal(const char *p,
+                                    const char *end,
+                                    GlobalVertices &r_global_vertices)
+{
+  float3 normal;
+  parse_floats(p, end, 0.0f, normal, 3);
+  /* Normals can be printed with only several digits in the file,
+   * making them ever-so-slightly non unit length. Make sure they are
+   * normalized. */
+  normalize_v3(normal);
+  r_global_vertices.vert_normals.append(normal);
+}
+
+private void geom_add_uv_vertex(const char *p, const char *end, GlobalVertices &r_global_vertices)
+{
+  float2 uv;
+  parse_floats(p, end, 0.0f, uv, 2);
+  r_global_vertices.uv_vertices.append(uv);
+}
+
+/**
+ * Parse vertex index and transform to non-negative, zero-based.
+ * Sets r_index to the index or INT32_MAX on error.
+ * Index is transformed and bounds-checked using n_vertices,
+ * which specifies the number of vertices that have been read before.
+ * Returns updated p.
+ */
+private const char *parse_vertex_index(const char *p, const char *end, usize n_elems, i32 &r_index)
+{
+  p = parse_int(p, end, INT32_MAX, r_index, false);
+  if (r_index != INT32_MAX) {
+    r_index += r_index < 0 ? n_elems : -1;
+    if (r_index < 0 || r_index >= n_elems) {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "obj_import_file_reader.cc" ":" "" "" "172", "parse_vertex_index", "Invalid vertex index %i (valid range [0, %zu))", r_index, usize(n_elems)); } } ((void)0);
+      r_index = INT32_MAX;
+    }
+  }
+  return p;
+}
+
+/**
+ * Parse a polyline and add its line segments as loose edges.
+ * We support the following polyline specifications:
+ * - "l v1/vt1 v2/vt2 ..."
+ * - "l v1 v2 ..."
+ * If a line only has one vertex (technically not allowed by the spec),
+ * no line is created, but the vertex will be added to
+ * the mesh even if it is unconnected.
+ */
+private void geom_add_polyline(Geometry *geom,
+                               const char *p,
+                               const char *end,
+                               GlobalVertices &r_global_vertices)
+{
+  i32 last_vertex_index;
+  p = drop_whitespace(p, end);
+  p = parse_vertex_index(p, end, r_global_vertices.vertices.size(), last_vertex_index);
+
+  if (last_vertex_index == INT32_MAX) {
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "obj_import_file_reader.cc" ":" "" "" "198", "geom_add_polyline", "Skipping invalid OBJ polyline."); } } ((void)0);
+    return;
+  }
+  geom->track_vertex_index(last_vertex_index);
+
+  while (p < end) {
+    i32 vertex_index;
+
+    /* Lines can contain texture coordinate indices, just ignore them. */
+    p = drop_non_whitespace(p, end);
+    /* Skip whitespace to get to the next vertex. */
+    p = drop_whitespace(p, end);
+
+    p = parse_vertex_index(p, end, r_global_vertices.vertices.size(), vertex_index);
+    if (vertex_index == INT32_MAX) {
+      break;
+    }
+
+    geom->edges_.append(blender::VecBase<i32, 2>{last_vertex_index, vertex_index});
+    geom->track_vertex_index(vertex_index);
+    last_vertex_index = vertex_index;
+  }
+}
+
+private void geom_add_polygon(Geometry *geom,
+                              const char *p,
+                              const char *end,
+                              const GlobalVertices &global_vertices,
+                              const i32 material_index,
+                              const i32 group_index,
+                              const bool shaded_smooth)
+{
+  FaceElem curr_face;
+  curr_face.shaded_smooth = shaded_smooth;
+  curr_face.material_index = material_index;
+  if (group_index >= 0) {
+    curr_face.vertex_group_index = group_index;
+    geom->has_vertex_groups_ = true;
+  }
+
+  const i32 orig_corners_size = geom->face_corners_.size();
+  curr_face.start_index_ = orig_corners_size;
+
+  bool face_valid = true;
+  p = drop_whitespace(p, end);
+  while (p < end && face_valid) {
+    FaceCorner corner;
+    bool got_uv = false, got_normal = false;
+    /* Parse vertex index. */
+    p = parse_int(p, end, INT32_MAX, corner.vert_index, false);
+
+    /* Skip parsing when we reach start of the comment. */
+    if (*p == '#') {
+      break;
+    }
+
+    face_valid &= corner.vert_index != INT32_MAX;
+    if (p < end && *p == '/') {
+      /* Parse UV index. */
+      ++p;
+      if (p < end && *p != '/') {
+        p = parse_int(p, end, INT32_MAX, corner.uv_vert_index, false);
+        got_uv = corner.uv_vert_index != INT32_MAX;
+      }
+      /* Parse normal index. */
+      if (p < end && *p == '/') {
+        ++p;
+        p = parse_int(p, end, INT32_MAX, corner.vertex_normal_index, false);
+        got_normal = corner.vertex_normal_index != INT32_MAX;
+      }
+    }
+    /* Always keep stored indices non-negative and zero-based. */
+    corner.vert_index += corner.vert_index < 0 ? global_vertices.vertices.size() : -1;
+    if (corner.vert_index < 0 || corner.vert_index >= global_vertices.vertices.size()) {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "obj_import_file_reader.cc" ":" "" "" "272", "geom_add_polygon", "Invalid vertex index %i (valid range [0, %zu)), ignoring face", corner.vert_index, usize(global_vertices.vertices.size())); } } ((void)0);
+      face_valid = false;
+    }
+    else {
+      geom->track_vertex_index(corner.vert_index);
+    }
+    /* Ignore UV index, if the geometry does not have any UVs (#103212). */
+    if (got_uv && !global_vertices.uv_vertices.is_empty()) {
+      corner.uv_vert_index += corner.uv_vert_index < 0 ? global_vertices.uv_vertices.size() : -1;
+      if (corner.uv_vert_index < 0 || corner.uv_vert_index >= global_vertices.uv_vertices.size()) {
+        { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "obj_import_file_reader.cc" ":" "" "" "285", "geom_add_polygon", "Invalid UV index %i (valid range [0, %zu)), ignoring face", corner.uv_vert_index, usize(global_vertices.uv_vertices.size())); } } ((void)0);
+        face_valid = false;
+      }
+    }
+    /* Ignore corner normal index, if the geometry does not have any normals.
+     * Some obj files out there do have face definitions that refer to normal indices,
+     * without any normals being present (#98782). */
+    if (got_normal && !global_vertices.vert_normals.is_empty()) {
+      corner.vertex_normal_index += corner.vertex_normal_index < 0 ?
+                                        global_vertices.vert_normals.size() :
+                                        -1;
+      if (corner.vertex_normal_index < 0 ||
+          corner.vertex_normal_index >= global_vertices.vert_normals.size())
+      {
+        { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "obj_import_file_reader.cc" ":" "" "" "302", "geom_add_polygon", "Invalid normal index %i (valid range [0, %zu)), ignoring face", corner.vertex_normal_index, usize(global_vertices.vert_normals.size())); } } ((void)0);
+        face_valid = false;
+      }
+    }
+    geom->face_corners_.append(corner);
+    curr_face.corner_count_++;
+
+    /* Some files contain extra stuff per face (e.g. 4 indices); skip any remainder (#103441). */
+    p = drop_non_whitespace(p, end);
+    /* Skip whitespace to get to the next face corner. */
+    p = drop_whitespace(p, end);
+  }
+
+  if (face_valid) {
+    geom->face_elements_.append(curr_face);
+    geom->total_corner_ += curr_face.corner_count_;
+  }
+  else {
+    /* Remove just-added corners for the invalid face. */
+    geom->face_corners_.resize(orig_corners_size);
+    geom->has_invalid_faces_ = true;
+  }
+}
+
+private Geometry *geom_set_curve_type(Geometry *geom,
+                                      const char *p,
+                                      const char *end,
+                                      const StringRef group_name,
+                                      Vector<std::UniquePtr<Geometry>> &r_all_geometries)
+{
+  p = drop_whitespace(p, end);
+  if (!StringRef(p, end).startswith("bspline") && !StringRef(p, end).startswith("rat bspline")) {
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "obj_import_file_reader.cc" ":" "" "" "337", "geom_set_curve_type", "Curve type not supported: '%s'", std::String(p, end).c_str()); } } ((void)0);
+    return geom;
+  }
+  geom = create_geometry(geom, GEOM_CURVE, group_name, r_all_geometries);
+  geom->nurbs_element_.group_ = group_name;
+  return geom;
+}
+
+private void geom_set_curve_degree(Geometry *geom, const char *p, const char *end)
+{
+  parse_int(p, end, 3, geom->nurbs_element_.degree);
+}
+
+private void geom_add_curve_vertex_indices(Geometry *geom,
+                                           const char *p,
+                                           const char *end,
+                                           const GlobalVertices &global_vertices)
+{
+  /* Parse curve parameter range. */
+  p = parse_floats(p, end, 0, geom->nurbs_element_.range, 2);
+  /* Parse indices. */
+  while (p < end) {
+    i32 index;
+    p = parse_int(p, end, INT32_MAX, index);
+    if (index == INT32_MAX) {
+      return;
+    }
+    /* Always keep stored indices non-negative and zero-based. */
+    index += index < 0 ? global_vertices.vertices.size() : -1;
+    if (!validate::index_in_range(index, global_vertices.vertices.size())) {
+      index = 0;
+    }
+    geom->nurbs_element_.curv_indices.append(index);
+  }
+}
+
+private void geom_add_curve_parameters(Geometry *geom, const char *p, const char *end)
+{
+  p = drop_whitespace(p, end);
+  if (p == end) {
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "obj_import_file_reader.cc" ":" "" "" "377", "geom_add_curve_parameters", "Invalid OBJ curve parm line"); } } ((void)0);
+    return;
+  }
+  if (*p != 'u') {
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "obj_import_file_reader.cc" ":" "" "" "381", "geom_add_curve_parameters", "OBJ curve surfaces are not supported, found '%c'", *p); } } ((void)0);
+    return;
+  }
+  ++p;
+
+  while (p < end) {
+    f32 val;
+    p = parse_float(p, end, FLT_MAX, val);
+    if (val != FLT_MAX) {
+      geom->nurbs_element_.parm.append(val);
+    }
+    else {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "obj_import_file_reader.cc" ":" "" "" "393", "geom_add_curve_parameters", "OBJ curve parm line has invalid number"); } } ((void)0);
+      return;
+    }
+  }
+}
+
+private void geom_update_group(const StringRef rest_line, std::String &r_group_name)
+{
+  if (rest_line.find("off") != std::String::npos || rest_line.find("null") != std::String::npos ||
+      rest_line.find("default") != std::String::npos)
+  {
+    /* Set group for future elements like faces or curves to empty. */
+    r_group_name = "";
+    return;
+  }
+  r_group_name = rest_line;
+}
+
+private void geom_update_smooth_group(const char *p, const char *end, bool &r_state_shaded_smooth)
+{
+  p = drop_whitespace(p, end);
+  /* Some implementations use "0" and "null" too, in addition to "off". */
+  const StringRef line = StringRef(p, end);
+  if (line == "0" || line.startswith("off") || line.startswith("null")) {
+    r_state_shaded_smooth = false;
+    return;
+  }
+
+  i32 smooth = 0;
+  parse_int(p, end, 0, smooth);
+  r_state_shaded_smooth = smooth != 0;
+}
+
+private void geom_new_object(const char *p,
+                             const char *end,
+                             bool &r_state_shaded_smooth,
+                            std::String &r_state_group_name,
+                            i32 &r_state_material_index,
+                            Geometry *&r_curr_geom,
+                            Vector<std::UniquePtr<Geometry>> &r_all_geometries)
+{
+  r_state_shaded_smooth = false;
+  r_state_group_name = "";
+  /* Reset object-local material index that's used in face information.
+   * NOTE: do not reset the material name; that has to carry over
+   * into the next object if needed. */
+  r_state_material_index = -1;
+  r_curr_geom = create_geometry(
+      r_curr_geom, GEOM_MESH, StringRef(p, end).trim(), r_all_geometries);
+}
+
+/* If line starts with keyword followed by whitespace, returns true and drops it from the line. */
+private bool parse_keyword(const char *&p, const char *end, StringRef keyword)
+{
+  const usize keyword_len = keyword.size();
+  if (end - p < keyword_len + 1) {
+    return false;
+  }
+  if (memcmp(p, keyword.data(), keyword_len) != 0) {
+    return false;
+  }
+  /* Treat any ASCII control character as white-space;
+   * don't use `isspace()` for performance reasons. */
+  if (uchar(p[keyword_len]) > ' ') {
+    return false;
+  }
+  p += keyword_len + 1;
+  return true;
+}
+
+/* Special case: if there were no faces/edges in any geometries,
+ * treat all the vertices as a point cloud. */
+private void use_all_vertices_if_no_faces(Geometry *geom,
+                                          const Span<std::UniquePtr<Geometry>> all_geometries,
+                                          const GlobalVertices &global_vertices)
+{
+  if (!global_vertices.vertices.is_empty() && geom && geom->geom_type_ == GEOM_MESH) {
+    if (std::allOf(all_geometries.begin(),
+                   all_geometries.end(),
+                   [](const std::UniquePtr<Geometry> &g) { return g->get_vertex_count() == 0; }))
+    {
+      geom->track_all_vertices(global_vertices.vertices.size());
+    }
+  }
+}
+
+/* OBJ file format supports "line continuations", which
+ * are back-slashes, optionally followed by whitespace.
+ * The line virtually extends to the next line in that case. */
+
+private MTLTexMapType mtl_line_start_to_texture_type(const char *&p, const char *end)
+{
+  if (parse_keyword(p, end, "map_Kd")) {
+    return MTLTexMapType::Color;
+  }
+  if (parse_keyword(p, end, "map_Ks")) {
+    return MTLTexMapType::Specular;
+  }
+  if (parse_keyword(p, end, "map_Ns")) {
+    return MTLTexMapType::SpecularExponent;
+  }
+  if (parse_keyword(p, end, "map_d")) {
+    return MTLTexMapType::Alpha;
+  }
+  if (parse_keyword(p, end, "refl") || parse_keyword(p, end, "map_refl")) {
+    return MTLTexMapType::Reflection;
+  }
+  if (parse_keyword(p, end, "map_Ke")) {
+    return MTLTexMapType::Emission;
+  }
+  if (parse_keyword(p, end, "bump") || parse_keyword(p, end, "map_Bump") ||
+      parse_keyword(p, end, "map_bump"))
+  {
+    return MTLTexMapType::Normal;
+  }
+  if (parse_keyword(p, end, "map_Pr")) {
+    return MTLTexMapType::Roughness;
+  }
+  if (parse_keyword(p, end, "map_Pm")) {
+    return MTLTexMapType::Metallic;
+  }
+  if (parse_keyword(p, end, "map_Ps")) {
+    return MTLTexMapType::Sheen;
+  }
+  return MTLTexMapType::Count;
+}
+
+private const std::Pair<StringRef, i32> unsupported_texture_options[] = {
+    {"-blendu", 1},
+    {"-blendv", 1},
+    {"-boost", 1},
+    {"-cc", 1},
+    {"-clamp", 1},
+    {"-imfchan", 1},
+    {"-mm", 2},
+    {"-t", 3},
+    {"-texres", 1},
+};
+
+private bool parse_texture_option(const char *&p,
+                                  const char *end,
+                                  MTLMaterial *material,
+                                  MTLTexMap &tex_map)
+{
+  p = drop_whitespace(p, end);
+  if (parse_keyword(p, end, "-o")) {
+    p = parse_floats(p, end, 0.0f, tex_map.translation, 3, true);
+    return true;
+  }
+  if (parse_keyword(p, end, "-s")) {
+    p = parse_floats(p, end, 1.0f, tex_map.scale, 3, true);
+    return true;
+  }
+  if (parse_keyword(p, end, "-bm")) {
+    p = parse_float(p, end, 1.0f, material->normal_strength, true, true);
+    return true;
+  }
+  if (parse_keyword(p, end, "-type")) {
+    p = drop_whitespace(p, end);
+    /* Only sphere is supported. */
+    tex_map.projection_type = SHD_PROJ_SPHERE;
+    const StringRef line = StringRef(p, end);
+    if (!line.startswith("sphere")) {
+      { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "obj_import_file_reader.cc" ":" "" "" "796", "parse_texture_option", "Only the 'sphere' MTL projection type is supported, found: '%s'", std::String(line).c_str()); } } ((void)0);
+    }
+    p = drop_non_whitespace(p, end);
+    return true;
+  }
+  /* Check for unsupported options and skip them. */
+  for (const auto &opt : unsupported_texture_options) {
+    if (parse_keyword(p, end, opt.first)) {
+      /* Drop the arguments. */
+      for (i32 i = 0; i < opt.second; ++i) {
+        p = drop_whitespace(p, end);
+        p = drop_non_whitespace(p, end);
+      }
+      return true;
+    }
+  }
+
+  return false;
+}
+
+private void parse_texture_map(const char *p,
+                               const char *end,
+                               MTLMaterial *material,
+                               const char *mtl_dir_path)
+{
+  const StringRef line = StringRef(p, end);
+  bool is_map = line.startswith("map_");
+  bool is_refl = line.startswith("refl");
+  bool is_bump = line.startswith("bump");
+  if (!is_map && !is_refl && !is_bump) {
+    return;
+  }
+  MTLTexMapType key = mtl_line_start_to_texture_type(p, end);
+  if (key == MTLTexMapType::Count) {
+    /* No supported texture map found. */
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_WARN) { CLG_logf(_lg_ty, CLG_LEVEL_WARN, "obj_import_file_reader.cc" ":" "" "" "833", "parse_texture_map", "MTL texture map type not supported: '%s'", std::String(line).c_str()); } } ((void)0);
+    return;
+  }
+  MTLTexMap &tex_map = material->tex_map_of_type(key);
+  tex_map.mtl_dir_path = mtl_dir_path;
+
+  /* Parse texture map options. */
+  while (parse_texture_option(p, end, material, tex_map)) {
+  }
+
+  /* What remains is the image path. */
+  tex_map.image_path = StringRef(p, end).trim();
+}
+
+Span<std::String> OBJParser::mtl_libraries() const { return this.mtl_libraries_; }
+
+void MTLParser::parse_and_store(Map<std::String, std::UniquePtr<MTLMaterial>> &r_materials)
+{
+  const std::Optional<Vector<char>> buffer = BLI_file_read_text_as_mem(this.mtl_file_path_);
+  if (!buffer) {
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_ERROR) { CLG_logf(_lg_ty, CLG_LEVEL_ERROR, "obj_import_file_reader.cc" ":" "" "" "897", "parse_and_store", "OBJ import: cannot read from MTL file: '%s'", this.mtl_file_path_); } } ((void)0);
+    return;
+  }
+
+  MTLMaterial *material = nullptr;
+
+  StringRef buffer_str{buffer->data(), buffer->size()};
+  while (!buffer_str.is_empty()) {
+    const StringRef line = read_next_line(buffer_str);
+    const char *p = line.begin(), *end = line.end();
+    p = drop_whitespace(p, end);
+    if (p == end) {
+      continue;
+    }
+
+    if (parse_keyword(p, end, "newmtl")) {
+      StringRef mat_name = StringRef(p, end).trim();
+      /* Always try to get or create the material, even if it already exists */
+      material =
+          r_materials.lookup_or_add(std::String(mat_name), std::makeUnique<MTLMaterial>()).get();
+    }
+    else if (material != nullptr) {
+      if (parse_keyword(p, end, "Ns")) {
+        parse_float(p, end, 324.0f, material->spec_exponent);
+      }
+      else if (parse_keyword(p, end, "Ka")) {
+        parse_floats(p, end, 0.0f, material->ambient_color, 3);
+      }
+      else if (parse_keyword(p, end, "Kd")) {
+        parse_floats(p, end, 0.8f, material->color, 3);
+      }
+      else if (parse_keyword(p, end, "Ks")) {
+        parse_floats(p, end, 0.5f, material->spec_color, 3);
+      }
+      else if (parse_keyword(p, end, "Ke")) {
+        parse_floats(p, end, 0.0f, material->emission_color, 3);
+      }
+      else if (parse_keyword(p, end, "Ni")) {
+        parse_float(p, end, 1.45f, material->ior);
+      }
+      else if (parse_keyword(p, end, "d")) {
+        parse_float(p, end, 1.0f, material->alpha);
+      }
+      else if (parse_keyword(p, end, "illum")) {
+        /* Some files incorrectly use a float (#60135). */
+        f32 val;
+        parse_float(p, end, 1.0f, val);
+        material->illum_mode = val;
+      }
+      else if (parse_keyword(p, end, "Pr")) {
+        parse_float(p, end, 0.5f, material->roughness);
+      }
+      else if (parse_keyword(p, end, "Pm")) {
+        parse_float(p, end, 0.0f, material->metallic);
+      }
+      else if (parse_keyword(p, end, "Ps")) {
+        parse_float(p, end, 0.0f, material->sheen);
+      }
+      else if (parse_keyword(p, end, "Pc")) {
+        parse_float(p, end, 0.0f, material->cc_thickness);
+      }
+      else if (parse_keyword(p, end, "Pcr")) {
+        parse_float(p, end, 0.0f, material->cc_roughness);
+      }
+      else if (parse_keyword(p, end, "aniso")) {
+        parse_float(p, end, 0.0f, material->aniso);
+      }
+      else if (parse_keyword(p, end, "anisor")) {
+        parse_float(p, end, 0.0f, material->aniso_rot);
+      }
+      else if (parse_keyword(p, end, "Kt") || parse_keyword(p, end, "Tf")) {
+        parse_floats(p, end, 0.0f, material->transmit_color, 3);
+      }
+      else {
+        parse_texture_map(p, end, material, this.mtl_dir_path_);
+      }
+    }
+  }
+}
+}  // namespace io::obj
+}  // namespace blender

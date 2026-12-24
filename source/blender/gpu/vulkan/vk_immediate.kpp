@@ -1,0 +1,164 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ *
+ * Mimics old style OpenGL immediate mode drawing.
+ */
+
+private using namespace volk;
+
+namespace blender::gpu {
+/* Size of internal buffer. */
+constexpr usize DEFAULT_INTERNAL_BUFFER_SIZE = 4 * 1024 * 1024;
+
+class VKImmediate : public Immediate {
+ private:
+  VKVertexAttributeObject vertex_attributes_;
+
+  VkDeviceSize buffer_offset_ = 0;
+  VkDeviceSize current_subbuffer_len_ = 0;
+
+  std::Optional<VKBuffer> active_buffer_;
+
+ public:
+  uchar *begin() override
+  {
+    uint add_vertex = this.prim_type == GPU_PRIM_LINE_LOOP ? 1 : 0;
+    const usize bytes_needed = vertex_buffer_size(&this.vertex_format, this.vertex_len + add_vertex);
+    usize offset_alignment = GPU_storage_buffer_alignment();
+    VKBuffer &buffer = this.ensure_space(bytes_needed, offset_alignment);
+    this.buffer_offset_ = ceil_to_multiple_ul(this.buffer_offset_, offset_alignment);
+
+    this.current_subbuffer_len_ = bytes_needed;
+    uchar *data = static_cast<uchar *>(buffer.mapped_memory_get());
+    return data + this.buffer_offset_;
+  }
+
+  void end() override
+  {
+    assert(this.prim_type != GPU_PRIM_NONE, "Illegal state: not between an immBegin/End pair.");
+    if (this.vertex_idx == 0) {
+      return;
+    }
+
+    if (this.prim_type == GPU_PRIM_LINE_LOOP) {
+      uchar *first_vertex_ptr = static_cast<uchar *>(this.active_buffer_->mapped_memory_get()) +
+                                this.buffer_offset_;
+      usize vertex_stride = this.current_subbuffer_len_ / (this.vertex_len + 1);
+      uchar *last_vertex_ptr = first_vertex_ptr + vertex_stride * this.vertex_len;
+      memcpy(last_vertex_ptr, first_vertex_ptr, vertex_stride);
+
+      this.prim_type = GPU_PRIM_LINE_STRIP;
+      this.vertex_idx += 1;
+    }
+
+    VKContext &context = *VKContext::get();
+    assert(context.shader == this.shader);
+    Shader &shader = *this.shader;
+    if (shader.is_polyline) {
+      VKBuffer &buffer = this.active_buffer_.value();
+      VKStateManager &state_manager = context.state_manager_get();
+      state_manager.storage_buffer_bind(BindSpaceStorageBuffers::Type::Buffer,
+                                        &buffer,
+                                        GPU_SSBO_POLYLINE_POS_BUF_SLOT,
+                                        this.buffer_offset_);
+      state_manager.storage_buffer_bind(BindSpaceStorageBuffers::Type::Buffer,
+                                        &buffer,
+                                        GPU_SSBO_POLYLINE_COL_BUF_SLOT,
+                                        this.buffer_offset_);
+      /* Not used. Satisfy the binding. */
+      state_manager.storage_buffer_bind(
+          BindSpaceStorageBuffers::Type::Buffer, &buffer, GPU_SSBO_INDEX_BUF_SLOT, this.buffer_offset_);
+      this.polyline_draw_workaround(0);
+    }
+    else {
+      GPU_matrix_bind(context.shader);
+      render_graph::VKRenderGraph &graph = context.render_graph();
+      render_graph::VKResourceAccessInfo &resource_access_info = context.reset_and_get_access_info();
+      VKDevice &device = VKBackend::get().device;
+      this.vertex_attributes_.update_bindings(this);
+      this.vertex_attributes_.update_vertex_input_key(device.vertex_input_descriptions);
+      VKFrameBuffer &framebuffer = *context.active_framebuffer_get();
+      framebuffer.rendering_ensure(context);
+
+      render_graph::VKNodeData<render_graph::VKDrawNode> node =
+          graph.alloc_node<render_graph::VKDrawNode>();
+      node.data.vertex_count = this.vertex_idx;
+      node.data.instance_count = 1;
+      node.data.first_vertex = 0;
+      node.data.first_instance = 0;
+
+      this.vertex_attributes_.bind(node.data.vertex_buffers);
+      context.update_pipeline_data(
+          framebuffer, this.prim_type, this.vertex_attributes_.vertex_input_key, node.data.graphics);
+
+      render_graph::VKDrawNode::CreateInfo draw(resource_access_info);
+      node.finalize(graph, draw);
+    }
+
+    this.buffer_offset_ += this.current_subbuffer_len_;
+    this.current_subbuffer_len_ = 0;
+  }
+
+  friend class VKVertexAttributeObject;
+
+ private:
+  VKBufferWithOffset active_buffer() const
+  {
+    VKBufferWithOffset result = {this.active_buffer_->resource(), this.buffer_offset_};
+    return result;
+  }
+
+  VkDeviceSize buffer_bytes_free() { return this.active_buffer_->size_in_bytes() - this.buffer_offset_; }
+
+  VKBuffer &ensure_space(VkDeviceSize bytes_needed, VkDeviceSize offset_alignment)
+  {
+    VkDeviceSize bytes_required = ceil_to_multiple_ul(bytes_needed, offset_alignment);
+
+    /* Last used buffer still has space. */
+    if (this.active_buffer_.has_value() && this.buffer_bytes_free() >= bytes_required) {
+      return this.active_buffer_.value();
+    }
+
+    /* Offset alignment isn't needed when creating buffers as it is managed by VMA. */
+    VkDeviceSize alloc_size = new_buffer_size(bytes_needed);
+    { const CLG_LogType *_lg_ty = ((&LOG)->type ? (&LOG)->type : (CLG_logref_init(&LOG), (&LOG)->type)); if (_lg_ty->level >= CLG_LEVEL_TRACE) { CLG_logf(_lg_ty, CLG_LEVEL_TRACE, "vk_immediate.cc" ":" "" "" "133", "ensure_space", "Immediate buffer cannot hold another %d bytes, it contains %d bytes. A new "
+               "buffer will be allocated (size=%d)", i32(bytes_required), i32(this.buffer_offset_), i32(alloc_size)); } } ((void)0);
+    this.buffer_offset_ = 0;
+    VKBuffer &result = this.active_buffer_.emplace();
+    result.create(alloc_size,
+                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                      VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                  VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                  VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                      VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+                  0.8,
+                  false,
+                  "Immediate");
+
+    return result;
+  }
+};
+}  // namespace blender::gpu
+
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup gpu
+ *
+ * Mimics old style OpenGL immediate mode drawing.
+ */
+
+namespace blender::gpu {
+private CLG_LogRef LOG = {"gpu.vulkan"};
+
+private VkDeviceSize new_buffer_size(VkDeviceSize sub_buffer_size)
+{
+  return max_ulul(sub_buffer_size, DEFAULT_INTERNAL_BUFFER_SIZE);
+}
+}  // namespace blender::gpu
