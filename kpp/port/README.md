@@ -35,9 +35,8 @@ memory: 38 seconds in debug, 3 minutes 43 seconds in release.
 
 It needs
 
-- kpp @KPP@ or newer; an older one stops with an error that names both versions. The changes of kpp that this tree needs
-  go to its master in rounds: until one of [its releases](https://github.com/kovarex/kpp/releases) is new enough, build
-  kpp from its branch claude/blender-w20 (below);
+- kpp @KPP@ or newer, from [its releases](https://github.com/kovarex/kpp/releases/latest); an older one stops with an
+  error that names both versions;
 - clang and lld, 19 or newer (`KPP_CLANG=/usr/bin/clang-19` where `clang` is another version or missing), and LLVM's
   tools (llvm-objcopy);
 - the development files of X11, Wayland, JACK, PulseAudio and D-Bus:
@@ -49,17 +48,6 @@ It needs
 
 Blender runs from `bin/`, beside its data files, scripts and Python (`bin/5.4/`) and its shared libraries (`bin/lib/`),
 and keeps its settings where every Blender 5.4 does, in `~/.config/blender/5.4`.
-
-kpp from its branch, on Ubuntu 24.04 with `clang-19 llvm-19-dev lld-19 libzstd-dev zlib1g-dev cmake ninja-build`; the
-result is `kpp/compiler/build/kpp`, which finds its libraries in that checkout:
-
-```
-git clone --branch claude/blender-w20 https://github.com/kovarex/kpp
-cd kpp
-cmake -S compiler -B compiler/build -G Ninja -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 \
-  -DCMAKE_BUILD_TYPE=Release -DKPP_LLVM_DIR=/usr/lib/llvm-19
-cmake --build compiler/build
-```
 
 ## What is here
 

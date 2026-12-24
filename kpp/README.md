@@ -193,12 +193,12 @@ The result is the branch [converted](https://github.com/kovarex/kpp-blender/tree
   code generation, which makes every instance of every template and finds what the check of the templates cannot, has
   one (from 15,502 at 3,899 places at its first run, a day before): a list of values for a class with a reference member
   in OpenColorIO's merge of two configurations, which kovarex/kpp#813 cures. This took about 70 changes of kovarex/kpp
-  (its branch claude/blender-w20, which lands on its master in rounds) and here 70 more edits of the C++, the fix passes
-  going on into the templates' instances, two sources that Blender's build compiles nowhere (`sources-beside.txt`), and
-  three repairs of what was missing from the conversion without a word: branches of `#if` lines that test {fmt}'s
-  version and libtiff's (the Exif data of TIFF files), and a table of OpenImageIO's in an .inc file. The branch that the
-  preprocessor takes at each of the tree's 27,986 `#if`, `#elif` and `#else` lines is Clang's now, but for what is meant
-  to differ (128-bit integers, SSE4.2 for every file).
+  (all on its master since 0.2.3447) and here 70 more edits of the C++, the fix passes going on into the templates'
+  instances, two sources that Blender's build compiles nowhere (`sources-beside.txt`), and three repairs of what was
+  missing from the conversion without a word: branches of `#if` lines that test {fmt}'s version and libtiff's (the Exif
+  data of TIFF files), and a table of OpenImageIO's in an .inc file. The branch that the preprocessor takes at each of
+  the tree's 27,986 `#if`, `#elif` and `#else` lines is Clang's now, but for what is meant to differ (128-bit integers,
+  SSE4.2 for every file).
 - 2026-12-23: the link is the pipeline's eighth step (`link.sh`): one executable, 490 MB with kpp's debug build, with no
   symbol missing, compiled and linked in 36 seconds on 32 cores. `blender.sh` runs it: it renders the default scene with
   Cycles pixel for pixel as the C++ build does. Of the 49 of Blender's Python tests that need no test data 48 end as
@@ -212,14 +212,19 @@ The result is the branch [converted](https://github.com/kovarex/kpp-blender/tree
   renders the default scene with Cycles and with EEVEE pixel for pixel as the C++ build does, and of 74 screens of its
   window (the workspaces, editors, preferences, modes and kinds of shading) 72 have the C++ build's pixels and two differ
   as they do between two runs of the C++ build.
+- 2026-12-24: converted with kpp 0.2.3447, the first release that has all the changes of kpp which this conversion
+  needs: the branch `converted` builds with a released kpp now. No error in either configuration. Twelve more places of
+  the C++ are edited: ten where the address of the first element of an empty list was taken, or an entry of a map or a
+  set of flags was made by a conversion that kpp refuses, and two types of callbacks of C libraries, in oneTBB and
+  xxHash, that take or return a structure: they are named by a C function now.
 
 ## The pipeline
 
-`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, of kovarex/kpp's branch
-claude/blender-w20 until its master has those changes, at compiler/build/kpp of a kovarex/kpp checkout, whose scripts
-the fix passes run, or KPP_ROOT=CHECKOUT; clang 19, lld 19, cmake, ninja, python3 and, for ThorVG's build, meson 1.9.0,
-`pip install meson==1.9.0`, on the PATH or named by MESON; ten minutes on 32 cores, about an hour on 4, most of it
-`tools/tree.py`'s preprocessing of every source and the fix passes' checks):
+`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, 0.2.3447 or newer, at
+compiler/build/kpp of a kovarex/kpp checkout, whose scripts the fix passes run, or KPP_ROOT=CHECKOUT; clang 19, lld 19,
+cmake, ninja, python3 and, for ThorVG's build, meson 1.9.0, `pip install meson==1.9.0`, on the PATH or named by MESON;
+ten minutes on 32 cores, about an hour on 4, most of it `tools/tree.py`'s preprocessing of every source and the fix
+passes' checks):
 
 1. Blender's CMake, the full configuration but the features of `features-off.txt`, in Debug without its unity build
    and precompiled headers (`compile_commands.json`), and the files its generators write (makesdna, makesrna,
