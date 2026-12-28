@@ -217,6 +217,12 @@ The result is the branch [converted](https://github.com/kovarex/kpp-blender/tree
   the C++ are edited: ten where the address of the first element of an empty list was taken, or an entry of a map or a
   set of flags was made by a conversion that kpp refuses, and two types of callbacks of C libraries, in oneTBB and
   xxHash, that take or return a structure: they are named by a C function now.
+- 2026-12-28: kpp 0.2.3533 gives 448 errors at 119 places of that conversion, of three causes. Two are edits of the C++
+  now: Eigen names `std::complex` of types that are no floating-point ones, in declarations that nobody uses, which
+  kpp's `std::Complex` does not allow, and abseil asks Clang's `__is_trivially_relocatable`, which kpp does not have. The
+  third was the converter's, abseil's `std::conjunction` in a macro's text written as the value instead of the class:
+  kovarex/kpp#885. The branch `converted` has the same three changes: a fresh clone of it builds with 0.2.3533 in debug
+  and in release, and 0.2.3447 finds no error in it.
 
 ## The pipeline
 
