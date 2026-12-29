@@ -9,6 +9,10 @@ O=$(realpath "${BLENDER:?BLENDER names the C++ checkout of Blender, with its lib
 K=$(realpath "$1"); W=$(realpath "$2"); T=$W/tree; V=$W/overrides; L=$W/logs
 KROOT=${KPP_ROOT:-$(realpath "$(dirname "$K")/../..")}
 [ -d "$T" ] && [ -d "$V" ] || { echo "kpp/convert.sh: $W has no tree and overrides: kpp/run.sh makes them"; exit 2; }
+# (a tree with Blender's unit tests, run.sh's `tests`, has a root more, their testing/testing.h's, and uses kpp's library
+# testing, whose `this` is a reference before the converted code's is)
+roots=("$T/extern" "$T/intern" "$T/source" "$T/lib"); tests=()
+[ ! -d "$T/tests" ] || { roots+=("$T/tests"); tests=(--this-reference-library testing --library-root testing "$KROOT/libraries/testing/src"); }
 seconds() { local t=$(( $(date +%s%N) - $1 )); echo "$((t / 1000000000)).$(printf %03d $(( (t / 1000000) % 1000 )))"; }
 
 # 5. The conversion, of each file twice: as Blender's debug build preprocesses it and as its release build does, which
@@ -37,7 +41,7 @@ for configuration in debug release; do
   settings=$V; [ $configuration = debug ] || settings=$W/overrides-release
   "$K" --no-std --convert "$W/out-$configuration" --convert-marks --convert-base "$T" --convert-platform linux \
     --convert-predefines "$W/predefines.txt" --overrides "$settings" --convert-fmt-version "$FMT" \
-    --ext .cc,.cpp,.hh,.h,.hpp,.inl,.tables, "$T/extern" "$T/intern" "$T/source" "$T/lib" "${edited[@]}" \
+    --ext .cc,.cpp,.hh,.h,.hpp,.inl,.tables, "${roots[@]}" "${edited[@]}" \
     > "$L/convert-$configuration.log" 2>&1 &
 done
 wait
@@ -56,7 +60,7 @@ echo "$(grep '^convert-merge: [0-9]* files' "$L/convert-merge.log") (logs/conver
 # 6. kpp's fix passes (tools/fixpasses.sh): the fixes kpp's errors name, written into the converted tree, which
 #    ends with `this` a reference, as kpp has it
 start=$(date +%s%N)
-bash "$HERE/tools/fixpasses.sh" "$K" "$KROOT" "$W/out" "$L" "$W/cinclude.txt"
+bash "$HERE/tools/fixpasses.sh" "$K" "$KROOT" "$W/out" "$L" "$W/cinclude.txt" "${tests[@]}"
 echo "fix passes: $(seconds "$start") s"
 
 # 7. The check of the converted tree in each configuration, its C imports from the folders the C++ build found them in
@@ -64,7 +68,7 @@ folders=()
 while read -r folder; do folders+=(--cinclude "$folder"); done < "$W/cinclude.txt"
 start=$(date +%s%N)
 for debug in true false; do
-  "$K" "${folders[@]}" --tests --config debug=$debug --check --errors 0 "$W/out" > "$L/check-debug-$debug.log" 2>&1 &
+  "$K" "${folders[@]}" "${tests[@]}" --tests --config debug=$debug --check --errors 0 "$W/out" > "$L/check-debug-$debug.log" 2>&1 &
 done
 wait
 mv "$L/check-debug-true.log" "$L/check.log"; mv "$L/check-debug-false.log" "$L/check-release.log"

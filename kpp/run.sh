@@ -1,9 +1,13 @@
 #!/bin/bash
 # Blender to kpp: the whole pipeline, from Blender's C++ (BLENDER) to `kpp --check` of the converted tree (README.md).
-# usage: kpp/run.sh KPP WORKDIR
+# usage: kpp/run.sh KPP WORKDIR [tests]
 #   KPP      a kpp binary at compiler/build/kpp of a kovarex/kpp checkout, its stdlib beside it: the fix passes run
 #            that checkout's programs/factorio, tools/ports and tools/unused scripts (KPP_ROOT=DIR names another checkout)
 #   WORKDIR  Blender's CMake build, the tree, the converted tree and the logs; the CMake build is kept between runs
+#   tests    Blender's own unit tests too, the GoogleTest programs of its build (WITH_GTESTS): beside the program's sources
+#            the tree then has theirs, and the tests become kpp's own, which `kpp --test` runs: the converter writes
+#            GoogleTest's macros so, over kpp's library `testing` (KPP_ROOT/libraries/testing), and overrides/tests has
+#            what the main of Blender's test programs, testing_main.cc, does
 # BLENDER is a checkout of the commit kpp/upstream.txt names, its prebuilt libraries in lib/linux_x64 (a submodule of
 # projects.blender.org's, with its LFS files) and its own LFS files. Needs clang 19 and lld 19 (clang-19, clang++-19,
 # ld.lld-19: Blender's main needs a newer clang than Ubuntu 24.04's default), cmake, ninja, python3 and, for ThorVG's
@@ -11,8 +15,8 @@
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 O=$(realpath "${BLENDER:?BLENDER names the C++ checkout of Blender, with its libraries in lib/linux_x64}")
-[ $# -eq 2 ] || { echo "usage: kpp/run.sh KPP WORKDIR"; exit 2; }
-K=$(realpath "$1"); W=$(realpath -m "$2")
+[ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$3" = tests ]; } || { echo "usage: kpp/run.sh KPP WORKDIR [tests]"; exit 2; }
+K=$(realpath "$1"); W=$(realpath -m "$2"); TESTS=${3:-}
 [ -x "$K" ] || { echo "kpp/run.sh: $K is no program"; exit 2; }
 KROOT=${KPP_ROOT:-$(realpath "$(dirname "$K")/../..")}
 [ -f "$KROOT/programs/factorio/apply-fixes.py" ] || { echo "kpp/run.sh: $KROOT is no kovarex/kpp checkout (KPP_ROOT)"; exit 2; }
@@ -35,6 +39,8 @@ B=$W/cmake
 mkdir -p "$B"
 # (configured again where features-off.txt changed: blender_full.cmake turns on, FORCE, what its lines no longer name)
 OFF=$(sed -e 's/#.*//' "$HERE/features-off.txt" | awk 'NF { printf "-D%s=OFF ", $1 }')
+FEATURES=$(echo $OFF | wc -w)
+[ -z "$TESTS" ] || OFF="$OFF-DWITH_GTESTS=ON -DWITH_TESTS_SINGLE_BINARY=ON "
 if [ ! -f "$B/build.ninja" ] || [ "$(cat "$B/kpp-features-off.txt" 2>/dev/null)" != "$OFF" ]; then
   start=$(date +%s%N)
   # shellcheck disable=SC2086 # (OFF: one word per option)
@@ -43,7 +49,7 @@ if [ ! -f "$B/build.ninja" ] || [ "$(cat "$B/kpp-features-off.txt" 2>/dev/null)"
     -DWITH_UNITY_BUILD=OFF -DWITH_COMPILER_PRECOMPILED_HEADERS=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
     -DCXX_HAS_AVX2=OFF $OFF > "$L/cmake-configure.log"
   echo "$OFF" > "$B/kpp-features-off.txt"
-  echo "cmake: configured in $(seconds "$start") s, $(echo $OFF | wc -w) features off"
+  echo "cmake: configured in $(seconds "$start") s, $FEATURES features off${TESTS:+, with the tests}"
 fi
 (
   cd "$B"
@@ -66,7 +72,7 @@ python3 -I "$HERE/tools/libraries.py" "$O" "$HERE/libraries.txt" "$W"
 T=$W/tree
 rm -rf "$T"
 start=$(date +%s%N)
-python3 -I "$HERE/tools/tree.py" "$O" "$B" "$T" "$W" "$(nproc)" > "$L/tree.log"
+python3 -I "$HERE/tools/tree.py" "$O" "$B" "$T" "$W" "$(nproc)" $TESTS > "$L/tree.log"
 grep -E '^(blender|libraries|tree):' "$L/tree.log"
 #    (volk.c, the only C source that a file of the tree includes: volk.h does, where volk_impl.cc defines
 #    VOLK_IMPLEMENTATION. The conversion takes no C source, and volk.h once, alike for every file: volk.c under a name that
@@ -107,6 +113,8 @@ cp "$HERE"/overrides/in-place-includes.txt "$HERE"/overrides/source-edits.txt "$
 #    function-like macros that Blender calls, which kpp's C import does not carry: S_ISDIR, XR_FAILED, RootWindow, ...;
 #    c_imports_as_cpp.kpp, the defines that make the C import read a header as Blender's C++ files do: FFTW_NO_Complex).
 cp -r "$HERE"/overrides/added "$V"/
+#    (and those of the unit tests, overrides/tests: their main's part, and the edits of their C++)
+[ -z "$TESTS" ] || { cp -r "$HERE"/overrides/tests/added "$V"/; cat "$HERE"/overrides/tests/source-edits.txt >> "$V/source-edits.txt"; }
 #    (but the entries of in-place-includes.txt whose files this configuration does not build: tools/in-place-in-tree.py)
 python3 -I "$HERE/tools/in-place-in-tree.py" "$T" "$V"
 #    The build's generated headers that a file includes inside its namespace are written in place there too: the

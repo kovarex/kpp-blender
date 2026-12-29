@@ -11,7 +11,7 @@
 # rewritten when the files clang found for it, in every source that reached the includer, are one file of the tree;
 # an include that no source reached (a branch of another platform or configuration) stays as written.
 #
-# usage: tree.py CHECKOUT BUILD TREE WORKDIR [JOBS]
+# usage: tree.py CHECKOUT BUILD TREE WORKDIR [JOBS [tests]]
 #   CHECKOUT  Blender's checkout (its prebuilt libraries in lib/, which are no part of the tree)
 #   BUILD     Blender's CMake build of the configuration, without unity build or precompiled headers, its generated
 #             files made (kpp/run.sh)
@@ -23,11 +23,18 @@
 #             includes-report.txt (includes that reached several files), library-includes.txt (`LIBRARY FOLDER INCLUDE`:
 #             each include of a library's header, the library and the folder clang found it in), commands.json (each
 #             C++ source's compile command, as compile_commands.json has it, with `path`, its path in the tree)
+#   tests     the sources of Blender's unit tests too, those of the GoogleTest programs that a build with WITH_GTESTS
+#             has (bin/tests/, but the three that only measure times): one tree of them all, a source that several of the
+#             programs compile once. GoogleTest itself and testing_main.cc, the programs' main, are left out: the tests
+#             become kpp's own, which kpp's runner runs
 import collections, concurrent.futures, json, os, re, shlex, subprocess, sys
 
 checkout, build, tree, work = (os.path.realpath(a) for a in sys.argv[1:5])
 jobs = int(sys.argv[5]) if len(sys.argv) > 5 else os.cpu_count()
+withTests = sys.argv[6:7] == ['tests']
 libraries = os.path.join(checkout, 'lib') + '/'
+googleTest = (os.path.join(checkout, 'extern/gtest') + '/', os.path.join(checkout, 'extern/gmock') + '/')
+testMain = os.path.join(checkout, 'tests/gtests/testing/testing_main.cc')
 
 
 def ninjaEdges(path):
@@ -80,6 +87,11 @@ def addObjects(output):
 
 
 addObjects('bin/blender')
+programs = sorted(o for o in edges if o.startswith('bin/tests/') and 'performance' not in o and
+                  o != 'bin/tests/BLI_group_indices_test') if withTests else []
+ofBlender = len(objects)
+for program in programs:
+    addObjects(program)
 # The C++ libraries converted with Blender (tools/libraries.py's WORKDIR/libraries.txt, `NAME PREBUILT_INCLUDE SOURCE
 # COMMANDS HEADERS BUILD`): their sources are the tree's too, at lib/NAME/, each compiled as the library's own build
 # compiles it, and a header that CMake wrote in its BUILD folder (Imath's ImathConfig.h) at lib/NAME/generated/. Blender's
@@ -113,7 +125,13 @@ for o in objects:
     entry = commands.get(o)
     if entry is None:
         sys.exit(f'tree.py: no compile command for {o}')
+    if entry['file'].startswith(googleTest) or entry['file'] == testMain:
+        continue
     (c if entry['file'].endswith('.c') else cxx).append(entry)
+if withTests:
+    # (each source once, as the first of the programs compiles it, blender before the tests')
+    cxx, c = (list({e['file']: e for e in reversed(entries)}.values())[::-1] for entries in (cxx, c))
+    print(f'blender: and its {len(programs)} test programs, {len(objects) - ofBlender} objects of {len(objects)}')
 print(f'blender: {len(objects)} objects, {len(cxx)} C++ sources, {len(c)} C sources')
 # The sources that Blender's build compiles nowhere though a header of the program uses what they define
 # (kpp/sources-beside.txt, `SOURCE LIKE`): each is compiled as the program's source LIKE is
@@ -135,8 +153,8 @@ for name, prebuilt, source, built, headers, configured in converted:
 
 
 def own(path):
-    # a file of the tree: Blender's own (not its prebuilt libraries'), generated, or a converted library's
-    return (path.startswith(checkout + '/') and not path.startswith(libraries)) or path.startswith(build + '/') or \
+    # a file of the tree: Blender's own (not its prebuilt libraries', nor GoogleTest's), generated, or a converted library's
+    return (path.startswith(checkout + '/') and not path.startswith((libraries,) + googleTest)) or path.startswith(build + '/') or \
         any(path.startswith((source + '/', configured + '/')) for name, prebuilt, source, built, headers, configured in converted)
 
 
