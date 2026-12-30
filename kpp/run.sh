@@ -113,8 +113,9 @@ cp "$HERE"/overrides/in-place-includes.txt "$HERE"/overrides/source-edits.txt "$
 #    function-like macros that Blender calls, which kpp's C import does not carry: S_ISDIR, XR_FAILED, RootWindow, ...;
 #    c_imports_as_cpp.kpp, the defines that make the C import read a header as Blender's C++ files do: FFTW_NO_Complex).
 cp -r "$HERE"/overrides/added "$V"/
-#    (and those of the unit tests, overrides/tests: their main's part, and the edits of their C++)
-[ -z "$TESTS" ] || { cp -r "$HERE"/overrides/tests/added "$V"/; cat "$HERE"/overrides/tests/source-edits.txt >> "$V/source-edits.txt"; }
+#    (and those of the unit tests, overrides/tests: their main's part, the edits of their C++ and the headers written in place in it)
+[ -z "$TESTS" ] || { cp -r "$HERE"/overrides/tests/added "$V"/
+  for l in source-edits in-place-includes; do cat "$HERE/overrides/tests/$l.txt" >> "$V/$l.txt"; done; }
 #    (but the entries of in-place-includes.txt whose files this configuration does not build: tools/in-place-in-tree.py)
 python3 -I "$HERE/tools/in-place-in-tree.py" "$T" "$V"
 #    The build's generated headers that a file includes inside its namespace are written in place there too: the

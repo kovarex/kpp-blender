@@ -5,8 +5,8 @@ designed for much faster builds ([what kpp changes from C++](https://github.com/
 as kovarex/OpenTTD's kpp branch does for OpenTTD. Its goal is Blender's full configuration
 (`build_files/cmake/config/blender_full.cmake`: Cycles, USD, Alembic, OpenVDB, audio and video included) as committed
 kpp code with a `build.kpp` at the root, so that a checkout builds with `kpp`. It gets there core first: the features
-that need a C++ library kpp does not convert yet are off (`features-off.txt`: USD, Alembic, OpenVDB, OSL, MaterialX,
-Open Image Denoise, ...), and each comes back on once its library converts, after the C++ libraries the core needs
+that need a C++ library kpp does not convert yet are off (`features-off.txt`: USD, Alembic, OpenVDB, OpenSubdiv, OSL,
+MaterialX, ...), and each comes back on once its library converts, after the C++ libraries the core needs
 (fmt, OpenImageIO, OpenColorIO, TBB, Eigen). Blender's C++ of the commit `upstream.txt` names (main of 2026-12-07,
 Blender 5.4 alpha) is what it is converted from. Everything here is GPL-2.0-or-later, as Blender is.
 
@@ -226,11 +226,11 @@ The result is the branch [converted](https://github.com/kovarex/kpp-blender/tree
 
 ## The pipeline
 
-`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR` (KPP a kpp binary with its stdlib beside it, 0.2.3447 or newer, at
+`BLENDER=CHECKOUT kpp/run.sh KPP WORKDIR [tests]` (KPP a kpp binary with its stdlib beside it, @CONVERTER@ or newer, at
 compiler/build/kpp of a kovarex/kpp checkout, whose scripts the fix passes run, or KPP_ROOT=CHECKOUT; clang 19, lld 19,
 cmake, ninja, python3 and, for ThorVG's build, meson 1.9.0, `pip install meson==1.9.0`, on the PATH or named by MESON;
 ten minutes on 32 cores, about an hour on 4, most of it `tools/tree.py`'s preprocessing of every source and the fix
-passes' checks):
+passes' checks; `tests`: with Blender's unit tests, "The unit tests" below):
 
 1. Blender's CMake, the full configuration but the features of `features-off.txt`, in Debug without its unity build
    and precompiled headers (`compile_commands.json`), and the files its generators write (makesdna, makesrna,
@@ -245,6 +245,8 @@ passes' checks):
    other settings: the X-macro headers written in place (`in-place-includes.txt`), edits of the C++ before the
    conversion reads it (`source-edits.txt`) and Python's C API macros (`python-macros.h`, which kpp's import of
    Python's headers does not carry), written out wherever Blender uses them before the conversion reads the code.
+   Where a C library has C++ classes in a header beside its C one (GMP's gmpxx.h, Open Image Denoise's oidn.hpp, Open
+   PGL's openpgl/cpp), that header alone is converted, over the prebuilt library (`headers` in `libraries.txt`).
    A library's function bodies that one file brings in by defining a macro before it includes the library's header
    (`VMA_IMPLEMENTATION`) are converted with the header, by an edit: kpp converts a header once.
    `tools/system-macros.py` writes the headers that are no file of the tree as the build finds them
@@ -284,6 +286,20 @@ That tree is the branch [converted](https://github.com/kovarex/kpp-blender/tree/
 `kpp` alone. It holds nothing of Blender's history, and no C++ but the kernels that Cycles compiles for a graphics card
 when it runs; each conversion is one commit there, whose message names the commit of this branch that wrote it.
 
+## The unit tests
+
+Blender's own tests are GoogleTest's: 3,333 in 317 files. `kpp/run.sh KPP WORKDIR tests` converts them with the program
+into one tree, as its build with `WITH_GTESTS` compiles them, and leaves each file of the program as it is without them.
+The converter writes GoogleTest's macros as kpp's own tests over kpp's library `testing`: `TEST(Array, Copy)` is
+`test Array_Copy`, a fixture's class stays one, the instances of a `TEST_P` are generated tests, `EXPECT_EQ(a, b)` is
+`check(a == b)`. What the main of Blender's test programs does (the allocator, the folders of the test files) is
+`overrides/tests/added/source/kpp/testing_main.kpp`; `overrides/tests/source-edits.txt` has the edits of the tests' C++,
+among them the expected zeros of four tests that ask for memory left as it was: kpp initializes it.
+
+`kpp/port.py` puts what the tests alone use below `tests/` of the converted tree. A plain `kpp` there builds nothing of
+it; `kpp --test --set tests=on` builds Blender with it and runs the tests, each on its own and as many at once as the
+processor has threads, and `-- --filter array` after it only those whose names have `array` in them.
+
 ## Against the C++ build
 
 `BLENDER=CHECKOUT kpp/compare/reference.sh WORKDIR` builds the C++ Blender with the pipeline's configuration (once, in
@@ -297,11 +313,13 @@ other (an order of threads, a hash of an address, a seed taken from the time) is
 |---|---|---|
 | `gnodes` | 1,622 | every node of geometry nodes, with each value of its enumerations and switches |
 | `modifiers`, `bmops` | 1,710 | every mesh modifier and mesh operator (bmesh.ops), with their settings |
+| `boolean` | 432 | the exact boolean solver: its modifier, geometry node and operators, on bodies that cross, touch or share planes |
 | `ops`, `allops` | 15,195 | every operator that works on data, in 18 modes, with each of its settings |
 | `anim` | 378 | F-curves, drivers, constraints, inverse kinematics, rigid bodies, cloth, particles |
 | `gpencil` | 1,196 | grease pencil's modifiers, operators and line art |
 | `compositor`, `images`, `sequencer` | 1,663 | the compositor's nodes, image formats, colour spaces and views, the video sequencer |
 | `shaders` | 406 | Cycles on the processor: every shader node, lights, cameras, passes, hair, volumes, baking |
+| `denoise` | 159 | Cycles' denoiser and path guiding and the compositor's Denoise node, with each of their settings |
 | `eevee` | 767 | the same with EEVEE, and the viewport's solid shading; only where it is named, on a machine with a Vulkan driver |
 | `blends`, `files` | 370 | Blender's own .blend files, read, saved and read again; OBJ, PLY, STL, FBX, glTF, SVG and BVH |
 | `sound` | 236 | audaspace through its Python module and the sequencer: tones, filters, effects, mixing, sound files |
@@ -348,10 +366,9 @@ other 22,900 cases are alike there too.
    at a time: first those the core build needs (fmt, whose calls become kpp's text pieces, OpenImageIO, OpenColorIO,
    TBB, Eigen, OpenEXR and Imath), then each of `features-off.txt`'s (USD, OpenVDB, Alembic, OSL, MaterialX, ...),
    whose feature comes back on with it.
-3. The whole of Blender, run headless with its Python tests against the C++ build, and blenlib's own tests
-   (GoogleTest's tests become kpp's `test`s); the kpp tree with `build.kpp` (the branch `converted`); the GUI, Windows
-   and macOS. Blender's code generators (makesdna, makesrna, the shader tool, datatoc) become kpp programs that
-   `build.kpp`'s steps run.
+3. The whole of Blender, run headless with its Python tests against the C++ build, and its own unit tests; the kpp tree
+   with `build.kpp` (the branch `converted`); the GUI, Windows and macOS. Blender's code generators (makesdna, makesrna,
+   the shader tool, datatoc) become kpp programs that `build.kpp`'s steps run.
 
 ## Build times
 

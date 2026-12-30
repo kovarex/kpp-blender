@@ -220,15 +220,7 @@ def passes(freestyle=False):
     n = m.node_tree.nodes.new('ShaderNodeOutputAOV')
     n.aov_name = 'own'
     n.inputs[0].default_value = (0.2, 0.4, 0.6, 1)
-    s.render.image_settings.media_type = 'MULTI_LAYER_IMAGE'
-    s.render.image_settings.file_format = 'OPEN_EXR_MULTILAYER'
-    s.render.filepath = os.path.join(work, 'passes.exr')
-    bpy.ops.render.render(write_still=True)
-    import OpenImageIO as oiio
-    r = oiio.ImageInput.open(s.render.filepath)
-    spec = r.spec()
-    pixels = r.read_image('float')
-    return ['%s %s' % (n, numbers(pixels[:, :, i], 4)) for i, n in enumerate(spec.channelnames)]
+    return pictures.layers()
 
 
 case('passes', passes)

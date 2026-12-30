@@ -4,6 +4,8 @@
 # kpp/run.sh and kpp/link.sh:
 #
 #   extern/ intern/ source/ lib/   the converted code, and the C sources that stay C with their headers, at their paths
+#   tests/                         below their own paths there, the files that Blender's unit tests alone use, where
+#                                  kpp/run.sh converted them too (its option `tests`)
 #   generated/                     what Blender generates in C: its data, icons, shaders and fonts as arrays, its theme
 #   lib/linux_x64/NAME/            the prebuilt libraries that the program links and the C headers it imports, without
 #                                  debug information
@@ -69,14 +71,34 @@ def stripped(path, to):
     return to
 
 
-# The converted code (with the headers of its own that it imports)
-files = 0
+# The converted code (with the headers of its own that it imports); what the unit tests alone use, tools/tree.py's list and
+# the files that overrides/tests adds, below tests/, a folder that build.kpp gives to the tests' build alone
+def stems(paths):
+    return {os.path.splitext(path)[0] for path in paths}
+
+
+testFiles = set()
+if os.path.exists(work + '/tests.txt'):
+    with open(work + '/tests.txt') as f:
+        testFiles = {line.strip() for line in f if line.strip()}
+    everything = {os.path.relpath(os.path.join(folder, name), work + '/tree') for folder, _, names in os.walk(work + '/tree') for name in names}
+    # (a header and a source of one name are one file in kpp)
+    both = stems(testFiles) & stems(everything - testFiles)
+    if both:
+        sys.exit('port.py: of the tests and of Blender: %s' % ', '.join(sorted(both)))
+added = here + '/overrides/tests/added'
+testFiles |= {os.path.relpath(os.path.join(folder, name), added) for folder, _, names in os.walk(added) for name in names}
+testStems = stems(testFiles)
+files = tests = 0
 for folder, _, names in os.walk(work + '/out'):
     for name in names:
         if name.endswith(('.kpp', '.h')):
-            copy(os.path.join(folder, name), os.path.relpath(os.path.join(folder, name), work + '/out'))
+            path = os.path.relpath(os.path.join(folder, name), work + '/out')
+            ofTests = name.endswith('.kpp') and os.path.splitext(path)[0] in testStems
+            copy(os.path.join(folder, name), ('tests/' if ofTests else '') + path)
             files += 1
-print('port: %d converted files' % files)
+            tests += ofTests
+print('port: %d converted files, %d of them the unit tests\'' % (files, tests))
 
 # The C sources: a library of build.kpp for each folder of them, with its sources' definitions and include folders, and one
 # for all that Blender's build generates as arrays, which include nothing
@@ -246,6 +268,9 @@ queue, needed = list(shared), collections.OrderedDict()
 # (loaded by name where they are used: SYCL's loader takes its adapter for Intel's cards, Cycles AMD's ray tracing)
 queue += [prebuiltShared[n] for n in ('libur_adapter_level_zero_v2.so.0',) if n in prebuiltShared]
 queue += [p for n, p in prebuiltShared.items() if re.fullmatch(r'libhiprt\d+\.so', n)]
+# (and Open Image Denoise its part for each kind of processor and card, from its own folder)
+if any('/openimagedenoise/' in path for path in shared):
+    queue += [p for n, p in prebuiltShared.items() if re.fullmatch(r'libOpenImageDenoise_device_\w+\.so\.[\d.]+', n)]
 while queue:
     path = queue.pop(0)
     name = (dynamic(path, 'SONAME') or [os.path.basename(path)])[0]
@@ -330,7 +355,8 @@ with open(out + '/build.kpp', 'w') as f:
 with open(here + '/port/README.md') as f:
     readme = f.read()
 with open(out + '/README.md', 'w') as f:
-    f.write(readme.replace('@KPP@', re.search('minimumKpp = "([^"]+)"', description).group(1)))
+    f.write(readme.replace('@KPP@', re.search('minimumKpp = "([^"]+)"', description).group(1))
+            .replace('@TESTS-KPP@', re.search('TestsKpp = "([^"]+)"', description).group(1)))
 shutil.copyfile(here + '/port/gitignore', out + '/.gitignore')
 with open(out + '/.gitattributes', 'w') as f:
     f.write('# Every file as it is: the conversion keeps the line ends of its source.\n* -text\n')

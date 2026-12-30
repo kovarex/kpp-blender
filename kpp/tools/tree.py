@@ -22,7 +22,8 @@
 #             defines-report.txt (the -D flags some C++ sources have and others not, or with other values),
 #             includes-report.txt (includes that reached several files), library-includes.txt (`LIBRARY FOLDER INCLUDE`:
 #             each include of a library's header, the library and the folder clang found it in), commands.json (each
-#             C++ source's compile command, as compile_commands.json has it, with `path`, its path in the tree)
+#             C++ source's compile command, as compile_commands.json has it, with `path`, its path in the tree); with
+#             `tests`, tests.txt (the tree's files that the tests' programs alone read, which port.py keeps apart)
 #   tests     the sources of Blender's unit tests too, those of the GoogleTest programs that a build with WITH_GTESTS
 #             has (bin/tests/, but the three that only measure times): one tree of them all, a source that several of the
 #             programs compile once. GoogleTest itself and testing_main.cc, the programs' main, are left out: the tests
@@ -35,6 +36,9 @@ withTests = sys.argv[6:7] == ['tests']
 libraries = os.path.join(checkout, 'lib') + '/'
 googleTest = (os.path.join(checkout, 'extern/gtest') + '/', os.path.join(checkout, 'extern/gmock') + '/')
 testMain = os.path.join(checkout, 'tests/gtests/testing/testing_main.cc')
+# (makesdna_test's own list of its structs' numbers, which none of its tests asks: with Blender in one program the functions
+# would be defined twice)
+testStructIds = os.path.join(build, 'source/blender/makesdna/tests/test_dna_struct_ids.cc')
 
 
 def ninjaEdges(path):
@@ -121,11 +125,12 @@ for entry in json.load(open(os.path.join(build, 'compile_commands.json'))):
         output = arguments[arguments.index('-o') + 1]
     commands[output] = dict(entry, command=asConverted(entry['command']))
 cxx, c = [], []
+ofPrograms = {commands[o]['file'] for o in objects[:ofBlender] if o in commands}  # (blender's own sources)
 for o in objects:
     entry = commands.get(o)
     if entry is None:
         sys.exit(f'tree.py: no compile command for {o}')
-    if entry['file'].startswith(googleTest) or entry['file'] == testMain:
+    if entry['file'].startswith(googleTest) or entry['file'] in (testMain, testStructIds):
         continue
     (c if entry['file'].endswith('.c') else cxx).append(entry)
 if withTests:
@@ -387,6 +392,14 @@ with open(os.path.join(work, 'commands.json'), 'w') as o:
     json.dump([dict(e, path=paths[os.path.realpath(os.path.join(e['directory'], e['file']))]) for e in cxx], o, indent=0)
 with open(os.path.join(work, 'c-sources.txt'), 'w') as o:
     o.write(''.join(os.path.realpath(os.path.join(e['directory'], e['file'])) + '\n' for e in c))
+if withTests:
+    # (a source that blender does not link, and a header that no source of blender's or of a library's reads)
+    ofTests = {o for o in objects[ofBlender:] if commands[o]['file'] not in ofPrograms}
+    alone = {os.path.realpath(os.path.join(commands[o]['directory'], commands[o]['file'])) for o in ofTests}
+    others = [e for e in cxx if os.path.realpath(os.path.join(e['directory'], e['file'])) not in alone]
+    read = {normal for e in others for includer, path, normal, via in findings[key(e)]}
+    with open(os.path.join(work, 'tests.txt'), 'w') as o:
+        o.write(''.join(paths[f] + '\n' for f in files if f in alone or (f not in read and f in set(headers))))
 with open(os.path.join(work, 'includes-report.txt'), 'w') as o:
     o.write(''.join(a + '\n' for a in ambiguous))
 with open(os.path.join(work, 'library-includes.txt'), 'w') as o:
