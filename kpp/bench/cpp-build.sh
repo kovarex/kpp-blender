@@ -15,13 +15,15 @@ B=$W/b-$NAME
 [ ! -e "$B" ] || { echo "$B exists: a clean build needs a new directory"; exit 1; }
 mkdir -p "$B"
 CORES=$(nproc)
-start=$(date +%s.%N)
+seconds() { local t=$(($2 - $1)); printf '%d.%03d' $((t / 1000000000)) $((t / 1000000 % 1000)); }  # FROM TO, in ns
+start=$(date +%s%N)
 cmake -S "$SRC" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE="$TYPE" \
   -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 -DWITH_LINKER_LLD=ON -DWITH_LINKER_MOLD=OFF \
   -DNINJA_MAX_NUM_PARALLEL_COMPILE_JOBS="$CORES" -DNINJA_MAX_NUM_PARALLEL_COMPILE_HEAVY_JOBS="$CORES" \
   "$@" > "$W/$NAME-configure.log"
-configured=$(date +%s.%N)
+configured=$(date +%s%N)
 (cd "$B" && ninja blender > "$W/$NAME-build.log" 2>&1) || { tail -20 "$W/$NAME-build.log"; exit 1; }
-built=$(date +%s.%N)
-echo "$NAME: configure $(echo "$configured - $start" | bc) s, ninja blender $(echo "$built - $configured" | bc) s ($CORES cores)" \
+built=$(date +%s%N)
+echo "$NAME: configure $(seconds "$start" "$configured") s," \
+  "ninja blender $(seconds "$configured" "$built") s ($CORES cores)" \
   | tee -a "$W/$NAME-times.txt"

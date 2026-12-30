@@ -10,12 +10,13 @@ set -e
 [ $# -eq 7 ] || { echo "usage: kpp/bench/cpp-edit.sh BLENDER BUILD LABEL FILE LINE FROM TO"; exit 2; }
 SRC=$(realpath "$1"); B=$(realpath "$2"); LABEL=$3; F=$SRC/$4; N=$5; FROM=$6; TO=$7
 sed -n "${N}p" "$F" | grep -q -- "$FROM" || { echo "line $N of $4 has no '$FROM'"; exit 1; }
+seconds() { local t=$(($2 - $1)); printf '%d.%03d' $((t / 1000000000)) $((t / 1000000 % 1000)); }  # FROM TO, in ns
 timed() {
   local start end
-  start=$(date +%s.%N)
+  start=$(date +%s%N)
   (cd "$B" && ninja blender > "$B/edit-$LABEL-$1.log" 2>&1) || { tail -20 "$B/edit-$LABEL-$1.log"; exit 1; }
-  end=$(date +%s.%N)
-  echo "$1 $(echo "$end - $start" | bc) s, $(grep -cE '^\[' "$B/edit-$LABEL-$1.log") steps"
+  end=$(date +%s%N)
+  echo "$1 $(seconds "$start" "$end") s, $(grep -cE '^\[' "$B/edit-$LABEL-$1.log") steps"
 }
 (cd "$B" && ninja blender > /dev/null)
 none=$(timed none)
