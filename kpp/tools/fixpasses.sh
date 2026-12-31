@@ -6,17 +6,19 @@
 # one of them alone has is checked in that one, and writes the fixes the errors name: kpp's errors end with the fix where
 # the converter, reading C++, could not know it (a braced argument's type, a conversion that kpp takes only when marked
 # implicit). A fix whose text is not where its error points is not applied (the tools' rule: never a guess).
-# usage: fixpasses.sh KPP KPP_CHECKOUT OUT LOGDIR CINCLUDE_LIST   (OUT is changed in place)
+# usage: fixpasses.sh KPP KPP_CHECKOUT OUT LOGDIR CINCLUDE_LIST [OPTION...]   (OUT is changed in place)
 #   KPP_CHECKOUT  a checkout of kovarex/kpp: programs/factorio/apply-fixes.py, tools/ports/fix-null.py,
 #                 tools/unused/fix.py
 #   CINCLUDE_LIST the folders kpp --check imports the C libraries' headers from, one per line (run.sh's cinclude.txt)
+#   OPTION        more of kpp's options for each check: the libraries of kpp's that the converted code uses
 # The last pass goes on to the code generation (--keep-going), whatever the front end found: it makes the instances of
 # the templates, 13 GB for the whole of Blender in each configuration.
-[ $# -eq 5 ] || { echo "usage: fixpasses.sh KPP KPP_CHECKOUT OUT LOGDIR CINCLUDE_LIST"; exit 2; }
+[ $# -ge 5 ] || { echo "usage: fixpasses.sh KPP KPP_CHECKOUT OUT LOGDIR CINCLUDE_LIST [OPTION...]"; exit 2; }
 K=$1; F=$2/programs/factorio; U=$2/tools/unused/fix.py; NULLS=$2/tools/ports/fix-null.py; OUT=$3; L=$4
 mkdir -p "$L"
 folders=()
 while read -r folder; do folders+=(--cinclude "$folder"); done < "$5"
+shift 5; folders+=("$@")
 check() { # NAME OPTION...: LOGDIR/fix-NAME.txt, the errors of the check in debug and in release, each once
   local file=$L/fix-$1 debug
   shift

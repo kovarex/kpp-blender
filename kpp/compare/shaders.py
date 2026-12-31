@@ -70,15 +70,7 @@ def passes():
     for n in names:
         if n != 'use_pass_vector':
             setattr(layer, n, True)
-    s.render.image_settings.media_type = 'MULTI_LAYER_IMAGE' if hasattr(s.render.image_settings, 'media_type') else ''
-    s.render.image_settings.file_format = 'OPEN_EXR_MULTILAYER'
-    s.render.filepath = os.path.join(work, 'passes.exr')
-    bpy.ops.render.render(write_still=True)
-    import OpenImageIO as oiio
-    r = oiio.ImageInput.open(s.render.filepath)
-    spec = r.spec()
-    pixels = r.read_image('float')
-    return ['%s %s' % (n, numbers(pixels[:, :, i], 4)) for i, n in enumerate(spec.channelnames)]
+    return layers()
 
 
 case('passes', passes)

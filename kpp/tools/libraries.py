@@ -30,7 +30,8 @@
 #            the same, not converted, its headers imported as those of kpp/c-libraries.txt; `NAME headers PATH...`, the
 #            C++ headers of a C library, classes over its C functions (shaderc's shaderc.hpp), converted: copies of them
 #            are the library's source, its other headers stay imported; the library is an `imported` one, or a prebuilt
-#            one of lib/linux_x64 that has no line of its own; `NAME cmakelists FILE`, the CMakeLists.txt that Blender's
+#            one of lib/linux_x64 that has no line of its own; `NAME links LIBRARY...`, other prebuilt libraries that such
+#            a one calls and that are converted (link-arguments.py); `NAME cmakelists FILE`, the CMakeLists.txt that Blender's
 #            build gives a library without one, of the same patches folder; and `NAME folder PATH`, the folder of its
 #            source with its CMakeLists.txt, where that is not the top one (NAME.cmake's SOURCE_SUBDIR)
 #   WORKDIR  written: libraries/downloads/ (the archives), libraries/NAME/source, build and commands.json (its compile
@@ -190,6 +191,8 @@ for line in open(listed):
         finds.setdefault(words[0], []).extend(words[2:])
     elif len(words) > 2 and words[1] == 'headers':
         cxxHeaders.setdefault(words[0], []).extend(words[2:])
+    elif len(words) > 2 and words[1] == 'links':
+        pass  # (link-arguments.py's)
     elif len(words) == 3 and words[1] == 'cmakelists':
         cmakelists[words[0]] = words[2]
     elif len(words) == 3 and words[1] == 'folder':

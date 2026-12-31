@@ -4,7 +4,7 @@ This branch is Blender converted to [kpp](https://github.com/kovarex/kpp), a C++
 designed for much faster builds ([what kpp changes from
 C++](https://github.com/kovarex/kpp/blob/master/docs/primer.md)): Blender's C++ of commit
 [f91b1c4f](https://github.com/blender/blender/commit/f91b1c4f91c4859714b0d2d66236f51a0c96b8de) (5.4.0 Alpha) and the
-C++ libraries that it uses, one program of 8,009 files and 4.6 million lines that [build.kpp](build.kpp) builds in
+C++ libraries that it uses, one program of 8,044 files and 4.6 million lines that [build.kpp](build.kpp) builds in
 debug and in release, for Linux on x86-64.
 
 The branch [kpp](https://github.com/kovarex/kpp-blender/tree/kpp) holds the conversion that wrote this tree. Its
@@ -19,7 +19,7 @@ cd kpp-blender
 kpp
 ```
 
-`kpp` asks what to build (the clone takes 200 MB, its files 700 MB). Without the question:
+`kpp` asks what to build (the clone takes 240 MB, its files 750 MB). Without the question:
 
 | Command | Does |
 |---|---|
@@ -46,6 +46,12 @@ It needs
     libxkbcommon-dev libwayland-dev libjack-jackd2-dev libpulse-dev libdbus-1-dev`
 - memory: 45 GB for the debug build and 57 GB for the release build, on 32 threads; with `--no-server` 22 GB and 26 GB.
 
+Blender's own unit tests, GoogleTest's in C++, are kpp's here: `kpp --test --set tests=on` builds Blender with them and runs
+them, `-- --filter array` after it only those whose names have `array` in them. They need kpp @TESTS-KPP@ or newer.
+148 of the 3,247 tests want files of Blender's own repository that are not here: `-- --test-assets-dir DIR` names its folder
+`tests/files`, without it they fail and say so. A few others fail in C++ too, or only beside others: some take one temporary
+file or the allocator that another test has set.
+
 Blender runs from `bin/`, beside its data files, scripts and Python (`bin/5.4/`) and its shared libraries (`bin/lib/`),
 and keeps its settings where every Blender 5.4 does, in `~/.config/blender/5.4`.
 
@@ -55,6 +61,7 @@ and keeps its settings where every Blender 5.4 does, in `~/.config/blender/5.4`.
 |---|---|
 | `extern/`, `intern/`, `source/` | Blender's own code and the sources of others that come with it, in kpp; what is C there stays C |
 | `lib/` | the C++ libraries, in kpp: Abseil, Ceres, Eigen, Imath, oneTBB, OpenColorIO, OpenEXR, OpenImageIO, OpenJPH, ThorVG and others |
+| `tests/` | Blender's unit tests, and the files that they alone use |
 | `generated/` | what Blender generates in C: its data, icons, shaders and fonts as arrays, and its default theme |
 | `lib/linux_x64/` | libraries with a C interface, as Blender ships them, compiled: FFmpeg, Python, FreeType, shaderc, Embree and others |
 | `bin/` | Blender's data files, scripts, Python and shared libraries, and the programs once they are built |
@@ -62,9 +69,8 @@ and keeps its settings where every Blender 5.4 does, in `~/.config/blender/5.4`.
 ## What is missing
 
 - Features whose C++ library is not converted yet: subdivision surfaces (OpenSubdiv: the Subdivision Surface and
-  Multiresolution modifiers do nothing), volumes (OpenVDB, NanoVDB), the exact and the manifold boolean (GMP, Manifold;
-  the float solver is there), denoising (OpenImageDenoise), path guiding, Open Shading Language, USD, Hydra and
-  MaterialX, Alembic, OpenTimelineIO.
+  Multiresolution modifiers do nothing), volumes (OpenVDB, NanoVDB), the manifold boolean (Manifold; the exact and the
+  float solver are there), Open Shading Language, USD, Hydra and MaterialX, Alembic, OpenTimelineIO.
 - AVIF pictures, and Draco, meshopt and KTX2 compression in glTF files.
 - The Python module OpenImageIO, which scripts of the C++ build can import.
 - Cycles on Intel's graphics cards (oneAPI), and its ready-made kernels for NVIDIA's and AMD's.

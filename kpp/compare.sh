@@ -21,8 +21,8 @@ P=$(realpath -m "${PROGRAM:-$W/blender}")
 R=$(realpath -m "${RESULTS:-$W/compare}")
 [ -x "$P" ] || { echo "kpp/compare.sh: no $P (kpp/link.sh)"; exit 2; }
 [ -x "$D/cmake/bin/blender" ] || { echo "kpp/compare.sh: $W has no reference (kpp/compare/reference.sh)"; exit 2; }
-AREAS=(python_tests gnodes modifiers bmops anim maths compositor images files blends sequencer gpencil shaders sound
-  fluid tracking bakes)
+AREAS=(python_tests gnodes modifiers bmops boolean anim maths compositor images files blends sequencer gpencil shaders
+  denoise sound fluid tracking bakes)
 # (the operators, some 15,000 cases, in parts: of the edit mode by the mesh, the others by the mode)
 for part in grid_faces grid_edges grid_verts cube_faces cube_all rings cone_all; do AREAS+=("ops:|_${part}_|"); done
 AREAS+=(ops:mesh.primitive)

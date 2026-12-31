@@ -43,6 +43,61 @@ def rendered(count=[0]):
     return lines
 
 
+def layers():
+    """Every channel of the render's file of layers (OpenEXR's, uncompressed: read without a library)."""
+    import struct
+    s = bpy.context.scene
+    settings = s.render.image_settings
+    if hasattr(settings, 'media_type'):
+        settings.media_type = 'MULTI_LAYER_IMAGE'
+    settings.file_format, settings.color_depth, settings.exr_codec = 'OPEN_EXR_MULTILAYER', '32', 'NONE'
+    s.render.filepath = os.path.join(work, 'layers.exr')
+    bpy.ops.render.render(write_still=True)
+    with open(s.render.filepath, 'rb') as f:
+        data = f.read()
+    parts, at = [], 8
+    many = struct.unpack_from('<i', data, 4)[0] & 0x1000
+
+    def text():
+        nonlocal at
+        end = data.index(0, at)
+        word, at = data[at:end].decode(), end + 1
+        return word
+
+    while data[at]:
+        part = {}
+        while data[at]:
+            name, kind = text(), text()
+            size = struct.unpack_from('<i', data, at)[0]
+            part[name] = data[at + 4:at + 4 + size]
+            at += 4 + size
+        at += 1
+        parts.append(part)
+        if not many:
+            break
+    at += 1 if many else 0
+    lines = []
+    for part in parts:
+        left, bottom, right, top = struct.unpack('<4i', part['dataWindow'])
+        width, height = right - left + 1, top - bottom + 1
+        channels, c, i = [], part['channels'], 0
+        while c[i]:
+            end = c.index(0, i)
+            channels.append((c[i:end].decode(), ('<u4', '<f2', '<f4')[struct.unpack_from('<i', c, end + 1)[0]]))
+            i = end + 17
+        rows = np.frombuffer(data, '<u8', height, at)
+        at += 8 * height
+        found = {name: [] for name, _ in channels}
+        for row in rows:
+            row = int(row) + (12 if many else 8)
+            for name, kind in channels:
+                values = np.frombuffer(data, kind, width, row)
+                found[name].append(values.astype(np.float32))
+                row += values.nbytes
+        lines += ['%s %s' % (name, numbers(np.concatenate(found[name]), 4)) for name, _ in channels]
+    return lines
+
+
 def camera(at=(0, 0, 3), look=(0, 0, 0)):
     data = bpy.data.cameras.new('camera')
     o = add_object('camera', data)
