@@ -2,8 +2,8 @@
 #define BUILD_HASH "f91b1c4f91c4"
 #define BUILD_COMMIT_TIMESTAMP 1796642328
 #define BUILD_BRANCH "converted to kpp"
-#define BUILD_DATE "2026-12-23"
-#define BUILD_TIME "19:39:19"
+#define BUILD_DATE "2026-12-31"
+#define BUILD_TIME "03:58:48"
 #define BUILD_PLATFORM "Linux"
 #ifdef BLENDER_RELEASE
 #  define BUILD_TYPE "Release"

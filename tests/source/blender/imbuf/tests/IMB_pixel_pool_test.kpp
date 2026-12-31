@@ -1,0 +1,300 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+private using fLB::FLAGS_logtostderr;
+private using fLB::FLAGS_alsologtostderr;
+private using fLB::FLAGS_colorlogtostderr;
+private using fLI::FLAGS_stderrthreshold;
+private using fLB::FLAGS_log_prefix;
+private using fLI::FLAGS_logbuflevel;
+private using fLI::FLAGS_logbufsecs;
+private using fLI::FLAGS_minloglevel;
+private using fLS::FLAGS_log_dir;
+private using fLI::FLAGS_logfile_mode;
+private using fLS::FLAGS_log_link;
+private using fLI::FLAGS_v;
+private using fLI::FLAGS_max_log_size;
+private using fLB::FLAGS_stop_logging_if_full_disk;
+
+namespace blender::imbuf::tests {
+private constexpr usize buffer_size = 8 * 1024 * 1024;
+
+test class PixelPoolTest : public bke::BlenderGTestBase {
+ protected:
+  void SetUp() override
+  {
+    /* Start each test with an empty pool, and space for four buffers. */
+    IMB_pixel_pool_set_limit(0);
+    IMB_pixel_pool_set_limit(4 * buffer_size);
+  }
+
+  void TearDown() override
+  {
+    IMB_pixel_pool_set_limit(0);
+    check(IMB_pixel_pool_unused_bytes_get() == 0);
+  }
+};
+
+test PixelPoolTest_ReuseAndInitializeData : testing::Running<PixelPoolTest>
+{
+  /* Allocate storage, set data to non-zero, release to the pool. */
+  auto first = pixel_pool_allocate(buffer_size, 0, false, true);
+  void *address = first.data;
+  memset(first.data, 123, buffer_size);
+  first.sharing_info.reset();
+  check(IMB_pixel_pool_unused_bytes_get() == buffer_size);
+
+  /* Request same size image, but with cleared data: should get the same pointer,
+   * and the data should be cleared. */
+  auto second = pixel_pool_allocate(buffer_size, 0, true, true);
+  check(second.data == address);
+  const auto *bytes = static_cast<const u8 *>(second.data);
+  check(std::allOf(bytes, bytes + buffer_size, [](u8 v) { return v == 0; }));
+  check(IMB_pixel_pool_unused_bytes_get() == 0);
+}
+
+test PixelPoolTest_SmallOrTooLargeShouldNotGetPooled : testing::Running<PixelPoolTest>
+{
+  /* Requests without "use pool" flag, below size threshold, or above the budget should not get
+   * pooled. */
+  pixel_pool_allocate(buffer_size, 0, false, false);
+  pixel_pool_allocate(buffer_size - 1, 0, false, true);
+  pixel_pool_allocate(4 * buffer_size + 1, 0, false, true);
+  check(IMB_pixel_pool_unused_bytes_get() == 0);
+}
+
+test PixelPoolTest_LastOwnerAndWeakReferences : testing::Running<PixelPoolTest>
+{
+  /* Keep a second strong owner and a weak reference to the original allocation. */
+  auto first = pixel_pool_allocate(buffer_size, 0, false, true);
+  void *address = first.data;
+  ImplicitSharingPtr<> other = first.sharing_info;
+  const ImplicitSharingInfo *weak = first.sharing_info.get();
+  weak->add_weak_user();
+
+  /* Storage becomes available only after the last strong owner releases it. */
+  first.sharing_info.reset();
+  check(IMB_pixel_pool_unused_bytes_get() == 0);
+  other.reset();
+  check(weak->is_expired());
+  check(IMB_pixel_pool_unused_bytes_get() == buffer_size);
+
+  /* Reused storage gets new sharing info while the old weak reference remains expired. */
+  auto second = pixel_pool_allocate(buffer_size, 0, false, true);
+  check(second.data == address);
+  check(second.sharing_info.get() != weak);
+  weak->remove_weak_user_and_delete_if_last();
+  check(IMB_pixel_pool_unused_bytes_get() == 0);
+}
+
+test PixelPoolTest_AlignmentAndSizeCompatibility : testing::Running<PixelPoolTest>
+{
+  /* Get one aligned buffer. */
+  auto first = pixel_pool_allocate(buffer_size, 64, false, true);
+  void *address = first.data;
+  check(u64(address) % 64 == 0);
+  first.sharing_info.reset();
+
+  /* Different sizes or alignments must leave the cached buffer untouched. */
+  auto different_alignment = pixel_pool_allocate(buffer_size, 256, false, true);
+  auto different_size = pixel_pool_allocate(buffer_size * 2, 64, false, true);
+  check(different_alignment.data != address);
+  check(different_size.data != address);
+
+  /* An exact match reuses the cached buffer. */
+  auto same = pixel_pool_allocate(buffer_size, 64, false, true);
+  check(same.data == address);
+}
+
+test PixelPoolTest_BudgetReachedEvictsOldest : testing::Running<PixelPoolTest>
+{
+  /* Allocate three buffers with a budget that can cache only two. */
+  IMB_pixel_pool_set_limit(2 * buffer_size);
+  auto a = pixel_pool_allocate(buffer_size, 0, false, true);
+  auto b = pixel_pool_allocate(buffer_size, 0, false, true);
+  auto c = pixel_pool_allocate(buffer_size, 0, false, true);
+  void *b_address = b.data;
+  void *c_address = c.data;
+
+  /* Returning all three evicts the first buffer returned. */
+  a.sharing_info.reset();
+  b.sharing_info.reset();
+  c.sharing_info.reset();
+  check(IMB_pixel_pool_unused_bytes_get() == 2 * buffer_size);
+
+  /* Matching requests take the most recently returned buffer first. */
+  auto newest = pixel_pool_allocate(buffer_size, 0, false, true);
+  auto older = pixel_pool_allocate(buffer_size, 0, false, true);
+  check(newest.data == c_address);
+  check(older.data == b_address);
+}
+
+test PixelPoolTest_ReduceBudgetAndDisableWithLiveOwners : testing::Running<PixelPoolTest>
+{
+  /* Keep one buffer in use and return a larger buffer to the pool. */
+  auto live = pixel_pool_allocate(buffer_size, 0, false, true);
+  pixel_pool_allocate(buffer_size * 2, 0, false, true);
+  check(IMB_pixel_pool_unused_bytes_get() == buffer_size * 2);
+
+  /* Reducing the budget immediately evicts storage that no longer fits. */
+  IMB_pixel_pool_set_limit(buffer_size);
+  check(IMB_pixel_pool_unused_bytes_get() == 0);
+
+  /* Disabling the pool also prevents the live buffer from being cached later. */
+  IMB_pixel_pool_set_limit(0);
+  live.sharing_info.reset();
+  check(IMB_pixel_pool_unused_bytes_get() == 0);
+}
+
+test PixelPoolTest_ClearPreservesLiveOwners : testing::Running<PixelPoolTest>
+{
+  /* Clear unused storage while another buffer is still in use. */
+  auto live = pixel_pool_allocate(buffer_size, 0, false, true);
+  pixel_pool_allocate(buffer_size, 0, false, true);
+  IMB_pixel_pool_clear();
+  check(IMB_pixel_pool_unused_bytes_get() == 0);
+
+  /* Clearing keeps pooling enabled, so the live buffer can still return to the pool. */
+  live.sharing_info.reset();
+  check(IMB_pixel_pool_unused_bytes_get() == buffer_size);
+}
+
+test PixelPoolTest_TrimPreservesCapAndLiveOwners : testing::Running<PixelPoolTest>
+{
+  /* Return two buffers in order, keeping a third buffer in use. */
+  auto oldest = pixel_pool_allocate(buffer_size, 0, false, true);
+  auto newest = pixel_pool_allocate(buffer_size, 0, false, true);
+  auto live = pixel_pool_allocate(buffer_size, 0, false, true);
+  void *newest_address = newest.data;
+  oldest.sharing_info.reset();
+  newest.sharing_info.reset();
+
+  /* Trim removes oldest, preserves most recently returned. */
+  IMB_pixel_pool_trim(buffer_size);
+  check(IMB_pixel_pool_unused_bytes_get() == buffer_size);
+  auto reused = pixel_pool_allocate(buffer_size, 0, false, true);
+  check(reused.data == newest_address);
+
+  /* Trim to zero still leaves pooling enabled, with original cap. */
+  reused.sharing_info.reset();
+  IMB_pixel_pool_trim(0);
+  check(IMB_pixel_pool_unused_bytes_get() == 0);
+  live.sharing_info.reset();
+  pixel_pool_allocate(2 * buffer_size, 0, false, true);
+  check(IMB_pixel_pool_unused_bytes_get() == 3 * buffer_size);
+}
+
+test PixelPoolTest_ImBufCopyOnWrite : testing::Running<PixelPoolTest>
+{
+  /* Duplicating an ImBuf initially shares its pixel storage. */
+  ImBuf *first = IMB_allocImBuf(2048, 1024, ImBufFlags::ByteData | ImBufFlags::PoolPixels);
+  first->byte_data_for_write()[0] = 42;
+  ImBuf *copy = IMB_dupImBuf(first);
+  check(first->byte_data() == copy->byte_data());
+
+  /* Writing to the copy separates its pixels and preserves the original image. */
+  copy->byte_data_for_write()[0] = 99;
+  check(first->byte_data() != copy->byte_data());
+  check(first->byte_data()[0] == 42);
+  check(copy->byte_data()[0] == 99);
+
+  /* Both allocations return to the pool when their images are freed. */
+  IMB_freeImBuf(first);
+  IMB_freeImBuf(copy);
+  check(IMB_pixel_pool_unused_bytes_get() == 2 * buffer_size);
+
+  /* A new ImBuf clears the reused storage as usual. */
+  ImBuf *initialized = IMB_allocImBuf(2048, 1024, ImBufFlags::ByteData | ImBufFlags::PoolPixels);
+  check(initialized->byte_data()[0] == 0);
+  IMB_freeImBuf(initialized);
+}
+
+test PixelPoolTest_CrossThreadRelease : testing::Running<PixelPoolTest>
+{
+  /* Allocate on this thread and release the last owner on another thread. */
+  auto allocation = pixel_pool_allocate(buffer_size, 64, false, true);
+  void *address = allocation.data;
+  std::Thread worker([owner = std::move(allocation.sharing_info)]() mutable { owner.reset(); });
+  worker.join();
+
+  /* Storage returned by the worker is available on this thread. */
+  auto reused = pixel_pool_allocate(buffer_size, 64, false, true);
+  check(reused.data == address);
+}
+
+test PixelPoolTest_ConcurrentCheckoutAndReturn : testing::Running<PixelPoolTest>
+{
+  /* Repeatedly acquire and release buffers from several threads. */
+  std::Array<std::Thread, 4> workers;
+  for (i32 i = 0; i < workers.size(); i++) {
+    workers[i] = std::Thread([i]() {
+      for (i32 j = 0; j < 64; j++) {
+        auto allocation = pixel_pool_allocate(buffer_size, 64, false, true);
+        auto *value = static_cast<i32 *>(allocation.data);
+        /* Each live allocation must retain its value while other threads use the pool. */
+        *value = i;
+        std::thisThread::yield();
+        check(*value == i);
+      }
+    });
+  }
+  /* After all workers finish, cached storage must remain within budget. */
+  for (std::Thread &worker : workers) {
+    worker.join();
+  }
+  check(IMB_pixel_pool_unused_bytes_get() <= 4 * buffer_size);
+}
+
+test PixelPoolTest_FloatStorageAndRotation : testing::Running<PixelPoolTest>
+{
+  /* Allocate initialized float pixels and mark one pixel for tracking through rotation. */
+  ImBuf *image = IMB_allocImBuf(1024, 512, ImBufFlags::FloatData | ImBufFlags::PoolPixels);
+  f32 *pixels = image->float_data_for_write();
+  pixels[0] = 2.0f;
+  check(pixels[1] == 0.0f);
+
+  /* Rotation preserves pixel values and returns the old storage to the pool. */
+  check(IMB_rotate_orthogonal(image, 90));
+  check(image->x == 512);
+  check(image->y == 1024);
+  check(image->float_data()[usize(1023) * 512 * 4] == 2.0f);
+  check(IMB_pixel_pool_unused_bytes_get() == buffer_size);
+
+  /* Freeing the image also caches the rotated storage. */
+  IMB_freeImBuf(image);
+  check(IMB_pixel_pool_unused_bytes_get() == 2 * buffer_size);
+}
+
+test PixelPoolTest_ImageLoadingOptIn : testing::Running<PixelPoolTest>
+{
+  /* Encode an image with a known pixel value for both loading paths. */
+  ImBuf *source = IMB_allocImBuf(2048, 1024, ImBufFlags::ByteData);
+  source->byte_data_for_write()[0] = 42;
+  source->byte_data_for_write()[3] = 255;
+  const Vector<u8> encoded = IMB_save_image_to_buffer(source, ImBufFlags::Zero);
+  IMB_freeImBuf(source);
+  require(!encoded.is_empty());
+
+  /* Ordinary image loading does not return pixel storage to the pool. */
+  const ImBufFlags flags = ImBufFlags::ByteData | ImBufFlags::NoColorspaceConvert;
+  ImBuf *ordinary = IMB_load_image_from_memory(
+      encoded.data(), encoded.size(), flags, "pool test", nullptr, nullptr);
+  require(ordinary != nullptr);
+  check(ordinary->byte_data()[0] == 42);
+  IMB_freeImBuf(ordinary);
+  check(IMB_pixel_pool_unused_bytes_get() == 0);
+
+  /* Opting in preserves decoded pixels and caches their storage when the image is freed. */
+  ImBuf *pooled = IMB_load_image_from_memory(encoded.data(),
+                                             encoded.size(),
+                                             flags | ImBufFlags::PoolPixels,
+                                             "pool test",
+                                             nullptr,
+                                             nullptr);
+  require(pooled != nullptr);
+  check(pooled->byte_data()[0] == 42);
+  IMB_freeImBuf(pooled);
+  check(IMB_pixel_pool_unused_bytes_get() == buffer_size);
+}
+}  // namespace blender::imbuf::tests

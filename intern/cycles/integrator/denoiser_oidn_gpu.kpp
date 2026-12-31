@@ -2,6 +2,294 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
+namespace ccl {
+/* Implementation of a GPU denoiser which uses OpenImageDenoise library. */
+class OIDNDenoiserGPU : public DenoiserGPU {
+ public:
+  class State;
+
+  OIDNDenoiserGPU() = delete;
+  OIDNDenoiserGPU(Device *denoiser_device, const DenoiseParams &params);
+
+  static bool is_device_supported(const DeviceInfo &device);
+
+ protected:
+  enum class ExecMode {
+    SYNC,
+    ASYNC,
+  };
+
+  /* Create OIDN denoiser descriptor if needed.
+   * Will do nothing if the current OIDN descriptor is usable for the given parameters.
+   * If the OIDN denoiser descriptor did re-allocate here it is left unconfigured. */
+  bool denoise_create_if_needed(DenoiseContext &context) override;
+
+  /* Configure existing OIDN denoiser descriptor for the use for the given task. */
+  bool denoise_configure_if_needed(DenoiseContext &context) override;
+
+  /* Run configured denoiser. */
+  bool denoise_run(const DenoiseContext &context, const DenoisePass &pass) override;
+
+  bool commit_and_execute_filter(OIDNFilter filter, ExecMode mode = ExecMode::SYNC);
+
+  void set_filter_pass(OIDNFilter filter,
+                       const char *name,
+                       device_ptr ptr,
+                       const i32 format,
+                       const i32 width,
+                       const i32 height,
+                       const usize offset_in_bytes,
+                       const usize pixel_stride_in_bytes,
+                       usize row_stride_in_bytes);
+
+  OIDNDenoiserBase base_;
+
+  /* Filter memory usage limit if we ran out of memory with OIDN's default limit. */
+  i32 max_mem_ = 768;
+};
+}
+
 /* SPDX-FileCopyrightText: 2011-2026 Blender Foundation
  *
  * SPDX-License-Identifier: Apache-2.0 */
+
+namespace ccl {
+bool OIDNDenoiserGPU::is_device_supported(const DeviceInfo &device)
+{
+  if (device.type == DEVICE_MULTI) {
+    for (const DeviceInfo &multi_device : device.multi_devices) {
+      if (multi_device.type != DEVICE_CPU && multi_device.denoisers & DENOISER_OPENIMAGEDENOISE) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  return device.denoisers & DENOISER_OPENIMAGEDENOISE;
+}
+
+OIDNDenoiserGPU::OIDNDenoiserGPU(Device *denoiser_device, const DenoiseParams &params)
+    : DenoiserGPU(denoiser_device, params), base_(&this)
+{
+  if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((params.type)==(DENOISER_OPENIMAGEDENOISE)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "denoiser_oidn_gpu.cpp" ":" "" "" "160", "OIDNDenoiserGPU").stream() << "Failed " << "" "" "params.type" << " (" << params.type << ") " << "" "" "==" << " " << "" "" "DENOISER_OPENIMAGEDENOISE" << " (" << DENOISER_OPENIMAGEDENOISE << ") ";
+}
+
+bool OIDNDenoiserGPU::commit_and_execute_filter(OIDNFilter filter, ExecMode mode)
+{
+  const char *error_message = nullptr;
+  OIDNError err = OIDN_ERROR_NONE;
+
+  for (;;) {
+    oidnCommitFilter(filter);
+    if (mode == ExecMode::ASYNC) {
+      oidnExecuteFilterAsync(filter);
+    }
+    else {
+      oidnExecuteFilter(filter);
+    }
+
+    /* If OIDN runs out of memory, reduce mem limit and retry */
+    err = oidnGetDeviceError(this.base_.oidn_device_, &error_message);
+    if (err != OIDN_ERROR_OUT_OF_MEMORY || this.max_mem_ < 200) {
+      break;
+    }
+    this.max_mem_ = this.max_mem_ / 2;
+    oidnSetFilterInt(filter, "maxMemoryMB", this.max_mem_);
+  }
+
+  if (err != OIDN_ERROR_NONE) {
+    if (error_message == nullptr) {
+      error_message = "Unspecified OIDN error";
+    }
+    if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "denoiser_oidn_gpu.cpp" ":" "" "" "190", "commit_and_execute_filter").stream() << "OIDN error: " << error_message;
+    this.set_error(error_message);
+    return false;
+  }
+  return true;
+}
+
+bool OIDNDenoiserGPU::denoise_create_if_needed(DenoiseContext &context)
+{
+  const bool use_pass_albedo = (context.denoise_params.passes & DENOISER_PASS_ALBEDO) != 0;
+  const bool use_pass_normal = (context.denoise_params.passes & DENOISER_PASS_NORMAL) != 0;
+
+  const bool recreate_denoiser = (this.base_.oidn_device_ == nullptr) ||
+                                 (this.base_.oidn_filter_ == nullptr) ||
+                                 (this.base_.use_pass_albedo_ != use_pass_albedo) ||
+                                 (this.base_.use_pass_normal_ != use_pass_normal) ||
+                                 (this.base_.quality_ != this.params_.quality);
+  if (!recreate_denoiser) {
+    return true;
+  }
+
+  /* Destroy existing handles before creating new ones. */
+  this.base_.release_all_resources();
+
+  switch (this.denoiser_device_->info.type) {
+    case DEVICE_CUDA, DEVICE_OPTIX: {
+      /* Directly using the stream from the DeviceQueue returns "invalid resource handle". */
+      cudaStream_t stream = nullptr;
+      this.base_.oidn_device_ = oidnNewCUDADevice(&this.denoiser_device_->info.num, &stream, 1);
+    }
+    case DEVICE_HIP: {
+      hipStream_t stream = nullptr;
+      this.base_.oidn_device_ = oidnNewHIPDevice(&this.denoiser_device_->info.num, &stream, 1);
+    }
+    default:
+  }
+
+  if (!this.base_.oidn_device_) {
+    this.set_error("Failed to create OIDN device");
+    return false;
+  }
+
+  if (this.denoiser_queue_) {
+    this.denoiser_queue_->init_execution();
+  }
+
+  oidnCommitDevice(this.base_.oidn_device_);
+  this.base_.load_custom_weights();
+  return this.base_.create_filters(this.params_.quality, use_pass_albedo, use_pass_normal);
+}
+
+bool OIDNDenoiserGPU::denoise_configure_if_needed(DenoiseContext &context)
+{
+  /* Limit maximum tile size denoiser can be invoked with. */
+  return this.base_.denoise_configure_if_needed(context.buffer_params.width,
+                                                context.buffer_params.height);
+}
+
+bool OIDNDenoiserGPU::denoise_run(const DenoiseContext &context, const DenoisePass &pass)
+{
+  /* Color pass. */
+  const i64 pass_stride_in_bytes = context.buffer_params.pass_stride * sizeof(f32);
+
+  this.set_filter_pass(this.base_.oidn_filter_,
+                            "color",
+                            context.render_buffers->buffer.device_pointer,
+                            OIDN_FORMAT_FLOAT3,
+                            context.buffer_params.width,
+                            context.buffer_params.height,
+                            pass.denoised_offset * sizeof(f32),
+                            pass_stride_in_bytes,
+                            pass_stride_in_bytes * context.buffer_params.stride);
+
+  this.set_filter_pass(this.base_.oidn_filter_,
+                            "output",
+                            context.render_buffers->buffer.device_pointer,
+                            OIDN_FORMAT_FLOAT3,
+                            context.buffer_params.width,
+                            context.buffer_params.height,
+                            pass.denoised_offset * sizeof(f32),
+                            pass_stride_in_bytes,
+                            pass_stride_in_bytes * context.buffer_params.stride);
+
+  /* Optional albedo and color passes. */
+  const device_ptr d_guiding_buffer = context.guiding_params.device_pointer;
+  const i64 pixel_stride_in_bytes = context.guiding_params.pass_stride * sizeof(f32);
+  const i64 row_stride_in_bytes = context.guiding_params.stride * pixel_stride_in_bytes;
+
+  if (this.base_.use_pass_albedo_) {
+    this.set_filter_pass(this.base_.oidn_filter_,
+                              "albedo",
+                              d_guiding_buffer,
+                              OIDN_FORMAT_FLOAT3,
+                              context.buffer_params.width,
+                              context.buffer_params.height,
+                              context.guiding_params.pass_albedo * sizeof(f32),
+                              pixel_stride_in_bytes,
+                              row_stride_in_bytes);
+
+    if (this.params_.prefilter == DENOISER_PREFILTER_ACCURATE) {
+      this.set_filter_pass(this.base_.albedo_filter_,
+                                "albedo",
+                                d_guiding_buffer,
+                                OIDN_FORMAT_FLOAT3,
+                                context.buffer_params.width,
+                                context.buffer_params.height,
+                                context.guiding_params.pass_albedo * sizeof(f32),
+                                pixel_stride_in_bytes,
+                                row_stride_in_bytes);
+
+      this.set_filter_pass(this.base_.albedo_filter_,
+                                "output",
+                                d_guiding_buffer,
+                                OIDN_FORMAT_FLOAT3,
+                                context.buffer_params.width,
+                                context.buffer_params.height,
+                                context.guiding_params.pass_albedo * sizeof(f32),
+                                pixel_stride_in_bytes,
+                                row_stride_in_bytes);
+
+      if (!this.commit_and_execute_filter(this.base_.albedo_filter_, ExecMode::ASYNC)) {
+        return false;
+      }
+    }
+  }
+
+  if (this.base_.use_pass_normal_) {
+    this.set_filter_pass(this.base_.oidn_filter_,
+                              "normal",
+                              d_guiding_buffer,
+                              OIDN_FORMAT_FLOAT3,
+                              context.buffer_params.width,
+                              context.buffer_params.height,
+                              context.guiding_params.pass_normal * sizeof(f32),
+                              pixel_stride_in_bytes,
+                              row_stride_in_bytes);
+
+    if (this.params_.prefilter == DENOISER_PREFILTER_ACCURATE) {
+      this.set_filter_pass(this.base_.normal_filter_,
+                                "normal",
+                                d_guiding_buffer,
+                                OIDN_FORMAT_FLOAT3,
+                                context.buffer_params.width,
+                                context.buffer_params.height,
+                                context.guiding_params.pass_normal * sizeof(f32),
+                                pixel_stride_in_bytes,
+                                row_stride_in_bytes);
+
+      this.set_filter_pass(this.base_.normal_filter_,
+                                "output",
+                                d_guiding_buffer,
+                                OIDN_FORMAT_FLOAT3,
+                                context.buffer_params.width,
+                                context.buffer_params.height,
+                                context.guiding_params.pass_normal * sizeof(f32),
+                                pixel_stride_in_bytes,
+                                row_stride_in_bytes);
+
+      if (!this.commit_and_execute_filter(this.base_.normal_filter_, ExecMode::ASYNC)) {
+        return false;
+      }
+    }
+  }
+
+  oidnSetFilterInt(this.base_.oidn_filter_, "cleanAux", this.params_.prefilter != DENOISER_PREFILTER_FAST);
+  return this.commit_and_execute_filter(this.base_.oidn_filter_);
+}
+
+void OIDNDenoiserGPU::set_filter_pass(OIDNFilter filter,
+                                      const char *name,
+                                      device_ptr ptr,
+                                      const i32 format,
+                                      const i32 width,
+                                      const i32 height,
+                                      const usize offset_in_bytes,
+                                      const usize pixel_stride_in_bytes,
+                                      const usize row_stride_in_bytes)
+{
+  {
+    oidnSetSharedFilterImage(filter,
+                             name,
+                             (void *)ptr,
+                             (OIDNFormat)format,
+                             width,
+                             height,
+                             offset_in_bytes,
+                             pixel_stride_in_bytes,
+                             row_stride_in_bytes);
+  }
+}
+}

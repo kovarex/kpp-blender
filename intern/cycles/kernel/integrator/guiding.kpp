@@ -32,7 +32,71 @@ struct GuidingRISSample {
 
 inline __attribute__((always_inline)) bool calculate_ris_target(
     [[maybe_unused]]  GuidingRISSample *ris_sample,
-    [[maybe_unused]] const  f32 guiding_sampling_prob) { return false; }
+    [[maybe_unused]] const  f32 guiding_sampling_prob)
+{
+  const f32 pi_factor = 2.0f;
+  if (ris_sample->avg_bsdf_eval > 0.0f && ris_sample->bsdf_pdf > 1e-10f &&
+      ris_sample->guide_pdf > 0.0f)
+  {
+    ris_sample->ris_target = (ris_sample->avg_bsdf_eval *
+                              ((((1.0f - guiding_sampling_prob) * (1.0f / (pi_factor * M_PI_F))) +
+                                (guiding_sampling_prob * ris_sample->incoming_radiance_pdf))));
+    ris_sample->ris_pdf = (0.5f * (ris_sample->bsdf_pdf + ris_sample->guide_pdf));
+    ris_sample->ris_weight = ris_sample->ris_target / ris_sample->ris_pdf;
+    return true;
+  }
+  ris_sample->ris_target = 0.0f;
+  ris_sample->ris_pdf = 0.0f;
+  return false;
+}
+
+pgl_vec3f guiding_vec3f(const float3 v)
+{
+  return {v.x, v.y, v.z};
+}
+
+inline __attribute__((always_inline)) pgl_point3f guiding_point3f(const float3 v)
+{
+  return {v.x, v.y, v.z};
+}
+
+inline __attribute__((always_inline)) float3 make_float3(const pgl_vec3f v) { return make_float3(v.x, v.y, v.z); }
+
+inline __attribute__((always_inline)) bool is_guiding_valid(const float3 v)
+{
+  const Interval<f32> interval = {-GUIDING_FLT_LARGE, GUIDING_FLT_LARGE};
+  bool valid = true;
+  valid &= isfinite_safe(v);
+  valid &= interval.contains(v.x);
+  valid &= interval.contains(v.y);
+  valid &= interval.contains(v.z);
+
+  return valid;
+}
+
+inline __attribute__((always_inline)) float3 clamp_guiding_position(const float3 p)
+{
+  /* Clamping to the range of +/- GUIDING_FLT_LARGE / 5.0 to avoid potential numerical problems on
+   * the OpenPGL side. NOTE: The clamping is mainly a robustness fallback and might not be needed
+   * at all. */
+  return clamp(p, make_float3(-GUIDING_FLT_LARGE / 5.0f), make_float3(GUIDING_FLT_LARGE / 5.0f));
+}
+
+inline __attribute__((always_inline)) bool guiding_has_next_segment(KernelGlobals kg)
+{
+  return kg->opgl_path_segment_storage->GetNumSegments() < kg->opgl_path_segment_storage_size;
+}
+
+inline __attribute__((always_inline)) openpgl::cpp::PathSegment *guiding_next_segment(KernelGlobals kg)
+{
+  const bool has_next_segment = guiding_has_next_segment(kg);
+  /* Ideally we should always have a next segment, if not we might need to investigate our
+   * training data generation procedure.
+   * NOTE: Currently SSS events generate one additional event that is not counted as actual bounce.
+   */
+  assert(has_next_segment);
+  return has_next_segment ? kg->opgl_path_segment_storage->NextSegment() : nullptr;
+}
 
 /* Path recording for guiding. */
 
@@ -46,6 +110,29 @@ inline __attribute__((always_inline)) void guiding_record_surface_segment(
     [[maybe_unused]] IntegratorState state,
     [[maybe_unused]] const  ShaderData *sd)
 {
+  if (!(kg->data).integrator.train_guiding) {
+    return;
+  }
+
+  assert((((state)->path.flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
+
+  const pgl_vec3f zero = guiding_vec3f(zero_float3());
+  const pgl_vec3f one = guiding_vec3f(one_float3());
+
+  state->guiding.path_segment = guiding_next_segment(kg);
+
+  if (state->guiding.path_segment != nullptr) {
+    float3 p = sd->P;
+    assert(is_guiding_valid(p));
+    p = clamp_guiding_position(p);
+    openpgl::cpp::SetPosition(state->guiding.path_segment, guiding_point3f(p));
+    openpgl::cpp::SetDirectionOut(state->guiding.path_segment, guiding_vec3f(sd->wi));
+    openpgl::cpp::SetVolumeScatter(state->guiding.path_segment, false);
+    openpgl::cpp::SetScatteredContribution(state->guiding.path_segment, zero);
+    openpgl::cpp::SetDirectContribution(state->guiding.path_segment, zero);
+    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment, one);
+    openpgl::cpp::SetEta(state->guiding.path_segment, 1.0);
+  }
 }
 
 /* Records the surface scattering event at the current vertex position of the segment. */
@@ -59,6 +146,29 @@ inline __attribute__((always_inline)) void guiding_record_surface_bounce(
     [[maybe_unused]] const float2 roughness,
     [[maybe_unused]] const f32 eta)
 {
+  if (!(kg->data).integrator.train_guiding) {
+    return;
+  }
+
+  assert((((state)->path.flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
+
+  const f32 min_roughness = safe_sqrtf(fminf(roughness.x, roughness.y));
+  const bool is_delta = (min_roughness == 0.0f);
+  const float3 weight_rgb = spectrum_to_rgb(weight);
+  const float3 normal = clamp(N, -one_float3(), one_float3());
+
+  assert(state->guiding.path_segment != nullptr);
+  if (state->guiding.path_segment != nullptr) {
+    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment, guiding_vec3f(one_float3()));
+    openpgl::cpp::SetVolumeScatter(state->guiding.path_segment, false);
+    openpgl::cpp::SetNormal(state->guiding.path_segment, guiding_vec3f(normal));
+    openpgl::cpp::SetDirectionIn(state->guiding.path_segment, guiding_vec3f(wo));
+    openpgl::cpp::SetPDFDirectionIn(state->guiding.path_segment, pdf);
+    openpgl::cpp::SetScatteringWeight(state->guiding.path_segment, guiding_vec3f(weight_rgb));
+    openpgl::cpp::SetIsDelta(state->guiding.path_segment, is_delta);
+    openpgl::cpp::SetEta(state->guiding.path_segment, eta);
+    openpgl::cpp::SetRoughness(state->guiding.path_segment, min_roughness);
+  }
 }
 
 /* Records the emission at the current surface intersection (physical or virtual) */
@@ -68,6 +178,19 @@ inline __attribute__((always_inline)) void guiding_record_surface_emission(
     [[maybe_unused]] const Spectrum Le,
     [[maybe_unused]] const f32 mis_weight)
 {
+  if (!(kg->data).integrator.train_guiding) {
+    return;
+  }
+
+  assert((((state)->path.flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
+
+  assert(state->guiding.path_segment != nullptr);
+  if (state->guiding.path_segment != nullptr) {
+    const float3 Le_rgb = spectrum_to_rgb(Le);
+
+    openpgl::cpp::SetDirectContribution(state->guiding.path_segment, guiding_vec3f(Le_rgb));
+    openpgl::cpp::SetMiWeight(state->guiding.path_segment, mis_weight);
+  }
 }
 
 /* Record BSSRDF Interactions */
@@ -82,6 +205,28 @@ inline __attribute__((always_inline)) void guiding_record_bssrdf_segment([[maybe
                                                           [[maybe_unused]] const float3 P,
                                                           [[maybe_unused]] const float3 wi)
 {
+  if (!(kg->data).integrator.train_guiding) {
+    return;
+  }
+
+  assert((((state)->path.flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
+
+  const pgl_vec3f zero = guiding_vec3f(zero_float3());
+  const pgl_vec3f one = guiding_vec3f(one_float3());
+
+  state->guiding.path_segment = guiding_next_segment(kg);
+
+  if (state->guiding.path_segment != nullptr) {
+    assert(is_guiding_valid(P));
+    float3 p = clamp_guiding_position(P);
+    openpgl::cpp::SetPosition(state->guiding.path_segment, guiding_point3f(p));
+    openpgl::cpp::SetDirectionOut(state->guiding.path_segment, guiding_vec3f(wi));
+    openpgl::cpp::SetVolumeScatter(state->guiding.path_segment, true);
+    openpgl::cpp::SetScatteredContribution(state->guiding.path_segment, zero);
+    openpgl::cpp::SetDirectContribution(state->guiding.path_segment, zero);
+    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment, one);
+    openpgl::cpp::SetEta(state->guiding.path_segment, 1.0);
+  }
 }
 
 /* Records the transmission of the path at the point of entry while passing
@@ -92,6 +237,24 @@ inline __attribute__((always_inline)) void guiding_record_bssrdf_weight(
     [[maybe_unused]] const Spectrum weight,
     [[maybe_unused]] const Spectrum albedo)
 {
+  if (!(kg->data).integrator.train_guiding) {
+    return;
+  }
+
+  assert((((state)->path.flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
+
+  /* NOTE: Albedo left out here, will be included in guiding_record_bssrdf_bounce. */
+  const float3 weight_rgb = spectrum_to_rgb(safe_divide_color(weight, albedo));
+
+  assert(state->guiding.path_segment != nullptr);
+  if (state->guiding.path_segment != nullptr) {
+    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment,
+                                         guiding_vec3f(zero_float3()));
+    openpgl::cpp::SetScatteringWeight(state->guiding.path_segment, guiding_vec3f(weight_rgb));
+    openpgl::cpp::SetIsDelta(state->guiding.path_segment, false);
+    openpgl::cpp::SetEta(state->guiding.path_segment, 1.0f);
+    openpgl::cpp::SetRoughness(state->guiding.path_segment, 1.0f);
+  }
 }
 
 /* Records the direction at the point of entry the path takes when sampling the SSS contribution.
@@ -107,6 +270,23 @@ inline __attribute__((always_inline)) void guiding_record_bssrdf_bounce(
     [[maybe_unused]] const Spectrum weight,
     [[maybe_unused]] const Spectrum albedo)
 {
+  if (!(kg->data).integrator.train_guiding) {
+    return;
+  }
+
+  assert((((state)->path.flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
+
+  const float3 normal = clamp(N, -one_float3(), one_float3());
+  const float3 weight_rgb = spectrum_to_rgb(weight * albedo);
+
+  assert(state->guiding.path_segment != nullptr);
+  if (state->guiding.path_segment != nullptr) {
+    openpgl::cpp::SetVolumeScatter(state->guiding.path_segment, false);
+    openpgl::cpp::SetNormal(state->guiding.path_segment, guiding_vec3f(normal));
+    openpgl::cpp::SetDirectionIn(state->guiding.path_segment, guiding_vec3f(wo));
+    openpgl::cpp::SetPDFDirectionIn(state->guiding.path_segment, pdf);
+    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment, guiding_vec3f(weight_rgb));
+  }
 }
 
 /* Record Volume Interactions */
@@ -120,6 +300,28 @@ inline __attribute__((always_inline)) void guiding_record_volume_segment([[maybe
                                                           [[maybe_unused]] const float3 P,
                                                           [[maybe_unused]] const float3 I)
 {
+  if (!(kg->data).integrator.train_guiding) {
+    return;
+  }
+
+  assert((((state)->path.flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
+
+  const pgl_vec3f zero = guiding_vec3f(zero_float3());
+  const pgl_vec3f one = guiding_vec3f(one_float3());
+
+  state->guiding.path_segment = guiding_next_segment(kg);
+
+  if (state->guiding.path_segment != nullptr) {
+    assert(is_guiding_valid(P));
+    float3 p = clamp_guiding_position(P);
+    openpgl::cpp::SetPosition(state->guiding.path_segment, guiding_point3f(p));
+    openpgl::cpp::SetDirectionOut(state->guiding.path_segment, guiding_vec3f(I));
+    openpgl::cpp::SetVolumeScatter(state->guiding.path_segment, true);
+    openpgl::cpp::SetScatteredContribution(state->guiding.path_segment, zero);
+    openpgl::cpp::SetDirectContribution(state->guiding.path_segment, zero);
+    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment, one);
+    openpgl::cpp::SetEta(state->guiding.path_segment, 1.0);
+  }
 }
 
 /* Records the volume scattering event at the current vertex position of the segment. */
@@ -131,6 +333,27 @@ inline __attribute__((always_inline)) void guiding_record_volume_bounce(
     [[maybe_unused]] const float3 wo,
     [[maybe_unused]] const f32 roughness)
 {
+  if (!(kg->data).integrator.train_guiding) {
+    return;
+  }
+
+  assert((((state)->path.flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
+
+  const float3 weight_rgb = spectrum_to_rgb(weight);
+  const float3 normal = make_float3(0.0f, 0.0f, 1.0f);
+
+  assert(state->guiding.path_segment != nullptr);
+  if (state->guiding.path_segment != nullptr) {
+    openpgl::cpp::SetVolumeScatter(state->guiding.path_segment, true);
+    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment, guiding_vec3f(one_float3()));
+    openpgl::cpp::SetNormal(state->guiding.path_segment, guiding_vec3f(normal));
+    openpgl::cpp::SetDirectionIn(state->guiding.path_segment, guiding_vec3f(wo));
+    openpgl::cpp::SetPDFDirectionIn(state->guiding.path_segment, pdf);
+    openpgl::cpp::SetScatteringWeight(state->guiding.path_segment, guiding_vec3f(weight_rgb));
+    openpgl::cpp::SetIsDelta(state->guiding.path_segment, false);
+    openpgl::cpp::SetEta(state->guiding.path_segment, 1.0f);
+    openpgl::cpp::SetRoughness(state->guiding.path_segment, roughness);
+  }
 }
 
 /* Records the transmission (a.k.a. transmittance weight) between the current path segment
@@ -140,6 +363,27 @@ inline __attribute__((always_inline)) void guiding_record_volume_transmission(
     [[maybe_unused]] IntegratorState state,
     [[maybe_unused]] const float3 transmittance_weight)
 {
+  if (!(kg->data).integrator.train_guiding) {
+    return;
+  }
+
+  assert((((state)->path.flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
+
+  if (state->guiding.path_segment) {
+    // TODO (sherholz): need to find a better way to avoid this check
+    if ((transmittance_weight[0] < 0.0f || !std::isfinite(transmittance_weight[0]) ||
+         std::isnan(transmittance_weight[0])) ||
+        (transmittance_weight[1] < 0.0f || !std::isfinite(transmittance_weight[1]) ||
+         std::isnan(transmittance_weight[1])) ||
+        (transmittance_weight[2] < 0.0f || !std::isfinite(transmittance_weight[2]) ||
+         std::isnan(transmittance_weight[2])))
+    {
+    }
+    else {
+      openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment,
+                                           guiding_vec3f(transmittance_weight));
+    }
+  }
 }
 
 /* Records the emission of a volume at the vertex of the current path segment. */
@@ -148,6 +392,18 @@ inline __attribute__((always_inline)) void guiding_record_volume_emission([[mayb
                                                                state,
                                                            [[maybe_unused]] const Spectrum Le)
 {
+  if (!(kg->data).integrator.train_guiding) {
+    return;
+  }
+
+  assert((((state)->path.flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
+
+  if (state->guiding.path_segment) {
+    const float3 Le_rgb = spectrum_to_rgb(Le);
+
+    openpgl::cpp::SetDirectContribution(state->guiding.path_segment, guiding_vec3f(Le_rgb));
+    openpgl::cpp::SetMiWeight(state->guiding.path_segment, 1.0f);
+  }
 }
 
 /* Record Light Interactions */
@@ -161,6 +417,35 @@ inline __attribute__((always_inline)) void guiding_record_light_surface_segment(
     [[maybe_unused]] IntegratorState state,
     [[maybe_unused]] const  Intersection *__restrict isect)
 {
+  if (!(kg->data).integrator.train_guiding) {
+    return;
+  }
+
+  assert((((state)->path.flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
+
+  const pgl_vec3f zero = guiding_vec3f(zero_float3());
+  const pgl_vec3f one = guiding_vec3f(one_float3());
+  const float3 ray_P = ((state)->ray.P);
+  const float3 ray_D = ((state)->ray.D);
+  const float3 P = ray_P + isect->t * ray_D;
+
+  state->guiding.path_segment = guiding_next_segment(kg);
+
+  if (state->guiding.path_segment != nullptr) {
+    assert(is_guiding_valid(P));
+    float3 p = clamp_guiding_position(P);
+    openpgl::cpp::SetPosition(state->guiding.path_segment, guiding_point3f(p));
+    openpgl::cpp::SetDirectionOut(state->guiding.path_segment, guiding_vec3f(-ray_D));
+    openpgl::cpp::SetNormal(state->guiding.path_segment, guiding_vec3f(-ray_D));
+    openpgl::cpp::SetDirectionIn(state->guiding.path_segment, guiding_vec3f(ray_D));
+    openpgl::cpp::SetPDFDirectionIn(state->guiding.path_segment, 1.0f);
+    openpgl::cpp::SetVolumeScatter(state->guiding.path_segment, false);
+    openpgl::cpp::SetScatteredContribution(state->guiding.path_segment, zero);
+    openpgl::cpp::SetDirectContribution(state->guiding.path_segment, zero);
+    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment, one);
+    openpgl::cpp::SetScatteringWeight(state->guiding.path_segment, one);
+    openpgl::cpp::SetEta(state->guiding.path_segment, 1.0f);
+  }
 }
 
 /* Records/Adds a final path segment when the path leaves the scene and
@@ -172,6 +457,29 @@ inline __attribute__((always_inline)) void guiding_record_background([[maybe_unu
                                                       [[maybe_unused]] const Spectrum L,
                                                       [[maybe_unused]] const f32 mis_weight)
 {
+  if (!(kg->data).integrator.train_guiding) {
+    return;
+  }
+
+  assert((((state)->path.flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
+
+  const float3 L_rgb = spectrum_to_rgb(L);
+  const float3 ray_P = ((state)->ray.P);
+  const float3 ray_D = ((state)->ray.D);
+  float3 P = ray_P + GUIDING_MAX_LIGHT_DISTANCE * ray_D;
+  assert(is_guiding_valid(P));
+  P = clamp_guiding_position(P);
+  const float3 normal = make_float3(0.0f, 0.0f, 1.0f);
+
+  openpgl::cpp::PathSegment background_segment;
+  openpgl::cpp::SetPosition(&background_segment, guiding_vec3f(P));
+  openpgl::cpp::SetNormal(&background_segment, guiding_vec3f(normal));
+  openpgl::cpp::SetDirectionOut(&background_segment, guiding_vec3f(-ray_D));
+  openpgl::cpp::SetDirectContribution(&background_segment, guiding_vec3f(L_rgb));
+  openpgl::cpp::SetMiWeight(&background_segment, mis_weight);
+  if (guiding_has_next_segment(kg)) {
+    kg->opgl_path_segment_storage->AddSegment(background_segment);
+  }
 }
 
 /* Records direct lighting from either next event estimation or a dedicated BSDF
@@ -179,6 +487,59 @@ inline __attribute__((always_inline)) void guiding_record_background([[maybe_unu
 inline __attribute__((always_inline)) void guiding_record_direct_light(
     [[maybe_unused]] KernelGlobals kg, [[maybe_unused]] IntegratorShadowState state)
 {
+  if (!(kg->data).integrator.train_guiding) {
+    return;
+  }
+  const u32 path_flag = ((state)->shadow_path.flag);
+  if (path_flag & PATH_RAY_SHADOW_FOR_AO) {
+    return;
+  }
+  if (state->shadow_path.path_segment) {
+    /* Estimating the out-scattered radiance at the current path segment.
+     * NOTE: in the light linking case this estimate is the incoming radiance.*/
+    const Spectrum Lo = safe_divide_color(((state)->shadow_path.throughput),
+                                          ((state)->shadow_path.unlit_throughput));
+    const float3 Lo_rgb = spectrum_to_rgb(Lo);
+
+    if (!(path_flag & PATH_RAY_SHADOW_FOR_LIGHT_LINKING)) {
+      /* Scattered contribution of a next event estimation (i.e., a direct light estimate
+       * scattered at the current path vertex towards the previous vertex). */
+      openpgl::cpp::AddScatteredContribution(state->shadow_path.path_segment,
+                                             guiding_vec3f(Lo_rgb));
+    }
+    else {
+      /* The contribution comes from a light linking forward ray. We need to record this
+       * contribution as scattered contribution at the current path segment. To be able to guide
+       * towards this light source we add a directional sample directly to the guiding
+       * training data storage. */
+      const float3 scattering_weight = make_float3(
+          state->shadow_path.path_segment->scatteringWeight);
+      openpgl::cpp::AddScatteredContribution(state->shadow_path.path_segment,
+                                             guiding_vec3f(scattering_weight * Lo_rgb));
+
+      /* Adding an additional training sample for the guiding cache in the direction of the linked
+       * light source. */
+      f32 dist = ((state)->shadow_ray.tmax);
+      openpgl::cpp::SampleData pgl_sample;
+      pgl_sample.direction = state->shadow_path.path_segment->directionIn;
+      pgl_sample.pdf = state->shadow_path.path_segment->pdfDirectionIn;
+      pgl_sample.position = state->shadow_path.path_segment->position;
+      pgl_sample.flags = state->shadow_path.path_segment->volumeScatter ?
+                             openpgl::cpp::SampleData::EInsideVolume :
+                             0;
+      pgl_sample.weight = safe_divide(reduce_max(Lo_rgb), pgl_sample.pdf);
+      if (!(kg->data).integrator.use_guiding_mis_weights) {
+        const f32 mis_weight = ((state)->shadow_path.guiding_light_linking_mis_weight);
+        pgl_sample.weight = safe_divide(pgl_sample.weight, mis_weight);
+      }
+
+      /* Checking if the light source is an infinite one (e.g., background, sun). If so the
+       * distance is set to GUIDING_MAX_LIGHT_DISTANCE.
+       * NOTE: checking for FLT_MAX is not working.*/
+      pgl_sample.distance = dist > GUIDING_FLT_LARGE ? GUIDING_MAX_LIGHT_DISTANCE : dist;
+      kg->opgl_sample_data_storage->AddSample(pgl_sample);
+    }
+  }
 }
 
 /* Record Russian Roulette */
@@ -188,6 +549,16 @@ inline __attribute__((always_inline)) void guiding_record_continuation_probabili
     [[maybe_unused]] IntegratorState state,
     [[maybe_unused]] const f32 continuation_probability)
 {
+  if (!(kg->data).integrator.train_guiding) {
+    return;
+  }
+
+  assert((((state)->path.flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
+
+  if (state->guiding.path_segment) {
+    openpgl::cpp::SetRussianRouletteProbability(state->guiding.path_segment,
+                                                continuation_probability);
+  }
 }
 
 /* Path guiding debug render passes. */
@@ -200,6 +571,10 @@ inline __attribute__((always_inline)) void guiding_write_debug_passes(
     [[maybe_unused]] const  ShaderData *sd,
     [[maybe_unused]]  f32 *__restrict render_buffer)
 {
+  (void)kg;
+  (void)state;
+  (void)sd;
+  (void)render_buffer;
 }
 
 /* Guided BSDFs */
@@ -207,17 +582,37 @@ inline __attribute__((always_inline)) void guiding_write_debug_passes(
 inline __attribute__((always_inline)) bool guiding_bsdf_init([[maybe_unused]] KernelGlobals kg,
                                               [[maybe_unused]] const float3 P,
                                               [[maybe_unused]] const float3 N,
-                                              [[maybe_unused]]  f32 &rand) { return false; }
+                                              [[maybe_unused]]  f32 &rand)
+{
+  if (kg->opgl_surface_sampling_distribution->Init(kg->opgl_guiding_field, guiding_point3f(P), rand)) {
+    kg->opgl_surface_sampling_distribution->ApplyCosineProduct(guiding_point3f(N));
+    return true;
+  }
+  return false;
+}
 
 inline __attribute__((always_inline)) f32 guiding_bsdf_sample([[maybe_unused]] KernelGlobals kg,
                                                  [[maybe_unused]] const float2 rand_bsdf,
-                                                 [[maybe_unused]]  float3 *wo) { return 0.0f; }
+                                                 [[maybe_unused]]  float3 *wo)
+{
+  pgl_vec3f pgl_wo;
+  const pgl_point2f rand = {rand_bsdf.x, rand_bsdf.y};
+  const f32 pdf = kg->opgl_surface_sampling_distribution->SamplePDF(rand, pgl_wo);
+  *wo = make_float3(pgl_wo.x, pgl_wo.y, pgl_wo.z);
+  return pdf;
+}
 
 inline __attribute__((always_inline)) f32 guiding_bsdf_pdf([[maybe_unused]] KernelGlobals kg,
-                                              [[maybe_unused]] const float3 wo) { return 0.0f; }
+                                              [[maybe_unused]] const float3 wo)
+{
+  return kg->opgl_surface_sampling_distribution->PDF(guiding_vec3f(wo));
+}
 
 inline __attribute__((always_inline)) f32 guiding_surface_incoming_radiance_pdf(
-    [[maybe_unused]] KernelGlobals kg, [[maybe_unused]] const float3 wo) { return 0.0f; }
+    [[maybe_unused]] KernelGlobals kg, [[maybe_unused]] const float3 wo)
+{
+  return kg->opgl_surface_sampling_distribution->IncomingRadiancePDF(guiding_vec3f(wo));
+}
 
 /* Guided Volume Phases */
 
@@ -225,12 +620,35 @@ inline __attribute__((always_inline)) bool guiding_phase_init([[maybe_unused]] K
                                                [[maybe_unused]] const float3 P,
                                                [[maybe_unused]] const float3 D,
                                                [[maybe_unused]] const f32 g,
-                                               [[maybe_unused]]  f32 &rand) { return false; }
+                                               [[maybe_unused]]  f32 &rand)
+{
+  /* we do not need to guide almost delta phase functions */
+  if (fabsf(g) >= 0.99f) {
+    return false;
+  }
+
+  if (kg->opgl_volume_sampling_distribution->Init(kg->opgl_guiding_field, guiding_point3f(P), rand)) {
+    kg->opgl_volume_sampling_distribution->ApplySingleLobeHenyeyGreensteinProduct(guiding_vec3f(D), g);
+    return true;
+  }
+
+  return false;
+}
 
 inline __attribute__((always_inline)) f32 guiding_phase_sample([[maybe_unused]] KernelGlobals kg,
                                                   [[maybe_unused]] const float2 rand_phase,
-                                                  [[maybe_unused]]  float3 *wo) { return 0.0f; }
+                                                  [[maybe_unused]]  float3 *wo)
+{
+  pgl_vec3f pgl_wo;
+  const pgl_point2f rand = {rand_phase.x, rand_phase.y};
+  const f32 pdf = kg->opgl_volume_sampling_distribution->SamplePDF(rand, pgl_wo);
+  *wo = make_float3(pgl_wo.x, pgl_wo.y, pgl_wo.z);
+  return pdf;
+}
 
 inline __attribute__((always_inline)) f32 guiding_phase_pdf([[maybe_unused]] KernelGlobals kg,
-                                               [[maybe_unused]] const float3 wo) { return 0.0f; }
+                                               [[maybe_unused]] const float3 wo)
+{
+  return kg->opgl_volume_sampling_distribution->PDF(guiding_vec3f(wo));
+}
 }

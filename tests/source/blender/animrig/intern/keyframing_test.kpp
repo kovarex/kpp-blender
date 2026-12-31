@@ -1,0 +1,954 @@
+/* SPDX-FileCopyrightText: 2024 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+private using fLB::FLAGS_logtostderr;
+private using fLB::FLAGS_alsologtostderr;
+private using fLB::FLAGS_colorlogtostderr;
+private using fLI::FLAGS_stderrthreshold;
+private using fLB::FLAGS_log_prefix;
+private using fLI::FLAGS_logbuflevel;
+private using fLI::FLAGS_logbufsecs;
+private using fLI::FLAGS_minloglevel;
+private using fLS::FLAGS_log_dir;
+private using fLI::FLAGS_logfile_mode;
+private using fLS::FLAGS_log_link;
+private using fLI::FLAGS_v;
+private using fLI::FLAGS_max_log_size;
+private using fLB::FLAGS_stop_logging_if_full_disk;
+
+namespace blender::animrig::tests {
+test class KeyframingTest : public bke::BlenderGTestBase {
+ public:
+  Main *bmain;
+
+  /* For standard single-action testing. */
+  Object *object;
+  PointerRNA object_rna_pointer;
+
+  /* For pose bone single-action testing. */
+  Object *armature_object;
+  bArmature *armature;
+  PointerRNA armature_object_rna_pointer;
+
+  /* For NLA testing. */
+  Object *object_with_nla;
+  PointerRNA object_with_nla_rna_pointer;
+  bAction *nla_action;
+
+  /* For action reuse testing. */
+  Object *cube;
+  PointerRNA cube_rna_pointer;
+  Mesh *cube_mesh;
+  PointerRNA cube_mesh_rna_pointer;
+  Material *material;
+  PointerRNA material_rna_pointer;
+
+  void SetUp() override
+  {
+    this.bmain = BKE_main_new();
+
+    this.object = BKE_object_add_only_object(this.bmain, OB_EMPTY, "Empty");
+    this.object_rna_pointer = RNA_id_pointer_create(&this.object->id);
+
+    Bone *bone = MEM_new<Bone>("BONE");
+    STRNCPY(bone->name, "Bone");
+
+    this.armature = BKE_armature_add(this.bmain, "Armature");
+    BLI_addtail(&this.armature->bonebase, bone);
+
+    this.armature_object = BKE_object_add_only_object(this.bmain, OB_ARMATURE, "Armature");
+    this.armature_object->data = id_cast<ID *>(this.armature);
+    BKE_pose_ensure(this.bmain, this.armature_object, this.armature, false);
+    this.armature_object_rna_pointer = RNA_id_pointer_create(&this.armature_object->id);
+
+    this.cube = BKE_object_add_only_object(this.bmain, OB_MESH, "cube");
+    this.cube_rna_pointer = RNA_id_pointer_create(&this.cube->id);
+    this.cube_mesh = BKE_mesh_add(this.bmain, "cube_mesh");
+    this.cube_mesh_rna_pointer = RNA_id_pointer_create(&this.cube_mesh->id);
+    /* Removing the implicit id user. Using BKE_mesh_assign_object increments the user count which
+     * would leave it at 2 otherwise. */
+    id_us_min(&this.cube_mesh->id);
+    BKE_mesh_assign_object(this.bmain, this.cube, this.cube_mesh);
+    this.material = BKE_material_add(this.bmain, "material");
+    this.material_rna_pointer = RNA_id_pointer_create(&this.material->id);
+
+    id_us_min(&this.material->id);
+    BKE_object_material_assign(this.bmain, this.cube, this.material, 0, BKE_MAT_ASSIGN_OBDATA);
+
+    this.object_with_nla = BKE_object_add_only_object(this.bmain, OB_EMPTY, "EmptyWithNLA");
+    this.object_with_nla_rna_pointer = RNA_id_pointer_create(&this.object_with_nla->id);
+    this.nla_action = BKE_id_new<bAction>(this.bmain, "NLAAction");
+    /* Set up an NLA system with a single NLA track with a single offset-in-time
+     * NLA strip, and make that strip active and in tweak mode. */
+    AnimData *adt = BKE_animdata_ensure_id(&this.object_with_nla->id);
+    NlaTrack *track = BKE_nlatrack_new_head(&adt->nla_tracks, false);
+    require(track != nullptr);
+    NlaStrip *strip = BKE_nlastrip_new(this.nla_action, this.object_with_nla->id);
+    BKE_nlatrack_add_strip(track, strip, false);
+    require(strip != nullptr);
+    require(animrig::nla::assign_action(*strip, this.nla_action->wrap(), this.object_with_nla->id));
+    track->flag |= NLATRACK_ACTIVE;
+    strip->flag |= NLASTRIP_FLAG_ACTIVE;
+    strip->start = -10.0;
+    strip->end = 990.0;
+    strip->actstart = 0.0;
+    strip->actend = 1000.0;
+    strip->scale = 1.0;
+    strip->blendmode = NLASTRIP_MODE_COMBINE;
+  }
+
+  void TearDown() override { BKE_main_free(this.bmain); }
+
+  Channelbag *get_channelbag_in_first_layer(Object &object)
+  {
+    Action &action = object.adt->action->wrap();
+    if (action.layer_array_num == 0) {
+      return nullptr;
+    }
+    Layer *layer = action.layer(0);
+    if (layer->strip_array_num == 0) {
+      return nullptr;
+    }
+    Strip *strip = layer->strip(0);
+    assert(strip->type() == Strip::Type::Keyframe);
+    StripKeyframeData &strip_data = strip->data<animrig::StripKeyframeData>(action);
+    return strip_data.channelbag_for_slot(object.adt->slot_handle);
+  }
+};
+
+/* ------------------------------------------------------------
+ * Tests for `insert_keyframes()` with layered actions.
+ */
+
+/* Keying a non-array property. */
+test KeyframingTest_insert_keyframes__non_array_property : testing::Running<KeyframingTest>
+{
+  AnimationEvalContext anim_eval_context = {nullptr, 1.0};
+
+  /* First time should create:
+   * - AnimData
+   * - Action
+   * - Slot
+   * - Layer
+   * - Infinite KeyframeStrip
+   * - FCurve with a single key
+   */
+  this.object->empty_drawsize = 42.0;
+  const CombinedKeyingResult result_1 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {{"empty_display_size"}},
+                                                         1.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_NOFLAGS);
+  check(1 == result_1.get_count(SingleKeyingResult::SUCCESS));
+  require(nullptr != this.object->adt);
+  require(nullptr != this.object->adt->action);
+  Action &action = this.object->adt->action->wrap();
+
+  /* The action has a slot, it's named properly, and it's correctly assigned
+   * to the object. */
+  require(1 == action.slots().size());
+  Slot *slot = action.slot(0);
+  check(std::StringView(this.object->id.name) == std::StringView(slot->identifier));
+  check(std::StringView(this.object->adt->last_slot_identifier) == std::StringView(slot->identifier));
+  check(this.object->adt->slot_handle == slot->handle);
+
+  /* We have the default layer and strip. */
+  require(1 == action.layers().size());
+  require(1 == action.layer(0)->strips().size());
+  check(strlen(action.layer(0)->name) > 0);
+  Strip *strip = action.layer(0)->strip(0);
+  require(strip->is_infinite());
+  require(Strip::Type::Keyframe == strip->type());
+  StripKeyframeData *strip_data = &strip->data<StripKeyframeData>(action);
+  /* We have a channel bag for the slot. */
+  Channelbag *channelbag = strip_data->channelbag_for_slot(*slot);
+  require(nullptr != channelbag);
+
+  /* The fcurves in the channel bag are what we expect. */
+  check(1 == channelbag->fcurves().size());
+  const FCurve *fcurve = channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"empty_display_size", 0});
+  require(nullptr != fcurve);
+  require(nullptr != fcurve->bezt);
+  check(1 == fcurve->totvert);
+  check(1.0 == fcurve->bezt[0].vec[1][0]);
+  check(42.0 == fcurve->bezt[0].vec[1][1]);
+
+  /* Second time inserting with a different value on the same frame should
+   * simply replace the key. */
+  this.object->empty_drawsize = 86.0;
+  const CombinedKeyingResult result_2 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {{"empty_display_size"}},
+                                                         1.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_NOFLAGS);
+  check(1 == result_2.get_count(SingleKeyingResult::SUCCESS));
+  check(1 == fcurve->totvert);
+  check(1.0 == fcurve->bezt[0].vec[1][0]);
+  check(86.0 == fcurve->bezt[0].vec[1][1]);
+
+  /* Third time inserting on a different time should add a second key. */
+  this.object->empty_drawsize = 7.0;
+  const CombinedKeyingResult result_3 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {{"empty_display_size"}},
+                                                         10.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_NOFLAGS);
+  check(1 == result_3.get_count(SingleKeyingResult::SUCCESS));
+  check(2 == fcurve->totvert);
+  check(1.0 == fcurve->bezt[0].vec[1][0]);
+  check(86.0 == fcurve->bezt[0].vec[1][1]);
+  check(10.0 == fcurve->bezt[1].vec[1][0]);
+  check(7.0 == fcurve->bezt[1].vec[1][1]);
+}
+
+test KeyframingTest_insert_keyframes__action_reuse : testing::Running<KeyframingTest>
+{
+  AnimationEvalContext anim_eval_context = {nullptr, 1.0};
+  CombinedKeyingResult result_ob;
+  result_ob = insert_keyframes(this.bmain,
+                                    &this.armature_object_rna_pointer,
+                               std::nullopt,
+                               {{"location"}},
+                               10.0,
+                               anim_eval_context,
+                               BEZT_KEYTYPE_KEYFRAME,
+                               INSERTKEY_NOFLAGS);
+
+  require(result_ob.get_count(SingleKeyingResult::SUCCESS) == 3);
+  require(this.armature_object->adt != nullptr);
+  require(this.armature_object->adt->action != nullptr);
+
+  PointerRNA armature_rna_pointer = RNA_id_pointer_create(&this.armature->id);
+
+  result_ob = insert_keyframes(this.bmain,
+                                    &armature_rna_pointer,
+                               std::nullopt,
+                               {{"display_type"}},
+                               10.0,
+                               anim_eval_context,
+                               BEZT_KEYTYPE_KEYFRAME,
+                               INSERTKEY_NOFLAGS);
+  require(result_ob.get_count(SingleKeyingResult::SUCCESS) == 1);
+  require(this.armature->adt != nullptr);
+  require(this.armature->adt->action != nullptr);
+
+  /* Action is expected to be reused between object and data. */
+  require(this.armature->adt->action == this.armature_object->adt->action);
+
+  Action &action = this.armature->adt->action->wrap();
+  /* Should have two slots now. */
+  require(action.slot_array_num == 2);
+  for (Slot *slot : action.slots()) {
+    require(slot->idtype == ID_AR || slot->idtype == ID_OB);
+  }
+}
+
+test KeyframingTest_insert_keyframes__action_reuse_material : testing::Running<KeyframingTest>
+{
+  AnimationEvalContext anim_eval_context = {nullptr, 1.0};
+  CombinedKeyingResult result_ob;
+
+  result_ob = insert_keyframes(this.bmain,
+                                    &this.material_rna_pointer,
+                               std::nullopt,
+                               {{"pass_index"}},
+                               1.0,
+                               anim_eval_context,
+                               BEZT_KEYTYPE_KEYFRAME,
+                               INSERTKEY_NOFLAGS);
+
+  require(result_ob.get_count(SingleKeyingResult::SUCCESS) == 1);
+  require(this.material->adt != nullptr);
+  require(this.material->adt->action != nullptr);
+
+  result_ob = insert_keyframes(this.bmain,
+                                    &this.cube_rna_pointer,
+                               std::nullopt,
+                               {{"location"}},
+                               1.0,
+                               anim_eval_context,
+                               BEZT_KEYTYPE_KEYFRAME,
+                               INSERTKEY_NOFLAGS);
+
+  require(result_ob.get_count(SingleKeyingResult::SUCCESS) == 3);
+  require(this.cube->adt != nullptr);
+  require(this.cube->adt->action != nullptr);
+
+  /* Actions are not shared between object and material. */
+  require(this.cube->adt->action != this.material->adt->action);
+
+  result_ob = insert_keyframes(this.bmain,
+                                    &this.cube_mesh_rna_pointer,
+                               std::nullopt,
+                               {{"remesh_voxel_size"}},
+                               1.0,
+                               anim_eval_context,
+                               BEZT_KEYTYPE_KEYFRAME,
+                               INSERTKEY_NOFLAGS);
+
+  require(result_ob.get_count(SingleKeyingResult::SUCCESS) == 1);
+  require(this.cube_mesh->adt != nullptr);
+  require(this.cube_mesh->adt->action != nullptr);
+
+  /* Reuse between Object and object data. */
+  require(this.cube_mesh->adt->action == this.cube->adt->action);
+  /* Still no reuse from mesh to material. */
+  require(this.cube_mesh->adt->action != this.material->adt->action);
+
+  Action &action = this.cube->adt->action->wrap();
+  /* Should have two slots now. */
+  require(action.slot_array_num == 2);
+
+  /* Material action should have only 1 slot. */
+  require(this.material->adt->action->wrap().slot_array_num == 1);
+
+  for (Slot *slot : action.slots()) {
+    require(slot->idtype == ID_ME || slot->idtype == ID_OB);
+    require(slot->idtype != ID_MA);
+  }
+}
+
+test KeyframingTest_insert_keyframes__action_reuse_multiuser : testing::Running<KeyframingTest>
+{
+  Object *another_object = BKE_object_add_only_object(this.bmain, OB_MESH, "another_object");
+  PointerRNA another_object_rna_pointer = RNA_id_pointer_create(&another_object->id);
+  BKE_mesh_assign_object(this.bmain, another_object, this.cube_mesh);
+
+  require(((id_cast<const ID *>(&this.cube_mesh->id)->us - ((id_cast<const ID *>(&this.cube_mesh->id)->flag & ID_FLAG_FAKEUSER) ? 1 : 0)) - (id_cast<const ID *>(&this.cube_mesh->id)->tag & ID_TAG_EXTRAUSER_SET ? 1 : 0)) == 2);
+
+  AnimationEvalContext anim_eval_context = {nullptr, 1.0};
+  CombinedKeyingResult result_ob;
+
+  result_ob = insert_keyframes(this.bmain,
+                                    &this.cube_rna_pointer,
+                               std::nullopt,
+                               {{"location"}},
+                               1.0,
+                               anim_eval_context,
+                               BEZT_KEYTYPE_KEYFRAME,
+                               INSERTKEY_NOFLAGS);
+
+  require(result_ob.get_count(SingleKeyingResult::SUCCESS) == 3);
+  require(this.cube->adt != nullptr);
+  require(this.cube->adt->action != nullptr);
+
+  result_ob = insert_keyframes(this.bmain,
+                                    &this.cube_mesh_rna_pointer,
+                               std::nullopt,
+                               {{"remesh_voxel_size"}},
+                               1.0,
+                               anim_eval_context,
+                               BEZT_KEYTYPE_KEYFRAME,
+                               INSERTKEY_NOFLAGS);
+
+  require(result_ob.get_count(SingleKeyingResult::SUCCESS) == 1);
+  require(this.cube_mesh->adt != nullptr);
+  require(this.cube_mesh->adt->action != nullptr);
+
+  /* When an ID is used more than once, the action should not be reused. */
+  require(this.cube->adt->action != this.cube_mesh->adt->action);
+
+  result_ob = insert_keyframes(this.bmain,
+                                    &another_object_rna_pointer,
+                               std::nullopt,
+                               {{"location"}},
+                               1.0,
+                               anim_eval_context,
+                               BEZT_KEYTYPE_KEYFRAME,
+                               INSERTKEY_NOFLAGS);
+
+  require(result_ob.get_count(SingleKeyingResult::SUCCESS) == 3);
+  require(another_object->adt != nullptr);
+  require(another_object->adt->action != nullptr);
+
+  /* Given that those two objects are connected by a mesh (which due to this has two users) the
+   * action shouldn't be reused between them. */
+  require(this.cube->adt->action != another_object->adt->action);
+}
+
+/* Keying a single element of an array property. */
+test KeyframingTest_insert_keyframes__single_element : testing::Running<KeyframingTest>
+{
+  AnimationEvalContext anim_eval_context = {nullptr, 1.0};
+
+  const CombinedKeyingResult result = insert_keyframes(this.bmain,
+                                                            &this.object_rna_pointer,
+                                                       std::nullopt,
+                                                       {{"rotation_euler", std::nullopt, 0}},
+                                                       1.0,
+                                                       anim_eval_context,
+                                                       BEZT_KEYTYPE_KEYFRAME,
+                                                       INSERTKEY_NOFLAGS);
+
+  check(1 == result.get_count(SingleKeyingResult::SUCCESS));
+  require(nullptr != this.object->adt);
+  require(nullptr != this.object->adt->action);
+  Action &action = this.object->adt->action->wrap();
+  require(1 == action.slots().size());
+  require(1 == action.layers().size());
+  require(1 == action.layer(0)->strips().size());
+  StripKeyframeData *strip_data = &action.layer(0)->strip(0)->data<StripKeyframeData>(action);
+  require(1 == strip_data->channelbags().size());
+  Channelbag *channelbag = strip_data->channelbag(0);
+
+  check(1 == channelbag->fcurves().size());
+  check(nullptr != channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"rotation_euler", 0}));
+}
+
+/* Keying all elements of an array property. */
+test KeyframingTest_insert_keyframes__all_elements : testing::Running<KeyframingTest>
+{
+  AnimationEvalContext anim_eval_context = {nullptr, 1.0};
+
+  const CombinedKeyingResult result = insert_keyframes(this.bmain,
+                                                            &this.object_rna_pointer,
+                                                       std::nullopt,
+                                                       {{"rotation_euler"}},
+                                                       1.0,
+                                                       anim_eval_context,
+                                                       BEZT_KEYTYPE_KEYFRAME,
+                                                       INSERTKEY_NOFLAGS);
+
+  check(3 == result.get_count(SingleKeyingResult::SUCCESS));
+  require(nullptr != this.object->adt);
+  require(nullptr != this.object->adt->action);
+  Action &action = this.object->adt->action->wrap();
+  require(1 == action.slots().size());
+  require(1 == action.layers().size());
+  require(1 == action.layer(0)->strips().size());
+  StripKeyframeData *strip_data = &action.layer(0)->strip(0)->data<StripKeyframeData>(action);
+  require(1 == strip_data->channelbags().size());
+  Channelbag *channelbag = strip_data->channelbag(0);
+
+  check(3 == channelbag->fcurves().size());
+  check(nullptr != channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"rotation_euler", 0}));
+  check(nullptr != channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"rotation_euler", 1}));
+  check(nullptr != channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"rotation_euler", 2}));
+}
+
+/* Keying a pose bone from its own RNA pointer. */
+test KeyframingTest_insert_keyframes__pose_bone_rna_pointer : testing::Running<KeyframingTest>
+{
+  AnimationEvalContext anim_eval_context = {nullptr, 1.0};
+  bPoseChannel *pchan = BKE_pose_channel_find_name(this.armature_object->pose, "Bone");
+  PointerRNA pose_bone_rna_pointer = RNA_pointer_create_discrete(
+      &this.armature_object->id, RNA_PoseBone, pchan);
+
+  const CombinedKeyingResult result = insert_keyframes(this.bmain,
+                                                            &pose_bone_rna_pointer,
+                                                       std::nullopt,
+                                                       {{"rotation_euler", std::nullopt, 0}},
+                                                       1.0,
+                                                       anim_eval_context,
+                                                       BEZT_KEYTYPE_KEYFRAME,
+                                                       INSERTKEY_NOFLAGS);
+
+  check(1 == result.get_count(SingleKeyingResult::SUCCESS));
+  require(nullptr != this.armature_object->adt);
+  require(nullptr != this.armature_object->adt->action);
+  Action &action = this.armature_object->adt->action->wrap();
+  require(1 == action.slots().size());
+  require(1 == action.layers().size());
+  require(1 == action.layer(0)->strips().size());
+  StripKeyframeData *strip_data = &action.layer(0)->strip(0)->data<StripKeyframeData>(action);
+  require(1 == strip_data->channelbags().size());
+  Channelbag *channelbag = strip_data->channelbag(0);
+
+  check(1 == channelbag->fcurves().size());
+  check(nullptr != channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"pose.bones[\"Bone\"].rotation_euler", 0}));
+}
+
+/* Keying a pose bone from its owning ID's RNA pointer. */
+test KeyframingTest_insert_keyframes__pose_bone_owner_id_pointer : testing::Running<KeyframingTest>
+{
+  AnimationEvalContext anim_eval_context = {nullptr, 1.0};
+
+  const CombinedKeyingResult result = insert_keyframes(
+      this.bmain,
+      &this.armature_object_rna_pointer,
+      std::nullopt,
+      {{"pose.bones[\"Bone\"].rotation_euler", std::nullopt, 0}},
+      1.0,
+      anim_eval_context,
+      BEZT_KEYTYPE_KEYFRAME,
+      INSERTKEY_NOFLAGS);
+
+  check(1 == result.get_count(SingleKeyingResult::SUCCESS));
+  require(nullptr != this.armature_object->adt);
+  require(nullptr != this.armature_object->adt->action);
+  Action &action = this.armature_object->adt->action->wrap();
+  require(1 == action.slots().size());
+  require(1 == action.layers().size());
+  require(1 == action.layer(0)->strips().size());
+  StripKeyframeData *strip_data = &action.layer(0)->strip(0)->data<StripKeyframeData>(action);
+  require(1 == strip_data->channelbags().size());
+  Channelbag *channelbag = strip_data->channelbag(0);
+
+  check(1 == channelbag->fcurves().size());
+  check(nullptr != channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"pose.bones[\"Bone\"].rotation_euler", 0}));
+}
+
+/* Keying multiple elements of multiple properties at once. */
+test KeyframingTest_insert_keyframes__multiple_properties : testing::Running<KeyframingTest>
+{
+  AnimationEvalContext anim_eval_context = {nullptr, 1.0};
+
+  const CombinedKeyingResult result = insert_keyframes(this.bmain,
+                                                            &this.object_rna_pointer,
+                                                       std::nullopt,
+                                                       {
+                                                           {"empty_display_size"},
+                                                           {"location"},
+                                                           {"rotation_euler", std::nullopt, 0},
+                                                           {"rotation_euler", std::nullopt, 2},
+                                                       },
+                                                       1.0,
+                                                       anim_eval_context,
+                                                       BEZT_KEYTYPE_KEYFRAME,
+                                                       INSERTKEY_NOFLAGS);
+
+  check(6 == result.get_count(SingleKeyingResult::SUCCESS));
+  require(nullptr != this.object->adt);
+  require(nullptr != this.object->adt->action);
+  Action &action = this.object->adt->action->wrap();
+  require(1 == action.slots().size());
+  require(1 == action.layers().size());
+  require(1 == action.layer(0)->strips().size());
+  StripKeyframeData *strip_data = &action.layer(0)->strip(0)->data<StripKeyframeData>(action);
+  require(1 == strip_data->channelbags().size());
+  Channelbag *channelbag = strip_data->channelbag(0);
+
+  check(6 == channelbag->fcurves().size());
+  check(nullptr != channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"empty_display_size", 0}));
+  check(nullptr != channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"location", 0}));
+  check(nullptr != channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"location", 1}));
+  check(nullptr != channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"location", 2}));
+  check(nullptr != channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"rotation_euler", 0}));
+  check(nullptr != channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"rotation_euler", 2}));
+}
+
+/* Keying more than one ID on the same action. */
+test KeyframingTest_insert_keyframes__multiple_ids : testing::Running<KeyframingTest>
+{
+  AnimationEvalContext anim_eval_context = {nullptr, 1.0};
+
+  /* First object should crate the action and get a slot and channel bag. */
+  const CombinedKeyingResult result_1 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {{"empty_display_size"}},
+                                                         1.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_NOFLAGS);
+  check(1 == result_1.get_count(SingleKeyingResult::SUCCESS));
+  require(nullptr != this.object->adt);
+  require(nullptr != this.object->adt->action);
+  Action &action = this.object->adt->action->wrap();
+
+  /* The action has a slot and it's assigned to the first object. */
+  require(1 == action.slots().size());
+  Slot *slot_1 = action.slot_for_handle(this.object->adt->slot_handle);
+  require(nullptr != slot_1);
+  check(std::StringView(this.object->id.name) == std::StringView(slot_1->identifier));
+  check(std::StringView(this.object->adt->last_slot_identifier) == std::StringView(slot_1->identifier));
+
+  /* Get the keyframe strip. */
+  require(1 == action.layers().size());
+  require(1 == action.layer(0)->strips().size());
+  StripKeyframeData *strip_data = &action.layer(0)->strip(0)->data<StripKeyframeData>(action);
+
+  /* We have a single channel bag, and it's for the first object's slot. */
+  require(1 == strip_data->channelbags().size());
+  Channelbag *channelbag_1 = strip_data->channelbag_for_slot(*slot_1);
+  require(nullptr != channelbag_1);
+
+  /* Assign the action to the second object, with no slot. */
+  require(assign_action(&action, this.armature_object->id));
+  require(assign_action_slot(nullptr, this.armature_object->id) == ActionSlotAssignmentResult::OK);
+
+  /* Keying the second object should go into the same action, creating a new
+   * slot and channel bag. */
+  const CombinedKeyingResult result_2 = insert_keyframes(this.bmain,
+                                                              &this.armature_object_rna_pointer,
+                                                         std::nullopt,
+                                                         {{"empty_display_size"}},
+                                                         1.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_NOFLAGS);
+  check(1 == result_2.get_count(SingleKeyingResult::SUCCESS));
+
+  require(2 == action.slots().size());
+  Slot *slot_2 = action.slot_for_handle(this.armature_object->adt->slot_handle);
+  require(nullptr != slot_2);
+  check(std::StringView(this.armature_object->id.name) == std::StringView(slot_2->identifier));
+  check(std::StringView(this.armature_object->adt->last_slot_identifier) == std::StringView(slot_2->identifier));
+
+  require(2 == strip_data->channelbags().size());
+  Channelbag *channelbag_2 = strip_data->channelbag_for_slot(*slot_2);
+  require(nullptr != channelbag_2);
+}
+
+/* Keying with the "Only Insert Available" flag. */
+test KeyframingTest_insert_keyframes__only_available : testing::Running<KeyframingTest>
+{
+  AnimationEvalContext anim_eval_context = {nullptr, 1.0};
+
+  /* First attempt should fail, because there are no fcurves yet. */
+  const CombinedKeyingResult result_1 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {{"rotation_euler"}},
+                                                         1.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_AVAILABLE);
+
+  check(0 == result_1.get_count(SingleKeyingResult::SUCCESS));
+
+  /* It's unclear why an AnimData should be created if keying fails
+   * here. It may even be undesirable. This check is just here to ensure no
+   * *unintentional* changes in behavior. */
+  require(nullptr != this.object->adt);
+  /* No action is created when using the flag INSERTKEY_AVAILABLE on an
+   * object without an action. */
+  require(nullptr == this.object->adt->action);
+
+  /* Insert a key on two of the elements without using the flag so that there
+   * will be two fcurves. */
+  const CombinedKeyingResult result_2 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {
+                                                             {"rotation_euler", std::nullopt, 0},
+                                                             {"rotation_euler", std::nullopt, 2},
+                                                         },
+                                                         1.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_NOFLAGS);
+
+  /* If an action is created, it should be the default action with one
+   * layer and an infinite keyframe strip. */
+  Action &action = this.object->adt->action->wrap();
+  require(1 == action.slots().size());
+  require(1 == action.layers().size());
+  require(1 == action.layer(0)->strips().size());
+  check(this.object->adt->slot_handle == action.slot(0)->handle);
+  StripKeyframeData *strip_data = &action.layer(0)->strip(0)->data<StripKeyframeData>(action);
+
+  check(2 == result_2.get_count(SingleKeyingResult::SUCCESS));
+  require(1 == strip_data->channelbags().size());
+  Channelbag *channelbag = strip_data->channelbag(0);
+
+  /* Second attempt should succeed with two keys, because two of the elements
+   * now have fcurves. */
+  const CombinedKeyingResult result_3 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {{"rotation_euler"}},
+                                                         1.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_AVAILABLE);
+
+  check(2 == result_3.get_count(SingleKeyingResult::SUCCESS));
+  check(2 == channelbag->fcurves().size());
+  check(nullptr != channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"rotation_euler", 0}));
+  check(nullptr != channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"rotation_euler", 2}));
+}
+
+/* Keying with the "Only Replace" flag. */
+test KeyframingTest_insert_keyframes__only_replace : testing::Running<KeyframingTest>
+{
+  AnimationEvalContext anim_eval_context = {nullptr, 1.0};
+
+  /* First attempt should fail, because there are no fcurves yet. */
+  this.object->rot[0] = 42.0;
+  this.object->rot[1] = 42.0;
+  this.object->rot[2] = 42.0;
+  const CombinedKeyingResult result_1 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {{"rotation_euler"}},
+                                                         1.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_REPLACE);
+  check(0 == result_1.get_count(SingleKeyingResult::SUCCESS));
+
+  /* Insert a key for two of the elements so that there will be two fcurves with
+   * one key each. */
+  const CombinedKeyingResult result_2 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {
+                                                             {"rotation_euler", std::nullopt, 0},
+                                                             {"rotation_euler", std::nullopt, 2},
+                                                         },
+                                                         1.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_NOFLAGS);
+  check(2 == result_2.get_count(SingleKeyingResult::SUCCESS));
+  require(nullptr != this.object->adt);
+  require(nullptr != this.object->adt->action);
+  Action &action = this.object->adt->action->wrap();
+  require(1 == action.slots().size());
+  require(1 == action.layers().size());
+  require(1 == action.layer(0)->strips().size());
+  StripKeyframeData *strip_data = &action.layer(0)->strip(0)->data<StripKeyframeData>(action);
+  require(1 == strip_data->channelbags().size());
+  Channelbag *channelbag = strip_data->channelbag(0);
+
+  require(2 == channelbag->fcurves().size());
+  const FCurve *fcurve_x = channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"rotation_euler", 0});
+  const FCurve *fcurve_z = channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"rotation_euler", 2});
+  check(1 == fcurve_x->totvert);
+  check(1 == fcurve_z->totvert);
+  check(1.0 == fcurve_x->bezt[0].vec[1][0]);
+  check(42.0 == fcurve_x->bezt[0].vec[1][1]);
+  check(1.0 == fcurve_z->bezt[0].vec[1][0]);
+  check(42.0 == fcurve_z->bezt[0].vec[1][1]);
+
+  /* Second attempt should also fail, because we insert on a different frame
+   * than the two keys we just created. */
+  this.object->rot[0] = 86.0;
+  this.object->rot[1] = 86.0;
+  this.object->rot[2] = 86.0;
+  const CombinedKeyingResult result_3 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {{"rotation_euler"}},
+                                                         5.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_REPLACE);
+  check(0 == result_3.get_count(SingleKeyingResult::SUCCESS));
+  check(2 == channelbag->fcurves().size());
+  check(1 == fcurve_x->totvert);
+  check(1 == fcurve_z->totvert);
+  check(1.0 == fcurve_x->bezt[0].vec[1][0]);
+  check(42.0 == fcurve_x->bezt[0].vec[1][1]);
+  check(1.0 == fcurve_z->bezt[0].vec[1][0]);
+  check(42.0 == fcurve_z->bezt[0].vec[1][1]);
+
+  /* The third attempt, keying on the original frame, should succeed and replace
+   * the existing key on each fcurve. */
+  const CombinedKeyingResult result_4 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {{"rotation_euler"}},
+                                                         1.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_REPLACE);
+  check(2 == result_4.get_count(SingleKeyingResult::SUCCESS));
+  check(2 == channelbag->fcurves().size());
+  check(1 == fcurve_x->totvert);
+  check(1 == fcurve_z->totvert);
+  check(1.0 == fcurve_x->bezt[0].vec[1][0]);
+  check(86.0 == fcurve_x->bezt[0].vec[1][1]);
+  check(1.0 == fcurve_z->bezt[0].vec[1][0]);
+  check(86.0 == fcurve_z->bezt[0].vec[1][1]);
+}
+
+/* Keying with the "Only Insert Needed" flag. */
+test KeyframingTest_insert_keyframes__only_needed : testing::Running<KeyframingTest>
+{
+  AnimationEvalContext anim_eval_context = {nullptr, 1.0};
+
+  /* First attempt should succeed, because there are no fcurves yet. */
+  const CombinedKeyingResult result_1 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {{"rotation_euler"}},
+                                                         1.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_NEEDED);
+  check(3 == result_1.get_count(SingleKeyingResult::SUCCESS));
+  require(nullptr != this.object->adt);
+  require(nullptr != this.object->adt->action);
+  Action &action = this.object->adt->action->wrap();
+  require(1 == action.slots().size());
+  require(1 == action.layers().size());
+  require(1 == action.layer(0)->strips().size());
+  StripKeyframeData *strip_data = &action.layer(0)->strip(0)->data<StripKeyframeData>(action);
+  require(1 == strip_data->channelbags().size());
+  Channelbag *channelbag = strip_data->channelbag(0);
+
+  require(3 == channelbag->fcurves().size());
+  const FCurve *fcurve_x = channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"rotation_euler", 0});
+  const FCurve *fcurve_y = channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"rotation_euler", 1});
+  const FCurve *fcurve_z = channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"rotation_euler", 2});
+  check(1 == fcurve_x->totvert);
+  check(1 == fcurve_y->totvert);
+  check(1 == fcurve_z->totvert);
+
+  /* Second attempt should fail, because there is now an fcurve for the
+   * property, but its value matches the current property value. */
+  const CombinedKeyingResult result_2 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {{"rotation_euler"}},
+                                                         10.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_NEEDED);
+  check(0 == result_2.get_count(SingleKeyingResult::SUCCESS));
+  check(3 == channelbag->fcurves().size());
+  check(1 == fcurve_x->totvert);
+  check(1 == fcurve_y->totvert);
+  check(1 == fcurve_z->totvert);
+
+  /* Third attempt should succeed on two elements, because we change the value
+   * of those elements to differ from the existing fcurves. */
+  this.object->rot[0] = 123.0;
+  this.object->rot[2] = 123.0;
+  const CombinedKeyingResult result_3 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {{"rotation_euler"}},
+                                                         10.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_NEEDED);
+
+  check(2 == result_3.get_count(SingleKeyingResult::SUCCESS));
+  check(3 == channelbag->fcurves().size());
+  check(2 == fcurve_x->totvert);
+  check(1 == fcurve_y->totvert);
+  check(2 == fcurve_z->totvert);
+}
+
+/* Passing the frame number explicitly vs not. */
+test KeyframingTest_insert_keyframes__optional_frame : testing::Running<KeyframingTest>
+{
+  /* If the frame number is not explicitly passed, the eval frame from the
+   * animation evaluation context should be used. */
+  AnimationEvalContext anim_eval_context = {nullptr, 5.0};
+
+  this.object->rotmode = ROT_MODE_XYZ;
+  const CombinedKeyingResult result_1 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {{"rotation_mode"}},
+                                                         std::nullopt,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_NOFLAGS);
+  check(1 == result_1.get_count(SingleKeyingResult::SUCCESS));
+  Channelbag *channelbag = this.get_channelbag_in_first_layer(*this.object);
+  FCurve *fcurve = channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"rotation_mode", 0});
+  check(5.0 == fcurve->bezt[0].vec[1][0]);
+  check(f32(ROT_MODE_XYZ) == fcurve->bezt[0].vec[1][1]);
+
+  /* If the frame number *is* explicitly passed, it should be used. */
+  this.object->rotmode = ROT_MODE_QUAT;
+  const CombinedKeyingResult result_2 = insert_keyframes(this.bmain,
+                                                              &this.object_rna_pointer,
+                                                         std::nullopt,
+                                                         {{"rotation_mode"}},
+                                                         10.0,
+                                                         anim_eval_context,
+                                                         BEZT_KEYTYPE_KEYFRAME,
+                                                         INSERTKEY_NOFLAGS);
+  check(1 == result_2.get_count(SingleKeyingResult::SUCCESS));
+  check(5.0 == fcurve->bezt[0].vec[1][0]);
+  check(f32(ROT_MODE_XYZ) == fcurve->bezt[0].vec[1][1]);
+  check(10.0 == fcurve->bezt[1].vec[1][0]);
+  check(f32(ROT_MODE_QUAT) == fcurve->bezt[1].vec[1][1]);
+}
+
+/* Passing the channel group explicitly vs not. */
+test KeyframingTest_insert_keyframes__optional_channel_group : testing::Running<KeyframingTest>
+{
+  AnimationEvalContext anim_eval_context = {nullptr, 1.0};
+
+  /* If the channel group is not explicitly passed, the default should be used. */
+  const CombinedKeyingResult result_1 = insert_keyframes(
+      this.bmain,
+      &this.object_rna_pointer,
+      std::nullopt,
+      {{"location", std::nullopt, 0}, {"visible_shadow"}},
+      1.0,
+      anim_eval_context,
+      BEZT_KEYTYPE_KEYFRAME,
+      INSERTKEY_NOFLAGS);
+  check(2 == result_1.get_count(SingleKeyingResult::SUCCESS));
+
+  Channelbag *channelbag = this.get_channelbag_in_first_layer(*this.object);
+  /* Location X should get the default transform group. */
+  FCurve *fcurve_location_x = channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"location", 0});
+  require(nullptr != fcurve_location_x->grp);
+  check(0 == strcmp("Object Transforms", fcurve_location_x->grp->name));
+
+  /* Shadow visibility should get no group. */
+  FCurve *fcurve_visible_shadow = channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"visible_shadow", 0});
+  require(nullptr == fcurve_visible_shadow->grp);
+
+  /* If the channel group *is* explicitly passed, it should override the default. */
+  const CombinedKeyingResult result_2 = insert_keyframes(
+      this.bmain,
+      &this.object_rna_pointer,
+      "Foo",
+      {{"location", std::nullopt, 1}, {"hide_render"}},
+      1.0,
+      anim_eval_context,
+      BEZT_KEYTYPE_KEYFRAME,
+      INSERTKEY_NOFLAGS);
+  check(2 == result_2.get_count(SingleKeyingResult::SUCCESS));
+
+  /* Both location Y and render visibility should get the "Foo" group. */
+  FCurve *fcurve_location_y = channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"location", 1});
+  require(nullptr != fcurve_location_y->grp);
+  check(0 == strcmp("Foo", fcurve_location_y->grp->name));
+  FCurve *fcurve_hide_render = channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"hide_render", 0});
+  require(nullptr != fcurve_hide_render->grp);
+  check(0 == strcmp("Foo", fcurve_hide_render->grp->name));
+}
+
+/* Inserting a key into an NLA strip that has a time offset should remap the
+ * key's time to the local time of the strip. */
+test KeyframingTest_insert_keyframes__nla_time_remapping : testing::Running<KeyframingTest>
+{
+  BKE_nla_tweakmode_enter(blender::OwnedAnimData{this.object_with_nla->id, *this.object_with_nla->adt});
+  AnimationEvalContext anim_eval_context = {nullptr, 1.0};
+
+  const CombinedKeyingResult result = insert_keyframes(this.bmain,
+                                                            &this.object_with_nla_rna_pointer,
+                                                       std::nullopt,
+                                                       {{"location", std::nullopt, 0}},
+                                                       1.0,
+                                                       anim_eval_context,
+                                                       BEZT_KEYTYPE_KEYFRAME,
+                                                       INSERTKEY_NOFLAGS);
+
+  check(1 == result.get_count(SingleKeyingResult::SUCCESS));
+  Action &act = this.nla_action->wrap();
+  Layer *layer = act.layer(0);
+  Strip *strip = layer->strip(0);
+  assert(strip->type() == Strip::Type::Keyframe);
+  StripKeyframeData &strip_data = strip->data<animrig::StripKeyframeData>(act);
+  Channelbag *channelbag = strip_data.channelbag_for_slot(this.nla_action->wrap().slots()[0]->handle);
+  check(1 == channelbag->fcurve_array_num);
+  FCurve *fcurve = channelbag->fcurve_find(blender::animrig::FCurveDescriptor{"location", 0});
+  require(nullptr != fcurve);
+  require(nullptr != fcurve->bezt);
+  check(1 == fcurve->totvert);
+  check(11.0 == fcurve->bezt[0].vec[1][0]);
+  BKE_nla_tweakmode_exit(blender::OwnedAnimData{this.object_with_nla->id, *this.object_with_nla->adt});
+}
+}  // namespace blender::animrig::tests

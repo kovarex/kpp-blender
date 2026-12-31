@@ -1,0 +1,811 @@
+/* SPDX-FileCopyrightText: 2023 Blender Authors
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+private const auto DO_REGULAR_TESTS = 1;
+private const auto DO_PERF_TESTS = 0;
+
+private using fLB::FLAGS_logtostderr;
+private using fLB::FLAGS_alsologtostderr;
+private using fLB::FLAGS_colorlogtostderr;
+private using fLI::FLAGS_stderrthreshold;
+private using fLB::FLAGS_log_prefix;
+private using fLI::FLAGS_logbuflevel;
+private using fLI::FLAGS_logbufsecs;
+private using fLI::FLAGS_minloglevel;
+private using fLS::FLAGS_log_dir;
+private using fLI::FLAGS_logfile_mode;
+private using fLS::FLAGS_log_link;
+private using fLI::FLAGS_v;
+private using fLI::FLAGS_max_log_size;
+private using fLB::FLAGS_stop_logging_if_full_disk;
+
+namespace blender::meshintersect::tests {
+private constexpr bool DO_OBJ = false;
+
+/* Build and hold an IMesh from a string spec. Also hold and own resources used by IMesh. */
+private class IMeshBuilder {
+ public:
+  IMesh imesh;
+  IMeshArena arena;
+
+  /* "Edge orig" indices are an encoding of <input face#, position in face of start of edge>. */
+  static constexpr i32 MAX_FACE_LEN = 1000; /* Used for forming "orig edge" indices only. */
+
+  static i32 edge_index(i32 face_index, i32 facepos) { return face_index * This::MAX_FACE_LEN + facepos; }
+
+  static std::Pair<i32, i32> face_and_pos_for_edge_index(i32 e_index)
+  {
+    return std::Pair<i32, i32>(e_index / This::MAX_FACE_LEN, e_index % This::MAX_FACE_LEN);
+  }
+
+  /**
+   * Spec should have form:
+   * <pre>
+   * #verts #faces
+   * mpq_class mpq_class mpq_clas [#verts lines]
+   * int int int ... [#faces lines; indices into verts for given face]
+   * </pre>
+   */
+  IMeshBuilder() = delete;
+
+  implicit IMeshBuilder(const char *spec)
+  {
+    std::InStringStream ss(spec);
+    std::String line;
+    getline(ss, line);
+    std::InStringStream hdrss(line);
+    i32 nv, nf;
+    hdrss >> nv >> nf;
+    if (nv == 0 || nf == 0) {
+      return;
+    }
+    this.arena.reserve(nv, nf);
+    Vector<const Vert *> verts;
+    Vector<Face *> faces;
+    bool spec_ok = true;
+    i32 v_index = 0;
+    while (v_index < nv && spec_ok && getline(ss, line)) {
+      std::InStringStream iss(line);
+      mpq_class p0;
+      mpq_class p1;
+      mpq_class p2;
+      iss >> p0 >> p1 >> p2;
+      spec_ok = !iss.fail();
+      if (spec_ok) {
+        verts.append(this.arena.add_or_find_vert(mpq3(p0, p1, p2), v_index));
+      }
+      ++v_index;
+    }
+    if (v_index != nv) {
+      spec_ok = false;
+    }
+    i32 f_index = 0;
+    while (f_index < nf && spec_ok && getline(ss, line)) {
+      std::InStringStream fss(line);
+      Vector<const Vert *> face_verts;
+      Vector<i32> edge_orig;
+      i32 fpos = 0;
+      while (spec_ok && fss >> v_index) {
+        if (v_index < 0 || v_index >= nv) {
+          spec_ok = false;
+          continue;
+        }
+        face_verts.append(verts[v_index]);
+        edge_orig.append(This::edge_index(f_index, fpos));
+        ++fpos;
+      }
+      if (fpos < 3) {
+        spec_ok = false;
+      }
+      if (spec_ok) {
+        Face *facep = this.arena.add_face(face_verts, f_index, edge_orig);
+        faces.append(facep);
+      }
+      ++f_index;
+    }
+    if (f_index != nf) {
+      spec_ok = false;
+    }
+    if (!spec_ok) {
+      std::cout << "Bad spec: " << spec;
+      return;
+    }
+    this.imesh = IMesh(faces);
+  }
+};
+
+/* Return a const Face * in mesh with verts equal to v0, v1, and v2, in
+ * some cyclic order; return nullptr if not found.
+ */
+private const Face *find_tri_with_verts(const IMesh &mesh,
+                                        const Vert *v0,
+                                        const Vert *v1,
+                                        const Vert *v2)
+{
+  Face f_arg({v0, v1, v2}, 0, NO_INDEX);
+  for (const Face *f : mesh.faces()) {
+    if (f->cyclic_equal(f_arg)) {
+      return f;
+    }
+  }
+  return nullptr;
+}
+
+/* How many instances of a triangle with v0, v1, v2 are in the mesh? */
+private i32 count_tris_with_verts(const IMesh &mesh, const Vert *v0, const Vert *v1, const Vert *v2)
+{
+  Face f_arg({v0, v1, v2}, 0, NO_INDEX);
+  i32 ans = 0;
+  for (const Face *f : mesh.faces()) {
+    if (f->cyclic_equal(f_arg)) {
+      ++ans;
+    }
+  }
+  return ans;
+}
+
+/* What is the starting position, if any, of the edge (v0, v1), in either order, in f? -1 if none.
+ */
+private i32 find_edge_pos_in_tri(const Vert *v0, const Vert *v1, const Face *f)
+{
+  for (i32 pos : f->index_range()) {
+    i32 nextpos = f->next_pos(pos);
+    if (((*f)[pos] == v0 && (*f)[nextpos] == v1) || ((*f)[pos] == v1 && (*f)[nextpos] == v0)) {
+      return pos;
+    }
+  }
+  return -1;
+}
+
+test mesh_intersect_Mesh
+{
+  Vector<const Vert *> verts;
+  Vector<Face *> faces;
+  IMeshArena arena;
+
+  verts.append(arena.add_or_find_vert(mpq3(0, 0, 1), 0));
+  verts.append(arena.add_or_find_vert(mpq3(1, 0, 1), 1));
+  verts.append(arena.add_or_find_vert(mpq3(0.5, 1, 1), 2));
+  faces.append(arena.add_face(verts, 0, {10, 11, 12}));
+
+  IMesh mesh(faces);
+  const Face *f = mesh.face(0);
+  check(f->is_tri());
+}
+
+test mesh_intersect_TriangulateTri
+{
+  const char *spec = R"(3 1
+  0 0 0
+  1 0 0
+  1/2 1 0
+  0 1 2
+  )";
+
+  IMeshBuilder mb(spec);
+  IMesh im_tri = triangulate_polymesh(mb.imesh, &mb.arena);
+  check(im_tri.faces().size() == 1);
+}
+
+test mesh_intersect_TriangulateQuad
+{
+  const char *spec = R"(4 1
+  0 0 0
+  1 0 0
+  1 1 0
+  0 1 0
+  0 1 2 3
+  )";
+
+  IMeshBuilder mb(spec);
+  IMesh im_tri = triangulate_polymesh(mb.imesh, &mb.arena);
+  check(im_tri.faces().size() == 2);
+}
+
+test mesh_intersect_TriangulatePentagon
+{
+  const char *spec = R"(5 1
+  0 0 0
+  1 0 0
+  1 1 0
+  1/2 2 0
+  0 1 0
+  0 1 2 3 4
+  )";
+
+  IMeshBuilder mb(spec);
+  IMesh im_tri = triangulate_polymesh(mb.imesh, &mb.arena);
+  check(im_tri.faces().size() == 3);
+  if (DO_OBJ) {
+    write_obj_mesh(im_tri, "pentagon");
+  }
+}
+
+test mesh_intersect_TriangulateTwoFaces
+{
+  const char *spec = R"(7 2
+  461/250 -343/125 103/1000
+  -3/40 -453/200 -97/500
+  237/100 -321/200 -727/500
+  451/1000 -563/500 -1751/1000
+  12/125 -2297/1000 -181/1000
+  12/125 -411/200 -493/1000
+  1959/1000 -2297/1000 -493/1000
+  1 3 2 0 6 5 4
+  6 0 1 4
+  )";
+
+  IMeshBuilder mb(spec);
+  IMesh im_tri = triangulate_polymesh(mb.imesh, &mb.arena);
+  check(im_tri.faces().size() == 7);
+  if (DO_OBJ) {
+    write_obj_mesh(im_tri, "twofaces");
+  }
+}
+
+test mesh_intersect_OneTri
+{
+  const char *spec = R"(3 1
+  0 0 0
+  1 0 0
+  1/2 1 0
+  0 1 2
+  )";
+
+  IMeshBuilder mb(spec);
+  IMesh imesh = trimesh_self_intersect(mb.imesh, &mb.arena);
+  imesh.populate_vert();
+  check(imesh.vert_size() == 3);
+  check(imesh.face_size() == 1);
+  const Face &f_in = *mb.imesh.face(0);
+  const Face &f_out = *imesh.face(0);
+  check(f_in.orig == f_out.orig);
+  for (i32 i = 0; i < 3; ++i) {
+    check(f_in[i] == f_out[i]);
+    check(f_in.edge_orig[i] == f_out.edge_orig[i]);
+  }
+}
+
+test mesh_intersect_TriTri
+{
+  const char *spec = R"(6 2
+  0 0 0
+  4 0 0
+  0 4 0
+  1 0 0
+  2 0 0
+  1 1 0
+  0 1 2
+  3 4 5
+  )";
+
+  /* Second triangle is smaller and congruent to first, resting on same base, partway along. */
+  IMeshBuilder mb(spec);
+  IMesh out = trimesh_self_intersect(mb.imesh, &mb.arena);
+  out.populate_vert();
+  check(out.vert_size() == 6);
+  check(out.face_size() == 6);
+  if (out.vert_size() == 6 && out.face_size() == 6) {
+    const Vert *v0 = mb.arena.find_vert(mpq3(0, 0, 0));
+    const Vert *v1 = mb.arena.find_vert(mpq3(4, 0, 0));
+    const Vert *v2 = mb.arena.find_vert(mpq3(0, 4, 0));
+    const Vert *v3 = mb.arena.find_vert(mpq3(1, 0, 0));
+    const Vert *v4 = mb.arena.find_vert(mpq3(2, 0, 0));
+    const Vert *v5 = mb.arena.find_vert(mpq3(1, 1, 0));
+    check(v0 != nullptr && v1 != nullptr && v2 != nullptr);
+    check(v3 != nullptr && v4 != nullptr && v5 != nullptr);
+    if (v0 != nullptr && v1 != nullptr && v2 != nullptr && v3 != nullptr && v4 != nullptr &&
+        v5 != nullptr)
+    {
+      check(v0->orig == 0);
+      check(v1->orig == 1);
+      const Face *f0 = find_tri_with_verts(out, v4, v1, v5);
+      const Face *f1 = find_tri_with_verts(out, v3, v4, v5);
+      const Face *f2 = find_tri_with_verts(out, v0, v3, v5);
+      const Face *f3 = find_tri_with_verts(out, v0, v5, v2);
+      const Face *f4 = find_tri_with_verts(out, v5, v1, v2);
+      check(f0 != nullptr && f1 != nullptr && f2 != nullptr && f3 != nullptr &&
+                  f4 != nullptr);
+      /* For boolean to work right, there need to be two copies of the smaller triangle in the
+       * output. */
+      check(count_tris_with_verts(out, v3, v4, v5) == 2);
+      if (f0 != nullptr && f1 != nullptr && f2 != nullptr && f3 != nullptr && f4 != nullptr) {
+        check(f0->orig == 0);
+        check(f1->orig == 0 || f1->orig == 1);
+        check(f2->orig == 0);
+        check(f3->orig == 0);
+        check(f4->orig == 0);
+      }
+      i32 e03 = find_edge_pos_in_tri(v0, v3, f2);
+      i32 e34 = find_edge_pos_in_tri(v3, v4, f1);
+      i32 e45 = find_edge_pos_in_tri(v4, v5, f1);
+      i32 e05 = find_edge_pos_in_tri(v0, v5, f3);
+      i32 e15 = find_edge_pos_in_tri(v1, v5, f0);
+      check(e03 != -1 && e34 != -1 && e45 != -1 && e05 != -1 && e15 != -1);
+      if (e03 != -1 && e34 != -1 && e45 != -1 && e05 != -1 && e15 != -1) {
+        check(f2->edge_orig[e03] == 0);
+        check(f1->edge_orig[e34] == 0 ||
+                    f1->edge_orig[e34] == 1 * IMeshBuilder::MAX_FACE_LEN);
+        check(f1->edge_orig[e45] == 1 * IMeshBuilder::MAX_FACE_LEN + 1);
+        check(f3->edge_orig[e05] == NO_INDEX);
+        check(f0->edge_orig[e15] == NO_INDEX);
+      }
+    }
+  }
+  if (DO_OBJ) {
+    write_obj_mesh(out, "tritri");
+  }
+}
+
+test mesh_intersect_TriTriReversed
+{
+  /* Like TriTri but with triangles of opposite orientation.
+   * This matters because projection to 2D will now need reversed triangles. */
+  const char *spec = R"(6 2
+  0 0 0
+  4 0 0
+  0 4 0
+  1 0 0
+  2 0 0
+  1 1 0
+  0 2 1
+  3 5 4
+  )";
+
+  IMeshBuilder mb(spec);
+  IMesh out = trimesh_self_intersect(mb.imesh, &mb.arena);
+  out.populate_vert();
+  check(out.vert_size() == 6);
+  check(out.face_size() == 6);
+  if (out.vert_size() == 6 && out.face_size() == 6) {
+    const Vert *v0 = mb.arena.find_vert(mpq3(0, 0, 0));
+    const Vert *v1 = mb.arena.find_vert(mpq3(4, 0, 0));
+    const Vert *v2 = mb.arena.find_vert(mpq3(0, 4, 0));
+    const Vert *v3 = mb.arena.find_vert(mpq3(1, 0, 0));
+    const Vert *v4 = mb.arena.find_vert(mpq3(2, 0, 0));
+    const Vert *v5 = mb.arena.find_vert(mpq3(1, 1, 0));
+    check(v0 != nullptr && v1 != nullptr && v2 != nullptr);
+    check(v3 != nullptr && v4 != nullptr && v5 != nullptr);
+    if (v0 != nullptr && v1 != nullptr && v2 != nullptr && v3 != nullptr && v4 != nullptr &&
+        v5 != nullptr)
+    {
+      check(v0->orig == 0);
+      check(v1->orig == 1);
+      const Face *f0 = find_tri_with_verts(out, v4, v5, v1);
+      const Face *f1 = find_tri_with_verts(out, v3, v5, v4);
+      const Face *f2 = find_tri_with_verts(out, v0, v5, v3);
+      const Face *f3 = find_tri_with_verts(out, v0, v2, v5);
+      const Face *f4 = find_tri_with_verts(out, v5, v2, v1);
+      check(f0 != nullptr && f1 != nullptr && f2 != nullptr && f3 != nullptr &&
+                  f4 != nullptr);
+      /* For boolean to work right, there need to be two copies of the smaller triangle in the
+       * output. */
+      check(count_tris_with_verts(out, v3, v5, v4) == 2);
+      if (f0 != nullptr && f1 != nullptr && f2 != nullptr && f3 != nullptr && f4 != nullptr) {
+        check(f0->orig == 0);
+        check(f1->orig == 0 || f1->orig == 1);
+        check(f2->orig == 0);
+        check(f3->orig == 0);
+        check(f4->orig == 0);
+      }
+      i32 e03 = find_edge_pos_in_tri(v0, v3, f2);
+      i32 e34 = find_edge_pos_in_tri(v3, v4, f1);
+      i32 e45 = find_edge_pos_in_tri(v4, v5, f1);
+      i32 e05 = find_edge_pos_in_tri(v0, v5, f3);
+      i32 e15 = find_edge_pos_in_tri(v1, v5, f0);
+      check(e03 != -1 && e34 != -1 && e45 != -1 && e05 != -1 && e15 != -1);
+      if (e03 != -1 && e34 != -1 && e45 != -1 && e05 != -1 && e15 != -1) {
+        check(f2->edge_orig[e03] == 2);
+        check(f1->edge_orig[e34] == 2 ||
+                    f1->edge_orig[e34] == 1 * IMeshBuilder::MAX_FACE_LEN + 2);
+        check(f1->edge_orig[e45] == 1 * IMeshBuilder::MAX_FACE_LEN + 1);
+        check(f3->edge_orig[e05] == NO_INDEX);
+        check(f0->edge_orig[e15] == NO_INDEX);
+      }
+    }
+  }
+  if (DO_OBJ) {
+    write_obj_mesh(out, "tritrirev");
+  }
+}
+
+test mesh_intersect_TwoTris
+{
+  Array<mpq3> verts = {
+      mpq3(1, 1, 1),     mpq3(1, 4, 1),   mpq3(1, 1, 4),  /* T0 */
+      mpq3(2, 2, 2),     mpq3(-3, 3, 2),  mpq3(-4, 1, 3), /* T1 */
+      mpq3(2, 2, 2),     mpq3(-3, 3, 2),  mpq3(0, 3, 5),  /* T2 */
+      mpq3(2, 2, 2),     mpq3(-3, 3, 2),  mpq3(0, 3, 3),  /* T3 */
+      mpq3(1, 0, 0),     mpq3(2, 4, 1),   mpq3(-3, 2, 2), /* T4 */
+      mpq3(0, 2, 1),     mpq3(-2, 3, 3),  mpq3(0, 1, 3),  /* T5 */
+      mpq3(1.5, 2, 0.5), mpq3(-2, 3, 3),  mpq3(0, 1, 3),  /* T6 */
+      mpq3(1, 0, 0),     mpq3(-2, 3, 3),  mpq3(0, 1, 3),  /* T7 */
+      mpq3(1, 0, 0),     mpq3(-3, 2, 2),  mpq3(0, 1, 3),  /* T8 */
+      mpq3(1, 0, 0),     mpq3(-1, 1, 1),  mpq3(0, 1, 3),  /* T9 */
+      mpq3(3, -1, -1),   mpq3(-1, 1, 1),  mpq3(0, 1, 3),  /* T10 */
+      mpq3(0, 0.5, 0.5), mpq3(-1, 1, 1),  mpq3(0, 1, 3),  /* T11 */
+      mpq3(2, 1, 1),     mpq3(3, 5, 2),   mpq3(-2, 3, 3), /* T12 */
+      mpq3(2, 1, 1),     mpq3(3, 5, 2),   mpq3(-2, 3, 4), /* T13 */
+      mpq3(2, 2, 5),     mpq3(-3, 3, 5),  mpq3(0, 3, 10), /* T14 */
+      mpq3(0, 0, 0),     mpq3(4, 4, 0),   mpq3(-4, 2, 4), /* T15 */
+      mpq3(0, 1.5, 1),   mpq3(1, 2.5, 1), mpq3(-1, 2, 2), /* T16 */
+      mpq3(3, 0, -2),    mpq3(7, 4, -2),  mpq3(-1, 2, 2), /* T17 */
+      mpq3(3, 0, -2),    mpq3(3, 6, 2),   mpq3(-1, 2, 2), /* T18 */
+      mpq3(7, 4, -2),    mpq3(3, 6, 2),   mpq3(-1, 2, 2), /* T19 */
+      mpq3(5, 2, -2),    mpq3(1, 4, 2),   mpq3(-3, 0, 2), /* T20 */
+      mpq3(2, 2, 0),     mpq3(1, 4, 2),   mpq3(-3, 0, 2), /* T21 */
+      mpq3(0, 0, 0),     mpq3(4, 4, 0),   mpq3(-3, 0, 2), /* T22 */
+      mpq3(0, 0, 0),     mpq3(4, 4, 0),   mpq3(-1, 2, 2), /* T23 */
+      mpq3(2, 2, 0),     mpq3(4, 4, 0),   mpq3(0, 3, 2),  /* T24 */
+      mpq3(0, 0, 0),     mpq3(-4, 2, 4),  mpq3(4, 4, 0),  /* T25 */
+  };
+  struct two_tri_test_spec {
+    i32 t0;
+    i32 t1;
+    i32 nv_out;
+    i32 nf_out;
+  };
+  Array<two_tri_test_spec> test_tris = Span<two_tri_test_spec>{
+      {0, 1, 8, 8},  /* 0: T1 pierces T0 inside at (1,11/6,13/6) and (1,11/5,2). */
+      {0, 2, 8, 8},  /* 1: T2 intersects T0 inside (1,11/5,2) and edge (1,7/3,8/3). */
+      {0, 3, 8, 7},  /* 2: T3 intersects T0 (1,11/5,2) and edge-edge (1,5/2,5/2). */
+      {4, 5, 6, 4},  /* 3: T5 touches T4 inside (0,2,1). */
+      {4, 6, 6, 3},  /* 4: T6 touches T4 on edge (3/2,2/1/2). */
+      {4, 7, 5, 2},  /* 5: T7 touches T4 on vert (1,0,0). */
+      {4, 8, 4, 2},  /* 6: T8 shared edge with T4 (1,0,0)(-3,2,2). */
+      {4, 9, 5, 3},  /* 7: T9 edge (1,0,0)(-1,1,1) is subset of T4 edge. */
+      {4, 10, 6, 4}, /* 8: T10 edge overlaps T4 edge with seg (-1,1,0)(1,0,0). */
+      {4, 11, 6, 4}, /* 9: T11 edge (-1,1,1)(0,1/2,1/2) inside T4 edge. */
+      {4, 12, 6, 2}, /* 10: parallel planes, not intersecting. */
+      {4, 13, 6, 2}, /* 11: non-parallel planes, not intersecting, all one side. */
+      {0, 14, 6, 2}, /* 12: non-parallel planes, not intersecting, alternate sides. */
+      /* Following are all co-planar cases. */
+      {15, 16, 6, 8},   /* 13: T16 inside T15. NOTE: dup'd tri is expected. */
+      {15, 17, 8, 8},   /* 14: T17 intersects one edge of T15 at (1,1,0)(3,3,0). */
+      {15, 18, 10, 12}, /* 15: T18 intersects T15 at (1,1,0)(3,3,0)(3,15/4,1/2)(0,3,2). */
+      {15, 19, 8, 10},  /* 16: T19 intersects T15 at (3,3,0)(0,3,2). */
+      {15, 20, 12, 14}, /* 17: T20 intersects T15 on three edges, six intersects. */
+      {15, 21, 10, 11}, /* 18: T21 intersects T15 on three edges, touching one. */
+      {15, 22, 5, 4},   /* 19: T22 shares edge T15, one other outside. */
+      {15, 23, 4, 4},   /* 20: T23 shares edge T15, one other outside. */
+      {15, 24, 5, 4},   /* 21: T24 shares two edges with T15. */
+      {15, 25, 3, 2},   /* 22: T25 same T15, reverse orientation. */
+  };
+  static i32 perms[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+
+  const i32 do_only_test = -1; /* Make this negative to do all tests. */
+  for (i32 test = 0; test < test_tris.size(); ++test) {
+    if (do_only_test >= 0 && test != do_only_test) {
+      continue;
+    }
+    i32 tri1_index = test_tris[test].t0;
+    i32 tri2_index = test_tris[test].t1;
+    i32 co1_i = 3 * tri1_index;
+    i32 co2_i = 3 * tri2_index;
+
+    const bool verbose = false;
+
+    if (verbose) {
+      std::cout << "\nTest " << test << ": T" << tri1_index << " intersect T" << tri2_index
+                << "\n";
+    }
+
+    const bool do_all_perms = true;
+    const i32 perm_limit = do_all_perms ? 3 : 1;
+
+    for (i32 i = 0; i < perm_limit; ++i) {
+      for (i32 j = 0; j < perm_limit; ++j) {
+        if (do_all_perms && verbose) {
+          std::cout << "\nperms " << i << " " << j << "\n";
+        }
+        IMeshArena arena;
+        arena.reserve(2 * 3, 2);
+        Array<const Vert *> f0_verts(3);
+        Array<const Vert *> f1_verts(3);
+        for (i32 k = 0; k < 3; ++k) {
+          f0_verts[k] = arena.add_or_find_vert(verts[co1_i + perms[i][k]], k);
+        }
+        for (i32 k = 0; k < 3; ++k) {
+          f1_verts[k] = arena.add_or_find_vert(verts[co2_i + perms[i][k]], k + 3);
+        }
+        Face *f0 = arena.add_face(f0_verts, 0, {0, 1, 2});
+        Face *f1 = arena.add_face(f1_verts, 1, {3, 4, 5});
+        IMesh in_mesh({f0, f1});
+        IMesh out_mesh = trimesh_self_intersect(in_mesh, &arena);
+        out_mesh.populate_vert();
+        check(out_mesh.vert_size() == test_tris[test].nv_out);
+        check(out_mesh.face_size() == test_tris[test].nf_out);
+        bool constexpr dump_input = true;
+        if (DO_OBJ && i == 0 && j == 0) {
+          if (dump_input) {
+            std::String name = "test_tt_in" + std::toString(test);
+            write_obj_mesh(in_mesh, name);
+          }
+          std::String name = "test_tt" + std::toString(test);
+          write_obj_mesh(out_mesh, name);
+        }
+      }
+    }
+  }
+}
+
+test mesh_intersect_OverlapCluster
+{
+  /* Chain of 5 overlapping coplanar tris.
+   * Ordered so that clustering will make two separate clusters
+   * that it will have to merge into one cluster with everything. */
+  const char *spec = R"(15 5
+  0 0 0
+  1 0 0
+  1/2 1 0
+  1/2 0 0
+  3/2 0 0
+  1 1 0
+  1 0 0
+  2 0 0
+  3/2 1 0
+  3/2 0 0
+  5/2 0 0
+  2 1 0
+  2 0 0
+  3 0 0
+  5/2 1 0
+  0 1 2
+  3 4 5
+  9 10 11
+  12 13 14
+  6 7 8
+  )";
+
+  IMeshBuilder mb(spec);
+  IMesh out = trimesh_self_intersect(mb.imesh, &mb.arena);
+  out.populate_vert();
+  check(out.vert_size() == 16);
+  check(out.face_size() == 18);
+  if (DO_OBJ) {
+    write_obj_mesh(out, "overlapcluster");
+  }
+}
+
+test mesh_intersect_TriCornerCross1
+{
+  /* A corner formed by 3 tris, and a 4th crossing two of them. */
+  const char *spec = R"(12 4
+  0 0 0
+  1 0 0
+  0 0 1
+  0 0 0
+  0 1 0
+  0 0 1
+  0 0 0
+  1 0 0
+  0 1 0
+  1 1 1/2
+  1 -2 1/2
+  -2 1 1/2
+  0 1 2
+  3 4 5
+  6 7 8
+  9 10 11
+  )";
+
+  IMeshBuilder mb(spec);
+  IMesh out = trimesh_self_intersect(mb.imesh, &mb.arena);
+  out.populate_vert();
+  check(out.vert_size() == 10);
+  check(out.face_size() == 14);
+  if (DO_OBJ) {
+    write_obj_mesh(out, "test_tc_1");
+  }
+}
+
+test mesh_intersect_TriCornerCross2
+{
+  /* A corner formed by 3 tris, and a 4th coplanar with base. */
+  const char *spec = R"(12 4
+  0 0 0
+  1 0 0
+  0 0 1
+  0 0 0
+  0 1 0
+  0 0 1
+  0 0 0
+  1 0 0
+  0 1 0
+  1 1 0
+  1 -2 0
+  -2 1 0
+  0 1 2
+  3 4 5
+  6 7 8
+  9 10 11
+  )";
+
+  IMeshBuilder mb(spec);
+  IMesh out = trimesh_self_intersect(mb.imesh, &mb.arena);
+  out.populate_vert();
+  check(out.vert_size() == 7);
+  check(out.face_size() == 8);
+  if (DO_OBJ) {
+    write_obj_mesh(out, "test_tc_2");
+  }
+}
+
+test mesh_intersect_TriCornerCross3
+{
+  /* A corner formed by 3 tris, and a 4th crossing all 3. */
+  const char *spec = R"(12 4
+  0 0 0
+  1 0 0
+  0 0 1
+  0 0 0
+  0 1 0
+  0 0 1
+  0 0 0
+  1 0 0
+  0 1 0
+  3/2 -1/2 -1/4
+  -1/2 3/2 -1/4
+  -1/2 -1/2 3/4
+  0 1 2
+  3 4 5
+  6 7 8
+  9 10 11
+  )";
+
+  IMeshBuilder mb(spec);
+  IMesh out = trimesh_self_intersect(mb.imesh, &mb.arena);
+  out.populate_vert();
+  check(out.vert_size() == 10);
+  check(out.face_size() == 16);
+  if (DO_OBJ) {
+    write_obj_mesh(out, "test_tc_3");
+  }
+}
+
+test mesh_intersect_TetTet
+{
+  const char *spec = R"(8 8
+  0 0 0
+  2 0 0
+  1 2 0
+  1 1 2
+  0 0 1
+  2 0 1
+  1 2 1
+  1 1 3
+  0 1 2
+  0 3 1
+  1 3 2
+  2 3 0
+  4 5 6
+  4 7 5
+  5 7 6
+  6 7 4
+  )";
+
+  IMeshBuilder mb(spec);
+  IMesh out = trimesh_self_intersect(mb.imesh, &mb.arena);
+  out.populate_vert();
+  check(out.vert_size() == 11);
+  check(out.face_size() == 20);
+  /* Expect there to be a triangle with these three verts, oriented this way, with original face 1.
+   */
+  const Vert *v1 = mb.arena.find_vert(mpq3(2, 0, 0));
+  const Vert *v8 = mb.arena.find_vert(mpq3(0.5, 0.5, 1));
+  const Vert *v9 = mb.arena.find_vert(mpq3(1.5, 0.5, 1));
+  check(v1 && v8 && v9);
+  if (v1 && v8 && v9) {
+    const Face *f = mb.arena.find_face({v1, v8, v9});
+    check(f != nullptr);
+    if (f != nullptr) {
+      check(f->orig == 1);
+      i32 v1pos = f->vert[0] == v1 ? 0 : (f->vert[1] == v1 ? 1 : 2);
+      check(f->edge_orig[v1pos] == NO_INDEX);
+      check(f->edge_orig[(v1pos + 1) % 3] == NO_INDEX);
+      check(f->edge_orig[(v1pos + 2) % 3] == 1001);
+      check(f->is_intersect[v1pos] == false);
+      check(f->is_intersect[(v1pos + 1) % 3] == true);
+      check(f->is_intersect[(v1pos + 2) % 3] == false);
+    }
+  }
+  if (DO_OBJ) {
+    write_obj_mesh(out, "test_tc_3");
+  }
+}
+
+test mesh_intersect_CubeCubeStep
+{
+  const char *spec = R"(16 24
+  0 -1 0
+  0 -1 2
+  0 1 0
+  0 1 2
+  2 -1 0
+  2 -1 2
+  2 1 0
+  2 1 2
+  -1 -1 -1
+  -1 -1 1
+  -1 1 -1
+  -1 1 1
+  1 -1 -1
+  1 -1 1
+  1 1 -1
+  1 1 1
+  0 1 3
+  0 3 2
+  2 3 7
+  2 7 6
+  6 7 5
+  6 5 4
+  4 5 1
+  4 1 0
+  2 6 4
+  2 4 0
+  7 3 1
+  7 1 5
+  8 9 11
+  8 11 10
+  10 11 15
+  10 15 14
+  14 15 13
+  14 13 12
+  12 13 9
+  12 9 8
+  10 14 12
+  10 12 8
+  15 11 9
+  15 9 13
+  )";
+
+  IMeshBuilder mb(spec);
+  IMesh out = trimesh_self_intersect(mb.imesh, &mb.arena);
+  out.populate_vert();
+  check(out.vert_size() == 22);
+  check(out.face_size() == 56);
+  if (DO_OBJ) {
+    write_obj_mesh(out, "test_cubecubestep");
+  }
+
+  IMeshBuilder mb2(spec);
+  IMesh out2 = trimesh_nary_intersect(
+      mb2.imesh, 2, [](i32 t) { return t < 12 ? 0 : 1; }, false, &mb2.arena);
+  out2.populate_vert();
+  check(out2.vert_size() == 22);
+  check(out2.face_size() == 56);
+  if (DO_OBJ) {
+    write_obj_mesh(out2, "test_cubecubestep_nary");
+  }
+}
+
+test mesh_intersect_RectCross
+{
+  const char *spec = R"(8 4
+  3/2 0 1
+  -3/2 0 1
+  -3/2 0 -1
+  3/2 0 -1
+  1 0 -5
+  -1 0 -5
+  1 0 5
+  -1 0 5
+  1 0 3
+  1 3 2
+  5 4 6
+  5 6 7
+  )";
+
+  IMeshBuilder mb(spec);
+  IMesh out = trimesh_self_intersect(mb.imesh, &mb.arena);
+  out.populate_vert();
+  check(out.vert_size() == 17);
+  check(out.face_size() == 28);
+  if (DO_OBJ) {
+    write_obj_mesh(out, "test_rectcross");
+  }
+}
+
+  // namespace
+}  // namespace blender::meshintersect::tests

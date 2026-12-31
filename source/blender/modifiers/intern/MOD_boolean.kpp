@@ -117,12 +117,6 @@ private bool BMD_error_messages(const Object *ob, ModifierData *md)
   const bool use_manifold = bmd->solver == eBooleanModifierSolver_Manifold;
   const bool operation_intersect = bmd->operation == eBooleanModifierOp_Intersect;
 
-  /* If compiled without GMP, return a error. */
-  if (use_exact) {
-    BKE_modifier_set_error(ob, md, "Compiled without GMP, using \"float\" solver");
-    error_returns_result = false;
-  }
-
   /* If intersect is selected using "float" solver, return a error. */
   if (operand_collection && operation_intersect && !(use_exact || use_manifold)) {
     BKE_modifier_set_error(ob, md, "Cannot execute, intersect only available using exact solver");
@@ -297,6 +291,165 @@ private void BMD_mesh_intersection(BMesh *bm,
                     bmd->double_threshold);
 }
 
+/* Get a mapping from material slot numbers in the src_ob to slot numbers in the dst_ob.
+ * If a material doesn't exist in the dst_ob, the mapping just goes to the same slot
+ * or to zero if there aren't enough slots in the destination. */
+private Array<i16> get_material_remap_index_based(Object *dest_ob, Object *src_ob)
+{
+  const i32 n = src_ob->totcol;
+  if (n <= 0) {
+    return Array<i16>(1, 0);
+  }
+  Array<i16> remap(n);
+  BKE_object_material_remap_calc(dest_ob, src_ob, remap.data());
+  return remap;
+}
+
+/* Get a mapping from material slot numbers in the source geometry to slot numbers in the result
+ * geometry. The material is added to the result geometry if it doesn't already use it. */
+private Array<i16> get_material_remap_transfer(Object &object,
+                                               const Mesh &mesh,
+                                               VectorSet<Material *> &materials)
+{
+  const i32 material_num = mesh.totcol;
+  Array<i16> map(material_num);
+  for (const i32 i : IndexRange(material_num)) {
+    Material *material = BKE_object_material_get_eval(&object, i + 1);
+    map[i] = material ? materials.index_of_or_add(material) : -1;
+  }
+  return map;
+}
+
+private Mesh *non_float_boolean_mesh(BooleanModifierData *bmd,
+                                     const ModifierEvalContext *ctx,
+                                     Mesh *mesh)
+{
+  const float4x4 &world_to_object = ctx->object->world_to_object();
+  Vector<const Mesh *> meshes;
+  Vector<float4x4> transforms;
+
+  Vector<Array<i16>> material_remaps;
+
+  if ((bmd->flag & eBooleanModifierFlag_Object) && bmd->object == nullptr) {
+    return mesh;
+  }
+
+  geometry::boolean::Solver solver = bmd->solver == eBooleanModifierSolver_Mesh_Arr ?
+                                         geometry::boolean::Solver::MeshArr :
+                                         geometry::boolean::Solver::Manifold;
+  meshes.append(mesh);
+  transforms.append(float4x4::identity());
+  material_remaps.append({});
+
+  Vector<const char *> object_names;
+  object_names.append(BKE_id_name(ctx->object->id));
+
+  const BooleanModifierMaterialMode material_mode = BooleanModifierMaterialMode(
+      bmd->material_mode);
+  VectorSet<Material *> materials;
+  if (material_mode == eBooleanModifierMaterialMode_Transfer) {
+    if (mesh->totcol == 0) {
+      /* Necessary for faces using the default material when there are no material slots. */
+      materials.add(nullptr);
+    }
+    else {
+      materials.add_multiple(blender::Span<blender::Material*>{mesh->mat, mesh->totcol});
+    }
+  }
+
+  if (bmd->flag & eBooleanModifierFlag_Object) {
+    Mesh *mesh_operand = BKE_modifier_get_evaluated_mesh_from_evaluated_object(bmd->object);
+    if (!mesh_operand) {
+      return mesh;
+    }
+    BKE_mesh_wrapper_ensure_mdata(mesh_operand);
+    meshes.append(mesh_operand);
+    transforms.append(world_to_object * bmd->object->object_to_world());
+    object_names.append(BKE_id_name(bmd->object->id));
+    if (material_mode == eBooleanModifierMaterialMode_Index) {
+      material_remaps.append(get_material_remap_index_based(ctx->object, bmd->object));
+    }
+    else {
+      material_remaps.append(get_material_remap_transfer(*bmd->object, *mesh_operand, materials));
+    }
+  }
+  else if (bmd->flag & eBooleanModifierFlag_Collection) {
+    Collection *collection = bmd->collection;
+    /* Allow collection to be empty; then target mesh will just removed self-intersections. */
+    if (collection) {
+      for (Base *_base = BKE_collection_object_cache_get(collection).first(); _base; _base = _base->next) { Object *ob = _base->object; assert(ob != nullptr); {
+        if (ob->type == OB_MESH && ob != ctx->object) {
+          Mesh *collection_mesh = BKE_modifier_get_evaluated_mesh_from_evaluated_object(ob);
+          if (!collection_mesh) {
+            continue;
+          }
+          BKE_mesh_wrapper_ensure_mdata(collection_mesh);
+          meshes.append(collection_mesh);
+          transforms.append(world_to_object * ob->object_to_world());
+          object_names.append(BKE_id_name(ob->id));
+          if (material_mode == eBooleanModifierMaterialMode_Index) {
+            material_remaps.append(get_material_remap_index_based(ctx->object, ob));
+          }
+          else {
+            material_remaps.append(get_material_remap_transfer(*ob, *collection_mesh, materials));
+          }
+        }
+      }
+      }    ((void)0);
+    }
+  }
+
+  const bool use_self = (bmd->flag & eBooleanModifierFlag_Self) != 0;
+  const bool hole_tolerant = (bmd->flag & eBooleanModifierFlag_HoleTolerant) != 0;
+  geometry::boolean::BooleanOpParameters op_params;
+  op_params.boolean_mode = geometry::boolean::Operation(bmd->operation);
+  op_params.no_self_intersections = !use_self;
+  op_params.watertight = !hole_tolerant;
+  op_params.no_nested_components = false;
+  geometry::boolean::BooleanError error;
+  Mesh *result = geometry::boolean::mesh_boolean(
+      meshes, transforms, material_remaps, op_params, solver, nullptr, &error);
+
+  if (error.type != geometry::boolean::BooleanErrorType::NoError) {
+    if (error.type == geometry::boolean::BooleanErrorType::NonManifold) {
+      if (!error.non_manifold_mesh_indices.is_empty()) {
+        std::String names;
+        for (const auto index : error.non_manifold_mesh_indices) {
+          if (!names.empty()) {
+            names << ", ";
+          }
+          names << std::toString("'", object_names[index], "'");
+        }
+        BKE_modifier_set_error(ctx->object,
+                               (ModifierData *)bmd,
+                               "Cannot execute, object(s) %s have non-manifold geometry",
+                               names.c_str());
+      }
+      else {
+        BKE_modifier_set_error(
+            ctx->object, (ModifierData *)bmd, "Cannot execute, non-manifold inputs");
+      }
+    }
+    else if (error.type == geometry::boolean::BooleanErrorType::UnknownError) {
+      BKE_modifier_set_error(ctx->object, (ModifierData *)(bmd), "Cannot execute, unknown error");
+    }
+    return result;
+  }
+
+  if (result) {
+    if (material_mode == eBooleanModifierMaterialMode_Transfer) {
+      if (result->mat) { MEM_delete(result->mat); (result->mat) = nullptr; }
+      result->mat = MEM_new_array_uninitialized<Material *>(usize(materials.size()), "non_float_boolean_mesh");
+      result->totcol = materials.size();
+      MutableSpan(result->mat, result->totcol).copy_from(materials);
+    }
+
+    geometry::debug_randomize_mesh_order(result);
+  }
+
+  return result;
+}
+
 private Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh *mesh)
 {
   BooleanModifierData *bmd = reinterpret_cast<BooleanModifierData *>(md);
@@ -307,6 +460,10 @@ private Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh
   /* Return result for certain errors. */
   if (BMD_error_messages(ctx->object, md)) {
     return result;
+  }
+
+  if (bmd->solver != eBooleanModifierSolver_Float) {
+    return non_float_boolean_mesh(bmd, ctx, mesh);
   }
 
   if (bmd->flag & eBooleanModifierFlag_Object) {

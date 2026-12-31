@@ -14,10 +14,14 @@ class OIDNDenoiser : public Denoiser {
 
   OIDNDenoiser(Device *denoiser_device, const DenoiseParams &params)
       : Denoiser(denoiser_device, params)
+        ,
+        base_(&this)
   {
     if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !((params.type)==(DENOISER_OPENIMAGEDENOISE)))), 0)) LogMessage(LOG_LEVEL_DFATAL, "denoiser_oidn.cpp" ":" "" "" "29", "OIDNDenoiser").stream() << "Failed " << "" "" "params.type" << " (" << params.type << ") " << "" "" "==" << " " << "" "" "DENOISER_OPENIMAGEDENOISE" << " (" << DENOISER_OPENIMAGEDENOISE << ") ";
 
-    this.set_error("Failed to denoise, build has no OpenImageDenoise support");
+    if (!openimagedenoise_supported()) {
+      this.set_error("OpenImageDenoiser is not supported on this CPU: missing SSE 4.1 support");
+    }
   }
 
   bool denoise_buffer(const BufferParams &buffer_params,
@@ -30,15 +34,59 @@ class OIDNDenoiser : public Denoiser {
     if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !(openimagedenoise_supported()))), 0)) LogMessage(LOG_LEVEL_DFATAL, "denoiser_oidn.cpp" ":" "" "" "682", "denoise_buffer").stream() << "" "" "openimagedenoise_supported()" << " "
         << "OpenImageDenoise is not supported on this platform or build.";
 
-    (void)buffer_params;
-    (void)render_buffers;
-    (void)num_samples;
-    (void)allow_inplace_modification;
+    const thread_scoped_lock lock(This::mutex_);
+
+    /* Make sure the host-side data is available for denoising. */
+    std::UniquePtr<DeviceQueue> queue = create_device_queue(render_buffers);
+    copy_render_buffers_from_device(queue, render_buffers);
+
+    OIDNDenoiseContext context(
+        &this, this.params_, buffer_params, render_buffers, num_samples, allow_inplace_modification);
+
+    if (context.need_denoising()) {
+      context.read_guiding_passes();
+
+      if (!this.denoise_create_if_needed(context)) {
+        return false;
+      }
+
+      if (!this.base_.denoise_configure_if_needed(context.buffer_params_.width,
+                                                  context.buffer_params_.height)) { return false; }
+
+      const std::Array<PassType, 3> passes = {
+          {/* Passes which will use real albedo when it is available. */
+           PASS_COMBINED,
+           PASS_SHADOW_CATCHER_MATTE,
+
+           /* Passes which do not need albedo and hence if real is present it needs to become fake.
+            */
+           PASS_SHADOW_CATCHER}};
+
+      for (const PassType pass_type : passes) {
+        if (!this.denoise_run(context, pass_type)) {
+          return false;
+        }
+        if (this.is_cancelled()) {
+          return false;
+        }
+      }
+
+      /* TODO: It may be possible to avoid this copy, but we have to ensure that when other code
+       * copies data from the device it doesn't overwrite the denoiser buffers. */
+      copy_render_buffers_to_device(queue, render_buffers);
+    }
 
     /* This code is not supposed to run when compiled without OIDN support, so can assume if we made
      * it up here all passes are properly denoised. */
     return true;
   }
+
+  OIDNDenoiserBase base_;
+
+  bool denoise_create_if_needed(const class OIDNDenoiseContext &context);
+  bool denoise_run(class OIDNDenoiseContext &context, const PassType pass_type);
+  bool commit_and_execute_filter(OIDNFilter filter);
+  void set_common_filter_params(OIDNFilter filter);
 
  protected:
   /* We only perform one denoising at a time, since OpenImageDenoise itself is multithreaded.
@@ -53,4 +101,622 @@ class OIDNDenoiser : public Denoiser {
 
 namespace ccl {
 thread_mutex OIDNDenoiser::mutex_;
+
+private bool oidn_progress_monitor_function(void *user_ptr, f64 /*n*/)
+{
+  OIDNDenoiser *oidn_denoiser = reinterpret_cast<OIDNDenoiser *>(user_ptr);
+  return !oidn_denoiser->is_cancelled();
+}
+
+class OIDNPass {
+ public:
+  OIDNPass() = default;
+
+  OIDNPass(const BufferParams &buffer_params,
+           const char *name,
+           PassType type,
+           PassMode mode = PassMode::NOISY)
+      : name(name), type(type), mode(mode)
+  {
+    this.offset = buffer_params.get_pass_offset(type, mode);
+    this.need_scale = (type == PASS_DENOISING_ALBEDO || type == PASS_DENOISING_NORMAL);
+
+    const PassInfo pass_info = Pass::get_info(type, mode);
+    this.num_components = pass_info.num_components;
+    this.use_compositing = pass_info.use_compositing;
+    this.use_denoising_albedo = pass_info.use_denoising_albedo;
+  }
+
+  implicit operator bool() const { return this.name[0] != '\0'; }
+
+  /* Name of an image which will be passed to the OIDN library.
+   * Should be one of the following: color, albedo, normal, output.
+   * The albedo and normal images are optional. */
+  const char *name = "";
+
+  PassType type = PASS_NONE;
+  PassMode mode = PassMode::NOISY;
+  i32 num_components = -1;
+  bool use_compositing = false;
+  bool use_denoising_albedo = true;
+
+  /* Offset of beginning of this pass in the render buffers. */
+  i32 offset = -1;
+
+  /* Denotes whether the data is to be scaled down with the number of passes.
+   * Is required for albedo and normal passes. The color pass OIDN will perform auto-exposure, so
+   * scaling is not needed for the color pass unless adaptive sampling is used.
+   *
+   * NOTE: Do not scale the output pass, as that requires to be a pointer in the original buffer.
+   * All the scaling on the output needed for integration with adaptive sampling will happen
+   * outside of generic pass handling. */
+  bool need_scale = false;
+
+  /* The content of the pass has been pre-filtered. */
+  bool is_filtered = false;
+
+  /* For the scaled passes, the data which holds values of scaled pixels. */
+  array<f32> scaled_buffer;
+};
+
+class OIDNDenoiseContext {
+  friend class OIDNDenoiser;
+
+ public:
+  OIDNDenoiseContext(OIDNDenoiser *denoiser,
+                     const DenoiseParams &denoise_params,
+                     const BufferParams &buffer_params,
+                     RenderBuffers *render_buffers,
+                     const i32 num_samples,
+                     const bool allow_inplace_modification)
+      : denoiser_(denoiser),
+        denoise_params_(denoise_params),
+        buffer_params_(buffer_params),
+        render_buffers_(render_buffers),
+        num_samples_(num_samples),
+        allow_inplace_modification_(allow_inplace_modification),
+        pass_sample_count_(this.buffer_params_.get_pass_offset(PASS_SAMPLE_COUNT))
+  {
+    if (this.denoise_params_.passes & DENOISER_PASS_ALBEDO) {
+      this.oidn_albedo_pass_ = OIDNPass(this.buffer_params_, "albedo", PASS_DENOISING_ALBEDO);
+    }
+
+    if (this.denoise_params_.passes & DENOISER_PASS_NORMAL) {
+      this.oidn_normal_pass_ = OIDNPass(this.buffer_params_, "normal", PASS_DENOISING_NORMAL);
+    }
+  }
+
+  bool need_denoising() const
+  {
+    if (this.buffer_params_.width == 0 && this.buffer_params_.height == 0) {
+      return false;
+    }
+
+    return true;
+  }
+
+  /* Make the guiding passes available by a sequential denoising of various passes. */
+  void read_guiding_passes()
+  {
+    this.read_guiding_pass(this.oidn_albedo_pass_);
+    this.read_guiding_pass(this.oidn_normal_pass_);
+  }
+
+  bool denoise_pass(const PassType pass_type)
+  {
+    OIDNPass oidn_color_pass(this.buffer_params_, "color", pass_type);
+    if (oidn_color_pass.offset == PASS_UNUSED) {
+      return true;
+    }
+
+    if (oidn_color_pass.use_denoising_albedo) {
+      if (this.albedo_replaced_with_fake_) {
+        if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "denoiser_oidn.cpp" ":" "" "" "153", "denoise_pass").stream() << "Pass which requires albedo is denoised after fake albedo has been set.";
+        return false;
+      }
+    }
+
+    OIDNPass oidn_output_pass(this.buffer_params_, "output", pass_type, PassMode::DENOISED);
+    if (oidn_output_pass.offset == PASS_UNUSED) {
+      if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug)), 0)) LogMessage(LOG_LEVEL_DFATAL, "denoiser_oidn.cpp" ":" "" "" "160", "denoise_pass").stream() << "Missing denoised pass " << pass_type_as_string(pass_type);
+      return false;
+    }
+
+    OIDNPass oidn_color_access_pass = this.read_input_pass(oidn_color_pass, oidn_output_pass);
+
+    if (!this.denoiser_->base_.oidn_filter_) {
+      this.denoiser_->set_error("OpenImageDenoise filter is not initialized");
+      return false;
+    }
+
+    if (!this.filter_guiding_pass_if_needed(this.oidn_albedo_pass_)) {
+      return false;
+    }
+    if (!this.filter_guiding_pass_if_needed(this.oidn_normal_pass_)) {
+      return false;
+    }
+
+    this.set_input_pass(this.denoiser_->base_.oidn_filter_, oidn_color_access_pass);
+    this.set_guiding_passes(this.denoiser_->base_.oidn_filter_, oidn_color_pass);
+    this.set_output_pass(this.denoiser_->base_.oidn_filter_, oidn_output_pass);
+
+    const bool clean_aux = this.denoise_params_.prefilter != DENOISER_PREFILTER_FAST;
+    oidnSetFilterInt(this.denoiser_->base_.oidn_filter_, "cleanAux", clean_aux);
+
+    if (!this.denoiser_->commit_and_execute_filter(this.denoiser_->base_.oidn_filter_)) {
+      return false;
+    }
+
+    this.postprocess_output(oidn_color_pass, oidn_output_pass);
+    return true;
+  }
+
+ protected:
+  bool filter_guiding_pass_if_needed(OIDNPass &oidn_pass)
+  {
+    if (this.denoise_params_.prefilter != DENOISER_PREFILTER_ACCURATE || !oidn_pass ||
+             oidn_pass.is_filtered) { return true; }
+
+    OIDNFilter filter = (oidn_pass.type == PASS_DENOISING_ALBEDO) ?
+                            this.denoiser_->base_.albedo_filter_ :
+                            this.denoiser_->base_.normal_filter_;
+
+    if (!filter) {
+      this.denoiser_->set_error("OpenImageDenoise guiding filter is not initialized");
+      return false;
+    }
+
+    this.set_pass(filter, oidn_pass);
+    this.set_output_pass(filter, oidn_pass);
+
+    if (!this.denoiser_->commit_and_execute_filter(filter)) {
+      return false;
+    }
+
+    oidn_pass.is_filtered = true;
+    return true;
+  }
+
+  /* Make pixels of a guiding pass available by the denoiser. */
+  void read_guiding_pass(OIDNPass &oidn_pass)
+  {
+    if (!oidn_pass) {
+      return;
+    }
+
+    if (__builtin_expect(!!(LOG_LEVEL_DFATAL <= LOG_LEVEL && (config::debug && !(!oidn_pass.use_compositing))), 0)) LogMessage(LOG_LEVEL_DFATAL, "denoiser_oidn.cpp" ":" "" "" "229", "read_guiding_pass").stream() << "" "" "!oidn_pass.use_compositing" << " ";
+
+    if (this.denoise_params_.prefilter != DENOISER_PREFILTER_ACCURATE &&
+             !this.is_pass_scale_needed(oidn_pass))
+    {
+      /* Pass data is available as-is from the render buffers. */
+      return;
+    }
+
+    if (this.allow_inplace_modification_) {
+      this.scale_pass_in_render_buffers(oidn_pass);
+      return;
+    }
+
+    this.read_pass_pixels_into_buffer(oidn_pass);
+  }
+
+  /* Special reader of the input pass.
+   * To save memory it will read pixels into the output, and let the denoiser to perform an
+   * in-place operation. */
+  OIDNPass read_input_pass(OIDNPass &oidn_input_pass, const OIDNPass &oidn_output_pass)
+  {
+    const bool use_compositing = oidn_input_pass.use_compositing;
+
+    /* Simple case: no compositing is involved, no scaling is needed.
+     * The pass pixels will be referenced as-is, without extra processing. */
+    if (!use_compositing && !this.is_pass_scale_needed(oidn_input_pass)) {
+      return oidn_input_pass;
+    }
+
+    f32 *buffer_data = this.render_buffers_->buffer.data();
+    f32 *pass_data = buffer_data + oidn_output_pass.offset;
+
+    PassAccessor::Destination destination(pass_data, 3);
+    destination.pixel_stride = this.buffer_params_.pass_stride;
+
+    this.read_pass_pixels(oidn_input_pass, destination);
+
+    OIDNPass oidn_input_pass_at_output = oidn_input_pass;
+    oidn_input_pass_at_output.offset = oidn_output_pass.offset;
+
+    return oidn_input_pass_at_output;
+  }
+
+  /* Read pass pixels using PassAccessor into the given destination. */
+  void read_pass_pixels(const OIDNPass &oidn_pass, const PassAccessor::Destination &destination)
+  {
+    PassAccessor::PassAccessInfo pass_access_info;
+    pass_access_info.type = oidn_pass.type;
+    pass_access_info.mode = oidn_pass.mode;
+    pass_access_info.offset = oidn_pass.offset;
+
+    /* Denoiser operates on passes which are used to calculate the approximation, and is never used
+     * on the approximation. The latter is not even possible because OIDN does not support
+     * denoising of semi-transparent pixels. */
+    pass_access_info.use_approximate_shadow_catcher = false;
+    pass_access_info.use_approximate_shadow_catcher_background = false;
+    pass_access_info.show_active_pixels = false;
+
+    /* OIDN will perform an auto-exposure, so it is not required to know exact exposure configured
+     * by users. What is important is to use same exposure for read and write access of the pass
+     * pixels. */
+    const PassAccessorCPU pass_accessor(pass_access_info, 1.0f, this.num_samples_);
+
+    BufferParams buffer_params = this.buffer_params_;
+    buffer_params.window_x = 0;
+    buffer_params.window_y = 0;
+    buffer_params.window_width = buffer_params.width;
+    buffer_params.window_height = buffer_params.height;
+
+    pass_accessor.get_render_tile_pixels(this.render_buffers_, buffer_params, destination);
+  }
+
+  /* Read pass pixels using PassAccessor into a temporary buffer which is owned by the pass.. */
+  void read_pass_pixels_into_buffer(OIDNPass &oidn_pass)
+  {
+    if (__builtin_expect(!!(LOG_LEVEL_DEBUG <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_DEBUG, "denoiser_oidn.cpp" ":" "" "" "305", "read_pass_pixels_into_buffer").stream() << "Allocating temporary buffer for pass " << oidn_pass.name << " ("
+              << pass_type_as_string(oidn_pass.type) << ")";
+
+    const i64 width = this.buffer_params_.width;
+    const i64 height = this.buffer_params_.height;
+
+    array<f32> &scaled_buffer = oidn_pass.scaled_buffer;
+    scaled_buffer.resize(width * height * 3);
+
+    const PassAccessor::Destination destination(scaled_buffer.data(), 3);
+
+    this.read_pass_pixels(oidn_pass, destination);
+  }
+
+  /* Set OIDN image to reference pixels from the given render buffer pass.
+   * No transform to the pixels is done, no additional memory is used. */
+  void set_pass_referenced(OIDNFilter oidn_filter, const char *name, const OIDNPass &oidn_pass)
+  {
+    const i64 x = this.buffer_params_.full_x;
+    const i64 y = this.buffer_params_.full_y;
+    const i64 width = this.buffer_params_.width;
+    const i64 height = this.buffer_params_.height;
+    const i64 offset = this.buffer_params_.offset;
+    const i64 stride = this.buffer_params_.stride;
+    const i64 pass_stride = this.buffer_params_.pass_stride;
+
+    const i64 pixel_index = offset + x + y * stride;
+    const i64 buffer_offset = pixel_index * pass_stride;
+
+    f32 *buffer_data = this.render_buffers_->buffer.data();
+
+    oidnSetSharedFilterImage(oidn_filter,
+                             name,
+                             buffer_data + buffer_offset + oidn_pass.offset,
+                             OIDN_FORMAT_FLOAT3,
+                             width,
+                             height,
+                             0,
+                             pass_stride * sizeof(f32),
+                             stride * pass_stride * sizeof(f32));
+  }
+
+  void set_pass_from_buffer(OIDNFilter oidn_filter, const char *name, OIDNPass &oidn_pass)
+  {
+    const i64 width = this.buffer_params_.width;
+    const i64 height = this.buffer_params_.height;
+
+    oidnSetSharedFilterImage(oidn_filter,
+                             name,
+                             oidn_pass.scaled_buffer.data(),
+                             OIDN_FORMAT_FLOAT3,
+                             width,
+                             height,
+                             0,
+                             0,
+                             0);
+  }
+
+  void set_pass(OIDNFilter oidn_filter, OIDNPass &oidn_pass) { this.set_pass(oidn_filter, oidn_pass.name, oidn_pass); }
+
+  void set_pass(OIDNFilter oidn_filter, const char *name, OIDNPass &oidn_pass)
+  {
+    if (oidn_pass.scaled_buffer.empty()) {
+      this.set_pass_referenced(oidn_filter, name, oidn_pass);
+    }
+    else {
+      this.set_pass_from_buffer(oidn_filter, name, oidn_pass);
+    }
+  }
+
+  void set_input_pass(OIDNFilter oidn_filter, OIDNPass &oidn_pass)
+  {
+    this.set_pass_referenced(oidn_filter, oidn_pass.name, oidn_pass);
+  }
+
+  void set_guiding_passes(OIDNFilter oidn_filter, OIDNPass &oidn_pass)
+  {
+    if (this.oidn_albedo_pass_) {
+      if (oidn_pass.use_denoising_albedo) {
+        this.set_pass(oidn_filter, this.oidn_albedo_pass_);
+      }
+      else {
+        /* NOTE: OpenImageDenoise library implicitly expects albedo pass when normal pass has been
+         * provided. */
+        this.set_fake_albedo_pass(oidn_filter);
+      }
+    }
+
+    if (this.oidn_normal_pass_) {
+      this.set_pass(oidn_filter, this.oidn_normal_pass_);
+    }
+  }
+
+  void set_fake_albedo_pass(OIDNFilter oidn_filter)
+  {
+    const i64 width = this.buffer_params_.width;
+    const i64 height = this.buffer_params_.height;
+
+    if (!this.albedo_replaced_with_fake_) {
+      const i64 num_pixel_components = width * height * 3;
+      this.oidn_albedo_pass_.scaled_buffer.resize(num_pixel_components);
+
+      for (i32 i = 0; i < num_pixel_components; ++i) {
+        this.oidn_albedo_pass_.scaled_buffer[i] = 0.5f;
+      }
+
+      this.albedo_replaced_with_fake_ = true;
+    }
+
+    this.set_pass(oidn_filter, this.oidn_albedo_pass_);
+  }
+
+  void set_output_pass(OIDNFilter oidn_filter, OIDNPass &oidn_pass) { this.set_pass(oidn_filter, "output", oidn_pass); }
+
+  /* Scale output pass to match adaptive sampling per-pixel scale, as well as bring alpha channel
+   * back. */
+  void postprocess_output(const OIDNPass &oidn_input_pass, const OIDNPass &oidn_output_pass)
+  {
+    assert(oidn_input_pass.num_components == oidn_output_pass.num_components);
+
+    const i64 x = this.buffer_params_.full_x;
+    const i64 y = this.buffer_params_.full_y;
+    const i64 width = this.buffer_params_.width;
+    const i64 height = this.buffer_params_.height;
+    const i64 offset = this.buffer_params_.offset;
+    const i64 stride = this.buffer_params_.stride;
+    const i64 pass_stride = this.buffer_params_.pass_stride;
+    const i64 row_stride = stride * pass_stride;
+
+    const i64 pixel_offset = offset + x + y * stride;
+    const i64 buffer_offset = (pixel_offset * pass_stride);
+
+    f32 *buffer_data = this.render_buffers_->buffer.data();
+
+    const bool has_pass_sample_count = (this.pass_sample_count_ != PASS_UNUSED);
+    const bool need_scale = has_pass_sample_count || oidn_input_pass.use_compositing;
+
+    for (i32 y = 0; y < height; ++y) {
+      f32 *buffer_row = buffer_data + buffer_offset + y * row_stride;
+      for (i32 x = 0; x < width; ++x) {
+        f32 *buffer_pixel = buffer_row + x * pass_stride;
+        f32 *denoised_pixel = buffer_pixel + oidn_output_pass.offset;
+
+        if (need_scale) {
+          const f32 pixel_scale = has_pass_sample_count ?
+                                        __float_as_uint(buffer_pixel[this.pass_sample_count_]) :
+                                        this.num_samples_;
+
+          denoised_pixel[0] = denoised_pixel[0] * pixel_scale;
+          denoised_pixel[1] = denoised_pixel[1] * pixel_scale;
+          denoised_pixel[2] = denoised_pixel[2] * pixel_scale;
+        }
+
+        if (oidn_output_pass.num_components == 3) {
+          /* Pass without alpha channel. */
+        }
+        else if (!oidn_input_pass.use_compositing) {
+          /* Currently compositing passes are either 3-component (derived by dividing light passes)
+           * or do not have transparency (shadow catcher). Implicitly rely on this logic, as it
+           * simplifies logic and avoids extra memory allocation. */
+          const f32 *noisy_pixel = buffer_pixel + oidn_input_pass.offset;
+          denoised_pixel[3] = noisy_pixel[3];
+        }
+        else {
+          /* Assigning to zero since this is a default alpha value for 3-component passes, and it
+           * is an opaque pixel for 4 component passes. */
+          denoised_pixel[3] = 0;
+        }
+      }
+    }
+  }
+
+  bool is_pass_scale_needed(OIDNPass &oidn_pass) const
+  {
+    if (this.pass_sample_count_ != PASS_UNUSED) {
+      /* With adaptive sampling pixels will have different number of samples in them, so need to
+       * always scale the pass to make pixels uniformly sampled. */
+      return true;
+    }
+
+    if (!oidn_pass.need_scale) {
+      return false;
+    }
+
+    if (this.num_samples_ == 1) {
+      /* If the avoid scaling if there is only one sample, to save up time (so we don't divide
+       * buffer by 1). */
+      return false;
+    }
+
+    return true;
+  }
+
+  void scale_pass_in_render_buffers(OIDNPass &oidn_pass)
+  {
+    const i64 x = this.buffer_params_.full_x;
+    const i64 y = this.buffer_params_.full_y;
+    const i64 width = this.buffer_params_.width;
+    const i64 height = this.buffer_params_.height;
+    const i64 offset = this.buffer_params_.offset;
+    const i64 stride = this.buffer_params_.stride;
+    const i64 pass_stride = this.buffer_params_.pass_stride;
+    const i64 row_stride = stride * pass_stride;
+
+    const i64 pixel_offset = offset + x + y * stride;
+    const i64 buffer_offset = (pixel_offset * pass_stride);
+
+    f32 *buffer_data = this.render_buffers_->buffer.data();
+
+    const bool has_pass_sample_count = (this.pass_sample_count_ != PASS_UNUSED);
+
+    for (i32 y = 0; y < height; ++y) {
+      f32 *buffer_row = buffer_data + buffer_offset + y * row_stride;
+      for (i32 x = 0; x < width; ++x) {
+        f32 *buffer_pixel = buffer_row + x * pass_stride;
+        f32 *pass_pixel = buffer_pixel + oidn_pass.offset;
+
+        const f32 pixel_scale = 1.0f / (has_pass_sample_count ?
+                                              __float_as_uint(buffer_pixel[this.pass_sample_count_]) :
+                                              this.num_samples_);
+
+        pass_pixel[0] = pass_pixel[0] * pixel_scale;
+        pass_pixel[1] = pass_pixel[1] * pixel_scale;
+        pass_pixel[2] = pass_pixel[2] * pixel_scale;
+      }
+    }
+  }
+
+  OIDNDenoiser *denoiser_ = nullptr;
+
+  const DenoiseParams &denoise_params_;
+  const BufferParams &buffer_params_;
+  RenderBuffers *render_buffers_ = nullptr;
+  i32 num_samples_ = 0;
+  bool allow_inplace_modification_ = false;
+  i32 pass_sample_count_ = PASS_UNUSED;
+
+  /* Optional albedo and normal passes, reused by denoising of different pass types. */
+  OIDNPass oidn_albedo_pass_;
+  OIDNPass oidn_normal_pass_;
+
+  /* For passes which don't need albedo channel for denoising we replace the actual albedo with
+   * the (0.5, 0.5, 0.5). This flag indicates that the real albedo pass has been replaced with
+   * the fake values and denoising of passes which do need albedo can no longer happen. */
+  bool albedo_replaced_with_fake_ = false;
+};
+
+bool OIDNDenoiser::commit_and_execute_filter(OIDNFilter filter)
+{
+  const char *error_message = nullptr;
+
+  oidnCommitFilter(filter);
+  oidnExecuteFilter(filter);
+
+  const OIDNError err = oidnGetDeviceError(this.base_.oidn_device_, &error_message);
+  if (err == OIDN_ERROR_NONE || err == OIDN_ERROR_CANCELLED) {
+    return true;
+  }
+
+  if (error_message == nullptr) {
+    error_message = "Unspecified OIDN error";
+  }
+
+  if (__builtin_expect(!!(LOG_LEVEL_ERROR <= LOG_LEVEL && (true)), 0)) LogMessage(LOG_LEVEL_ERROR, "denoiser_oidn.cpp" ":" "" "" "573", "commit_and_execute_filter").stream() << "OIDN error: " << error_message;
+  this.set_error(error_message);
+  return false;
+}
+
+bool OIDNDenoiser::denoise_create_if_needed(const OIDNDenoiseContext &context)
+{
+  /* Create device on first call if it doesn't exist yet. */
+  if (!this.base_.oidn_device_) {
+    this.base_.oidn_device_ = oidnNewDevice(OIDN_DEVICE_TYPE_CPU);
+    if (!this.base_.oidn_device_) {
+      this.set_error("Failed to create OIDN CPU device");
+      return false;
+    }
+    oidnSetDeviceBool(this.base_.oidn_device_, "setAffinity", false);
+    oidnCommitDevice(this.base_.oidn_device_);
+    this.base_.load_custom_weights();
+  }
+
+  const bool use_pass_albedo = (context.denoise_params_.passes & DENOISER_PASS_ALBEDO) != 0;
+  const bool use_pass_normal = (context.denoise_params_.passes & DENOISER_PASS_NORMAL) != 0;
+
+  const bool recreate_filter = (this.base_.oidn_filter_ == nullptr) ||
+                               (this.base_.use_pass_albedo_ != use_pass_albedo) ||
+                               (this.base_.use_pass_normal_ != use_pass_normal) ||
+                               (this.base_.quality_ != this.params_.quality);
+
+  if (!recreate_filter) {
+    return true;
+  }
+
+  if (this.base_.albedo_filter_) {
+    oidnReleaseFilter(this.base_.albedo_filter_);
+    this.base_.albedo_filter_ = nullptr;
+  }
+
+  if (this.base_.normal_filter_) {
+    oidnReleaseFilter(this.base_.normal_filter_);
+    this.base_.normal_filter_ = nullptr;
+  }
+
+  if (this.base_.oidn_filter_) {
+    oidnReleaseFilter(this.base_.oidn_filter_);
+    this.base_.oidn_filter_ = nullptr;
+  }
+
+  if (!this.base_.create_filters(this.params_.quality, use_pass_albedo, use_pass_normal)) {
+    return false;
+  }
+
+  oidnSetFilterProgressMonitorFunction(this.base_.oidn_filter_, oidn_progress_monitor_function, &this);
+  if (this.base_.albedo_filter_) {
+    oidnSetFilterProgressMonitorFunction(
+        this.base_.albedo_filter_, oidn_progress_monitor_function, &this);
+  }
+  if (this.base_.normal_filter_) {
+    oidnSetFilterProgressMonitorFunction(
+        this.base_.normal_filter_, oidn_progress_monitor_function, &this);
+  }
+  return true;
+}
+
+bool OIDNDenoiser::denoise_run(OIDNDenoiseContext &context, const PassType pass_type) { return context.denoise_pass(pass_type); }
+
+private std::UniquePtr<DeviceQueue> create_device_queue(const RenderBuffers *render_buffers)
+{
+  Device *device = render_buffers->buffer.device;
+  if (device->info.has_gpu_queue) {
+    return device->gpu_queue_create();
+  }
+  return nullptr;
+}
+
+private void copy_render_buffers_from_device(std::UniquePtr<DeviceQueue> &queue,
+                                             RenderBuffers *render_buffers)
+{
+  if (queue) {
+    queue->copy_from_device(render_buffers->buffer);
+    queue->synchronize();
+  }
+  else {
+    render_buffers->copy_from_device();
+  }
+}
+
+private void copy_render_buffers_to_device(std::UniquePtr<DeviceQueue> &queue,
+                                           RenderBuffers *render_buffers)
+{
+  if (queue) {
+    queue->copy_to_device(render_buffers->buffer);
+    queue->synchronize();
+  }
+  else {
+    render_buffers->copy_to_device();
+  }
+}
 }
